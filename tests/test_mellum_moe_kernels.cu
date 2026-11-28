@@ -152,3 +152,229 @@ TEST_CASE("mellum rope table scales cos AND sin by attention_factor",
     BuildMellumRopeTable(SlidingRopeParams(), positions, scos.data(), ssin.data());
     CHECK(scos[0] == Catch::Approx(1.0).margin(2e-5));
 }
+
+// ── Attention kernel (Task 3) ──────────────────────────────────────────────
+//
+// The host reference below is the definition the kernel must reproduce: plain
+// causal attention restricted to the inclusive window, GQA by head-group, roped
+// by the supplied table. Both layer kinds run the SAME launcher, so the tests
+// assert the two differences (window and table) and nothing else.
+#include <lsxcommon/mellum_moe_inference_attn.h>
+#include <lsxcommon/lsx_inference_nvfp4.h>
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <vector>
+
+namespace {
+
+float InvFreqRef(int i, const lsxcommon::mellum::MellumRopeParams &p)
+{
+    return static_cast<float>(lsxcommon::mellum::MellumInvFreq(i, p));
+}
+
+// Host reference: windowed causal GQA over FP32, roped with the table.
+void AttnRef(const std::vector<float> &q, const std::vector<float> &k,
+             const std::vector<float> &v, std::vector<float> &out, int seq,
+             int heads, int kv_heads, int head_dim, int kv_base, int window,
+             float scale)
+{
+    const int group = heads / kv_heads;
+    out.assign(static_cast<size_t>(seq) * heads * head_dim, 0.0f);
+    for (int t = 0; t < seq; ++t) {
+        const int pos = kv_base + t;
+        const int j0 = lsxcommon::mellum::WindowStart(pos, window);
+        for (int h = 0; h < heads; ++h) {
+            const int kvh = h / group;
+            // max over the allowed range
+            float m = -1e30f;
+            for (int j = j0; j <= pos; ++j) {
+                float dot = 0.0f;
+                for (int d = 0; d < head_dim; ++d)
+                    dot += q[(static_cast<size_t>(t) * heads + h) * head_dim + d] *
+                           k[(static_cast<size_t>(j) * kv_heads + kvh) * head_dim + d];
+                m = std::max(m, dot * scale);
+            }
+            float sum = 0.0f;
+            std::vector<float> s(static_cast<size_t>(pos - j0 + 1));
+            for (int j = j0; j <= pos; ++j) {
+                float dot = 0.0f;
+                for (int d = 0; d < head_dim; ++d)
+                    dot += q[(static_cast<size_t>(t) * heads + h) * head_dim + d] *
+                           k[(static_cast<size_t>(j) * kv_heads + kvh) * head_dim + d];
+                s[static_cast<size_t>(j - j0)] = std::exp(dot * scale - m);
+                sum += s[static_cast<size_t>(j - j0)];
+            }
+            for (int d = 0; d < head_dim; ++d) {
+                float acc = 0.0f;
+                for (int j = j0; j <= pos; ++j)
+                    acc += s[static_cast<size_t>(j - j0)] * (1.0f / sum) *
+                           v[(static_cast<size_t>(j) * kv_heads + kvh) * head_dim + d];
+                out[(static_cast<size_t>(t) * heads + h) * head_dim + d] = acc;
+            }
+        }
+    }
+}
+
+} // namespace
+
+TEST_CASE("mellum windowed attention matches the FP32 host reference",
+          "[mellum][attn]")
+{
+    // The inclusive window is the whole point of the sliding layers: at
+    // kv_base 7 a window of 8 covers every cached row (so it must equal full
+    // attention), at kv_base 12 it covers only the last 8.
+    const int seq = 1, heads = 2, kv_heads = 1, head_dim = 8, window = 8;
+    const int rows = 16;
+    auto qf = [](int i) { return std::sin(0.37f * static_cast<float>(i)); };
+    auto kf = [](int i) { return std::cos(0.11f * static_cast<float>(i)); };
+    auto vf = [](int i) { return std::sin(0.05f * static_cast<float>(i) + 0.3f); };
+
+    const size_t qn = static_cast<size_t>(seq) * heads * head_dim;
+    const size_t kn = static_cast<size_t>(rows) * kv_heads * head_dim;
+    std::vector<float> q(qn), k(kn), v(kn);
+    for (size_t i = 0; i < qn; ++i) q[i] = qf(static_cast<int>(i));
+    for (size_t i = 0; i < kn; ++i) { k[i] = kf(static_cast<int>(i)); v[i] = vf(static_cast<int>(i)); }
+
+    std::vector<__half> hq(qn), hk(kn), hv(kn);
+    for (size_t i = 0; i < qn; ++i) hq[i] = __float2half(q[i]);
+    for (size_t i = 0; i < kn; ++i) { hk[i] = __float2half(k[i]); hv[i] = __float2half(v[i]); }
+
+    __half *dq = nullptr, *dkv_k = nullptr, *dkv_v = nullptr, *dout = nullptr;
+    REQUIRE(cudaMalloc(&dq, qn * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dkv_k, kn * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dkv_v, kn * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dout, qn * 2) == cudaSuccess);
+    REQUIRE(cudaMemcpy(dq, hq.data(), qn * 2, cudaMemcpyHostToDevice) == cudaSuccess);
+    // The cache rows are pre-filled for the whole 16-row buffer; the kernel only
+    // reads [WindowStart, pos] and writes its own row at kv_base + t.
+    REQUIRE(cudaMemcpy(dkv_k, hk.data(), kn * 2, cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(dkv_v, hv.data(), kn * 2, cudaMemcpyHostToDevice) == cudaSuccess);
+
+    const float scale = 0.35355339f;
+    for (int kv_base : {7, 12}) {
+        auto run = [&](int win, std::vector<float> &ref) {
+            std::vector<__half> out(qn);
+            REQUIRE(lsxcommon::mellum::RunMellumWindowedAttn(
+                        /*stream=*/nullptr, dq, dkv_k, dkv_v, dout, seq, heads,
+                        head_dim, kv_heads, scale, kv_base, win,
+                        lsxcommon::KvCacheGeometry::Make(
+                            lsxcommon::KvCacheLayout::kPosMajor, rows, kv_heads,
+                            head_dim, 1)) ==
+                    cudaSuccess);
+            REQUIRE(cudaMemcpy(out.data(), dout, qn * 2, cudaMemcpyDeviceToHost) ==
+                    cudaSuccess);
+            for (size_t i = 0; i < qn; ++i)
+                CHECK(__half2float(out[i]) ==
+                      Catch::Approx(ref[i]).margin(2e-3));
+        };
+        std::vector<float> ref_win, ref_full;
+        AttnRef(q, k, v, ref_win, seq, heads, kv_heads, head_dim, kv_base, window,
+                scale);
+        AttnRef(q, k, v, ref_full, seq, heads, kv_heads, head_dim, kv_base, 0,
+                scale);
+        run(window, ref_win);
+        // Inside a window that already covers the cache the two coincide.
+        if (kv_base + 1 <= window) run(0, ref_full);
+        // Outside it they must differ, or a sliding layer would silently see the
+        // whole context.
+        if (kv_base + 1 > window) {
+            bool differs = false;
+            for (size_t i = 0; i < qn; ++i)
+                if (std::fabs(ref_full[i] - ref_win[i]) > 1e-4f) differs = true;
+            REQUIRE(differs);
+            run(0, ref_full);
+        }
+    }
+    cudaFree(dq);
+    cudaFree(dkv_k);
+    cudaFree(dkv_v);
+    cudaFree(dout);
+}
+
+TEST_CASE("mellum per-head norm and table rope match the host reference",
+          "[mellum][attn]")
+{
+    const int seq = 2, heads = 2, head_dim = 8;
+    const size_t n = static_cast<size_t>(seq) * heads * head_dim;
+    std::vector<float> x(n), w(head_dim);
+    for (size_t i = 0; i < n; ++i) x[i] = std::cos(0.23f * static_cast<float>(i)) * 7.0f;
+    for (int d = 0; d < head_dim; ++d) w[d] = 0.5f + 0.125f * static_cast<float>(d);
+
+    // Reference: RMSNorm over head_dim, weight form, eps 1e-6.
+    std::vector<float> normed(n);
+    for (int t = 0; t < seq; ++t)
+        for (int h = 0; h < heads; ++h) {
+            const size_t base = (static_cast<size_t>(t) * heads + h) * head_dim;
+            float ss = 0.0f;
+            for (int d = 0; d < head_dim; ++d) ss += x[base + d] * x[base + d];
+            const float rms = std::sqrt(ss / head_dim + 1e-6f);
+            for (int d = 0; d < head_dim; ++d)
+                normed[base + d] = x[base + d] / rms * w[d];
+        }
+
+    std::vector<__half> hx(n), hw(head_dim);
+    for (size_t i = 0; i < n; ++i) hx[i] = __float2half(x[i]);
+    for (int d = 0; d < head_dim; ++d) hw[d] = __float2half(w[d]);
+
+    __half *dx = nullptr, *dw = nullptr;
+    float *dcos = nullptr, *dsin = nullptr;
+    REQUIRE(cudaMalloc(&dx, n * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dw, head_dim * 2) == cudaSuccess);
+    REQUIRE(cudaMemcpy(dx, hx.data(), n * 2, cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(dw, hw.data(), head_dim * 2, cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+
+    REQUIRE(lsxcommon::mellum::RunMellumHeadNorm(/*stream=*/nullptr, dx, dw,
+                                                 static_cast<int>(n / head_dim),
+                                                 head_dim) == cudaSuccess);
+    std::vector<__half> got(n);
+    REQUIRE(cudaMemcpy(got.data(), dx, n * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (size_t i = 0; i < n; ++i)
+        CHECK(__half2float(got[i]) == Catch::Approx(normed[i]).margin(2e-3));
+
+    // RoPE from the table at absolute positions 0..seq-1. The table is built
+    // with rotary_dim == head_dim here: the production table is 128 wide
+    // because the checkpoint rotates all 128 dims of every head, but this
+    // parity case runs the same code at head_dim 8.
+    const int positions = 4;
+    auto rope_params = lsxcommon::mellum::FullRopeParams();
+    rope_params.rotary_dim = head_dim;
+    std::vector<float> cos_t(static_cast<size_t>(positions) * head_dim);
+    std::vector<float> sin_t(static_cast<size_t>(positions) * head_dim);
+    REQUIRE(lsxcommon::mellum::BuildMellumRopeTable(rope_params, positions,
+                                                    cos_t.data(), sin_t.data()));
+    REQUIRE(cudaMalloc(&dcos, positions * head_dim * 4) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dsin, positions * head_dim * 4) == cudaSuccess);
+    REQUIRE(cudaMemcpy(dcos, cos_t.data(), positions * head_dim * 4,
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(dsin, sin_t.data(), positions * head_dim * 4,
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+
+    REQUIRE(lsxcommon::mellum::RunMellumRopeTable(/*stream=*/nullptr, dx, seq,
+                                                  heads, head_dim, dcos, dsin,
+                                                  /*kv_base=*/0) == cudaSuccess);
+    REQUIRE(cudaMemcpy(got.data(), dx, n * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+
+    // rotate-half pairing: out[i] = x[i]*cos - x[i+h/2]*sin (and its mirror)
+    for (int t = 0; t < seq; ++t)
+        for (int h = 0; h < heads; ++h) {
+            const size_t base = (static_cast<size_t>(t) * heads + h) * head_dim;
+            for (int d = 0; d < head_dim / 2; ++d) {
+                const float c = cos_t[static_cast<size_t>(t) * head_dim + d];
+                const float sn = sin_t[static_cast<size_t>(t) * head_dim + d];
+                const float a = normed[base + d];
+                const float b = normed[base + d + head_dim / 2];
+                CHECK(__half2float(got[base + d]) ==
+                      Catch::Approx(a * c - b * sn).margin(3e-2));
+                CHECK(__half2float(got[base + d + head_dim / 2]) ==
+                      Catch::Approx(b * c + a * sn).margin(3e-2));
+            }
+        }
+    cudaFree(dx);
+    cudaFree(dw);
+    cudaFree(dcos);
+    cudaFree(dsin);
+}

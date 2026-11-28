@@ -472,6 +472,7 @@ target_link_libraries(lsxcommon_flint_cu
 # per-head QK-norm, routed-only 64-expert MoE with device-resident slabs).
 # -fmad=false keeps the bit-exact class the gates measure.
 add_library(lsxcommon_mellum_cu OBJECT
+    src/mellum_moe_inference_attn.cu
     src/mellum_moe_inference_pipeline.cu
 )
 set_target_properties(lsxcommon_mellum_cu PROPERTIES
