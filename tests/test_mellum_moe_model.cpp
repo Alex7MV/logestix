@@ -75,3 +75,278 @@ TEST_CASE("mellum session and scratch release their state idempotently",
     CHECK(sc.d_rope_cos_full == nullptr);
     CHECK(sc.d_logits == nullptr);
 }
+
+// ── Generation pipeline + lifecycle contract (Task 5) ──────────────────────
+//
+// Runs on the synthetic converted tree, never the vault: convert -> load ->
+// decode -> stream -> abort -> continuation, on a 4-layer 64-wide stand-in.
+#include "test_mellum_moe_fixture.h"
+
+#include <lsxcommon/mellum_moe_convert.h>
+#include <lsxcommon/mellum_moe_inference_pipeline.h>
+#include <lsxcommon/model_factory.h>
+
+#include <atomic>
+#include <cuda_runtime.h>
+
+namespace {
+
+namespace fs2 = std::filesystem;
+
+// One converted + loaded model per test case; the model owns its weights.
+struct Fixture {
+    fs2::path in;
+    fs2::path out;
+};
+
+Fixture BuildConverted()
+{
+    Fixture f;
+    f.in = fs2::temp_directory_path() / "lsx_mellum_model_in";
+    f.out = fs2::temp_directory_path() / "lsx_mellum_model_out";
+    std::error_code ec;
+    fs2::remove_all(f.in, ec);
+    fs2::remove_all(f.out, ec);
+    REQUIRE(mellum_test::BuildSyntheticCheckpoint(f.in) > 0);
+    auto st = mellum::ConvertMellumModel(f.in.string(), f.out.string());
+    INFO(st.ToString());
+    REQUIRE(st.ok());
+    return f;
+}
+
+// Direct driver access: the lifecycle contract lives in the pipeline, so its
+// tests drive the pipeline rather than the IModel wrapper (which adds only the
+// tokenizer decode and the governor accounting).
+struct Driver {
+    mellum::MellumPinnedWeights pw;
+    mellum::MellumSession session;
+    mellum::MellumScratch scratch;
+
+    ~Driver()
+    {
+        scratch.Free();
+        session.Free();
+        pw.Free();
+    }
+};
+
+bool LoadDriver(const Fixture &f, Driver &d)
+{
+    std::string error;
+    const bool ok = mellum::LoadMellumWeights(f.out.string(), d.pw, nullptr, error);
+    if (!ok) UNSCOPED_INFO("load error: " << error);
+    return ok;
+}
+
+std::vector<int32_t> PromptIds()
+{
+    // Four in-vocabulary ids, well inside the fixture's 64-token vocabulary.
+    return {5, 9, 13, 21};
+}
+
+} // namespace
+
+TEST_CASE("mellum generation streams one token per step and is deterministic",
+          "[mellum][model]")
+{
+    const auto f = BuildConverted();
+    Driver d;
+    REQUIRE(LoadDriver(f, d));
+
+    struct Count {
+        int n = 0;
+        std::vector<int32_t> ids;
+    } count;
+    lsxcommon::TokenCallback cb = [&count](const lsxcommon::TokenChunk &c) {
+        ++count.n;
+        count.ids.push_back(static_cast<int32_t>(c.token_id));
+    };
+    lsxcommon::GenerationStream gs;
+    gs.on_token = &cb;
+
+    auto sampler = lsxcommon::sample::GreedySampler();
+    const auto r1 = mellum::RunMellumInference(
+        f.out.string(), PromptIds(), /*max_gen=*/4, {28}, d.pw, d.session,
+        d.scratch, sampler, nullptr, /*ignore_eos=*/true, &gs);
+    INFO(r1.error_msg);
+    REQUIRE(r1.ok);
+
+    // Exactly one Emit per decoded token, and the emitted ids ARE the result.
+    CHECK(count.n == static_cast<int>(r1.gen_tokens.size()));
+    CHECK(count.ids == r1.gen_tokens);
+    CHECK_FALSE(r1.gen_tokens.empty());
+    CHECK(r1.gen_tokens.size() == 4);
+    for (int32_t t : r1.gen_tokens) {
+        CHECK(t >= 0);
+        CHECK(t < mellum_test::TestCfg().vocab);
+    }
+    CHECK(r1.final_logits.size() ==
+          static_cast<size_t>(mellum_test::TestCfg().vocab));
+    CHECK(r1.ttft_ms > 0.0);
+
+    // Session state was published: the cache grew and the tail is the output.
+    CHECK(d.session.kv_rows == static_cast<int64_t>(PromptIds().size()) + 4 - 1);
+    CHECK(d.session.gen_tail == r1.gen_tokens);
+    CHECK(d.session.last_tok == r1.gen_tokens.back());
+
+    // Run-to-run determinism on the same machine state: a fresh session and the
+    // same prompt must reproduce the same tokens AND the same final logits.
+    d.session.Reset();
+    int emitted_again = 0;
+    lsxcommon::TokenCallback cb2 = [&emitted_again](const lsxcommon::TokenChunk &) {
+        ++emitted_again;
+    };
+    lsxcommon::GenerationStream gs2;
+    gs2.on_token = &cb2;
+    const auto r2 = mellum::RunMellumInference(
+        f.out.string(), PromptIds(), 4, {28}, d.pw, d.session, d.scratch,
+        sampler, nullptr, true, &gs2);
+    REQUIRE(r2.ok);
+    CHECK(r2.gen_tokens == r1.gen_tokens);
+    CHECK(emitted_again == count.n);
+    REQUIRE(r2.final_logits.size() == r1.final_logits.size());
+    for (size_t i = 0; i < r1.final_logits.size(); ++i)
+        CHECK(r2.final_logits[i] == r1.final_logits[i]);
+
+    std::error_code ec;
+    fs2::remove_all(f.in, ec);
+    fs2::remove_all(f.out, ec);
+}
+
+TEST_CASE("mellum generation honours a pre-set abort and emits nothing",
+          "[mellum][model]")
+{
+    const auto f = BuildConverted();
+    Driver d;
+    REQUIRE(LoadDriver(f, d));
+
+    int emitted = 0;
+    lsxcommon::TokenCallback cb = [&emitted](const lsxcommon::TokenChunk &) {
+        ++emitted;
+    };
+    std::atomic<bool> abort{true};
+    lsxcommon::GenerationStream gs;
+    gs.on_token = &cb;
+    gs.abort_flag = &abort;
+
+    auto sampler = lsxcommon::sample::GreedySampler();
+    const auto r = mellum::RunMellumInference(
+        f.out.string(), PromptIds(), 8, {28}, d.pw, d.session, d.scratch,
+        sampler, nullptr, true, &gs);
+    CHECK(r.ok);
+    CHECK(r.gen_tokens.empty());
+    CHECK(emitted == 0);
+
+    std::error_code ec;
+    fs2::remove_all(f.in, ec);
+    fs2::remove_all(f.out, ec);
+}
+
+TEST_CASE("mellum generation continues a session from its published tail",
+          "[mellum][model]")
+{
+    const auto f = BuildConverted();
+    Driver d;
+    REQUIRE(LoadDriver(f, d));
+
+    auto sampler = lsxcommon::sample::GreedySampler();
+    const auto r1 = mellum::RunMellumInference(
+        f.out.string(), PromptIds(), 3, {28}, d.pw, d.session, d.scratch,
+        sampler, nullptr, true, nullptr);
+    REQUIRE(r1.ok);
+    const int64_t rows_after_first = d.session.kv_rows;
+
+    // Feeding back EXACTLY the previous tail continues the cache: only the new
+    // tokens cost rows, not the whole prompt again.
+    const auto r2 = mellum::RunMellumInference(
+        f.out.string(), r1.gen_tokens, 2, {28}, d.pw, d.session, d.scratch, sampler,
+        nullptr, true, nullptr);
+    INFO("continuation error: " << r2.error_msg);
+    REQUIRE(r2.ok);
+    // A continuation prefill is ONE row (the previous last token) and then
+    // max_gen - 1 more steps: the prompt is never re-fed. max_gen 2 -> 2 rows,
+    // versus 4 + 2 - 1 = 5 for a fresh session.
+    const int64_t grew = d.session.kv_rows - rows_after_first;
+    CHECK(grew == 2);
+    CHECK(d.session.gen_tail == r2.gen_tokens);
+
+    // A prompt that is NOT the tail starts a fresh session instead of aliasing
+    // the old cache.
+    const auto r3 = mellum::RunMellumInference(
+        f.out.string(), PromptIds(), 2, {28}, d.pw, d.session, d.scratch,
+        sampler, nullptr, true, nullptr);
+    REQUIRE(r3.ok);
+    CHECK(d.session.kv_rows ==
+          static_cast<int64_t>(PromptIds().size()) + 2 - 1);
+
+    std::error_code ec;
+    fs2::remove_all(f.in, ec);
+    fs2::remove_all(f.out, ec);
+}
+
+TEST_CASE("mellum generation grows the cache for a long prompt", "[mellum][model]")
+{
+    const auto f = BuildConverted();
+    Driver d;
+    REQUIRE(LoadDriver(f, d));
+
+    // A prompt longer than any previous capacity, plus generation: the session
+    // must grow rather than write past max_total.
+    std::vector<int32_t> long_prompt(200);
+    for (size_t i = 0; i < long_prompt.size(); ++i)
+        long_prompt[i] = static_cast<int32_t>(3 + (i % 50));
+    const int64_t need = static_cast<int64_t>(long_prompt.size()) + 8;
+
+    auto sampler = lsxcommon::sample::GreedySampler();
+    const auto r = mellum::RunMellumInference(
+        f.out.string(), long_prompt, 4, {28}, d.pw, d.session, d.scratch, sampler,
+        nullptr, true, nullptr);
+    INFO(r.error_msg);
+    REQUIRE(r.ok);
+    CHECK(d.session.capacity >= need);
+    CHECK(d.session.kv_rows == static_cast<int64_t>(long_prompt.size()) + 4 - 1);
+    CHECK(r.gen_tokens.size() == 4);
+
+    std::error_code ec;
+    fs2::remove_all(f.in, ec);
+    fs2::remove_all(f.out, ec);
+}
+
+TEST_CASE("mellum model round-trips through the factory and fills its result",
+          "[mellum][model]")
+{
+    const auto f = BuildConverted();
+    lsxcommon::ModelInitConfig cfg;
+    cfg.model_path = f.out.string();
+    cfg.model_type = "mellum2-12b-a2.5b-thinking";
+    cfg.synthetic = true;   // no artifact.fb in a fixture tree
+
+    lsxcommon::EnsureModelRegistry();
+    auto model = lsxcommon::LsxModelFactory::Create(cfg);
+    REQUIRE(model != nullptr);
+    CHECK(model->Type() == "mellum2-12b-a2.5b-thinking");
+    REQUIRE(model->Load());
+
+    lsxcommon::ModelRequest req;
+    req.input_ids = PromptIds();
+    req.max_gen_tokens = 3;
+    req.ignore_eos = true;
+    std::vector<int32_t> streamed;
+    req.token_callback = [&streamed](const lsxcommon::TokenChunk &c) {
+        streamed.push_back(static_cast<int32_t>(c.token_id));
+    };
+    const auto r = model->Infer(req);
+    INFO(r.error_msg);
+    REQUIRE(r.ok);
+    CHECK(r.gen_tokens.size() == 3);
+    CHECK(streamed == r.gen_tokens);
+    // Result fill (the guard's contract): layers, resident bytes, output text.
+    CHECK(r.num_layers == mellum_test::TestCfg().layers);
+    CHECK(r.weight_resident_bytes > 0);
+    CHECK(model->KvLayout() == lsxcommon::KvCacheLayout::kPosMajor);
+
+    model->Unload();
+    std::error_code ec;
+    fs2::remove_all(f.in, ec);
+    fs2::remove_all(f.out, ec);
+}

@@ -29,6 +29,10 @@ void MellumMoeModel::TeardownWeights()
 bool MellumMoeModel::Load()
 {
     Unload();  // idempotent re-load support
+    // A synthetic fixture tree carries no tokenizer arrows; production always
+    // has them, and a real artifact without them is a broken artifact, so the
+    // exemption is scoped to the test-only escape hatch exactly like alice's.
+    tokenizer_optional_ = SyntheticGeometryAllowed();
     if (!BeginLoad(cfg_.model_path)) return false;
 
     mellum::MellumTopology top = mellum::LoadMellumTopology(cfg_.model_path);

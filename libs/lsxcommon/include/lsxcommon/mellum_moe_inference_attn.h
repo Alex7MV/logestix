@@ -18,20 +18,10 @@
 
 #include "lsxcommon/lsx_inference_nvfp4.h"
 #include "lsxcommon/lsx_kv_cache.h"
+#include "lsxcommon/mellum_moe_load.h"  // MellumAttnWeights
 
 namespace lsxcommon {
 namespace mellum {
-
-// Per-layer attention weights (device). Projections are NVFP4; every norm is
-// FP16 plain-weight form (out = rmsnorm(x) * w).
-struct MellumAttnWeights {
-    lsx_nvfp4::LsxNvfp4Weight q;   // [NH*HD, H]
-    lsx_nvfp4::LsxNvfp4Weight k;   // [NKV*HD, H]
-    lsx_nvfp4::LsxNvfp4Weight v;   // [NKV*HD, H]
-    lsx_nvfp4::LsxNvfp4Weight o;   // [H, NH*HD]
-    const __half *d_q_norm = nullptr;   // [HD]
-    const __half *d_k_norm = nullptr;   // [HD]
-};
 
 // Scratch the launcher needs (caller-provided arena slices, FP16 unless noted).
 struct MellumAttnScratch {

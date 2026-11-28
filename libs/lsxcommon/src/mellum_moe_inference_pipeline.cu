@@ -6,11 +6,26 @@
 // a fresh object, on an already-freed object and after a failed Load.
 #include "lsxcommon/mellum_moe_inference_pipeline.h"
 
-#include "lsxcommon/mellum_moe_constants.h"
+#include "lsx_kernels_act.cuh"
+#include "lsx_kernels_math.cuh"
 
+#include "lsxcommon/lsx_attn_inference.h"
+#include "lsxcommon/lsx_gemv.h"
+#include "lsxcommon/lsx_inference_nvfp4.h"
+#include "lsxcommon/log.h"
+#include "lsxcommon/lsx_moe_inference.h"
+#include "lsxcommon/mellum_moe_device_math.h"
+
+#include "lsxcommon/mellum_moe_constants.h"
+#include "lsxcommon/mellum_moe_inference_attn.h"
+
+#include <absl/strings/str_cat.h>
 #include <absl/strings/str_format.h>
 
 #include <algorithm>
+#include <cmath>
+#include <string>
+#include <vector>
 
 namespace lsxcommon {
 namespace mellum {
@@ -99,11 +114,67 @@ cudaError_t MellumSession::EnsureCapacity(const MellumTopology &top,
 
 // ── Generation driver ──────────────────────────────────────────────────────
 
-// The decode loop lands with its own tests (streaming, abort, continuation,
-// determinism, capacity). What is REAL here from the start is the abort
-// contract: a request whose flag is already set generates nothing and reports
-// success, because the loop polls the flag before its first step. Every other
-// request fails loudly rather than decoding from unbuilt state.
+namespace {
+
+using lsxcommon::moe::MoERoutedSlot;
+
+// acc[i] = sum_{k<count} coeff_k * y[k*H + i]  (FP32, ascending k).
+__global__ void routed_accumulate_kernel(float *__restrict__ acc,
+                                         const __half *__restrict__ y,
+                                         const MoERoutedSlot *__restrict__ slots,
+                                         int count, int hidden)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hidden) return;
+    float s = 0.0f;
+    for (int k = 0; k < count; ++k)
+        s += slots[k].coeff * __half2float(y[static_cast<int64_t>(k) * hidden + i]);
+    acc[i] = s;
+}
+
+// Partial (held by the caller, one warp per layer in flint): tiny helper so the
+// step loop reads as one line per op.
+inline cudaError_t RoutedAccumulate(cudaStream_t stream, float *acc,
+                                    const __half *y, const MoERoutedSlot *slots,
+                                    int count, int hidden)
+{
+    const int threads = 256;
+    routed_accumulate_kernel<<<(hidden + threads - 1) / threads, threads, 0,
+                               stream>>>(acc, y, slots, count, hidden);
+    return cudaGetLastError();
+}
+
+// acc_f32 -> residual: resid += acc  (one rounding, FP16 residual per the
+// checkpoint's dtype).
+__global__ void add_f32_to_half_kernel(__half *__restrict__ resid,
+                                       const float *__restrict__ add, int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    resid[i] = __float2half(__half2float(resid[i]) + add[i]);
+}
+
+inline cudaError_t AddF32ToHalf(cudaStream_t stream, __half *resid,
+                                const float *add, int n)
+{
+    const int threads = 256;
+    add_f32_to_half_kernel<<<(n + threads - 1) / threads, threads, 0, stream>>>(
+        resid, add, n);
+    return cudaGetLastError();
+}
+
+// Embedding lookup FP16 -> FP16.
+inline cudaError_t EmbedRow(cudaStream_t stream, const __half *table,
+                            int32_t id, __half *out, int hidden)
+{
+    return qwen::RunAttnEmbed(stream, table, nullptr, out, 1, hidden) ==
+                   cudaSuccess
+               ? cudaSuccess
+               : cudaGetLastError();
+}
+
+} // namespace
+
 gpu::InferenceResult RunMellumInference(
     const std::string &model_path, const std::vector<int32_t> &input_ids,
     int max_gen_tokens, const std::vector<int32_t> &eos_ids,
@@ -112,24 +183,381 @@ gpu::InferenceResult RunMellumInference(
     bool ignore_eos, const GenerationStream *gs)
 {
     (void)model_path;
-    (void)input_ids;
-    (void)max_gen_tokens;
-    (void)eos_ids;
-    (void)pw;
-    (void)session;
-    (void)scratch;
-    (void)sampler;
-    (void)stream;
-    (void)ignore_eos;
+    gpu::InferenceResult out;
+    const MellumTopology &top = pw.top;
+    const int H = top.hidden_size;
+    const int NH = top.num_attention_heads;
+    const int NKV = top.num_key_value_heads;
+    const int HD = top.head_dim;
+    const int V = top.vocab_size;
+    const int E = top.num_experts;
+    const int K = top.num_experts_per_tok;
+    const int I = top.moe_intermediate_size;
+    const int L = top.num_layers;
+    const float eps = static_cast<float>(top.rms_norm_eps);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
 
-    gpu::InferenceResult r;
-    if (gs && gs->Aborted()) {
-        // Nothing was asked for once the request is already cancelled.
-        r.ok = true;
-        return r;
+    auto fail = [&out](cudaError_t e, const std::string &where) {
+        out.ok = false;
+        out.error_msg = absl::StrCat(where, ": ", cudaGetErrorString(e));
+        return out;
+    };
+
+    if (H <= 0 || V <= 0 || NH <= 0 || NKV <= 0 || HD <= 0 || L <= 0 ||
+        E <= 0 || K <= 0 || NH % NKV != 0)
+        return fail(cudaErrorInvalidValue, "invalid mellum topology");
+    if (input_ids.empty() || max_gen_tokens <= 0)
+        return fail(cudaErrorInvalidValue,
+                    "empty prompt or max_gen_tokens <= 0");
+
+    // ── Session decision (shared incremental-session policy) ──
+    const qwen::SessionDecision decision = qwen::DecideSession(
+        session.allocated(), session.last_tok, session.gen_tail, input_ids);
+    const std::vector<int32_t> prefill = decision.gen_input;
+    if (!decision.is_continuation) session.Reset();
+
+    const int prompt_steps = static_cast<int>(prefill.size());
+    const int total_steps = prompt_steps + max_gen_tokens - 1;
+    const int64_t need_cap = session.kv_rows + prompt_steps + max_gen_tokens + 8;
+    if (cudaError_t ce = session.EnsureCapacity(top, need_cap, stream);
+        ce != cudaSuccess)
+        return fail(ce, "kv cache alloc");
+
+    // ── Rope tables: ONE per layer type, built once per capacity ──
+    if (scratch.rope_positions < need_cap ||
+        scratch.d_rope_cos_sliding == nullptr) {
+        scratch.Free();
+        const int64_t n = need_cap * frozen::kRotaryDim;
+        const size_t bytes = static_cast<size_t>(n) * sizeof(float);
+        std::vector<float> hc(static_cast<size_t>(n)), hs(static_cast<size_t>(n));
+        auto upload = [&](const MellumRopeParams &p, float **dcos, float **dsin) {
+            if (!BuildMellumRopeTable(p, static_cast<int>(need_cap), hc.data(),
+                                      hs.data()))
+                return cudaErrorInvalidValue;
+            if (cudaMalloc(reinterpret_cast<void **>(dcos), bytes) != cudaSuccess)
+                return cudaGetLastError();
+            if (cudaMalloc(reinterpret_cast<void **>(dsin), bytes) != cudaSuccess)
+                return cudaGetLastError();
+            cudaError_t e = cudaMemcpy(*dcos, hc.data(), bytes,
+                                       cudaMemcpyHostToDevice);
+            if (e != cudaSuccess) return e;
+            return cudaMemcpy(*dsin, hs.data(), bytes, cudaMemcpyHostToDevice);
+        };
+        if (cudaError_t e = upload(SlidingRopeParams(),
+                                   &scratch.d_rope_cos_sliding,
+                                   &scratch.d_rope_sin_sliding);
+            e != cudaSuccess)
+            return fail(e, "sliding rope table");
+        if (cudaError_t e = upload(FullRopeParams(), &scratch.d_rope_cos_full,
+                                   &scratch.d_rope_sin_full);
+            e != cudaSuccess)
+            return fail(e, "full rope table");
+        scratch.rope_positions = need_cap;
     }
-    r.error_msg = "mellum generation loop not implemented yet";
-    return r;
+
+    // ── Per-step scratch ──
+    {
+        const size_t half_elems = static_cast<size_t>(H) * 2 +  // normed, attnout
+                                  static_cast<size_t>(NH * HD) +  // q
+                                  static_cast<size_t>(NKV * HD) * 2 +  // k, v
+                                  static_cast<size_t>(NH * HD) +       // attn
+                                  static_cast<size_t>(I) * K * 2 +     // gate, up
+                                  static_cast<size_t>(H) * K;          // expert out
+        const size_t half_bytes = ((half_elems + 7) / 8) * 8 * sizeof(__half);
+        const size_t float_bytes = static_cast<size_t>(H) * sizeof(float);
+        const size_t need = half_bytes + float_bytes + 64;
+        if (scratch.arena_bytes < need) {
+            if (scratch.arena) cudaFree(scratch.arena);
+            scratch.arena = nullptr;
+            if (cudaMalloc(&scratch.arena, need) != cudaSuccess)
+                return fail(cudaGetLastError(), "arena alloc");
+            scratch.arena_bytes = need;
+        }
+        uint8_t *base = static_cast<uint8_t *>(scratch.arena);
+        __half *h = reinterpret_cast<__half *>(base);
+        auto take = [&h](size_t n) {
+            __half *p = h;
+            h += ((n + 7) / 8) * 8;
+            return p;
+        };
+        __half *d_normed = take(H);
+        __half *d_attn_out = take(H);
+        __half *d_q = take(NH * HD);
+        __half *d_k = take(NKV * HD);
+        __half *d_v = take(NKV * HD);
+        __half *d_attn = take(NH * HD);
+        __half *d_gate = take(I * K);
+        __half *d_up = take(I * K);
+        __half *d_exp = take(H * K);
+        float *d_acc = reinterpret_cast<float *>(h);
+
+        const MellumAttnScratch attn_scratch{d_q, d_k, d_v, d_attn};
+
+        if (!scratch.d_ids &&
+            cudaMalloc(reinterpret_cast<void **>(&scratch.d_ids),
+                       sizeof(int32_t)) != cudaSuccess)
+            return fail(cudaGetLastError(), "ids alloc");
+        if (!scratch.d_slots &&
+            cudaMalloc(reinterpret_cast<void **>(&scratch.d_slots),
+                       sizeof(MoERoutedSlot) * K) != cudaSuccess)
+            return fail(cudaGetLastError(), "slots alloc");
+        if (!scratch.h_slots &&
+            cudaMallocHost(reinterpret_cast<void **>(&scratch.h_slots),
+                           sizeof(MoERoutedSlot) * K) != cudaSuccess)
+            return fail(cudaGetLastError(), "pinned slots alloc");
+        if (!scratch.d_argmax &&
+            cudaMalloc(reinterpret_cast<void **>(&scratch.d_argmax),
+                       sizeof(int32_t)) != cudaSuccess)
+            return fail(cudaGetLastError(), "argmax alloc");
+        if (!scratch.d_maxv &&
+            cudaMalloc(reinterpret_cast<void **>(&scratch.d_maxv),
+                       sizeof(float)) != cudaSuccess)
+            return fail(cudaGetLastError(), "maxv alloc");
+        if (!scratch.d_logits &&
+            cudaMalloc(reinterpret_cast<void **>(&scratch.d_logits),
+                       sizeof(float) * V) != cudaSuccess)
+            return fail(cudaGetLastError(), "logits alloc");
+
+        // Host pointer tables for the batched expert GEMV (reused per layer).
+        std::vector<const uint8_t *> pk_gate(static_cast<size_t>(K)),
+            sc_gate(static_cast<size_t>(K)), pk_up(static_cast<size_t>(K)),
+            sc_up(static_cast<size_t>(K)), pk_down(static_cast<size_t>(K)),
+            sc_down(static_cast<size_t>(K));
+        std::vector<float> gs_gate(static_cast<size_t>(K)),
+            gs_up(static_cast<size_t>(K)), gs_down(static_cast<size_t>(K));
+
+        std::vector<int32_t> tokens;
+        tokens.reserve(static_cast<size_t>(max_gen_tokens));
+        bool eos_terminated = false;
+        int32_t cur = prefill[0];
+        int generated = 0;
+        float first_maxv = 0.0f;
+        cudaEvent_t ev_start = nullptr, ev_first = nullptr, ev_stop = nullptr;
+        cudaEventCreate(&ev_start);
+        cudaEventCreate(&ev_first);
+        cudaEventCreate(&ev_stop);
+        cudaEventRecord(ev_start, stream);
+
+        for (int step = 0; step < total_steps; ++step) {
+            const int64_t kv_base = session.kv_rows;
+            cudaError_t e = cudaMemcpyAsync(scratch.d_ids, &cur, sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, stream);
+            if (e != cudaSuccess) return fail(e, "ids h2d");
+            e = qwen::RunAttnEmbed(stream, pw.d_embed, scratch.d_ids, d_attn_out,
+                                   1, H);
+            if (e != cudaSuccess) {
+                return fail(e, "embed");
+            }
+            // d_attn_out is the residual row for this step.
+            __half *resid = d_attn_out;
+
+            int full_idx = 0;
+            for (int l = 0; l < L; ++l) {
+                const MellumLayerWeights &lw = pw.layers[static_cast<size_t>(l)];
+                const auto tag = [&](const char *what) {
+                    return absl::StrCat(what, " l", l);
+                };
+
+                e = qwen::RunAttnRMSNorm(stream, resid, lw.attn.d_input_norm,
+                                         d_normed, 1, H, eps);
+                if (e != cudaSuccess) return fail(e, tag("inputnorm"));
+
+                const MellumRopeTableDev rope =
+                    lw.is_full_attn
+                        ? MellumRopeTableDev{scratch.d_rope_cos_full,
+                                             scratch.d_rope_sin_full,
+                                             frozen::kRotaryDim}
+                        : MellumRopeTableDev{scratch.d_rope_cos_sliding,
+                                             scratch.d_rope_sin_sliding,
+                                             frozen::kRotaryDim};
+                // Per-layer slice of the persistent cache: one geometry per
+                // layer, layers == 1, so the base pointer is the layer's rows.
+                __half *layer_k =
+                    session.d_kv_k + static_cast<int64_t>(l) *
+                                         session.geom.LayerStride();
+                __half *layer_v =
+                    session.d_kv_v + static_cast<int64_t>(l) *
+                                         session.geom.LayerStride();
+                const KvCacheGeometry layer_geom = KvCacheGeometry::Make(
+                    KvCacheLayout::kPosMajor, session.capacity, NKV, HD, 1);
+                e = RunMellumAttention(stream, lw.attn, 1, H, NH, NKV, HD,
+                                       d_normed, attn_scratch, rope,
+                                       static_cast<int>(kv_base), lw.window,
+                                       scale, layer_k, layer_v, layer_geom,
+                                       d_attn_out);
+                if (e != cudaSuccess) return fail(e, tag("attn"));
+                ++full_idx;
+
+                {
+                    const int64_t n = H;
+                    lsxcommon::kernels::AddInPlaceKernel<__half>
+                        <<<(int)((n + 255) / 256), 256, 0, stream>>>(d_attn_out,
+                                                                    resid, n);
+                    e = cudaGetLastError();
+                    if (e != cudaSuccess) return fail(e, tag("res1"));
+                }
+
+                e = qwen::RunAttnRMSNorm(stream, resid, lw.attn.d_post_norm,
+                                         d_normed, 1, H, eps);
+                if (e != cudaSuccess) return fail(e, tag("postnorm"));
+
+                // ── Router: softmax over ALL experts, top-K renormalized ──
+                e = moe::RunMoERouterTopK(
+                    stream, reinterpret_cast<const __nv_bfloat16 *>(lw.d_router),
+                    d_normed, 1, E, K, H, scratch.d_slots);
+                if (e != cudaSuccess) return fail(e, tag("router"));
+                // Host needs the ids to build the per-slot pointer tables: one
+                // small D2H + event per layer, exactly like the staged families.
+                cudaMemcpyAsync(scratch.h_slots, scratch.d_slots,
+                                sizeof(MoERoutedSlot) * K,
+                                cudaMemcpyDeviceToHost, stream);
+                if (cudaStreamSynchronize(stream) != cudaSuccess)
+                    return fail(cudaGetLastError(), tag("router sync"));
+                for (int k = 0; k < K; ++k) {
+                    const int eid = scratch.h_slots[k].eid;
+                    if (eid < 0 || eid >= E)
+                        return fail(cudaErrorInvalidValue, tag("router eid"));
+                    const size_t ui = static_cast<size_t>(eid);
+                    pk_gate[static_cast<size_t>(k)] = lw.packed_gate[ui];
+                    sc_gate[static_cast<size_t>(k)] = lw.scales_gate[ui];
+                    gs_gate[static_cast<size_t>(k)] = lw.gs_gate[ui];
+                    pk_up[static_cast<size_t>(k)] = lw.packed_up[ui];
+                    sc_up[static_cast<size_t>(k)] = lw.scales_up[ui];
+                    gs_up[static_cast<size_t>(k)] = lw.gs_up[ui];
+                    pk_down[static_cast<size_t>(k)] = lw.packed_down[ui];
+                    sc_down[static_cast<size_t>(k)] = lw.scales_down[ui];
+                    gs_down[static_cast<size_t>(k)] = lw.gs_down[ui];
+                }
+
+                // gate/up per expert -> SwiGLU -> down per expert.
+                e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatch(
+                    stream, d_normed, pk_gate.data(), sc_gate.data(),
+                    gs_gate.data(), K, 0, d_gate, H, I, false);
+                if (e != cudaSuccess) return fail(e, tag("w1"));
+                e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatch(
+                    stream, d_normed, pk_up.data(), sc_up.data(), gs_up.data(), K,
+                    0, d_up, H, I, false);
+                if (e != cudaSuccess) return fail(e, tag("w3"));
+                {
+                    const int64_t kn = static_cast<int64_t>(K) * I;
+                    lsxcommon::kernels::SwigluKernel<__half,
+                                                     lsxcommon::kernels::ExpFlavor::Fast,
+                                                     false>
+                        <<<(int)((kn + 255) / 256), 256, 0, stream>>>(
+                            d_gate, d_up, d_gate, kn, 0.0f);
+                    e = cudaGetLastError();
+                    if (e != cudaSuccess) return fail(e, tag("swiglu"));
+                }
+                e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatch(
+                    stream, d_gate, pk_down.data(), sc_down.data(),
+                    gs_down.data(), K, I, d_exp, I, H, false);
+                if (e != cudaSuccess) return fail(e, tag("w2"));
+
+                // Weighted accumulate into FP32, then ONE rounding into the
+                // FP16 residual. There is no shared expert in this checkpoint.
+                e = RoutedAccumulate(stream, d_acc, d_exp, scratch.d_slots, K, H);
+                if (e != cudaSuccess) return fail(e, tag("acc"));
+                e = AddF32ToHalf(stream, resid, d_acc, H);
+                if (e != cudaSuccess) return fail(e, tag("res2"));
+            }
+
+            // ── final norm + lm_head (FP16 weights, FP32 accumulate) ──
+            e = qwen::RunAttnRMSNorm(stream, resid, pw.d_final_norm, d_normed, 1,
+                                     H, eps);
+            if (e != cudaSuccess) return fail(e, "final norm");
+            e = gemv::RunLxGemmVec(stream, pw.d_head, d_normed, 1, V, H,
+                                   gemv::LxDtype::kF16, gemv::LxDtype::kF16, 1.0f,
+                                   scratch.d_logits, gemv::LxDtype::kF32, 0.0f);
+            if (e != cudaSuccess) return fail(e, "head");
+            session.kv_rows += 1;
+
+            if (step < prompt_steps - 1) {
+                cur = prefill[static_cast<size_t>(step) + 1];
+                continue;
+            }
+
+            // Cooperative cancel: a request aborted before its first decoded
+            // step publishes no tokens at all.
+            if (gs && gs->Aborted()) break;
+
+            e = sampler.Sample(stream, scratch.d_logits, V,
+                               sample::LogitType::kF32, scratch.d_argmax,
+                               scratch.d_maxv);
+            if (e != cudaSuccess) return fail(e, "sample");
+            int32_t tok = -1;
+            float maxv = 0.0f;
+            cudaMemcpyAsync(&tok, scratch.d_argmax, sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, stream);
+            cudaMemcpyAsync(&maxv, scratch.d_maxv, sizeof(float),
+                            cudaMemcpyDeviceToHost, stream);
+            if (cudaStreamSynchronize(stream) != cudaSuccess)
+                return fail(cudaGetLastError(), "token readback");
+            if (generated == 0) {
+                first_maxv = maxv;
+                cudaEventRecord(ev_first, stream);
+            }
+            tokens.push_back(tok);
+            if (gs) {
+                gs->Emit(static_cast<std::uint32_t>(tok),
+                         static_cast<std::uint32_t>(generated), maxv);
+                if (gs->Aborted()) {
+                    ++generated;
+                    break;
+                }
+            }
+            ++generated;
+            if (!ignore_eos) {
+                bool stop = false;
+                for (int32_t id : eos_ids)
+                    if (tok == id) stop = true;
+                if (stop) {
+                    eos_terminated = true;
+                    break;
+                }
+            }
+            cur = tok;
+        }
+
+        // ── Publish session state + drain results ──
+        if (!tokens.empty()) session.last_tok = tokens.back();
+        session.gen_tail = tokens;
+        std::vector<float> hlast(static_cast<size_t>(V));
+        cudaMemcpyAsync(hlast.data(), scratch.d_logits,
+                        sizeof(float) * static_cast<size_t>(V),
+                        cudaMemcpyDeviceToHost, stream);
+        cudaEventRecord(ev_stop, stream);
+        if (cudaEventSynchronize(ev_stop) != cudaSuccess)
+            return fail(cudaGetLastError(), "logits fence");
+
+        float ms_total = 0.0f, ms_ttft = 0.0f;
+        cudaEventElapsedTime(&ms_total, ev_start, ev_stop);
+        ms_ttft = ms_total;
+        if (!tokens.empty()) cudaEventElapsedTime(&ms_ttft, ev_start, ev_first);
+        cudaEventDestroy(ev_start);
+        cudaEventDestroy(ev_first);
+        cudaEventDestroy(ev_stop);
+
+        out.ok = true;
+        out.gen_tokens = std::move(tokens);
+        out.final_logits = std::move(hlast);
+        out.num_tokens = static_cast<int>(out.gen_tokens.size());
+        out.num_layers = L;
+        out.ttft_ms = ms_ttft;
+        out.total_time_ms = ms_total;
+        out.tokens_per_sec =
+            ms_total > 0.0f
+                ? static_cast<double>(out.gen_tokens.size()) / (ms_total / 1000.0)
+                : 0.0;
+        out.eos_terminated = eos_terminated;
+        out.first_gen_tok_id =
+            out.gen_tokens.empty() ? -1 : out.gen_tokens.front();
+        out.first_gen_maxv = first_maxv;
+        out.kv_slots_used = static_cast<int32_t>(session.kv_rows);
+        out.weight_resident_bytes =
+            pw.resident_bytes + scratch.arena_bytes +
+            static_cast<std::uint64_t>(session.Bytes());
+    }
+    return out;
 }
 
 void MellumScratch::Free()
@@ -144,7 +572,11 @@ void MellumScratch::Free()
     if (d_argmax) { cudaFree(d_argmax); d_argmax = nullptr; }
     if (d_maxv) { cudaFree(d_maxv); d_maxv = nullptr; }
     if (d_slots) { cudaFree(d_slots); d_slots = nullptr; }
-    if (h_slots) { cudaFree(h_slots); h_slots = nullptr; }
+    // h_slots is PINNED (cudaMallocHost): releasing it with cudaFree sets a
+    // sticky cudaErrorInvalidValue that only surfaces on the NEXT CUDA call,
+    // where it reads as an unrelated failure (measured: "embed: invalid
+    // argument" on the second Infer of a session).
+    if (h_slots) { cudaFreeHost(h_slots); h_slots = nullptr; }
     if (d_logits) { cudaFree(d_logits); d_logits = nullptr; }
     arena_bytes = 0;
     rope_positions = 0;
