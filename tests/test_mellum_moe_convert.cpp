@@ -252,3 +252,169 @@ TEST_CASE("mellum quantization policy keeps norms, router and edges precise",
     // This checkpoint has no shared expert at all.
     CHECK_FALSE(mellum_tensor_has_shared_expert());
 }
+
+// ── Synthetic end-to-end conversion (label `convert`, bounded TIMEOUT) ──────
+//
+// A real 12.1B checkpoint must never be converted by a test: this runs the whole
+// pipeline on the tiny fixture, which still carries everything the family is
+// (hybrid layer table, routed-only 8-expert MoE, two rope blocks).
+#include "test_mellum_moe_fixture.h"
+
+#include <lsxcommon/converter.h>
+#include <lsxcommon/fast_load.h>
+#include <lsxcommon/schema.h>
+
+#include <arrow/api.h>
+
+#include <cstdlib>
+
+namespace {
+
+namespace fs = std::filesystem;
+
+struct Converted {
+    fs::path in;
+    fs::path out;
+};
+
+Converted BuildConverted()
+{
+    Converted c;
+    c.in = fs::temp_directory_path() / "lsx_mellum_e2e_in";
+    c.out = fs::temp_directory_path() / "lsx_mellum_e2e_out";
+    std::error_code ec;
+    fs::remove_all(c.in, ec);
+    fs::remove_all(c.out, ec);
+    REQUIRE(mellum_test::BuildSyntheticCheckpoint(c.in) > 0);
+    auto st = ConvertMellumModel(c.in.string(), c.out.string());
+    INFO(st.ToString());
+    REQUIRE(st.ok());
+    return c;
+}
+
+} // namespace
+
+TEST_CASE("mellum conversion writes the expert store, the pinned side and the "
+          "index",
+          "[mellum][convert]")
+{
+    const auto c = BuildConverted();
+
+    // (1) Routed experts: one file per (layer, expert), gate/down/up in the repo
+    // layout w1/w2/w3 so the neutral GEMV and TC-batch consumers work unchanged.
+    const fs::path l0e0 = c.out / "experts" / "layer_0" / "exp_0.arrow";
+    REQUIRE(fs::is_regular_file(l0e0));
+    auto views = lsxcommon::LoadSharedExpertBatchViews(l0e0);
+    INFO(views.status().ToString());
+    REQUIRE(views.ok());
+    REQUIRE(views->layers.size() == 1);
+    const auto &v = views->layers[0];
+    const auto &cfg = mellum_test::TestCfg();
+    CHECK(v.w1_packed != nullptr);
+    CHECK(v.w2_packed != nullptr);
+    CHECK(v.w3_packed != nullptr);
+    // Shapes are implied by the byte counts (the view carries no shape field):
+    // w1 = gate [I,H], w2 = down [H,I], w3 = up [I,H]; NVFP4 is 2 params per
+    // byte with one E4M3 scale per 16 params.
+    const int64_t gate_elems = int64_t{cfg.moe_inter} * cfg.hidden;
+    CHECK(v.w1_packed_bytes == gate_elems / 2);
+    CHECK(v.w3_packed_bytes == gate_elems / 2);
+    CHECK(v.w2_packed_bytes == gate_elems / 2);
+    CHECK(v.w1_scale_bytes == gate_elems / 16);
+    CHECK(v.w1_global_scale > 0.0f);
+    CHECK(v.w1_global_scale < 1e6f);
+    // Every expert of every layer exists (no dense prefix in this family).
+    CHECK(fs::exists(c.out / "experts" / "layer_3" / "exp_7.arrow"));
+
+    // (2) Attention projections are NVFP4; the router is NOT (it decides the
+    // top-k SELECTION, so a 4-bit rounding can change which experts run).
+    auto nv = lsxcommon::LoadDenseNvfp4BatchViews(
+        c.out / "pinned" / "layer_0_nvfp4.arrow");
+    INFO(nv.status().ToString());
+    REQUIRE(nv.ok());
+    CHECK(nv->records.size() == 4);   // q, k, v, o
+    const lsxcommon::DenseNvfp4View *q = nullptr;
+    for (const auto &r : nv->records)
+        if (r.name.find("q_proj") != std::string_view::npos) q = &r;
+    REQUIRE(q != nullptr);
+    CHECK(q->packed_bytes == cfg.heads * cfg.head_dim * cfg.hidden / 2);
+
+    auto raw = lsxcommon::LoadTensorBatchViews(c.out / "pinned" / "layer_0.arrow");
+    INFO(raw.status().ToString());
+    REQUIRE(raw.ok());
+    bool saw_router = false;
+    for (const auto &r : raw->tensors)
+        if (r.name.find("mlp.gate.weight") != std::string_view::npos) {
+            saw_router = true;
+            // BF16 raw: 2 bytes per element, no NVFP4 packing.
+            CHECK(static_cast<int64_t>(r.bytes) ==
+                  static_cast<int64_t>(cfg.experts) * cfg.hidden * 2);
+        }
+    CHECK(saw_router);
+    // The per-head norms and the two block norms are here too.
+    CHECK(raw->tensors.size() == 5);
+
+    // (3) Globals stay FP16: the head multiplies every logit.
+    auto glob = lsxcommon::LoadTensorBatchViews(c.out / "pinned" / "global.arrow");
+    INFO(glob.status().ToString());
+    REQUIRE(glob.ok());
+    CHECK(glob->tensors.size() == 3);
+
+    // (4) The index carries the two rope blocks and the hybrid layer table.
+    std::ifstream f(c.out / "model.index.json");
+    REQUIRE(f.good());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string idx = ss.str();
+    CHECK(idx.find("\"layout\": 2") != std::string::npos);
+    CHECK(idx.find("\"rope_theta_sliding\": 500000") != std::string::npos);
+    // Numeric comparison, not a string match: the passport carries the factor
+    // as float32 (that is the precision the table is built and stored in), so
+    // its decimal spelling is 1.27725887 rather than the config's full literal.
+    const auto number_after = [&idx](const char *key) {
+        const std::string needle = std::string("\"") + key + "\": ";
+        const auto at = idx.find(needle);
+        if (at == std::string::npos) return -1.0;
+        return std::strtod(idx.c_str() + at + needle.size(), nullptr);
+    };
+    CHECK(number_after("yarn_attention_factor") ==
+          Catch::Approx(1.2772588722239782).epsilon(1e-6));
+    CHECK(idx.find("\"yarn_factor\": 16") != std::string::npos);
+    CHECK(idx.find("\"sliding_window\": 8") != std::string::npos);
+    CHECK(idx.find("\"num_experts\": 8") != std::string::npos);
+    CHECK(idx.find("\"layer_types\": [\"sliding_attention\","
+                   "\"sliding_attention\",\"sliding_attention\","
+                   "\"full_attention\"]") != std::string::npos);
+
+    std::error_code ec;
+    fs::remove_all(c.in, ec);
+    fs::remove_all(c.out, ec);
+}
+
+TEST_CASE("mellum conversion refuses an unrecognised tensor", "[mellum][convert]")
+{
+    const fs::path in = fs::temp_directory_path() / "lsx_mellum_e2e_bad";
+    const fs::path out = fs::temp_directory_path() / "lsx_mellum_e2e_bad_out";
+    std::error_code ec;
+    fs::remove_all(in, ec);
+    fs::remove_all(out, ec);
+    REQUIRE(mellum_test::BuildSyntheticCheckpoint(in) > 0);
+
+    // A shared expert does not exist in this checkpoint: the converter must
+    // error rather than skip it.
+    auto tensors = mellum_test::Tensors();
+    synthtest::FakeTensor extra;
+    extra.name = "model.layers.0.mlp.shared_expert.gate_proj.weight";
+    extra.dtype = "BF16";
+    extra.shape = {8, 8};
+    extra.data = synthtest::MakeBf16(64);
+    tensors.push_back(std::move(extra));
+    synthtest::WriteSafetensors(in, "model-00003.safetensors", tensors);
+
+    auto st = ConvertMellumModel(in.string(), out.string());
+    CHECK_FALSE(st.ok());
+    INFO(st.ToString());
+    CHECK(st.ToString().find("shared_expert") != std::string::npos);
+    fs::remove_all(in, ec);
+    fs::remove_all(out, ec);
+}

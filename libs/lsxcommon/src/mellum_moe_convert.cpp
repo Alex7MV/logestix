@@ -4,8 +4,13 @@
 
 #include "lsxcommon/converter.h"
 #include "lsxcommon/log.h"
+#include "lsxcommon/model_integrity.h"
+#include "lsxcommon/safetensors.h"
+#include "lsxcommon/schema.h"
 #include "lsxcommon/synthetic_geometry.h"
+#include "lsxcommon/vram_estimate.h"
 
+#include <absl/container/btree_map.h>
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_format.h>
 #include <simdjson.h>
@@ -423,6 +428,436 @@ MellumTopology ParseMellumConfig(const std::string &input_dir)
         return top;
     }
     return top;
+}
+
+// ── Conversion ──────────────────────────────────────────────────────────────
+
+namespace {
+
+// Cross-checks the parsed config against the frozen passport. Every branch is a
+// silently-wrong-token risk: a wrong layer table rotates the wrong rope table, a
+// wrong window changes what a sliding layer can see, a wrong expert count moves
+// the router shape.
+bool CheckFrozenGeometry(const MellumTopology &top, std::string &why)
+{
+    using namespace frozen;
+    auto bad = [&why](const char *field, int got, int want) {
+        why = absl::StrFormat("%s: got %d, want %d", field, got, want);
+        return false;
+    };
+    if (top.hidden_size != kHidden) return bad("hidden_size", top.hidden_size, kHidden);
+    if (top.num_layers != kLayers) return bad("num_hidden_layers", top.num_layers, kLayers);
+    if (top.num_attention_heads != kHeads)
+        return bad("num_attention_heads", top.num_attention_heads, kHeads);
+    if (top.num_key_value_heads != kKvHeads)
+        return bad("num_key_value_heads", top.num_key_value_heads, kKvHeads);
+    if (top.head_dim != kHeadDim) return bad("head_dim", top.head_dim, kHeadDim);
+    if (top.vocab_size != kVocab) return bad("vocab_size", top.vocab_size, kVocab);
+    if (top.num_experts != kNumExperts)
+        return bad("num_experts", top.num_experts, kNumExperts);
+    if (top.num_experts_per_tok != kTopK)
+        return bad("num_experts_per_tok", top.num_experts_per_tok, kTopK);
+    if (top.moe_intermediate_size != kMoeIntermediate)
+        return bad("moe_intermediate_size", top.moe_intermediate_size,
+                   kMoeIntermediate);
+    if (top.sliding_window != kWindow)
+        return bad("sliding_window", top.sliding_window, kWindow);
+    if (top.num_full_attn_layers != kNumFullAttnLayers)
+        return bad("full_attention layers", top.num_full_attn_layers,
+                   kNumFullAttnLayers);
+    return true;
+}
+
+} // namespace
+
+arrow::Status ConvertMellumModel(const std::string &input_dir,
+                                 const std::string &output_root)
+{
+    namespace fs = std::filesystem;
+
+    // (1) Topology: config.json is mandatory and authoritative.
+    MellumTopology top = ParseMellumConfig(input_dir);
+    if (!top.error_msg.empty())
+        return arrow::Status::Invalid("mellum config error: ", top.error_msg);
+    if (!SyntheticGeometryAllowed()) {
+        std::string why;
+        if (!CheckFrozenGeometry(top, why))
+            return arrow::Status::Invalid("mellum frozen geometry mismatch: ",
+                                          why);
+    }
+
+    auto model = lsxcommon::scan_directory(input_dir);
+    if (model.shards.empty())
+        return arrow::Status::Invalid("no safetensors shards found in ",
+                                      input_dir);
+
+    // Classify the inventory up front: an unknown name is a hard error (this
+    // checkpoint has no ballast at all), and routed experts are indexed for the
+    // expert-major second pass.
+    struct ExpertLoc {
+        const SafetensorsModel::Shard *shard = nullptr;
+        const TensorInfo *info = nullptr;
+    };
+    absl::btree_map<std::string, ExpertLoc> expert_index;
+    absl::btree_map<int, int> layer_kind_count;
+    for (const auto &shard : model.shards) {
+        for (const auto &t : shard.tensors) {
+            auto p = classify_mellum_tensor(t.name);
+            if (p.kind == MellumTensorKind::Unknown)
+                return arrow::Status::Invalid(
+                    "unrecognized tensor in mellum checkpoint: ", t.name);
+            if (mellum_tensor_is_routed_expert(p.kind)) {
+                if (p.layer < 0 || p.expert < 0)
+                    return arrow::Status::Invalid(
+                        "expert tensor without index: ", t.name);
+                expert_index.emplace(t.name, ExpertLoc{&shard, &t});
+            }
+            if (p.layer >= 0) ++layer_kind_count[p.layer];
+        }
+    }
+    for (int l = 0; l < top.num_layers; ++l)
+        if (!layer_kind_count.contains(l))
+            return arrow::Status::Invalid("layer ", l, " has no tensors");
+    const int experts_total = top.num_layers * top.num_experts;
+    if (static_cast<int>(expert_index.size()) !=
+        top.num_layers * top.num_experts * 3)
+        return arrow::Status::Invalid("routed-expert inventory size ",
+                                      expert_index.size(),
+                                      " != layers * experts * 3");
+
+    // (2) Source reads must be complete before any output is written. The routed
+    // payloads are re-read by the expert pass, so they are skipped here.
+    {
+        SafetensorsModel resident_only;
+        for (const auto &shard : model.shards) {
+            SafetensorsModel::Shard s;
+            s.filename = shard.filename;
+            s.file_size = shard.file_size;
+            for (const auto &t : shard.tensors) {
+                auto p = classify_mellum_tensor(t.name);
+                if (!mellum_tensor_is_routed_expert(p.kind))
+                    s.tensors.push_back(t);
+            }
+            if (!s.tensors.empty()) resident_only.shards.push_back(std::move(s));
+        }
+        ARROW_RETURN_NOT_OK(
+            integrity::VerifyAllTensorReads(input_dir, resident_only));
+    }
+
+    const fs::path base = fs::path(output_root);
+    const fs::path pinned_dir = base / "pinned";
+    {
+        std::error_code ec;
+        fs::create_directories(pinned_dir, ec);
+    }
+
+    absl::btree_map<int, std::vector<DenseNvfp4Record>> nvfp4_by_layer;
+    absl::btree_map<int, std::vector<TensorRecord>> raw_by_layer;
+    std::vector<TensorRecord> global_raw;
+    int64_t total_pinned = 0;
+
+    for (auto &shard : model.shards) {
+        for (auto &t : shard.tensors) {
+            auto p = classify_mellum_tensor(t.name);
+            if (mellum_tensor_is_routed_expert(p.kind)) continue;
+
+            auto data = ReadTensorData(input_dir, shard, t);
+            if (data.empty() ||
+                static_cast<int64_t>(data.size()) != t.byte_size())
+                return arrow::Status::IOError("failed to read tensor data: ",
+                                              t.name);
+
+            switch (p.kind) {
+            case MellumTensorKind::Embed:
+            case MellumTensorKind::LmHead:
+            case MellumTensorKind::FinalNorm: {
+                // FP16 on the device: the head's per-row error multiplies every
+                // logit, so it stays out of the 4-bit body.
+                TensorRecord r;
+                r.name = t.name;
+                r.dtype = t.dtype;
+                r.shape = t.shape;
+                r.data = std::move(data);
+                global_raw.push_back(std::move(r));
+                ++total_pinned;
+                break;
+            }
+            case MellumTensorKind::InputNorm:
+            case MellumTensorKind::PostNorm:
+            case MellumTensorKind::AttnQNorm:
+            case MellumTensorKind::AttnKNorm:
+            case MellumTensorKind::RouterGate: {
+                // Norms and the router stay high precision: the router moves the
+                // top-k SELECTION, and the per-head norms scale q/k before the
+                // rotary.
+                TensorRecord r;
+                r.name = t.name;
+                r.dtype = t.dtype;
+                r.shape = t.shape;
+                r.data = std::move(data);
+                raw_by_layer[p.layer].push_back(std::move(r));
+                ++total_pinned;
+                break;
+            }
+            case MellumTensorKind::AttnQ:
+            case MellumTensorKind::AttnK:
+            case MellumTensorKind::AttnV:
+            case MellumTensorKind::AttnO: {
+                DenseNvfp4Record r;
+                r.name = t.name;
+                r.shape = t.shape;
+                r.dtype = t.dtype;
+                if (!QuantizeSlice(data.data(), t.numel(), t.dtype, r))
+                    return arrow::Status::IOError(
+                        "GPU quantization failed for ", t.name);
+                nvfp4_by_layer[p.layer].push_back(std::move(r));
+                ++total_pinned;
+                break;
+            }
+            case MellumTensorKind::ExpertGate:
+            case MellumTensorKind::ExpertDown:
+            case MellumTensorKind::ExpertUp:
+                break;  // handled by the expert pass
+            default:
+                return arrow::Status::Invalid("unhandled tensor kind: ",
+                                              t.name);
+            }
+        }
+    }
+
+    // (3) Routed experts: expert-major second pass, one ExpertSchema file per
+    // (layer, expert) in the repo layout w1 = gate, w2 = down, w3 = up.
+    const int H = top.hidden_size;
+    const int I = top.moe_intermediate_size;
+    int experts_done = 0;
+    int last_pct = -1;
+    for (int l = 0; l < top.num_layers; ++l) {
+        for (int e = 0; e < top.num_experts; ++e) {
+            const int pct =
+                experts_total > 0 ? (100 * experts_done) / experts_total : 100;
+            if (pct != last_pct && pct % 10 == 0) {
+                lsxcommon::log::info(absl::StrFormat(
+                    "mellum experts: %d/%d (%d%%) layer %d", experts_done,
+                    experts_total, pct, l));
+                last_pct = pct;
+            }
+            ++experts_done;
+
+            const std::string stem =
+                absl::StrCat("model.layers.", l, ".mlp.experts.", e, ".");
+            const char *kLeaf[3] = {"gate_proj.weight", "down_proj.weight",
+                                    "up_proj.weight"};
+            DenseNvfp4Record recs[3];
+            for (int k = 0; k < 3; ++k) {
+                const std::string name = stem + kLeaf[k];
+                auto it = expert_index.find(name);
+                if (it == expert_index.end())
+                    return arrow::Status::Invalid("missing expert tensor: ",
+                                                  name);
+                auto data =
+                    ReadTensorData(input_dir, *it->second.shard, *it->second.info);
+                if (data.empty() ||
+                    static_cast<int64_t>(data.size()) !=
+                        it->second.info->byte_size())
+                    return arrow::Status::IOError(
+                        "failed to read expert tensor: ", name);
+                const auto &shape = it->second.info->shape;
+                if (shape.size() != 2)
+                    return arrow::Status::Invalid(
+                        "expert tensor must be 2-D: ", name);
+                if (k == 1) {
+                    if (shape[0] != H || shape[1] != I)
+                        return arrow::Status::Invalid("down shape != [H,I]: ",
+                                                      name);
+                } else if (shape[0] != I || shape[1] != H) {
+                    return arrow::Status::Invalid("gate/up shape != [I,H]: ",
+                                                  name);
+                }
+                recs[k].name = name;
+                recs[k].shape = shape;
+                recs[k].dtype = it->second.info->dtype;
+                if (!QuantizeSlice(data.data(), it->second.info->numel(),
+                                   recs[k].dtype, recs[k]))
+                    return arrow::Status::IOError("quantize failed: ", name);
+            }
+            PackedExpert pe;
+            pe.w1_packed = std::move(recs[0].packed);
+            pe.w1_scales = std::move(recs[0].scales);
+            pe.w1_shape = recs[0].shape;
+            pe.w1_global_scale = recs[0].global_scale;
+            pe.w2_packed = std::move(recs[1].packed);
+            pe.w2_scales = std::move(recs[1].scales);
+            pe.w2_shape = recs[1].shape;
+            pe.w2_global_scale = recs[1].global_scale;
+            pe.w3_packed = std::move(recs[2].packed);
+            pe.w3_scales = std::move(recs[2].scales);
+            pe.w3_shape = recs[2].shape;
+            pe.w3_global_scale = recs[2].global_scale;
+            ARROW_RETURN_NOT_OK(
+                WriteExpertArrow(ExpertArrowPath(base, l, e), pe));
+        }
+    }
+
+    // (4) Dense-side artifacts.
+    if (!global_raw.empty())
+        ARROW_RETURN_NOT_OK(WriteBatch(PinnedSchema::MakeBatch(global_raw),
+                                       pinned_dir / "global.arrow"));
+    for (auto &[layer, recs] : nvfp4_by_layer)
+        ARROW_RETURN_NOT_OK(WriteBatch(
+            DenseNvfp4Schema::MakeBatch(recs),
+            pinned_dir / absl::StrCat("layer_", layer, "_nvfp4.arrow")));
+    for (auto &[layer, recs] : raw_by_layer)
+        ARROW_RETURN_NOT_OK(WriteBatch(
+            PinnedSchema::MakeBatch(recs),
+            pinned_dir / absl::StrCat("layer_", layer, ".arrow")));
+
+    top.total_pinned_tensors = static_cast<int>(total_pinned);
+
+    // (5) Tokenizer: tokenizer_kind 14 (Digits + ByteLevel composite), and the
+    // reference tokenizer prepends NO bos — the chat template spells
+    // <|im_start|> itself, so an auto-BOS would duplicate the frame.
+    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
+    bool tokenizer_ok = false;
+    if (fs::exists(tok_path)) {
+        TokenizerSpecialPolicy tok_policy;
+        tok_policy.bos_id = -1;
+        tok_policy.pretokenizer = 12;
+        if (top.eos_token_id >= 0) tok_policy.eos_id = top.eos_token_id;
+        if (top.pad_token_id >= 0) tok_policy.pad_id = top.pad_token_id;
+        ARROW_RETURN_NOT_OK(integrity::BuildAndVerifyTokenizer(
+            tok_path.string(), pinned_dir,
+            integrity::TokenizerSpecialIds{.bos_required = false,
+                                           .eos_required = true,
+                                           .pad_required = true},
+            tok_policy));
+        tokenizer_ok = true;
+    } else if (!SyntheticGeometryAllowed()) {
+        return arrow::Status::Invalid("tokenizer.json not found in ", input_dir);
+    }
+
+    // The profile directory must be self-sufficient (invariant I5): copy the
+    // chat template INSIDE the artifact.
+    const fs::path templ = fs::path(input_dir) / "chat_template.jinja";
+    if (fs::exists(templ)) {
+        std::error_code ec;
+        fs::copy_file(templ, base / "chat_template.jinja",
+                      fs::copy_options::overwrite_existing, ec);
+        if (ec)
+            return arrow::Status::IOError("cannot copy chat_template.jinja: ",
+                                          ec.message());
+    }
+
+    // (6) Conversion-time VRAM profile. Every routed expert is resident on the
+    // device for this family, so they are classified Resident.
+    VramGeometry vg;
+    vg.hidden_dim = top.hidden_size;
+    vg.kv_dim = top.head_dim * top.num_key_value_heads;
+    vg.num_attn_layers = top.num_layers;
+    vg.num_moe_layers = top.num_layers;
+    vg.experts_per_layer = top.num_experts;
+    vg.context_length =
+        ReadContextLength((fs::path(input_dir) / "config.json").string());
+    std::vector<VramTensorInfo> inv;
+    for (auto &shard : model.shards)
+        for (auto &t : shard.tensors)
+            inv.push_back({t.name, t.numel(), t.byte_size()});
+    const VramProfile vram = EstimateVram(
+        inv,
+        {+[](const std::string &n) {
+             return mellum_tensor_is_nvfp4(classify_mellum_tensor(n).kind);
+         },
+         +[](const std::string &) -> VramTensorClass {
+             return VramTensorClass::Resident;
+         },
+         nullptr},
+        vg);
+
+    // (7) Structural manifest (deterministic byte content). BOTH rope blocks are
+    // written: a tree that carries only one theta would rotate half its layers
+    // like the other half.
+    {
+        std::ostringstream j;
+        j << "{\n  \"layout\": 2,\n"
+          << "  \"model\": \"" << frozen::kModelName << "\",\n"
+          << "  \"model_type\": \"" << frozen::kType << "\",\n"
+          << "  \"num_layers\": " << top.num_layers << ",\n  \"layer_types\": [";
+        for (size_t i = 0; i < top.layer_types.size(); ++i) {
+            if (i) j << ",";
+            j << "\"" << top.layer_types[i] << "\"";
+        }
+        j << "],\n  \"full_attention_layers\": [";
+        {
+            bool first = true;
+            for (size_t i = 0; i < top.layer_types.size(); ++i) {
+                if (top.layer_types[i] != "full_attention") continue;
+                if (!first) j << ",";
+                first = false;
+                j << i;
+            }
+        }
+        j << "]"
+          << ",\n  \"hidden_size\": " << top.hidden_size
+          << ",\n  \"vocab_size\": " << top.vocab_size
+          << ",\n  \"intermediate_size\": " << top.dense_intermediate_size
+          << ",\n  \"num_attention_heads\": " << top.num_attention_heads
+          << ",\n  \"num_key_value_heads\": " << top.num_key_value_heads
+          << ",\n  \"head_dim\": " << top.head_dim
+          << ",\n  \"sliding_window\": " << top.sliding_window
+          << ",\n  \"rms_norm_eps\": " << absl::StrFormat("%.10g", top.rms_norm_eps)
+          << ",\n  \"rope_theta_sliding\": "
+          << absl::StrFormat("%.10g", top.rope_theta_sliding)
+          << ",\n  \"rope_theta_full\": "
+          << absl::StrFormat("%.10g", top.rope_theta_full)
+          << ",\n  \"yarn_factor\": "
+          << absl::StrFormat("%.10g", top.full_rope.factor)
+          << ",\n  \"yarn_original_max_position_embeddings\": "
+          << top.full_rope.original_max_position_embeddings
+          << ",\n  \"yarn_beta_fast\": "
+          << absl::StrFormat("%.10g", top.full_rope.beta_fast)
+          << ",\n  \"yarn_beta_slow\": "
+          << absl::StrFormat("%.10g", top.full_rope.beta_slow)
+          << ",\n  \"yarn_attention_factor\": "
+          << absl::StrFormat("%.9g", top.full_rope.attention_factor)
+          << ",\n  \"num_experts\": " << top.num_experts
+          << ",\n  \"num_experts_per_tok\": " << top.num_experts_per_tok
+          << ",\n  \"moe_intermediate_size\": " << top.moe_intermediate_size
+          << ",\n  \"norm_topk_prob\": true"
+          << ",\n  \"eos_token_id\": " << top.eos_token_id
+          << ",\n  \"bos_token_id\": " << top.bos_token_id
+          << ",\n  \"pad_token_id\": " << top.pad_token_id
+          << ",\n  \"vram\": {\n    \"min_bytes\": " << vram.min_bytes
+          << ",\n    \"optimal_bytes\": " << vram.optimal_bytes
+          << ",\n    \"max_bytes\": " << vram.max_bytes
+          << ",\n    \"context_tokens\": " << vram.context_tokens << "\n  }"
+          << ",\n  \"skipped_visual_tensors\": " << top.skipped_ballast_tensors
+          << ",\n  \"tokenizer\": \"" << (tokenizer_ok ? "binary" : "fixture")
+          << "\""
+          << ",\n  \"total_pinned_tensors\": " << top.total_pinned_tensors
+          << ",\n  \"total_experts\": " << experts_total << "\n}";
+        std::ofstream out(base / "model.index.json");
+        out << j.str();
+    }
+
+    // (8) Final verification: every produced arrow file must re-open cleanly.
+    {
+        std::error_code ec;
+        for (fs::directory_iterator it(pinned_dir, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            if (!it->is_regular_file()) continue;
+            auto res = ReadRecordBatchFromFile(it->path());
+            if (!res.ok())
+                return arrow::Status::IOError("unreadable output arrow: ",
+                                              it->path().string());
+        }
+        if (ec) return arrow::Status::IOError("cannot list ", pinned_dir.string());
+    }
+
+    lsxcommon::log::info(absl::StrFormat(
+        "mellum conversion: %d layers (%d full-attn), %d experts/layer, "
+        "%d pinned tensors, %d expert files",
+        top.num_layers, top.num_full_attn_layers, top.num_experts,
+        top.total_pinned_tensors, experts_total));
+    return arrow::Status::OK();
 }
 
 } // namespace lsxcommon::mellum

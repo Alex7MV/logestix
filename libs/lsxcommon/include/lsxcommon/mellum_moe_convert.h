@@ -93,6 +93,9 @@ struct MellumTopology {
     int pad_token_id = -1;
 
     int total_pinned_tensors = 0;
+    // This checkpoint has no ballast (no vision tower, no MTP head). Recorded
+    // rather than assumed, so a future upload with a tower is visible.
+    int skipped_ballast_tensors = 0;
     VramProfile vram;        // conversion-time VRAM requirements
     std::string error_msg;   // non-empty when config/index is invalid
 };
