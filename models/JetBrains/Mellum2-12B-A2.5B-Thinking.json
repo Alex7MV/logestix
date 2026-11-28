@@ -1,0 +1,133 @@
+{
+  "model_type": "mellum2-12b-a2.5b-thinking",
+  "display_name": "Mellum2-12B-A2.5B-Thinking",
+  "family": "mellum",
+  "variant": null,
+  "model_class": "MellumMoeModel",
+  "model_header": "mellum_moe_model.h",
+  "passport": "libs/lsxcommon/include/lsxcommon/mellum_moe_constants.h",
+  "namespace": "lsxcommon::mellum::frozen",
+  "format_tag": "logestix-mellum-nvfp4",
+  "forge_flag": "--mellum",
+  "tokenizer_kind": 14,
+  "vault": {
+    "org": "JetBrains",
+    "dir": "Mellum2-12B-A2.5B-Thinking",
+    "env": "LSX_TEST_MELLUM2_12B_A2_5B_THINKING_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "not-built"
+    },
+    "bf16": {
+      "status": "not-built"
+    }
+  },
+  "lifecycle_tu": [
+    "mellum_moe_model.cpp",
+    "mellum_moe_inference_pipeline.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_mellum_moe_convert"
+    ],
+    "load": [
+      "test_mellum_moe_loader",
+      "test_mellum_moe_pretokenizer"
+    ],
+    "model": [
+      "test_mellum_moe_model"
+    ],
+    "kernels": [
+      "test_mellum_moe_kernels"
+    ],
+    "selfcheck": [
+      "test_mellum_moe_selfcheck"
+    ],
+    "fsi": [
+      "test_mellum_moe_fsi_selfcheck"
+    ],
+    "code": [
+      "test_mellum_moe_code_selfcheck"
+    ],
+    "det": [
+      "test_mellum_moe_det_selfcheck"
+    ],
+    "mcp": [
+      "test_mellum_moe_mcp_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_mellum"
+    ]
+  },
+  "target_overrides": {
+    "test_mellum_moe_pretokenizer": {
+      "label": "fast",
+      "skip": false,
+      "env": []
+    },
+    "test_mellum_moe_tokenizer_parity": {
+      "env": []
+    },
+    "test_mellum_moe_tool_framing": {
+      "label": "fast",
+      "skip": true,
+      "env": []
+    },
+    "test_mellum_moe_model": {
+      "timeout": 300,
+      "resource_lock": "gpu"
+    },
+    "test_mellum_moe_selfcheck": {
+      "timeout": 1800,
+      "resource_lock": "gpu",
+      "form": "selfcheck"
+    },
+    "test_mellum_moe_fsi_selfcheck": {
+      "timeout": 1800,
+      "resource_lock": "gpu",
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_mellum_moe_code_selfcheck": {
+      "timeout": 1800,
+      "resource_lock": "gpu",
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_mellum_moe_det_selfcheck": {
+      "timeout": 1800,
+      "resource_lock": "gpu",
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_mellum_moe_mcp_selfcheck": {
+      "timeout": 1800,
+      "resource_lock": "gpu",
+      "form": "parity",
+      "kind": "mcp"
+    }
+  },
+  "tool_roundtrip": true,
+  "auto_path_determinism": false,
+  "cooperative_cancel": true,
+  "selfcheck_frame_prompt": true,
+  "selfcheck_max_gen": 2,
+  "selfcheck_bit_exact": true,
+  "golden_debt": {
+    "fsi": "captured in plan task 9",
+    "code": "captured in plan task 9",
+    "det": "captured in plan task 9",
+    "mcp": "captured in plan task 9"
+  },
+  "perf": {
+    "target": "test_perf_baseline_mellum",
+    "timeout": 1200
+  },
+  "aliases": [
+    "mellum2-12b-a2.5b-thinking"
+  ],
+  "report": "",
+  "notes": "hybrid sliding/full GQA, two rope tables, routed-only MoE"
+}

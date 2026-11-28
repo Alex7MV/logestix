@@ -206,6 +206,10 @@ const PerfModel kHy4Flash = {
     "hy4-flash", "The capital of France is", 2048};
 const PerfModel kLing = {
     "ling", "The capital of France is", 2048};
+// Mellum2-12B-A2.5B-Thinking: the canonical 2048-token protocol. The row is
+// seeded by RUNNING this target, never by editing the JSON.
+const PerfModel kMellum = {
+    "mellum2-12b-a2.5b-thinking", "The capital of France is", 2048};
 const PerfModel kBeam = {
     "beam", "The capital of France is", 2048};
 const PerfModel kStep = {
@@ -828,6 +832,11 @@ TEST_CASE("perf baseline: hy4-flash", "[perf]")
 TEST_CASE("perf baseline: ling", "[perf]")
 {
     RunPerfModel(kLing);
+}
+
+TEST_CASE("perf baseline: mellum2-12b-a2.5b-thinking", "[perf]")
+{
+    RunPerfModel(kMellum);
 }
 
 TEST_CASE("perf baseline: beam", "[perf]")

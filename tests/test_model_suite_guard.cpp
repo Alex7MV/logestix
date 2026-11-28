@@ -834,6 +834,11 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         {"hy4-flash", {"test_hy_moe_flash_tool_framing"}},
         {"hy-simulmt-30b-a3b", {"test_hy_moe_simulmt_tool_framing"}},
         {"flint", {"test_flint_moe_tool_framing"}},
+        // Mellum2 uses the generic Hermes fallback at this point of the
+        // ingestion; its chat_template.jinja is ChatML + <tool_call>{json}
+        // </tool_call>, so the native codec target replaces this row (and
+        // proves the round-trip) in the stage-4b commit.
+        {"mellum2-12b-a2.5b-thinking", {}},
         {"ling", {"test_ling_tool_framing"}},
         {"beam", {"test_beam_tool_framing"}},
         {"step-5-preview", {"test_step_moe_tool_framing"}},

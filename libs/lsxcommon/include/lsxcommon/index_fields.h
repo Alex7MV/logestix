@@ -49,6 +49,9 @@ inline constexpr IndexField kRequiredIndexFields[] = {
     {"kv_source_layers", "mistral_moe_large4_convert.cpp",
      "which layers reuse another layer's KV; absent, the loader has no source "
      "for them"},
+    {"layer_types", "mellum_moe_convert.cpp",
+     "the per-layer attention kind; absent, the wrong rope table rotates every "
+     "layer of a hybrid model"},
     {"layout", "",
      "the schema generation; absent or different is a refusal, never a guess"},
     {"moe_layers", "mistral_moe_large4_convert.cpp",

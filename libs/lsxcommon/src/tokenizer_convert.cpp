@@ -524,6 +524,16 @@ arrow::Status BuildTokenizerArrowFiles(const std::string &tokenizer_json_path,
         }
     }
 
+    if (policy.pretokenizer == 12) {
+        // Mellum2: a COMPOSITE, not one regex —
+        // Sequence[Digits(individual_digits=true), ByteLevel(use_regex=true)].
+        // Each \p{N} codepoint is isolated BEFORE the original GPT-2 pattern
+        // runs, so " 12" is {" ","1","2"} and not {" 1","2"}. Written as
+        // tokenizer_kind = 14.
+        meta.tokenizer_kind = 14;
+        meta.base_vocab_size = model_vocab_count;
+    }
+
     auto vbatch = TokenizerVocabSchema::MakeBatch(vocab_rows, meta);
     if (!vbatch.ok()) return vbatch.status();
     auto mbatch = TokenizerMergesSchema::MakeBatch(merges,
