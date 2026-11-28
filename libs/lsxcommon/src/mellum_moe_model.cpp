@@ -4,6 +4,7 @@
 
 #include "lsxcommon/log.h"
 #include "lsxcommon/model_runtime.h"
+#include "lsxcommon/mellum_moe_tool_format.h"
 #include "lsxcommon/prompt_framing.h"
 #include "lsxcommon/tokenizer.h"
 #include "lsxcommon/tool_format.h"
@@ -168,12 +169,16 @@ bool MellumMoeModel::BuildConversationInputIds(
     const ArrowTokenizerDb &tok, const ChatConversation &conv,
     std::vector<int32_t> &out_ids) const
 {
-    // Fallback: the shared Hermes renderer (a floor, not a pass). The native
-    // ChatML codec replaces this call in the stage-4b commit.
+    // Native ChatML frame from the checkpoint's own chat_template.jinja. The
+    // generic Hermes renderer stays as a floor only for a tokenizer that cannot
+    // resolve the control markers.
+    if (mellum::RenderMellumConversation(tok, conv, /*enable_thinking=*/true,
+                                        out_ids))
+        return true;
+    out_ids.clear();
     const std::string text =
         tools::RenderConversation(conv, /*include_tools=*/true);
     if (text.empty()) return false;
-    out_ids.clear();
     return prompt::EncodeRawPrompt(tok, text, out_ids);
 }
 
@@ -182,8 +187,10 @@ bool MellumMoeModel::ParseToolCalls(
     std::vector<ToolCall> &out_calls) const
 {
     // The checkpoint's <tool_call> markers are plain added tokens (special:
-    // false), so they survive decode: the generic text parser reads them as-is.
-    return IModel::ParseToolCalls(tok, gen_tokens, out_calls);
+    // false), so they survive decode; the native codec scans for them and for a
+    // bare {"name":…,"arguments":…} object.
+    out_calls = mellum::ParseMellumToolCalls(tok, gen_tokens);
+    return true;
 }
 
 } // namespace lsxcommon

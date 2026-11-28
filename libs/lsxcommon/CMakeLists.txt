@@ -158,6 +158,7 @@ add_library(lsxcommon STATIC
     src/mellum_moe_convert.cpp
     src/mellum_moe_load.cpp
     src/mellum_moe_model.cpp
+    src/mellum_moe_tool_format.cpp
     src/hy_moe_flash_convert.cpp
     src/hy_moe_flash_load.cpp
     src/hy_moe_flash_model.cpp

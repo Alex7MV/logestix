@@ -5250,6 +5250,15 @@ target_compile_definitions(test_mellum_moe_convert PRIVATE
 target_link_libraries(test_mellum_moe_convert PRIVATE lsxcommon
     Catch2::Catch2WithMain)
 
+# ── Mellum2 tool codec (host-only, synthetic tokenizer) ──
+add_executable(test_mellum_moe_tool_framing test_mellum_moe_tool_framing.cpp)
+target_include_directories(test_mellum_moe_tool_framing PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_mellum_moe_tool_framing PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/data")
+target_link_libraries(test_mellum_moe_tool_framing PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
 # ── Mellum2 loader stage (synthetic converted tree; no vault) ──
 add_executable(test_mellum_moe_loader test_mellum_moe_loader.cpp)
 target_include_directories(test_mellum_moe_loader PRIVATE

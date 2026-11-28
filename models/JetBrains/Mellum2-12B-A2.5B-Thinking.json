@@ -37,7 +37,8 @@
       "test_mellum_moe_pretokenizer"
     ],
     "model": [
-      "test_mellum_moe_model"
+      "test_mellum_moe_model",
+      "test_mellum_moe_tool_framing"
     ],
     "kernels": [
       "test_mellum_moe_kernels"
