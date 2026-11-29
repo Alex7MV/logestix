@@ -1320,6 +1320,15 @@ set_target_properties(test_cosmos_dense_kernels PROPERTIES LINKER_LANGUAGE CXX)
 target_link_libraries(test_cosmos_dense_kernels PRIVATE test_cosmos_cu lsxcommon Catch2::Catch2WithMain)
 lsx_copy_arrow_dlls(test_cosmos_dense_kernels)
 
+add_executable(test_cosmos_tool_framing test_cosmos_tool_framing.cpp)
+target_include_directories(test_cosmos_tool_framing PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_compile_definitions(test_cosmos_tool_framing PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+)
+target_link_libraries(test_cosmos_tool_framing PRIVATE lsxcommon Catch2::Catch2WithMain)
+lsx_copy_arrow_dlls(test_cosmos_tool_framing ARROW_ONLY)
+
 # ── Granite-4.2-30B loader test (pinned upload, topology, fused gate_up) ──
 add_executable(test_granite_dense_loader test_granite_dense_loader.cpp)
 target_compile_definitions(test_granite_dense_loader PRIVATE

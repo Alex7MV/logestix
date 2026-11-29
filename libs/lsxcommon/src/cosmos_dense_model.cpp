@@ -14,6 +14,7 @@
 #include "lsxcommon/sampling.h"
 #include "lsxcommon/tokenizer.h"
 #include "lsxcommon/lsx_inference_nvfp4.h"
+#include "lsxcommon/qwen_tool_format.h"
 #include "lsxcommon/tool_format.h"
 
 namespace lsxcommon {
@@ -165,26 +166,78 @@ gpu::InferenceResult CosmosDenseModel::SelfCheck(const ModelRequest &req)
     return runtime::RunParisSelfCheck(*this, req);
 }
 
-// ── Token bridge: filled in by the stage-4b task ──────────────────────────
+// ── Token bridge (Model Ingestion Protocol stage 4 + 4b) ──────────────────
+//
+// The checkpoint's chat template is the Nemotron/Qwen ChatML XML family: a
+// `<|im_start|>role\ncontent<|im_end|>` frame, a `# Tools` preamble holding a
+// `<tools>` block of `<function><name>…<parameters>…` schemas, and calls shaped
+// `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>`
+// (see chat_template.jinja lines 64-180). The call FORM is byte-identical to
+// Qwen's, which is why the shared XML parser is reused rather than re-written;
+// the frame is rendered by the shared ChatML renderer with this checkpoint's
+// policy.
+//
+// Two deliberate choices, both visible in the tests:
+//   * thinking is CLOSED (`enable_thinking=false`). The template defaults it on,
+//     but an open `<think>` block makes every gate's answer budget a reasoning
+//     budget, and the parity goldens are captured in the closed state.
+//   * the frame never gets a BOS: the checkpoint's tokenizer emits none
+//     (`add_bos_token: false`, bos_id = -1), and the ChatML markers are the
+//     only structure the model expects.
+namespace {
+
+std::vector<std::string_view> CosmosControlMarkers()
+{
+    return {"<|im_start|>", "<|im_end|>", "<tool_call>", "</tool_call>",
+            "<think>", "</think>"};
+}
+
+} // namespace
 
 bool CosmosDenseModel::BuildPromptInputIds(const ArrowTokenizerDb &tok,
                                            std::string_view raw_prompt,
                                            std::vector<int32_t> &out_ids) const
 {
-    return ModelBase::BuildPromptInputIds(tok, raw_prompt, out_ids);
+    ChatConversation conv;
+    ChatMessage user;
+    user.role = "user";
+    user.content = std::string(raw_prompt);
+    conv.messages.push_back(std::move(user));
+    return BuildConversationInputIds(tok, conv, out_ids);
 }
 
 bool CosmosDenseModel::BuildConversationInputIds(const ArrowTokenizerDb &tok,
                                                  const ChatConversation &conv,
                                                  std::vector<int32_t> &out_ids) const
 {
-    return ModelBase::BuildConversationInputIds(tok, conv, out_ids);
+    out_ids.clear();
+    ChatConversation safe = conv;
+    for (auto &m : safe.messages)
+        m.content = tools::NeutralizeControlMarkers(m.content,
+                                                    CosmosControlMarkers());
+    std::string text;
+    // `lsxcommon::QwenRenderPolicy` is declared in the lsxcommon namespace, not
+    // in a `qwen` sub-namespace: the codec is model-neutral by design and the
+    // family only chooses a policy.
+    QwenRenderPolicy policy;
+    policy.enable_thinking = false;
+    if (!RenderQwenConversation(safe, text, policy)) return false;
+    return AppendQwenChatIds(tok, text, out_ids);
 }
 
 bool CosmosDenseModel::ParseToolCalls(const ArrowTokenizerDb &tok,
                                       const std::vector<int32_t> &gen_tokens,
                                       std::vector<ToolCall> &out_calls) const
 {
+    // Native XML first (the template's own form)...
+    if (!tools::DecodeAndParseToolCalls(tok, gen_tokens, out_calls,
+                                        &ParseQwenToolCallText))
+        return false;
+    if (!out_calls.empty()) return true;
+    // ...then the generic Hermes and bare-JSON fallbacks. A checkpoint that
+    // emits `{"name":…,"arguments":…}` with no wrapper is a real case, and the
+    // base implementation already knows it; re-implementing it here would be a
+    // second parser to keep in step.
     return ModelBase::ParseToolCalls(tok, gen_tokens, out_calls);
 }
 
