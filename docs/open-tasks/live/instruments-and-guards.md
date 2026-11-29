@@ -367,12 +367,31 @@ Found while re-converting `mellum2-12b-a2.5b-thinking` twice: the recorded
 different content** — which is the shape that makes the failure invisible
 (`bytes` matching is not evidence).
 
-A full sweep of the store on 2026-11-29 (7 `built` profiles present on disk)
-finds **one pre-existing mismatch**:
+A full sweep of the store on 2026-11-29 (`built` profiles across 50 manifests)
+finds **one mismatch and one missing artifact**:
 
 | row | profile | on-disk `sha256` | manifest `sha256` | bytes |
 |---|---|---|---|---|
 | `gemma-4-12b-it` | `nvfp4` | `30a65bea7bbf…` | `304a2760d4bc…` | 7 024 (both) |
+
+| row | profile | declared | store |
+|---|---|---|---|
+| `cosmos-edge` | `bf16` | `built`, `sha256 abbcdd39…`, `tree_bytes 3 916 604 691`, **`selfcheck: pass` ×3 recorded 2026-11-29** | `nvidia/Cosmos3-Edge/bf16` **does not exist** |
+
+`cosmos-edge` is the sharper form of the same defect: not a stale digest but a
+verdict with **no tree behind it on this machine at all**. Confirmed by the
+operator (2026-11-29): the model was ingested on a DIFFERENT computer, so the
+3.65 GiB artifact lives in that box's store and never travelled here — only code
+and docs were pushed. The recorded SelfCheck pass is therefore truthful but
+**unreproducible from this tree's default roots**: the matrix cell reads as
+measured while nothing on this box can re-derive it. The row is otherwise honest
+(FSI/CODE/DET are declared `golden_debt`), so this is an artifact-availability
+gap, not a false claim. Closing it means either copying
+`nvidia/Cosmos3-Edge/bf16` into this box's store (then re-running the five gates
+here), or marking the profile's gates as measured-elsewhere in the row so no
+reader assumes they can be replayed locally. It is also the case that makes I3's
+guard non-trivial: "artifact absent" must be reported as *unverifiable*, never as
+a mismatch, or every machine would red the rows whose trees live elsewhere.
 
 The artifact's mtime and the manifest's last commit are the same day
 (2026-11-28, `426f0f9c`), so the tree was re-converted after the manifest was
