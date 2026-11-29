@@ -122,6 +122,11 @@ const std::map<std::string, std::string> kUnpackVerdict = {
     // streamed latent/shared plane is read through LoadDenseNvfp4BatchViews
     // (mmap views retained for the session), never through UnpackBatch.
     {"kimi_moe_k3_load.cpp", "transient"},
+    // Mellum2 stages ONE layer's experts at a time: the `staged` vector is
+    // declared inside the per-layer loop, its payloads are memcpy'd into that
+    // layer's device slab, and the records die before the next layer begins.
+    // Unlike flint it never holds a layer's unpacked copies past the upload.
+    {"mellum_moe_load.cpp", "transient"},
 };
 
 // R-A8: every adapted model checked by the audit, and the scan roots below

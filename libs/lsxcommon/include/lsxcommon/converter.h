@@ -155,6 +155,10 @@ struct TokenizerSpecialPolicy {
     //       RIGHT-grouped number alternative (\p{N}{1,3} aligned to the run's
     //       right end): "1234567" -> 1|234|567.
     //       (MistralGroupedWordStream). tokenizer_kind = 12.
+    //   12 = Mellum2: the COMPOSITE Sequence[Digits(individual_digits=true),
+    //       original GPT-2 ByteLevel(use_regex=true)] — every \p{N} isolated
+    //       before the byte-level pattern runs, so " 12" is {" ","1","2"}
+    //       (MellumWordStream). tokenizer_kind = 14.
     int32_t pretokenizer = 0;
     // 1 = tolerate a vocabulary with no single-byte token for some bytes: the
     // missing ones map to -1 and the encoder skips them. The reference tokenizer

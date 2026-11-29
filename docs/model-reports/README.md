@@ -62,3 +62,4 @@ to Evidence. Do not rewrite a gate result: a SKIP is a gap, never a pass.
 | Hy4-flash | `2026-11-24-Hy4-flash.md` |
 | GigaChat4-37B-A4B | `2026-11-26-GigaChat4-37B-A4B.md` |
 | GigaChat4-708B-A41B | `2026-11-27-GigaChat4-708B-A41B.md` |
+| Mellum2-12B-A2.5B-Thinking | `2026-11-29-Mellum2-12B-A2.5B-Thinking.md` |

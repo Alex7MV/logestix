@@ -24,7 +24,7 @@ bool StartsWith(const std::string& s, const std::string& p)
 
 std::regex SchemeRegex()
 {
-    const std::string fam    = "(?:glm|qwen|gemma|kimi|deepseek|nemotron|gigachat|ornith|granite|mimo|phi|dory|alice|xing|mistral|minimax|hy|flint|ling|beam|step|inkling|muse)";
+    const std::string fam    = "(?:glm|qwen|gemma|kimi|deepseek|nemotron|gigachat|ornith|granite|mimo|phi|dory|alice|xing|mistral|minimax|hy|flint|ling|beam|step|inkling|muse|mellum)";
     const std::string type   = "(?:moe|dense)";
     const std::string var    = "(?:27b|12b|31b|37b|708b|8b|flash|36|v41|pro|nvfp4|switch|simulmt|large4|k3|ultra|base|loop|varloop|1017)";
     const std::string subsys = "(?:attn|csa|head|moe|pipeline|exp|indexer)";
@@ -57,7 +57,8 @@ const std::vector<std::string>& FamilyStems()
     static const std::vector<std::string> v =
         {"glm", "qwen", "gemma", "kimi", "deepseek", "nemotron", "gigachat",
          "ornith", "granite", "mimo", "phi", "dory", "alice", "xing",
-         "mistral", "minimax", "hy", "flint", "ling", "beam", "step", "muse"};
+         "mistral", "minimax", "hy", "flint", "ling", "beam", "step", "muse",
+         "mellum"};
     return v;
 }
 
@@ -78,6 +79,7 @@ bool AllowedCommon(const std::string& stem)
         "qwen_tool_format",          // ChatML codec shared by dense + MoE
         "dory_tool_format",          // Nemotron-v3 ChatML + XML tool codec
         "gemma_tool_format",         // Gemma-4 tool codec
+        "mellum_moe_tool_format",    // Mellum2 ChatML + <tool_call> codec
         "granite_tool_format",       // Granite-4.2 ChatML tool codec
         "gigachat_tool_format",      // GigaChat chatml-v5 GCML codec
         "mimo_tool_format",          // MiMo ChatML + <tool_call> codec
@@ -372,4 +374,23 @@ TEST_CASE("naming guard accepts phi_dense_* stems", "[naming][guard]")
     CHECK(m("phi_dense_load"));
     CHECK(m("phi_dense_model"));
     CHECK(m("phi_dense_inference"));
+}
+
+TEST_CASE("naming guard accepts mellum_moe_* stems", "[naming][guard]")
+{
+    auto m = [](const std::string &s) {
+        return std::regex_match(s, SchemeRegex());
+    };
+    CHECK(m("mellum_moe_constants"));
+    CHECK(m("mellum_moe_convert"));
+    CHECK(m("mellum_moe_load"));
+    CHECK(m("mellum_moe_model"));
+    CHECK(m("mellum_moe_inference"));
+    CHECK(m("mellum_moe_inference_attn"));
+    CHECK(m("mellum_moe_inference_pipeline"));
+    CHECK(m("mellum_moe_device_math"));
+    // The tool codec carries no type marker (the role list has no
+    // `tool_format`), so it is allowlisted like every other family's.
+    CHECK_FALSE(m("mellum_moe_tool_format"));
+    CHECK(AllowedCommon("mellum_moe_tool_format"));
 }
