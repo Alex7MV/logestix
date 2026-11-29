@@ -1283,6 +1283,43 @@ target_link_libraries(test_cosmos_dense_convert PRIVATE lsxcommon Catch2::Catch2
 lsx_copy_arrow_dlls(test_cosmos_dense_convert)
 
 
+# ── Cosmos3-Edge loader / model / kernel tests ──
+add_executable(test_cosmos_dense_loader test_cosmos_dense_loader.cpp)
+target_include_directories(test_cosmos_dense_loader PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_compile_definitions(test_cosmos_dense_loader PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+)
+target_link_libraries(test_cosmos_dense_loader PRIVATE lsxcommon Catch2::Catch2WithMain)
+lsx_copy_arrow_dlls(test_cosmos_dense_loader)
+
+add_executable(test_cosmos_dense_model test_cosmos_dense_model.cpp)
+target_include_directories(test_cosmos_dense_model PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_compile_definitions(test_cosmos_dense_model PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+)
+target_link_libraries(test_cosmos_dense_model PRIVATE lsxcommon Catch2::Catch2WithMain)
+lsx_copy_arrow_dlls(test_cosmos_dense_model)
+
+add_library(test_cosmos_cu OBJECT
+    test_cosmos_dense_kernels.cu
+)
+set_target_properties(test_cosmos_cu PROPERTIES
+    CUDA_ARCHITECTURES OFF
+)
+target_compile_options(test_cosmos_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:${LSX_CUDA_GENCODE_FLAGS}>)
+target_include_directories(test_cosmos_cu PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/include"
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_link_libraries(test_cosmos_cu PRIVATE Catch2::Catch2WithMain)
+
+add_executable(test_cosmos_dense_kernels)
+set_target_properties(test_cosmos_dense_kernels PROPERTIES LINKER_LANGUAGE CXX)
+target_link_libraries(test_cosmos_dense_kernels PRIVATE test_cosmos_cu lsxcommon Catch2::Catch2WithMain)
+lsx_copy_arrow_dlls(test_cosmos_dense_kernels)
+
 # ── Granite-4.2-30B loader test (pinned upload, topology, fused gate_up) ──
 add_executable(test_granite_dense_loader test_granite_dense_loader.cpp)
 target_compile_definitions(test_granite_dense_loader PRIVATE

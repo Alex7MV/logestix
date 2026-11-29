@@ -44,6 +44,8 @@ add_library(lsxcommon STATIC
     src/phi_dense_load.cpp
     src/phi_dense_model.cpp
     src/cosmos_dense_convert.cpp
+    src/cosmos_dense_load.cpp
+    src/cosmos_dense_model.cpp
     src/dory_dense_convert.cpp
     src/dory_dense_load.cpp
     src/dory_dense_model.cpp
@@ -858,6 +860,7 @@ target_link_libraries(lsxcommon_granite_cu
 # a shuffle-tree reduction, so the kernels are fmad-flag independent.
 add_library(lsxcommon_dory_cu OBJECT
     src/dory_dense_inference.cu
+    src/cosmos_dense_inference.cu
 )
 set_target_properties(lsxcommon_dory_cu PROPERTIES
     CUDA_ARCHITECTURES OFF

@@ -83,6 +83,13 @@ bool CosmosTensorIsNvfp4(TensorKind kind);
 arrow::Status ReadCosmosSourceConfig(const std::string &checkpoint_root,
                                      CosmosTopology *out);
 
+// Reads the artifact's `model.index.json` into `out`. The loader calls this
+// BEFORE touching weights: the artifact, not the source checkpoint, is what a
+// loaded model must match, and a topology that stays zero because nobody parsed
+// the index is a decoding pass over uninitialised geometry.
+arrow::Status LoadCosmosTopology(const std::string &index_path,
+                                 CosmosTopology *out);
+
 // Converts a Cosmos3-Edge checkpoint's text tower into the artifact layout under
 // `output_root`:
 //   <output_root>/pinned/global.arrow          embed, lm_head, final norm

@@ -344,8 +344,8 @@ arrow::Status ReadCosmosSourceConfig(const std::string &checkpoint_root,
                         absl::StrFormat(
                             "text_config.%s disagrees between %s (%d) and %s "
                             "(%d): refusing to pick one",
-                            name, root_cfg.string(), pair.first,
-                            tcfg_path.string(), pair.second));
+                            name, root_cfg.string().c_str(), pair.first,
+                            tcfg_path.string().c_str(), pair.second));
             }
         }
     }
@@ -360,13 +360,13 @@ arrow::Status ReadCosmosSourceConfig(const std::string &checkpoint_root,
                 "hidden_act '%s' in %s: this family implements relu2 only "
                 "(a silu backbone stores a gate_proj the ingest does not "
                 "have)",
-                act_transformer, tcfg_path.string()));
+                act_transformer, tcfg_path.string().c_str()));
     if (qk_transformer)
         return arrow::Status::Invalid(
             absl::StrFormat(
                 "%s sets qk_norm_for_text=true: the text pathway would carry "
                 "norm_q/norm_k tensors, which this ingest does not implement",
-                tcfg_path.string()));
+                tcfg_path.string().c_str()));
     return arrow::Status::OK();
 }
 
@@ -595,7 +595,7 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
                         "unrecognised tensor '%s' in %s: this classifier knows "
                         "the text pathway and the counted ballast, and nothing "
                         "else — extend it deliberately",
-                        t.name, transformer_dir.string()));
+                        t.name.c_str(), transformer_dir.string().c_str()));
             deferred.Add(group);
         }
     }
@@ -648,7 +648,7 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
                     return arrow::Status::Invalid(
                         absl::StrFormat(
                             "%s has %d rows, expected heads*head_dim = %d",
-                            t.name, t.shape[0],
+                            t.name.c_str(), t.shape[0],
                             top.num_attention_heads * top.head_dim));
                 break;
             case TensorKind::AttnK:
@@ -658,7 +658,7 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
                     return arrow::Status::Invalid(
                         absl::StrFormat(
                             "%s has %d rows, expected kv_heads*head_dim = %d",
-                            t.name, t.shape[0],
+                            t.name.c_str(), t.shape[0],
                             top.num_key_value_heads * top.head_dim));
                 break;
             default:
@@ -946,6 +946,47 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
         total_pinned, deferred.Total(), deferred.gen_pathway,
         deferred.vision_encoder, deferred.vae, deferred.time_embedder,
         deferred.action_head, deferred.sound));
+    return arrow::Status::OK();
+}
+
+arrow::Status LoadCosmosTopology(const std::string &index_path,
+                                 CosmosTopology *out)
+{
+    if (out == nullptr) return arrow::Status::Invalid("null topology");
+    JsonDoc doc(index_path);
+    if (!doc.ok())
+        return arrow::Status::Invalid("failed to parse ", index_path);
+    auto &o = doc.obj();
+    out->layout = doc.GetInt(o, "layout", 0);
+    out->num_layers = doc.GetInt(o, "num_layers", 0);
+    out->hidden_size = doc.GetInt(o, "hidden_size", 0);
+    out->intermediate_size = doc.GetInt(o, "intermediate_size", 0);
+    out->vocab_size = doc.GetInt(o, "vocab_size", 0);
+    out->num_attention_heads = doc.GetInt(o, "num_attention_heads", 0);
+    out->num_key_value_heads = doc.GetInt(o, "num_key_value_heads", 0);
+    out->head_dim = doc.GetInt(o, "head_dim", 0);
+    out->rope_theta = doc.GetDouble(o, "rope_theta", 0.0);
+    out->rms_norm_eps = doc.GetDouble(o, "rms_norm_eps", 0.0);
+    out->bos_id = doc.GetInt(o, "bos_id", -1);
+    out->eos_id = doc.GetInt(o, "eos_id", -1);
+    out->pad_id = doc.GetInt(o, "pad_id", -1);
+    out->total_pinned_tensors = doc.GetInt(o, "total_pinned_tensors", 0);
+
+    if (out->layout != 2)
+        return arrow::Status::Invalid(
+            absl::StrFormat("%s: layout %lld is not the schema this loader "
+                            "reads (2)",
+                            index_path, static_cast<long long>(out->layout)));
+    if (out->hidden_size <= 0 || out->num_layers <= 0 || out->head_dim <= 0 ||
+        out->num_attention_heads <= 0 || out->num_key_value_heads <= 0 ||
+        out->intermediate_size <= 0 || out->vocab_size <= 0)
+        return arrow::Status::Invalid(
+            absl::StrFormat("%s: incomplete geometry", index_path));
+
+    std::string verr;
+    if (!ParseVramBlock(Slurp(index_path), out->vram, verr))
+        return arrow::Status::Invalid(
+            absl::StrFormat("%s: %s", index_path, verr.c_str()));
     return arrow::Status::OK();
 }
 
