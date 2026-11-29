@@ -124,9 +124,14 @@ gpu::InferenceResult CosmosDenseModel::Infer(const ModelRequest &req)
         opt.ignore_eos = req.ignore_eos;
         opt.eos_id = (req.ignore_eos || !tok_db_) ? kIgnoreEosTokenId
                                                   : tok_db_->eos_id;
-        opt.token_callback = req.token_callback;
-        opt.abort_flag = req.abort_flag;
-        opt.sampling = &req.sampling;
+        // The house handles: one Emit per decoded token, an Aborted() poll
+        // between steps, and the request's own sampler (greedy by default,
+        // which is the bit-exact class the goldens pin).
+        lsxcommon::GenerationStream gs;
+        gs.on_token = req.token_callback ? &req.token_callback : nullptr;
+        gs.abort_flag = req.abort_flag;
+        opt.gs = &gs;
+        opt.sampler = &sample::SamplerFor(req.sampling);
 
         cosmos::CosmosGenResult gen;
         const cudaError_t e = cosmos::RunCosmosGeneration(pw_, kv_.get(),

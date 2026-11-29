@@ -12,6 +12,7 @@
 
 #include "lsxcommon/cosmos_dense_constants.h"
 #include "lsxcommon/lsx_gemv.h"
+#include "lsxcommon/sampling.h"
 #include "lsxcommon/lsx_weight_gemm.h"
 #include "lsxcommon/log.h"
 
@@ -488,6 +489,21 @@ cudaError_t ForwardPass(const CosmosPinnedWeights &pw, CosmosKvCache *kv,
     return e;
 }
 
+// Turns the logits row into the next token: greedy uses the fused argmax the
+// logits kernel already wrote, anything else routes the same row through the
+// request's sampler (one call in flight per host thread).
+cudaError_t SelectNextToken(const float *d_logits, int vocab,
+                            const int32_t *d_argmax,
+                            sample::ISampler *sampler, int32_t *next)
+{
+    if (sampler == nullptr || sampler->IsGreedy())
+        return cudaMemcpy(next, d_argmax, sizeof(int32_t),
+                          cudaMemcpyDeviceToHost);
+    float maxv = 0.f;
+    return sample::SampleToHost(nullptr, *sampler, d_logits, vocab,
+                                sample::LogitType::kF32, next, &maxv);
+}
+
 } // namespace
 
 cudaError_t RunCosmosGeneration(const CosmosPinnedWeights &pw,
@@ -597,28 +613,24 @@ cudaError_t RunCosmosGeneration(const CosmosPinnedWeights &pw,
         return e;
     }
     int32_t next = 0;
-    e = cudaMemcpy(&next, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost);
+    e = SelectNextToken(d_logits, pw.head.rows, d_argmax, opt.sampler, &next);
     if (e != cudaSuccess) {
-        out.error_msg = "argmax read failed";
+        out.error_msg = "token selection failed";
         free_all();
         return e;
     }
     out.ttft_ms = MsSince(t_start);
     out.first_token = next;
     out.tokens.push_back(next);
-    if (opt.token_callback) {
-        TokenChunk c;
-        c.token_id = static_cast<std::uint32_t>(next);
-        c.step_t = 0;
-        opt.token_callback(c);
-    }
+    if (opt.gs != nullptr) opt.gs->Emit(static_cast<std::uint32_t>(next), 0);
 
     int kv_base = kv_base0 + seq0;
     bool stop = false;
     for (int step = 1; step < max_gen && !stop; ++step) {
-        // Cancellation is polled BETWEEN steps: never inside a kernel, never in
-        // a way that can tear a half-published token.
-        if (opt.abort_flag != nullptr && opt.abort_flag->load()) {
+        // Cancellation is polled BETWEEN steps through the shared handle:
+        // never inside a kernel, never in a way that can tear a half-published
+        // token.
+        if (opt.gs != nullptr && opt.gs->Aborted()) {
             out.aborted = true;
             break;
         }
@@ -643,19 +655,17 @@ cudaError_t RunCosmosGeneration(const CosmosPinnedWeights &pw,
             free_all();
             return e;
         }
-        e = cudaMemcpy(&next, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost);
+        e = SelectNextToken(d_logits, pw.head.rows, d_argmax, opt.sampler,
+                            &next);
         if (e != cudaSuccess) {
-            out.error_msg = "argmax read failed";
+            out.error_msg = "token selection failed";
             free_all();
             return e;
         }
         out.tokens.push_back(next);
-        if (opt.token_callback) {
-            TokenChunk c;
-            c.token_id = static_cast<std::uint32_t>(next);
-            c.step_t = static_cast<std::uint32_t>(step);
-            opt.token_callback(c);
-        }
+        if (opt.gs != nullptr)
+            opt.gs->Emit(static_cast<std::uint32_t>(next),
+                         static_cast<std::uint32_t>(step));
         kv_base += 1;
         if (!opt.ignore_eos && opt.eos_id >= 0 && next == opt.eos_id)
             out.eos_terminated = true;

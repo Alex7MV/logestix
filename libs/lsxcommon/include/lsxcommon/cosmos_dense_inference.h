@@ -102,11 +102,15 @@ struct CosmosGenOptions {
     int max_gen_tokens = 64;
     bool ignore_eos = false;
     int32_t eos_id = -1;
-    // Streaming + cancellation: the callback fires once per decoded token and
-    // the abort flag is polled between steps (never inside a kernel).
-    TokenCallback token_callback = nullptr;
-    const std::atomic<bool> *abort_flag = nullptr;
-    const sample::SamplingParams *sampling = nullptr;
+    // Streaming + cancellation go through the house handle: one `Emit` per
+    // decoded token and an `Aborted()` poll BETWEEN steps (never inside a
+    // kernel, so a half-published token cannot be torn). Null = neither.
+    const GenerationStream *gs = nullptr;
+    // The request's own sampler (sample::SamplerFor(req.sampling) at the call
+    // site). Greedy by default — the bit-exact class every golden pins — and a
+    // positive temperature routes the SAME logits row through it. Null means
+    // greedy argmax, which is what a fixture or a selfcheck wants.
+    sample::ISampler *sampler = nullptr;
 };
 
 struct CosmosGenResult {

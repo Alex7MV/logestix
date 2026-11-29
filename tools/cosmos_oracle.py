@@ -224,16 +224,17 @@ class Oracle:
         # x: [seq, heads, hd]
         return x * cos[:, None, :] + self._rotate_half(x) * sin[:, None, :]
 
-    def attention(self, q, k, v, cos, sin):
-        # q: [seq, heads, hd]; k/v: [seq, kv_heads, hd]
+    def attend(self, q, k_all, v_all, kv_base):
+        """Causal GQA over `k_all`/`v_all` ([rows, kv_heads, hd]) for queries
+        starting at row `kv_base`. No mask is needed for a single-row query."""
         group = self.heads // self.kv_heads
-        q = self.rope(q, cos, sin)
-        k = self.rope(k, cos, sin)
-        k = np.repeat(k, group, axis=1)
-        v = np.repeat(v, group, axis=1)
+        k = np.repeat(k_all, group, axis=1)
+        v = np.repeat(v_all, group, axis=1)
         scores = np.einsum("thd,shd->hts", q, k) / np.sqrt(float(self.head_dim))
         seq = q.shape[0]
-        mask = np.triu(np.ones((seq, seq), dtype=bool), k=1)
+        total = k.shape[0]
+        # Query i (abs row kv_base+i) may see rows 0..kv_base+i.
+        mask = np.arange(total)[None, :] > (kv_base + np.arange(seq))[:, None]
         scores = np.where(mask[None, :, :], -np.inf, scores)
         scores = scores - scores.max(axis=-1, keepdims=True)
         probs = np.exp(scores)
@@ -241,39 +242,25 @@ class Oracle:
         out = np.einsum("hts,shd->thd", probs, v)
         return out.reshape(seq, self.heads * self.head_dim)
 
-    def forward(self, ids):
-        seq = len(ids)
-        x = self.embed[np.asarray(ids, dtype=np.int64)]
-        pos = np.arange(seq, dtype=np.float64)
-        cos, sin = self.rope_tables(pos)
-        for lw in self.layers_w:
-            h = self.rms_norm(x, lw["ln1"])
-            q = h @ lw["q"].T
-            k = h @ lw["k"].T
-            v = h @ lw["v"].T
-            q = q.reshape(seq, self.heads, self.head_dim)
-            k = k.reshape(seq, self.kv_heads, self.head_dim)
-            v = v.reshape(seq, self.kv_heads, self.head_dim)
-            a = self.attention(q, k, v, cos, sin)
-            x = x + a @ lw["o"].T
-            h2 = self.rms_norm(x, lw["ln2"])
-            up = h2 @ lw["up"].T
-            act = np.square(np.maximum(up, 0.0))     # relu2
-            x = x + act @ lw["down"].T
-        h = self.rms_norm(x[-1], self.norm)
-        return h @ self.head.T
-
     # -- generation -------------------------------------------------------
     def generate(self, ids, max_new_tokens=8, eos_id=None, ignore_eos=True):
-        out = list(ids)
+        """Greedy decode with an incremental K/V cache (one pass per token)."""
+        cache = {"k": [np.zeros((0, self.kv_heads, self.head_dim), np.float32)
+                       for _ in self.layers_w],
+                 "v": [np.zeros((0, self.kv_heads, self.head_dim), np.float32)
+                       for _ in self.layers_w]}
+        logits = self._run(ids, 0, cache)
         produced = []
+        consumed = len(ids)
         for _ in range(max(1, max_new_tokens)):
-            logits = self.forward(out)
             nxt = int(np.argmax(logits))
             produced.append(nxt)
-            out.append(nxt)
             if not ignore_eos and eos_id is not None and nxt == eos_id:
                 break
+            if len(produced) == max_new_tokens:
+                break
+            logits = self._run([nxt], consumed, cache)
+            consumed += 1
         return produced
 
 
@@ -344,7 +331,9 @@ def _selftest():
     # rope() itself), so the selftest must hand attention the same shape.
     cos = np.ones((2, 2), dtype=np.float32)
     sin = np.zeros((2, 2), dtype=np.float32)
-    got = o.attention(q, k, v, cos, sin)
+    # `attend` with kv_base=0 is the full-sequence causal case (the shape the
+    # prefill uses); generation's single-row path shares it.
+    got = o.attend(q, k, v, 0)
     check("attention row0 ignores the future", got[0], [[1.0, 0.0]])
     # Row 1 sees both keys: scores [q1.k0, q1.k1] / sqrt(2) = [0, 1/sqrt2].
     sc = np.array([0.0, 1.0 / np.sqrt(2.0)])
