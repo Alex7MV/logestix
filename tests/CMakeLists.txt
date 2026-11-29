@@ -1329,6 +1329,20 @@ target_compile_definitions(test_cosmos_tool_framing PRIVATE
 target_link_libraries(test_cosmos_tool_framing PRIVATE lsxcommon Catch2::Catch2WithMain)
 lsx_copy_arrow_dlls(test_cosmos_tool_framing ARROW_ONLY)
 
+# ── Cosmos3-Edge lifecycle gates (shared drivers, manifest-parameterised) ──
+add_executable(test_cosmos_dense_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_cosmos_dense_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_cosmos_dense_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_cosmos_dense_selfcheck PRIVATE
+    "LSX_SELFCHECK_MODEL=\"cosmos-edge\"")
+lsx_copy_arrow_dlls(test_cosmos_dense_selfcheck)
+
+lsx_add_parity_gate(NAME test_cosmos_dense_fsi_selfcheck MODEL cosmos-edge KIND fsi)
+lsx_add_parity_gate(NAME test_cosmos_dense_code_selfcheck MODEL cosmos-edge KIND code)
+lsx_add_parity_gate(NAME test_cosmos_dense_det_selfcheck MODEL cosmos-edge KIND det)
+lsx_add_parity_gate(NAME test_cosmos_dense_mcp_selfcheck MODEL cosmos-edge KIND mcp)
+
 # ── Granite-4.2-30B loader test (pinned upload, topology, fused gate_up) ──
 add_executable(test_granite_dense_loader test_granite_dense_loader.cpp)
 target_compile_definitions(test_granite_dense_loader PRIVATE
@@ -6464,6 +6478,23 @@ add_test(NAME test_manifest_generator_selftest
                  --self-test --root "${PROJECT_SOURCE_DIR}")
 set_tests_properties(test_manifest_generator_selftest PROPERTIES LABELS fast)
 set_tests_properties(test_manifest_generator_selftest PROPERTIES TIMEOUT 120)
+
+# ── Cosmos3-Edge source oracle self-test (host-only, label fast) ──────────
+# The oracle is the SOURCE of this family's FSI/CODE/DET goldens, so its
+# arithmetic and its capture framing are instruments the suite must pin: an
+# oracle that silently changes rounding would rewrite every golden it captured.
+add_test(NAME test_cosmos_oracle_selftest
+         COMMAND "${LSX_PYTHON3}" "${PROJECT_SOURCE_DIR}/tools/cosmos_oracle.py"
+                 --selftest)
+set_tests_properties(test_cosmos_oracle_selftest PROPERTIES LABELS fast)
+set_tests_properties(test_cosmos_oracle_selftest PROPERTIES TIMEOUT 120)
+
+add_test(NAME test_cosmos_golden_capture_selftest
+         COMMAND "${LSX_PYTHON3}"
+                 "${PROJECT_SOURCE_DIR}/tools/cosmos_golden_capture.py"
+                 --selftest)
+set_tests_properties(test_cosmos_golden_capture_selftest PROPERTIES LABELS fast)
+set_tests_properties(test_cosmos_golden_capture_selftest PROPERTIES TIMEOUT 120)
 
 # ── Duplication-residue instrument self-test (host-only, label fast) ──────
 # tools/dedup_scan.py measures the absolute duplication residue before/after

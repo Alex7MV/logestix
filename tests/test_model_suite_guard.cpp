@@ -779,6 +779,12 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         {"kimi-k2.7-code", {"test_kimi_tool_framing"}},
         {"ornith-1.5-35b-a3b", {"test_qwen_tool_framing"}},
         {"phi-4", {"test_phi_tool_framing"}},
+        // Cosmos3-Edge's template is the Nemotron/Qwen ChatML XML family (a
+        // `<tools>` preamble plus `<tool_call><function=…>`), so the shared XML
+        // parser is reused and the render/parse round-trip is proven on a
+        // synthetic tokenizer in the host test; the real-weight round-trip
+        // rides the selfcheck target's tool hook.
+        {"cosmos-edge", {"test_cosmos_tool_framing", "test_cosmos_dense_selfcheck"}},
         // Dory's native renderer + the shared Qwen3-Coder XML parser, verified
         // against the checkpoint's chat_template.jinja in the host test; the
         // real-weight round-trip rides the selfcheck target's tool hook.

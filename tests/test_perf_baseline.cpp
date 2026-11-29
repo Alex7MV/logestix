@@ -170,6 +170,10 @@ const PerfModel kPhi = {
 const PerfModel kDory = {
     "dory-1.0-4b",
     "The capital of France is", 2048};
+// Cosmos3-Edge (text tower, bf16): one dense 28-layer pass per token, so the
+// decode is bound by the 3.63 GiB weight read rather than by any routing.
+const PerfModel kCosmos = {
+    "cosmos-edge", "The capital of France is", 2048};
 const PerfModel kXing = {
     "xing4.0-29b-a4b", "The capital of France is", 2048};
 const PerfModel kAlice = {
@@ -768,6 +772,11 @@ TEST_CASE("perf baseline: phi-4", "[perf]")
 TEST_CASE("perf baseline: dory-1.0-4b", "[perf]")
 {
     RunPerfModel(kDory);
+}
+
+TEST_CASE("perf baseline: cosmos-edge", "[perf]")
+{
+    RunPerfModel(kCosmos);
 }
 
 TEST_CASE("perf baseline: alice-foundation-80b-a3b", "[perf]")

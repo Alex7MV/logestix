@@ -163,7 +163,28 @@ gpu::InferenceResult CosmosDenseModel::Infer(const ModelRequest &req)
 
 gpu::InferenceResult CosmosDenseModel::SelfCheck(const ModelRequest &req)
 {
-    return runtime::RunParisSelfCheck(*this, req);
+    // The probe is DATA, measured on the source shards with tools/cosmos_oracle.py
+    // (log in the model report), not inherited from a sibling:
+    //
+    //   "The capital of France is"   -> " the the the first paragraph."   (raw)
+    //                                -> "The assistant is writing a story." (framed)
+    //   "Answer with one word only: what is the capital of France?"
+    //                                -> " Paris"                          (framed)
+    //
+    // This checkpoint is instruction-tuned with a reasoning template; asked to
+    // CONTINUE a sentence it writes prose, and no probe wording that stays a
+    // bare continuation produces "Paris". The canonical question is therefore
+    // asked as an instruction, the frame comes from the checkpoint's own chat
+    // template, and the window is searched rather than compared on a 2-token
+    // prefix. Everything else about the gate is unchanged: bit-exact logits
+    // across cycles, single greedy path.
+    runtime::ParisSelfCheckOptions opts;
+    opts.prompt = "Answer with one word only: what is the capital of France?";
+    opts.frame_prompt = true;
+    opts.min_tokens = 8;
+    opts.answer_window = 8;
+    opts.substring_match = true;
+    return runtime::RunParisSelfCheck(*this, req, opts);
 }
 
 // ── Token bridge (Model Ingestion Protocol stage 4 + 4b) ──────────────────

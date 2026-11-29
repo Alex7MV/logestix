@@ -1,0 +1,107 @@
+{
+  "model_type": "cosmos-edge",
+  "display_name": "Cosmos3-Edge (text tower)",
+  "family": "cosmos",
+  "variant": null,
+  "model_class": "CosmosDenseModel",
+  "model_header": "cosmos_dense_model.h",
+  "passport": "libs/lsxcommon/include/lsxcommon/cosmos_dense_constants.h",
+  "namespace": "lsxcommon::cosmos::frozen",
+  "format_tag": "",
+  "forge_flag": "--cosmos",
+  "tokenizer_kind": 9,
+  "vault": {
+    "org": "nvidia",
+    "dir": "Cosmos3-Edge",
+    "env": "LSX_TEST_COSMOS_EDGE_ROOT"
+  },
+  "preferred_profile": "bf16",
+  "profiles": {
+    "bf16": {
+      "status": "not-built"
+    }
+  },
+  "lifecycle_tu": [
+    "cosmos_dense_model.cpp",
+    "cosmos_dense_inference.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_cosmos_dense_convert"
+    ],
+    "load": [
+      "test_cosmos_dense_loader"
+    ],
+    "model": [
+      "test_cosmos_dense_model",
+      "test_cosmos_tool_framing"
+    ],
+    "kernels": [
+      "test_cosmos_dense_kernels"
+    ],
+    "selfcheck": [
+      "test_cosmos_dense_selfcheck"
+    ],
+    "fsi": [
+      "test_cosmos_dense_fsi_selfcheck"
+    ],
+    "code": [
+      "test_cosmos_dense_code_selfcheck"
+    ],
+    "det": [
+      "test_cosmos_dense_det_selfcheck"
+    ],
+    "mcp": [
+      "test_cosmos_dense_mcp_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_cosmos_edge"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_cosmos_edge",
+    "timeout": 3000
+  },
+  "target_overrides": {
+    "test_cosmos_dense_loader": {
+      "skip": false
+    },
+    "test_cosmos_tool_framing": {
+      "label": "fast",
+      "env": []
+    },
+    "test_cosmos_dense_kernels": {
+      "skip": false
+    },
+    "test_cosmos_dense_selfcheck": {
+      "form": "selfcheck"
+    },
+    "test_cosmos_dense_fsi_selfcheck": {
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_cosmos_dense_code_selfcheck": {
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_cosmos_dense_det_selfcheck": {
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_cosmos_dense_mcp_selfcheck": {
+      "form": "parity",
+      "kind": "mcp"
+    }
+  },
+  "tool_roundtrip": true,
+  "auto_path_determinism": true,
+  "cooperative_cancel": true,
+  "selfcheck_max_gen": 8,
+  "selfcheck_bit_exact": true,
+  "selfcheck_frame_prompt": true,
+  "golden_debt": {},
+  "aliases": [
+    "cosmos3-edge"
+  ],
+  "notes": "text (Reasoner) tower only; gen pathway + vision encoder + VAE stripped and counted; bf16 profile because sm_87 has no FP4"
+}
