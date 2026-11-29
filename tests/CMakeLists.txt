@@ -1281,6 +1281,8 @@ lsx_copy_arrow_dlls(test_phi_dense_convert)
 
 # ── Cosmos3-Edge converter test (und pathway only, ballast counted) ──
 add_executable(test_cosmos_dense_convert test_cosmos_dense_convert.cpp)
+target_include_directories(test_cosmos_dense_convert PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
 target_compile_definitions(test_cosmos_dense_convert PRIVATE
     TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
 )

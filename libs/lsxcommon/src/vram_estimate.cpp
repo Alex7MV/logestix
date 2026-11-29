@@ -1,4 +1,6 @@
 #include "lsxcommon/vram_estimate.h"
+
+#include <algorithm>
 #include "lsxcommon/log.h"
 
 #include <absl/strings/str_format.h>
@@ -51,10 +53,14 @@ VramProfile EstimateVram(const std::vector<VramTensorInfo> &tensors,
             ? static_cast<std::uint64_t>(
                   Nvfp4ConvertedBytes(t.numel, geom.nvfp4_scale_block))
             : static_cast<std::uint64_t>(t.raw_bytes);
-        // A residual plane is a second full NVFP4 record of the same shape.
+        // Residual planes are full NVFP4 records of the same shape: one extra
+        // record per plane. `residual_planes` defaults to 1, which is the
+        // historical doubling — a policy that does not state a depth keeps the
+        // arithmetic it always had.
         if (quantized && policy.has_residual &&
             policy.has_residual(t.name))
-            bytes *= 2;
+            bytes *= static_cast<std::uint64_t>(
+                1 + std::max(1, policy.residual_planes));
         const std::uint64_t quantized_bytes = bytes;
         const bool routed = policy.mem_class &&
             policy.mem_class(t.name) == VramTensorClass::RoutedExpert;

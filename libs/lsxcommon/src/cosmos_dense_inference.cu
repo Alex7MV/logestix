@@ -423,8 +423,6 @@ cudaError_t ForwardPass(const CosmosPinnedWeights &pw, CosmosKvCache *kv,
     const float eps = static_cast<float>(top.rms_norm_eps);
     cudaStream_t s = nullptr;
 
-    static const lsx_nvfp4::LsxNvfp4Weight kNoNvfp4{};
-
     cudaError_t e = RunCosmosEmbedGather(
         s, static_cast<const __half *>(pw.embed.d_data), d_ids, seq, H, d_x);
     if (e != cudaSuccess) return e;
@@ -437,9 +435,26 @@ cudaError_t ForwardPass(const CosmosPinnedWeights &pw, CosmosKvCache *kv,
 
         e = RunCosmosRmsNorm(s, d_norm, d_x, lw.d_input_norm, seq, H, eps);
         if (e != cudaSuccess) return e;
-        e = RunWeightGemm(s, d_norm, kNoNvfp4, lw.qkv, d_qkv,
+        e = RunWeightGemm(s, d_norm, lw.qkv_nv, lw.qkv, d_qkv,
                           {seq, H, Q + 2 * KVD});
         if (e != cudaSuccess) return e;
+        // The residual planes, when the tree carries them: the SAME projection's
+        // further NVFP4 records, each added into the same buffer. Arithmetic is
+        // "base dot rounds, then each residual dot adds and rounds once more",
+        // which is the order phi-4, gemma-4 and dory use for one plane. Depth 1
+        // is ~8 effective bits, depth 2 ~12 — the depth is the artifact's, read
+        // from which handles the loader filled, and the decode has no branch on
+        // a conversion option.
+        if (lw.qkv_res.d_packed != nullptr) {
+            e = RunWeightGemm(s, d_norm, lw.qkv_res, gemv::DenseWeight{}, d_qkv,
+                              {seq, H, Q + 2 * KVD}, /*acc=*/true);
+            if (e != cudaSuccess) return e;
+        }
+        if (lw.qkv_res2.d_packed != nullptr) {
+            e = RunWeightGemm(s, d_norm, lw.qkv_res2, gemv::DenseWeight{}, d_qkv,
+                              {seq, H, Q + 2 * KVD}, /*acc=*/true);
+            if (e != cudaSuccess) return e;
+        }
 
         split_qkv_kernel<<<seq, kNormThreads, 0, s>>>(d_qkv, d_q, d_k, d_v, Q,
                                                       KVD);
@@ -461,19 +476,49 @@ cudaError_t ForwardPass(const CosmosPinnedWeights &pw, CosmosKvCache *kv,
 
         // o_proj accumulates straight into the residual stream, so the add is
         // the GEMM's own beta term rather than a separate pass.
-        e = RunWeightGemm(s, d_attn, kNoNvfp4, lw.o, d_x, {seq, Q, H},
+        e = RunWeightGemm(s, d_attn, lw.o_nv, lw.o, d_x, {seq, Q, H},
                           /*acc=*/true);
         if (e != cudaSuccess) return e;
+        if (lw.o_res.d_packed != nullptr) {
+            e = RunWeightGemm(s, d_attn, lw.o_res, gemv::DenseWeight{}, d_x,
+                              {seq, Q, H}, /*acc=*/true);
+            if (e != cudaSuccess) return e;
+        }
+        if (lw.o_res2.d_packed != nullptr) {
+            e = RunWeightGemm(s, d_attn, lw.o_res2, gemv::DenseWeight{}, d_x,
+                              {seq, Q, H}, /*acc=*/true);
+            if (e != cudaSuccess) return e;
+        }
 
         e = RunCosmosRmsNorm(s, d_norm, d_x, lw.d_post_norm, seq, H, eps);
         if (e != cudaSuccess) return e;
-        e = RunWeightGemm(s, d_norm, kNoNvfp4, lw.up, d_proj, {seq, H, I});
+        e = RunWeightGemm(s, d_norm, lw.up_nv, lw.up, d_proj, {seq, H, I});
         if (e != cudaSuccess) return e;
+        if (lw.up_res.d_packed != nullptr) {
+            e = RunWeightGemm(s, d_norm, lw.up_res, gemv::DenseWeight{}, d_proj,
+                              {seq, H, I}, /*acc=*/true);
+            if (e != cudaSuccess) return e;
+        }
+        if (lw.up_res2.d_packed != nullptr) {
+            e = RunWeightGemm(s, d_norm, lw.up_res2, gemv::DenseWeight{}, d_proj,
+                              {seq, H, I}, /*acc=*/true);
+            if (e != cudaSuccess) return e;
+        }
         e = RunCosmosRelu2(s, d_proj, static_cast<int64_t>(seq) * I);
         if (e != cudaSuccess) return e;
-        e = RunWeightGemm(s, d_proj, kNoNvfp4, lw.down, d_x, {seq, I, H},
+        e = RunWeightGemm(s, d_proj, lw.down_nv, lw.down, d_x, {seq, I, H},
                           /*acc=*/true);
         if (e != cudaSuccess) return e;
+        if (lw.down_res.d_packed != nullptr) {
+            e = RunWeightGemm(s, d_proj, lw.down_res, gemv::DenseWeight{}, d_x,
+                              {seq, I, H}, /*acc=*/true);
+            if (e != cudaSuccess) return e;
+        }
+        if (lw.down_res2.d_packed != nullptr) {
+            e = RunWeightGemm(s, d_proj, lw.down_res2, gemv::DenseWeight{}, d_x,
+                              {seq, I, H}, /*acc=*/true);
+            if (e != cudaSuccess) return e;
+        }
     }
 
     if (!emit_logits) return cudaSuccess;

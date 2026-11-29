@@ -25,6 +25,12 @@ struct VramTensorPolicy {
     // w - dequant(base), see quantize_residual_tensor_gpu). They cost 2x the
     // NVFP4 bytes. Null -> no tensor has one.
     bool (*has_residual)(const std::string &name) = nullptr;
+    // How many residual planes a `has_residual` tensor carries. 1 (the default)
+    // is the canonical single plane and reproduces the historical 2x arithmetic
+    // exactly; a STACK (2 = `w-res` then the residual of that) costs 1 + depth.
+    // The depth is a conversion-time measurement of the checkpoint, not a
+    // preference: it belongs beside has_residual, not in a formula.
+    int residual_planes = 1;
 };
 
 // Model geometry needed by the estimate (derived from config.json + shapes).

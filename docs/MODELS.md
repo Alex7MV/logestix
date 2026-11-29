@@ -45,13 +45,13 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - geometry: `libs/lsxcommon/include/lsxcommon/cosmos_dense_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--cosmos`
 - tokenizer kind 9
-- store `nvidia/Cosmos3-Edge` (env `LSX_TEST_COSMOS_EDGE_ROOT`); `bf16` (preferred) — built for `nvidia:sm_87`, codecs bf16, sha256 `abbcdd397e67…`, selfcheck pass
+- store `nvidia/Cosmos3-Edge` (env `LSX_TEST_COSMOS_EDGE_ROOT`); `bf16` (preferred) — built for `nvidia:sm_87`, codecs bf16, sha256 `abbcdd397e67…`, selfcheck pass; `nvfp4` — built for `nvidia:sm_120`, codecs bf16|nvfp4, sha256 `214cabcccdb5…`, selfcheck fail
 - lifecycle TUs: `cosmos_dense_model.cpp`, `cosmos_dense_inference.cu`
 - gates: selfcheck: yes; fsi: debt; code: debt; det: debt; mcp: yes
-- perf: 5.26 t/s (r3, 2026-11-29)
-- debt: code — source degenerates before the program (report); det — source degenerates before the answer token (report); fsi — source degenerates before the formula (report)
+- perf: 29.39 t/s (r3, 2026-11-29)
+- debt: code — source degenerates (R23); det — source degenerates (R23); fsi — source degenerates (R23)
 - report: `docs/model-reports/2026-11-29-Cosmos3-Edge.md`
-- notes: text (Reasoner) tower; gen/vision/VAE stripped+counted; bf16
+- notes: text tower; ballast counted
 
 ## deepseek-v4-flash
 

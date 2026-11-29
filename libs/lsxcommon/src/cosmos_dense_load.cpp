@@ -37,6 +37,21 @@ void CosmosLayerWeights::Free()
     o = gemv::DenseWeight{};
     up = gemv::DenseWeight{};
     down = gemv::DenseWeight{};
+    // Every plane a load may have added, released here: a leaked plane survives
+    // one Load and surfaces as an out-of-memory on the NEXT model, which is the
+    // failure mode that looks like a different model's bug.
+    qkv_nv.Free();
+    o_nv.Free();
+    up_nv.Free();
+    down_nv.Free();
+    qkv_res.Free();
+    o_res.Free();
+    up_res.Free();
+    down_res.Free();
+    qkv_res2.Free();
+    o_res2.Free();
+    up_res2.Free();
+    down_res2.Free();
     loaded = false;
 }
 
@@ -232,19 +247,93 @@ bool LoadCosmosPinnedWeights(const std::string &output_root,
             return false;
         }
         const TensorBatchViews &raw = *batch;
-        cudaError_t e = UploadPlanes(
-            raw,
-            {{"self_attn.qkv_proj.weight", &lw.qkv},
-             {"self_attn.o_proj.weight", &lw.o},
-             {"mlp.up_proj.weight", &lw.up},
-             {"mlp.down_proj.weight", &lw.down}},
-            &lw.d_arena, &lw.arena_bytes, stream, ring, bytes_acc, error);
-        if (e != cudaSuccess) {
-            if (error) *error = absl::StrCat("layer ", l, ": ", *error);
-            return false;
+        DenseNvfp4BatchViews nv;
+        bool has_nv = false;
+        const fs::path nv_path = pinned / absl::StrCat("layer_", l, "_nvfp4.arrow");
+        if (fs::exists(nv_path)) {
+            auto nv_res = LoadDenseNvfp4BatchViews(nv_path);
+            if (!nv_res.ok()) {
+                if (error)
+                    *error = absl::StrCat("cannot read layer_", l, "_nvfp4.arrow");
+                return false;
+            }
+            nv = std::move(*nv_res);
+            has_nv = true;
         }
-        e = UploadGain(raw, "input_layernorm.weight", &lw.d_input_norm,
-                       &lw.norm_size, stream, ring, bytes_acc, error);
+        if (has_nv) {
+            // The 4-bit profile: upload exactly the four projections, and leave
+            // the dense handles empty — uploading both would double a resident
+            // tree for one encoding, and RunWeightGemm prefers the plane anyway.
+            const struct {
+                const char *suffix;
+                lsx_nvfp4::LsxNvfp4Weight *dst;
+            } planes[] = {
+                {"self_attn.qkv_proj.weight", &lw.qkv_nv},
+                {"self_attn.o_proj.weight", &lw.o_nv},
+                {"mlp.up_proj.weight", &lw.up_nv},
+                {"mlp.down_proj.weight", &lw.down_nv},
+            };
+            // The residual planes are OPTIONAL by construction: a 4-bit-only tree
+            // carries none, and leaving the handle null is what makes the decode
+            // skip its accumulate pass instead of reading uninitialised memory.
+            const struct {
+                const char *suffix;
+                lsx_nvfp4::LsxNvfp4Weight *dst;
+            } residuals[] = {
+                {"self_attn.qkv_proj.weight.res", &lw.qkv_res},
+                {"self_attn.o_proj.weight.res", &lw.o_res},
+                {"mlp.up_proj.weight.res", &lw.up_res},
+                {"mlp.down_proj.weight.res", &lw.down_res},
+                // Plane 2 of a stack. FindNvfp4Suffix returns null on a tree that
+                // stops at one plane, and UploadNvfp4Weight is a no-op for null,
+                // so the depth is discovered from the artifact rather than from a
+                // second copy of the conversion option.
+                {"self_attn.qkv_proj.weight.res2", &lw.qkv_res2},
+                {"self_attn.o_proj.weight.res2", &lw.o_res2},
+                {"mlp.up_proj.weight.res2", &lw.up_res2},
+                {"mlp.down_proj.weight.res2", &lw.down_res2},
+            };
+            for (const auto &p : planes) {
+                const auto *view = fastload::FindNvfp4Suffix(nv, p.suffix);
+                if (view == nullptr) {
+                    if (error)
+                        *error = absl::StrCat("layer ", l, ": nvfp4 batch has no '",
+                                              p.suffix, "' record");
+                    return false;
+                }
+                const cudaError_t ue = fastload::UploadNvfp4Weight(
+                    view, *p.dst, stream, ring, bytes_acc, error);
+                if (ue != cudaSuccess) {
+                    if (error)
+                        *error = absl::StrCat("layer ", l, ": ", *error);
+                    return false;
+                }
+            }
+            for (const auto &p : residuals) {
+                const cudaError_t ue = fastload::UploadNvfp4Weight(
+                    fastload::FindNvfp4Suffix(nv, p.suffix), *p.dst, stream, ring,
+                    bytes_acc, error);
+                if (ue != cudaSuccess) {
+                    if (error)
+                        *error = absl::StrCat("layer ", l, ": ", *error);
+                    return false;
+                }
+            }
+        } else {
+            cudaError_t e = UploadPlanes(
+                raw,
+                {{"self_attn.qkv_proj.weight", &lw.qkv},
+                 {"self_attn.o_proj.weight", &lw.o},
+                 {"mlp.up_proj.weight", &lw.up},
+                 {"mlp.down_proj.weight", &lw.down}},
+                &lw.d_arena, &lw.arena_bytes, stream, ring, bytes_acc, error);
+            if (e != cudaSuccess) {
+                if (error) *error = absl::StrCat("layer ", l, ": ", *error);
+                return false;
+            }
+        }
+        cudaError_t e = UploadGain(raw, "input_layernorm.weight", &lw.d_input_norm,
+                                   &lw.norm_size, stream, ring, bytes_acc, error);
         if (e == cudaSuccess)
             e = UploadGain(raw, "post_attention_layernorm.weight",
                            &lw.d_post_norm, &lw.norm_size, stream, ring,
@@ -253,8 +342,16 @@ bool LoadCosmosPinnedWeights(const std::string &output_root,
             if (error) *error = absl::StrCat("layer ", l, ": ", *error);
             return false;
         }
-        if (!lw.qkv.valid() || !lw.o.valid() || !lw.up.valid() ||
-            !lw.down.valid()) {
+        // Encoding-agnostic completeness: whichever encoding the tree carries,
+        // all four projections must be resident. A layer that loaded three is
+        // not a partial model, it is a broken artifact.
+        const bool dense_ok =
+            lw.qkv.valid() && lw.o.valid() && lw.up.valid() && lw.down.valid();
+        const bool nv_ok = lw.qkv_nv.d_packed != nullptr &&
+                           lw.o_nv.d_packed != nullptr &&
+                           lw.up_nv.d_packed != nullptr &&
+                           lw.down_nv.d_packed != nullptr;
+        if (!dense_ok && !nv_ok) {
             if (error)
                 *error = absl::StrCat("layer ", l,
                                       ": a text-pathway projection is absent");
@@ -263,20 +360,31 @@ bool LoadCosmosPinnedWeights(const std::string &output_root,
         if (!SyntheticGeometryAllowed()) {
             const int q = frozen::kQSize;
             const int kv = frozen::kKvSize;
-            if (lw.qkv.rows != q + 2 * kv || lw.qkv.cols != frozen::kHiddenSize ||
-                lw.o.rows != frozen::kHiddenSize || lw.o.cols != q ||
-                lw.up.rows != frozen::kIntermediateSize ||
-                lw.up.cols != frozen::kHiddenSize ||
-                lw.down.rows != frozen::kHiddenSize ||
-                lw.down.cols != frozen::kIntermediateSize ||
+            // Whichever encoding this tree carries: the passport checks the SHAPE
+            // of the projections, not how they are stored. Reading the dense
+            // handles on an nvfp4 tree would compare zeros and refuse a
+            // perfectly good artifact.
+            const bool nv = lw.qkv_nv.d_packed != nullptr;
+            const int r_qkv = nv ? lw.qkv_nv.rows : lw.qkv.rows;
+            const int c_qkv = nv ? lw.qkv_nv.cols : lw.qkv.cols;
+            const int r_o = nv ? lw.o_nv.rows : lw.o.rows;
+            const int c_o = nv ? lw.o_nv.cols : lw.o.cols;
+            const int r_up = nv ? lw.up_nv.rows : lw.up.rows;
+            const int c_up = nv ? lw.up_nv.cols : lw.up.cols;
+            const int r_dn = nv ? lw.down_nv.rows : lw.down.rows;
+            const int c_dn = nv ? lw.down_nv.cols : lw.down.cols;
+            if (r_qkv != q + 2 * kv || c_qkv != frozen::kHiddenSize ||
+                r_o != frozen::kHiddenSize || c_o != q ||
+                r_up != frozen::kIntermediateSize ||
+                c_up != frozen::kHiddenSize || r_dn != frozen::kHiddenSize ||
+                c_dn != frozen::kIntermediateSize ||
                 lw.norm_size != frozen::kHiddenSize) {
                 if (error)
                     *error = absl::StrFormat(
                         "layer %d disagrees with the passport (qkv %dx%d, o "
                         "%dx%d, up %dx%d, down %dx%d, gain %d; expected "
                         "%dx%d/%dx%d/%dx%d/%dx%d/%d)",
-                        l, lw.qkv.rows, lw.qkv.cols, lw.o.rows, lw.o.cols,
-                        lw.up.rows, lw.up.cols, lw.down.rows, lw.down.cols,
+                        l, r_qkv, c_qkv, r_o, c_o, r_up, c_up, r_dn, c_dn,
                         lw.norm_size, q + 2 * kv, frozen::kHiddenSize,
                         frozen::kHiddenSize, q, frozen::kIntermediateSize,
                         frozen::kHiddenSize, frozen::kHiddenSize,

@@ -33,7 +33,6 @@
 
 #include "lsxcommon/codec_profile.h"
 #include "lsxcommon/cosmos_dense_constants.h"
-
 namespace lsxcommon {
 namespace cosmos {
 
@@ -76,6 +75,60 @@ std::string ClassifyBallastGroup(const std::string &name);
 // exists so the nvfp4 path cannot quietly quantize a norm.
 bool CosmosTensorIsNvfp4(TensorKind kind);
 
+// ── The residual plane (Model Ingestion Protocol stage 2) ─────────────────
+//
+// Where the second NVFP4 plane — the residual `w - dequant(base)`, decoded as one
+// more GEMV with acc=true — is written. It lifts a projection from ~4 to ~8
+// effective bits for 2x ITS bytes, and it exists because a 4-bit body is not
+// enough for THIS checkpoint on Blackwell: measured 2026-11-29 on an RTX 5090,
+// the 4-bit-only tree answered `, which, no,,-but` at the SelfCheck probe where
+// the bf16 tree of the same source answered `The capital of France is Paris.`,
+// with the stored planes reconstructing their source at relL2 0.0946 (the codec
+// working correctly). See docs/model-reports/2026-11-29-Cosmos3-Edge.md §2.
+//
+// The placement is a MEASURED choice, not an inherited one: `kAttnAndMlp` is what
+// this family ships, and the measurement that picked it is in the report.
+enum class CosmosResidualPlacement {
+    kNone = 0,      // 4-bit only: what a converter that forgets the option writes
+    kAttn,          // qkv + o
+    kMlp,           // up + down
+    kAttnAndMlp,    // all four per-layer projections
+};
+
+// Canonical spelling, recorded in model.index.json's "residual" field and logged
+// by the converter. "none" and "attn+mlp" are the two an artifact carries today.
+const char *CosmosResidualPlacementName(CosmosResidualPlacement p);
+
+// True when the placement puts a plane on this projection kind. Norms, edges and
+// anything non-linear are never eligible, whatever the placement says.
+bool CosmosResidualOn(CosmosResidualPlacement p, TensorKind kind);
+
+struct CosmosConvertOptions {
+    // Default `kNone` deliberately: a converter that forgets this produces a
+    // tree that LOADS and fits the card, and loses only precision — which the
+    // SelfCheck and parity gates report. The opposite default would write a
+    // second copy of every projection nobody measured a need for.
+    CosmosResidualPlacement residual_plane = CosmosResidualPlacement::kNone;
+
+    // How many residual planes to stack, 0..kMaxResidualPlanes. Depth 1 is the
+    // canonical `w - dequant(base)` (~8 effective bits); depth 2 continues the
+    // same codec on the remaining error (~12 bits). The depth is a MEASURED
+    // property of the checkpoint, not a preference: on Cosmos3-Edge depth 1
+    // leaves the logit noise (std 0.19) above the probe's own margin (0.18), so
+    // the shipped nvfp4 profile uses 2. A tree that declares 2 carries
+    // `.res`/`.res2` per projection and the decode accumulates both.
+    int residual_planes = 1;
+};
+
+// Deepest residual stack the loader and the forward pass implement. A depth the
+// codec does not support is an error at conversion, not a silent truncation.
+inline constexpr int kMaxResidualPlanes = 2;
+
+// Record name of residual plane `depth` (1-based): `.res`, `.res2`, ... These
+// suffixes are the ONLY thing that distinguishes the planes on disk, so they are
+// spelled here and nowhere else.
+std::string CosmosResidualRecordName(const std::string &base_name, int depth);
+
 // Reads `<dir>/transformer/config.json`, validating that its geometry is
 // self-consistent and (when the root config.json is present) that the two
 // agree. A disagreement is an error naming both files: the root's
@@ -94,6 +147,7 @@ arrow::Status LoadCosmosTopology(const std::string &index_path,
 // `output_root`:
 //   <output_root>/pinned/global.arrow          embed, lm_head, final norm
 //   <output_root>/pinned/layer_<N>.arrow       fused qkv, o, up, down, 2 norms
+//   <output_root>/pinned/layer_<N>_nvfp4.arrow the same four projections, 4-bit
 //   <output_root>/pinned/tokenizer_*.arrow     byte-level BPE, kind 9
 //   <output_root>/model.index.json
 //
@@ -101,9 +155,12 @@ arrow::Status LoadCosmosTopology(const std::string &index_path,
 // checkpoint arrived as (the only profile a sm_87 board can execute),
 // kDefault/kNvFp4 pack NVFP4 nibbles for a Blackwell host. Topology, index and
 // tokenizer are written identically under either, so one loader serves both.
+// `opts` carries the residual-plane placement, which the nvfp4 profile honours
+// and the bf16 profile ignores (there is no 4-bit base to add a residual to).
 arrow::Status ConvertCosmosModel(const std::string &input_path,
                                  const std::string &output_root,
-                                 lsxcommon::CodecProfile profile);
+                                 lsxcommon::CodecProfile profile,
+                                 const CosmosConvertOptions &opts = {});
 
 // Recomputes the conversion-time VRAM profile from the SOURCE inventory and
 // rewrites the "vram" block of model.index.json under output_root.

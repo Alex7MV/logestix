@@ -279,3 +279,60 @@ TEST_CASE("ParseVramBlock rejects invalid JSON document", "[vram]")
     REQUIRE_FALSE(lsxcommon::ParseVramBlock("not json {{{", out, err));
     CHECK_FALSE(err.empty());
 }
+
+// ── Residual DEPTH (Model Ingestion Protocol stage 2) ─────────────────────
+//
+// A residual plane is a second full NVFP4 record; a STACK of them is one record
+// per plane. The estimate is what bills the governor and gates a conversion on
+// free VRAM, so a tree that carries two planes must not be priced as if it
+// carried one: that under-reports by exactly the projection set, which is the
+// difference between "fits" and an out-of-memory at load.
+//
+// `has_residual` alone implied a depth of one (a doubled tensor). The depth is
+// now explicit and a policy that leaves it unset keeps the old arithmetic
+// byte-for-byte — that is what every existing family relies on.
+TEST_CASE("Residual stack depth scales the NVFP4 bytes", "[vram]")
+{
+    std::vector<VramTensorInfo> tensors = {
+        {"layers.0.self_attn.o_proj.weight", 16384, 32768},
+    };
+    auto on = [](const std::string &) { return true; };
+    const std::uint64_t one_plane = 16384ull / 2 + 16384ull / 16;  // 9216
+
+    // No residual: the bare 4-bit record.
+    {
+        VramTensorPolicy p;
+        p.is_nvfp4 = kAllNvfp4;
+        auto v = lsxcommon::EstimateVram(tensors, p, BaseGeom());
+        CHECK(v.max_bytes == one_plane + 37748736ull);
+    }
+    // A policy that sets has_residual and says nothing about depth is depth ONE:
+    // the pre-existing semantics, byte-identical.
+    {
+        VramTensorPolicy p;
+        p.is_nvfp4 = kAllNvfp4;
+        p.has_residual = on;
+        auto v = lsxcommon::EstimateVram(tensors, p, BaseGeom());
+        CHECK(v.max_bytes == 2 * one_plane + 37748736ull);
+    }
+    // Explicit depths.
+    for (int depth : {1, 2}) {
+        VramTensorPolicy p;
+        p.is_nvfp4 = kAllNvfp4;
+        p.has_residual = on;
+        p.residual_planes = depth;
+        auto v = lsxcommon::EstimateVram(tensors, p, BaseGeom());
+        INFO("depth " << depth << " -> " << v.max_bytes);
+        CHECK(v.max_bytes ==
+              static_cast<std::uint64_t>(1 + depth) * one_plane + 37748736ull);
+    }
+    // A depth on a tensor the policy does not mark residual changes nothing: the
+    // planes are placed by has_residual, the depth only sizes them.
+    {
+        VramTensorPolicy p;
+        p.is_nvfp4 = kAllNvfp4;
+        p.residual_planes = 2;
+        auto v = lsxcommon::EstimateVram(tensors, p, BaseGeom());
+        CHECK(v.max_bytes == one_plane + 37748736ull);
+    }
+}

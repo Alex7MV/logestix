@@ -65,3 +65,49 @@ suffix explicitly).
 **What would close it:** a Cosmos3 checkpoint whose tool-calling fidelity is
 better than 4B. The gap is the source's, and it is recorded rather than papered
 over with a lenient parser.
+
+## R26 — the `nvfp4` profile's SelfCheck is red on sm_120, and it is a tie, not a defect
+
+The Blackwell profile (`<artifact root>/nvidia/Cosmos3-Edge/nvfp4`, 2.5 GiB,
+codec mask 34 = bf16|nvfp4, target `nvidia:sm_120`) was converted 2026-11-29 and
+taken through the whole lifecycle on an RTX 5090 32 GB. Its SelfCheck is
+**measured red**, and the measurement says why:
+
+| quantity | bf16 tree (same source) | nvfp4 tree |
+|---|---|---|
+| top-1 at the probe | 1784 `The` | 1044 `,` |
+| margin over #2 | **0.181 nats** (`The` vs `th`) | 0.221 nats (`th` vs `The`) |
+| logits cosine vs bf16, whole vocabulary | — | **0.9949** |
+| logit difference vs bf16, std | — | **0.206** |
+| teacher-forced at the same prefix | 8961 `capital` | 8961 `capital`, cosine **0.9982** |
+
+The probe decides on a 0.18-nat preference between two tokenizations of the same
+word (`The` / `th`), and the 4-bit body's own logit perturbation is 0.206 std —
+larger than the margin. Teacher-forcing the prefix makes the two trees agree on
+the next token, so nothing structural is wrong: the body, the fused q|k|v order,
+the untied `lm_head` and the mRoPE-as-1D-RoPE claim all reproduce.
+
+**What was tried, and why it is not the lever.** The residual plane (the protocol's
+stage-2 fix) takes the per-projection reconstruction from relL2 0.0946 to 0.0090,
+and that took the answer from garbage (`1044 ,`) to the tie (`1411 th`). A
+DEPTH-2 stack — `.res` plus `.res2` — cuts the weight error another 10x
+(0.00090) and moved the model-level cosine against bf16 by 0.99495 → 0.99511
+(teacher-forced 0.998216 → 0.998237). That 10x buys nothing, which locates the
+floor: it is the FP16 representation of the DEQUANTIZED weight (the bf16 tree
+stores BF16→FP16 exactly), not the plane count. Depth 2 was therefore rejected —
+it costs +0.84 GiB and one more GEMV pass per projection for +0.00002 cosine.
+The machinery stays (converter `residual_planes`, loader `.res2` handles, forward
+accumulate, `VramTensorPolicy::residual_planes`) and is TDD-covered, so a family
+that needs the depth can ask for it.
+
+**What would close it:** an FP32 accumulate across the planes in the neutral
+`lsx_nvfp4` GEMM (today `RunWeightGemm` writes `__half`), so a dequantized weight
+is not re-rounded to FP16 before the dot product. That is shared-layer work, not a
+cosmos change.
+
+**On this card the profile is also not a speed win**, which is worth stating
+plainly: 2048-token decode is attention-bound for both trees (29.4 t/s each), and
+at short context nvfp4 is only marginally ahead (235.7 vs 230.3 t/s at 16 tokens)
+while using 1.2 GiB less. A 1.9B model fits either way on 32 GB, so `nvfp4` buys
+memory here, not throughput — and it costs the SelfCheck. The `bf16` profile
+remains the one that passes on every board.

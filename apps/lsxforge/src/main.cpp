@@ -1029,8 +1029,37 @@ int main(int argc, char* argv[]) {
         lsxcommon::log::info(
             "Cosmos3-Edge text-tower pipeline (und pathway only; gen/vision/"
             "VAE stripped and counted)");
-        auto st = lsxcommon::cosmos::ConvertCosmosModel(input_path, output_path,
-                                                        codec_profile);
+        // The residual plane is a PER-MODEL conversion choice, taken from the
+        // manifest row: a 4-bit-only body is not enough for this checkpoint on
+        // Blackwell (measured: the 4-bit tree answers `, which, no,,-but` where
+        // the bf16 tree of the same source answers `The capital of France is
+        // Paris.`), and the second plane costs the projection bytes again while
+        // the edges stay FP16 in both profiles.
+        // DEPTH 1 (the canonical single residual). Depth 2 was built, tested and
+        // MEASURED on this checkpoint before being rejected: the third plane cuts
+        // the per-projection weight error 10x (relL2 0.0088 -> 0.0009) but moves
+        // the model's logits cosine against bf16 by 0.99495 -> 0.99511 (teacher-
+        // forced 0.998216 -> 0.998237), because the floor is the FP16
+        // representation of the DEQUANTIZED weight, not the plane count. It costs
+        // +0.84 GiB and one more GEMV pass per projection for that. Numbers and
+        // the experiment: docs/model-reports/2026-11-29-Cosmos3-Edge.md §2.
+        lsxcommon::cosmos::CosmosConvertOptions cosmos_opts;
+        if (const auto ident = lsxforge::ModelIdentityFor(input_path);
+            ident && ident->convert_residual_plane) {
+            cosmos_opts.residual_plane =
+                lsxcommon::cosmos::CosmosResidualPlacement::kAttnAndMlp;
+            cosmos_opts.residual_planes = 1;
+        }
+        lsxcommon::log::info(absl::StrFormat(
+            "cosmos residual plane: %s x%d",
+            lsxcommon::cosmos::CosmosResidualPlacementName(
+                cosmos_opts.residual_plane),
+            cosmos_opts.residual_plane ==
+                    lsxcommon::cosmos::CosmosResidualPlacement::kNone
+                ? 0
+                : cosmos_opts.residual_planes));
+        auto st = lsxcommon::cosmos::ConvertCosmosModel(
+            input_path, output_path, codec_profile, cosmos_opts);
         if (!st.ok()) {
             lsxcommon::log::error(
                 absl::StrFormat("cosmos conversion failed: %s", st.ToString()));

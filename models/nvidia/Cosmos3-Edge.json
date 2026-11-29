@@ -16,6 +16,7 @@
     "env": "LSX_TEST_COSMOS_EDGE_ROOT"
   },
   "preferred_profile": "bf16",
+  "convert_residual_plane": true,
   "profiles": {
     "bf16": {
       "status": "built",
@@ -24,7 +25,8 @@
         "bytes": 4408,
         "tree_bytes": 3916604691,
         "planes": 31,
-        "store": "nvidia/Cosmos3-Edge/bf16"
+        "store": "nvidia/Cosmos3-Edge/bf16",
+        "target": "nvidia:sm_87"
       },
       "codecs": [
         "bf16"
@@ -41,6 +43,34 @@
           "date": "2026-11-29"
         }
       }
+    },
+    "nvfp4": {
+      "status": "built",
+      "artifact": {
+        "sha256": "214cabcccdb5c156e0e01bcacd0978a74979d0332ad9e03a8f37e1a112c80dea",
+        "bytes": 7880,
+        "tree_bytes": 2683527796,
+        "planes": 59,
+        "store": "nvidia/Cosmos3-Edge/nvfp4",
+        "target": "nvidia:sm_120"
+      },
+      "codecs": [
+        "bf16",
+        "nvfp4"
+      ],
+      "codec_mask": 34,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "fail",
+          "top1_token": 1044,
+          "text": ", and then the answer is: not",
+          "logits_hash": "f6861c8882b701ce",
+          "reason": "0.18-nat tie flipped by 0.206-std logit noise",
+          "date": "2026-11-29"
+        }
+      },
+      "notes": "sm_120, 4-bit + 1 residual, SelfCheck red (R26)"
     }
   },
   "lifecycle_tu": [
@@ -122,13 +152,13 @@
   "selfcheck_bit_exact": true,
   "selfcheck_frame_prompt": true,
   "golden_debt": {
-    "fsi": "source degenerates before the formula (report)",
-    "code": "source degenerates before the program (report)",
-    "det": "source degenerates before the answer token (report)"
+    "fsi": "source degenerates (R23)",
+    "code": "source degenerates (R23)",
+    "det": "source degenerates (R23)"
   },
   "aliases": [
     "cosmos3-edge"
   ],
-  "notes": "text (Reasoner) tower; gen/vision/VAE stripped+counted; bf16",
+  "notes": "text tower; ballast counted",
   "report": "docs/model-reports/2026-11-29-Cosmos3-Edge.md"
 }

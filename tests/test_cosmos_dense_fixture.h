@@ -107,29 +107,43 @@ inline std::string TransformerConfigJson(bool qk_norm_for_text = false,
 }
 
 // The TEXT pathway of one layer, as the checkpoint spells it.
-inline void PushTextLayer(std::vector<FakeTensor> &out, int l)
+//
+// `sane` selects the weight generator. The default (`MakeBf16`) writes raw BF16
+// bit patterns 0..65535, which encode NaNs, infinities and 1e38 in the middle of
+// the range: fine for a shape/count assertion, useless for a NUMERIC one (4-bit
+// error against a NaN is not a number). A case that compares decoded weights
+// against their source must ask for the sane generator.
+inline void PushTextLayer(std::vector<FakeTensor> &out, int l, bool sane = false)
 {
     const auto &c = TestCfg();
     const std::string base = "layers." + std::to_string(l) + ".";
+    auto w = [sane](int64_t n, uint32_t salt) {
+        if (!sane) return MakeBf16(n);
+        // Deterministic, well-conditioned values in [-1, 1].
+        return MakeBf16Values(n, [salt](int64_t i) {
+            const uint32_t h = static_cast<uint32_t>(i) * 2654435761u + salt;
+            return static_cast<float>(h % 2001u) / 1000.0f - 1.0f;
+        });
+    };
     out.push_back({base + "input_layernorm.weight", "BF16", {c.hidden_size},
                    MakeBf16Values(c.hidden_size, [](int64_t) { return 1.0f; })});
     out.push_back({base + "post_attention_layernorm.weight", "BF16",
                    {c.hidden_size},
                    MakeBf16Values(c.hidden_size, [](int64_t) { return 1.0f; })});
     out.push_back({base + "self_attn.to_q.weight", "BF16",
-                   {QSize(), c.hidden_size}, MakeBf16(QSize() * c.hidden_size)});
+                   {QSize(), c.hidden_size}, w(QSize() * c.hidden_size, 1)});
     out.push_back({base + "self_attn.to_k.weight", "BF16",
-                   {KVSize(), c.hidden_size}, MakeBf16(KVSize() * c.hidden_size)});
+                   {KVSize(), c.hidden_size}, w(KVSize() * c.hidden_size, 2)});
     out.push_back({base + "self_attn.to_v.weight", "BF16",
-                   {KVSize(), c.hidden_size}, MakeBf16(KVSize() * c.hidden_size)});
+                   {KVSize(), c.hidden_size}, w(KVSize() * c.hidden_size, 3)});
     out.push_back({base + "self_attn.to_out.weight", "BF16",
-                   {c.hidden_size, QSize()}, MakeBf16(c.hidden_size * QSize())});
+                   {c.hidden_size, QSize()}, w(c.hidden_size * QSize(), 4)});
     out.push_back({base + "mlp.up_proj.weight", "BF16",
                    {c.intermediate_size, c.hidden_size},
-                   MakeBf16(c.intermediate_size * c.hidden_size)});
+                   w(c.intermediate_size * c.hidden_size, 5)});
     out.push_back({base + "mlp.down_proj.weight", "BF16",
                    {c.hidden_size, c.intermediate_size},
-                   MakeBf16(c.hidden_size * c.intermediate_size)});
+                   w(c.hidden_size * c.intermediate_size, 6)});
 }
 
 // The GENERATION pathway of one layer: every one of these must be counted and
@@ -150,10 +164,14 @@ inline void PushGenLayer(std::vector<FakeTensor> &out, int l)
 }
 
 // Writes a whole synthetic checkpoint and returns its root.
+//
+// `sane_projections` switches the text-pathway projections to the
+// well-conditioned generator (see PushTextLayer). A NUMERIC case must set it;
+// a shape/count case may leave it off.
 inline std::filesystem::path MakeCosmosCheckpoint(
     int num_layers = 2, const std::string &extra_tensor = "",
     bool text_config_agrees = true, bool qk_norm_for_text = false,
-    const std::string &hidden_act = "relu2")
+    const std::string &hidden_act = "relu2", bool sane_projections = false)
 {
     namespace fs = std::filesystem;
     const auto &c = TestCfg();
@@ -172,7 +190,14 @@ inline std::filesystem::path MakeCosmosCheckpoint(
 
     std::vector<FakeTensor> tf;
     tf.push_back({"embed_tokens.weight", "BF16", {c.vocab_size, c.hidden_size},
-                  MakeBf16(c.vocab_size * c.hidden_size)});
+                  sane_projections
+                      ? MakeBf16Values(c.vocab_size * c.hidden_size,
+                                       [](int64_t i) {
+                                           const uint32_t h =
+                                               static_cast<uint32_t>(i) * 2654435761u + 11u;
+                                           return static_cast<float>(h % 2001u) / 1000.0f - 1.0f;
+                                       })
+                      : MakeBf16(c.vocab_size * c.hidden_size)});
     tf.push_back({"lm_head.weight", "BF16", {c.vocab_size, c.hidden_size},
                   MakeBf16Values(c.vocab_size * c.hidden_size,
                                  [](int64_t i) { return 0.25f + 0.001f * static_cast<float>(i % 17); })});
@@ -181,7 +206,7 @@ inline std::filesystem::path MakeCosmosCheckpoint(
     tf.push_back({"norm_moe_gen.weight", "BF16", {c.hidden_size},
                   MakeBf16(c.hidden_size)});
     for (int l = 0; l < num_layers; ++l) {
-        PushTextLayer(tf, l);
+        PushTextLayer(tf, l, sane_projections);
         PushGenLayer(tf, l);
     }
     // Generation-only globals: the latent projections, the timestep MLP and the

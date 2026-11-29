@@ -9,6 +9,8 @@
 #include "lsxcommon/schema.h"
 #include "lsxcommon/synthetic_geometry.h"
 
+#include "nvfp4_scale.h"
+
 #include <simdjson.h>
 
 #include <algorithm>
@@ -137,8 +139,19 @@ std::string ClassifyBallastGroup(const std::string &name)
 bool CosmosTensorIsNvfp4(TensorKind kind)
 {
     switch (kind) {
+    // The EDGES stay FP16 in every profile, including `nvfp4`.
+    //
+    // `embed_tokens` and the untied `lm_head` are the two tensors the decode
+    // reads against the whole 131072-row vocabulary once per token, and 4-bit
+    // rows there buy a fraction of a percent of a 1.07 GiB pair while putting
+    // quantization error on the one plane whose output IS the answer. They are
+    // also the exception every other NVFP4 family with a wide vocabulary makes
+    // (phi-4, gemma-4, dory), and the loader's edge path is FP16-only, so
+    // quantizing them here would produce a tree the loader cannot build a
+    // vocabulary gather from at all.
     case TensorKind::Embed:
     case TensorKind::LmHead:
+        return false;
     case TensorKind::AttnQ:
     case TensorKind::AttnK:
     case TensorKind::AttnV:
@@ -151,6 +164,43 @@ bool CosmosTensorIsNvfp4(TensorKind kind)
         // unknown.
         return false;
     }
+}
+
+std::string CosmosResidualRecordName(const std::string &base_name, int depth)
+{
+    if (depth <= 0) return base_name;
+    return depth == 1 ? base_name + ".res"
+                      : absl::StrCat(base_name, ".res", depth);
+}
+
+const char *CosmosResidualPlacementName(CosmosResidualPlacement p)
+{
+    switch (p) {
+    case CosmosResidualPlacement::kNone: return "none";
+    case CosmosResidualPlacement::kAttn: return "attn";
+    case CosmosResidualPlacement::kMlp: return "mlp";
+    case CosmosResidualPlacement::kAttnAndMlp: return "attn+mlp";
+    }
+    return "none";
+}
+
+bool CosmosResidualOn(CosmosResidualPlacement p, TensorKind kind)
+{
+    if (p == CosmosResidualPlacement::kNone) return false;
+    // A plane on a tensor the base codec did not quantize would be a record the
+    // loader accumulates against nothing, so eligibility is gated on the SAME
+    // predicate the base plane uses.
+    if (!CosmosTensorIsNvfp4(kind)) return false;
+    const bool attn = kind == TensorKind::AttnQ || kind == TensorKind::AttnK ||
+                      kind == TensorKind::AttnV || kind == TensorKind::AttnO;
+    const bool mlp = kind == TensorKind::MlpUp || kind == TensorKind::MlpDown;
+    switch (p) {
+    case CosmosResidualPlacement::kAttn: return attn;
+    case CosmosResidualPlacement::kMlp: return mlp;
+    case CosmosResidualPlacement::kAttnAndMlp: return attn || mlp;
+    case CosmosResidualPlacement::kNone: break;
+    }
+    return false;
 }
 
 // ── JSON helpers (simdjson ondemand, the converters' house style) ──────────
@@ -476,7 +526,10 @@ struct DeferredCounts {
 
 arrow::Status WriteCosmosModelIndex(const std::string &output_root,
                                     const CosmosTopology &top,
-                                    const DeferredCounts &deferred)
+                                    const DeferredCounts &deferred,
+                                    const char *weights_codec,
+                                    CosmosResidualPlacement residual,
+                                    int residual_planes)
 {
     const fs::path dir(output_root);
     if (!fs::exists(dir)) {
@@ -487,8 +540,16 @@ arrow::Status WriteCosmosModelIndex(const std::string &output_root,
     j << "{\n"
       << "  \"layout\": 2,\n"
       << "  \"model\": \"Cosmos3-Edge\",\n"
+      // Which encoding the LINEAR planes hold. The edges and norms are FP16 in
+      // both profiles, so this names the layer projections: "bf16" = passthrough
+      // raw planes, "nvfp4" = 4-bit nibbles + per-16 E4M3 scales. A consumer
+      // that re-derives the VRAM estimate (RecomputeCosmosVram) and the loader
+      // both decide from the tree, but an artifact must also SAY what it is.
+      << "  \"weights_codec\": \"" << weights_codec << "\",\n"
       << "  \"edges\": \"fp16\",\n"
-      << "  \"residual\": false,\n"
+      << "  \"residual\": \"" << CosmosResidualPlacementName(residual)
+      << "\",\n"
+      << "  \"residual_planes\": " << residual_planes << ",\n"
       << "  \"hidden_act\": \"relu2\",\n"
       << "  \"qk_norm_for_text\": false,\n"
       << "  \"num_layers\": " << top.num_layers
@@ -537,15 +598,248 @@ int CountShardTensors(const fs::path &dir)
     return n;
 }
 
+// The VRAM policy for one encoding. Both halves of the engine ask this: the
+// converter about the tree it is writing, the re-estimate about the tree already
+// on disk. Two hand-written copies is how the estimate came to describe an
+// encoding the artifact did not hold (the raw policy applied to an nvfp4 tree
+// under-reports by ~2x, and the governor lease is sized from it).
+// The placement the CURRENT conversion pass is writing. A translation-unit
+// static rather than a captured lambda because VramTensorPolicy holds plain
+// function pointers (`bool(*)(const std::string&)`), and a conversion is one
+// single-threaded pass — the same shape granite's LSX_GSW_RESIDUAL takes.
+CosmosResidualPlacement g_residual = CosmosResidualPlacement::kNone;
+int g_residual_planes = 0;
+
+bool VramPlaneIsNvfp4(const std::string &name)
+{
+    return CosmosTensorIsNvfp4(ClassifyCosmosTensor(name).kind);
+}
+
+bool VramPlaneHasResidual(const std::string &name)
+{
+    // Depth 1 means one extra plane and EstimateVram doubles the tensor; a deeper
+    // stack is priced from the DEPTH, not from this flag (see the estimate below).
+    return g_residual_planes >= 1 &&
+           CosmosResidualOn(g_residual, ClassifyCosmosTensor(name).kind);
+}
+
+// The VRAM policy for one encoding. Both halves of the engine ask this: the
+// converter about the tree it is writing, the re-estimate about the tree already
+// on disk. Two hand-written copies is how the estimate came to describe an
+// encoding the artifact did not hold (the raw policy applied to an nvfp4 tree
+// under-reports by ~2x, and the governor lease is sized from it).
+VramTensorPolicy CosmosVramPolicy(bool nvfp4_planes,
+                                  CosmosResidualPlacement residual,
+                                  int residual_planes)
+{
+    g_residual = residual;
+    g_residual_planes = residual_planes;
+    if (!nvfp4_planes)
+        return {+[](const std::string &) { return false; }, nullptr, nullptr};
+    if (residual == CosmosResidualPlacement::kNone)
+        return {+[](const std::string &n) { return VramPlaneIsNvfp4(n); },
+                nullptr, nullptr, 0};
+    VramTensorPolicy p{+[](const std::string &n) { return VramPlaneIsNvfp4(n); },
+                       nullptr,
+                       +[](const std::string &n) {
+                           return VramPlaneHasResidual(n);
+                       }};
+    // The DEPTH is what turns "one extra record" into "N extra records": the
+    // estimator multiplies by 1 + this.
+    p.residual_planes = g_residual_planes > 0 ? g_residual_planes : 1;
+    return p;
+}
+
+// The residual placement a converted tree DECLARES. Unlike the encoding (which a
+// file listing answers), the placement is only in the index: an "attn" tree and
+// an "attn+mlp" tree differ by which records exist, and re-deriving that from
+// file contents would mean opening a layer batch per layer. Reading the field
+// the converter wrote is the same act as trusting `weights_codec`.
+CosmosResidualPlacement ReadResidualPlacement(const std::string &index_json)
+{
+    const std::string key = "\"residual\": \"";
+    const auto pos = index_json.find(key);
+    if (pos == std::string::npos) return CosmosResidualPlacement::kNone;
+    const auto start = pos + key.size();
+    const auto end = index_json.find('"', start);
+    if (end == std::string::npos) return CosmosResidualPlacement::kNone;
+    const std::string tag = index_json.substr(start, end - start);
+    if (tag == "attn+mlp" || tag == "all")
+        return CosmosResidualPlacement::kAttnAndMlp;
+    if (tag == "attn") return CosmosResidualPlacement::kAttn;
+    if (tag == "mlp") return CosmosResidualPlacement::kMlp;
+    // "none" and anything unrecognised: an unknown tag must not silently double
+    // an estimate, and the caller re-derives the encoding independently anyway.
+    return CosmosResidualPlacement::kNone;
+}
+
+// How many residual planes a converted tree DECLARES. Like the placement, this is
+// only in the index; a tree written before the field existed reads as 1 when it
+// carries a residual at all (that was the only depth), and 0 otherwise.
+int ReadResidualPlanes(const std::string &index_json)
+{
+    const std::string key = "\"residual_planes\": ";
+    const auto pos = index_json.find(key);
+    if (pos != std::string::npos)
+        return std::atoi(index_json.c_str() + pos + key.size());
+    return ReadResidualPlacement(index_json) == CosmosResidualPlacement::kNone
+               ? 0
+               : 1;
+}
+
+// Which encoding a converted tree holds, decided from the tree itself: a
+// `layer_N_nvfp4.arrow` exists exactly when the layer LINEARS are 4-bit (the raw
+// per-layer batch then carries only the two norms). The edges are FP16 in both
+// profiles, so they are not a witness.
+bool TreeHasNvfp4Planes(const fs::path &pinned_dir)
+{
+    std::error_code ec;
+    if (!fs::exists(pinned_dir, ec)) return false;
+    for (const auto &entry : fs::directory_iterator(pinned_dir, ec)) {
+        const auto name = entry.path().filename().string();
+        if (name.rfind("layer_", 0) == 0 &&
+            name.find("_nvfp4.arrow") != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
 } // namespace
+
+
+
+// Host decode of one stored NVFP4 record. The converter needs this to express a
+// residual stack: plane k holds the error the planes BEFORE it still leave, so the
+// writer has to know what it wrote. Deliberately independent of the CUDA decoder —
+// it reads the same bytes the loader will (E2M1 nibbles x per-16 E4M3 scale x the
+// record's own global scale), so a wrong global scale or a byte-order slip shows
+// up here instead of hiding inside agreement.
+bool DecodeDenseNvfp4Host(const std::vector<uint8_t> &packed,
+                          const std::vector<uint8_t> &scales, float global_scale,
+                          int64_t numel, std::vector<float> *out)
+{
+    static const float kMag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    if (packed.size() < static_cast<size_t>((numel + 1) / 2)) return false;
+    if (scales.size() < static_cast<size_t>((numel + 15) / 16)) return false;
+    out->assign(static_cast<size_t>(numel), 0.f);
+    for (int64_t i = 0; i < numel; ++i) {
+        const uint8_t byte = packed[static_cast<size_t>(i >> 1)];
+        const int nib = (i & 1) ? (byte >> 4) : (byte & 0x0F);
+        const float mag = kMag[nib & 7] * ((nib & 8) ? -1.0f : 1.0f);
+        const float scale =
+            nvfp4::E4m3ToFloat(scales[static_cast<size_t>(i >> 4)]);
+        (*out)[static_cast<size_t>(i)] = mag * scale * global_scale;
+    }
+    return true;
+}
+
+// Quantizes one projection into its base plane plus `planes` residual planes and
+// appends every record, in depth order, to `out`.
+//
+// Each plane after the first is the residual of what the planes BEFORE it still
+// leave unexplained: plane k holds `w - dequant(base + res + ... + res_{k-1})`.
+// That is what makes the stack monotone — writing the same residual twice would
+// reconstruct no better and is caught by the converter test.
+arrow::Status QuantizeWithResiduals(const std::vector<uint8_t> &data,
+                                    int64_t numel, const std::string &dtype,
+                                    const std::vector<int64_t> &shape,
+                                    const std::string &out_name, int planes,
+                                    std::vector<DenseNvfp4Record> *out)
+{
+    DenseNvfp4Record base;
+    base.name = out_name;
+    base.shape = shape;
+    base.dtype = dtype;
+    if (!gpu::quantize_tensor_gpu(data.data(), numel, dtype, nullptr, shape, {},
+                                  base.packed, base.scales, base.global_scale))
+        return arrow::Status::IOError("quantization failed for ", out_name);
+
+    // The plan: accumulate the decoded approximation so far, then ask the GPU
+    // quantizer for the remaining error. `quantize_residual_tensor_gpu` takes the
+    // SOURCE bytes and ONE base triple, so a depth above 1 needs the reconstruction
+    // of the previous planes — expressed here by re-quantizing the residual of the
+    // running sum, which is the same arithmetic the gemma/phi single-plane path
+    // performs when its base happens to be exact.
+    // `out` accumulates the WHOLE layer, so the base of THIS tensor is at the end
+    // after the push — indexing [0] would decode a neighbour's plane.
+    const size_t base_idx = out->size();
+    out->push_back(std::move(base));
+    if (planes <= 0) return arrow::Status::OK();
+    if (planes > kMaxResidualPlanes)
+        return arrow::Status::Invalid(
+            absl::StrFormat("residual depth %d exceeds kMaxResidualPlanes (%d) "
+                            "for %s",
+                            planes, kMaxResidualPlanes, out_name.c_str()));
+
+    // Reconstruction buffers: `approx` is base + every plane written so far.
+    std::vector<float> approx;
+    if (!DecodeDenseNvfp4Host((*out)[base_idx].packed, (*out)[base_idx].scales,
+                              (*out)[base_idx].global_scale, numel, &approx))
+        return arrow::Status::IOError("dequant of the base plane failed for ",
+                                      out_name);
+
+    std::vector<float> src(static_cast<size_t>(numel));
+    if (dtype == "BF16") {
+        const uint16_t *p16 = reinterpret_cast<const uint16_t *>(data.data());
+        for (int64_t i = 0; i < numel; ++i) {
+            const uint32_t bits = static_cast<uint32_t>(p16[i]) << 16;
+            std::memcpy(&src[static_cast<size_t>(i)], &bits, sizeof(uint32_t));
+        }
+    } else if (dtype == "F32") {
+        std::memcpy(src.data(), data.data(),
+                    static_cast<size_t>(numel) * sizeof(float));
+    } else {
+        return arrow::Status::Invalid("residual source dtype '", dtype,
+                                      "' is not supported for ", out_name);
+    }
+
+    for (int depth = 1; depth <= planes; ++depth) {
+        // error = w - approx, quantized as a residual record.
+        std::vector<float> err(static_cast<size_t>(numel));
+        for (size_t i = 0; i < err.size(); ++i) err[i] = src[i] - approx[i];
+        DenseNvfp4Record rr;
+        rr.name = CosmosResidualRecordName(out_name, depth);
+        rr.shape = shape;
+        rr.dtype = "F32";
+        if (!gpu::quantize_tensor_gpu(
+                reinterpret_cast<const uint8_t *>(err.data()), numel, "F32",
+                nullptr, shape, {}, rr.packed, rr.scales, rr.global_scale))
+            return arrow::Status::IOError(
+                "residual quantization failed for ", rr.name);
+        std::vector<float> dq;
+        if (!DecodeDenseNvfp4Host(rr.packed, rr.scales, rr.global_scale, numel,
+                                  &dq))
+            return arrow::Status::IOError("dequant failed for ", rr.name);
+        for (size_t i = 0; i < approx.size(); ++i) approx[i] += dq[i];
+        out->push_back(std::move(rr));
+    }
+    return arrow::Status::OK();
+}
 
 // ── Converter ──────────────────────────────────────────────────────────────
 
 arrow::Status ConvertCosmosModel(const std::string &input_path,
                                  const std::string &output_root,
-                                 lsxcommon::CodecProfile profile)
+                                 lsxcommon::CodecProfile profile,
+                                 const CosmosConvertOptions &opts)
 {
     const bool quantize = lsxcommon::ProfileUsesNvfp4Weights(profile);
+    // A residual is a SECOND plane on top of an NVFP4 base: a bf16 tree has no
+    // base to add it to, so the option is ignored rather than half-applied.
+    const CosmosResidualPlacement residual =
+        quantize ? opts.residual_plane : CosmosResidualPlacement::kNone;
+    // Depth applies only where a placement exists: a depth with no placement is a
+    // tree with no planes, and the index must say so rather than claim a stack.
+    const int residual_planes =
+        residual == CosmosResidualPlacement::kNone ? 0 : opts.residual_planes;
+    if (residual_planes < 0 || residual_planes > kMaxResidualPlanes)
+        return arrow::Status::Invalid(
+            absl::StrFormat("residual_planes %d is outside 0..%d",
+                            residual_planes, kMaxResidualPlanes));
+    if (residual_planes > 0 && residual == CosmosResidualPlacement::kNone)
+        return arrow::Status::Invalid(
+            "residual_planes > 0 with residual_plane = none: the planes need a "
+            "placement");
     lsxcommon::log::info(absl::StrFormat(
         "cosmos conversion: codec profile '%s' (%s weights)",
         lsxcommon::CodecProfileName(profile),
@@ -703,7 +997,6 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
     if (!fs::exists(pinned_dir)) fs::create_directories(pinned_dir);
 
     std::vector<TensorRecord> global_raw;
-    std::vector<DenseNvfp4Record> global_nvfp4;
     // absl, not std: these hold payload records for the lifetime of one
     // conversion pass, and `std::map<K, std::vector<...Record>>` is exactly the
     // owning-container shape test_expert_store_guard forbids (its rule is about
@@ -717,6 +1010,10 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
     // layer's three projections must be gathered first.
     absl::btree_map<int, std::vector<uint8_t>> q_bytes, k_bytes, v_bytes;
     absl::btree_map<int, std::vector<int64_t>> q_shape;
+    // The source dtype of the three projections. Fusion is a byte concatenation,
+    // which is only sound when all three carry the same element width, and the
+    // width must come from the DECLARED dtype rather than a hardcoded 2.
+    absl::btree_map<int, std::string> q_dtype, k_dtype, v_dtype;
 
     for (const auto &shard : model.shards) {
         for (const auto &t : shard.tensors) {
@@ -731,31 +1028,24 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
             case TensorKind::AttnQ:
                 q_bytes[p.layer] = std::move(data);
                 q_shape[p.layer] = t.shape;
+                q_dtype[p.layer] = t.dtype;
                 break;
             case TensorKind::AttnK:
                 k_bytes[p.layer] = std::move(data);
+                k_dtype[p.layer] = t.dtype;
                 break;
             case TensorKind::AttnV:
                 v_bytes[p.layer] = std::move(data);
+                v_dtype[p.layer] = t.dtype;
                 break;
             case TensorKind::Embed:
             case TensorKind::LmHead: {
-                if (quantize && CosmosTensorIsNvfp4(p.kind)) {
-                    DenseNvfp4Record r;
-                    r.name = t.name;
-                    r.shape = t.shape;
-                    r.dtype = t.dtype;
-                    if (!gpu::quantize_tensor_gpu(data.data(), t.numel(),
-                                                  t.dtype, nullptr, t.shape,
-                                                  {}, r.packed, r.scales,
-                                                  r.global_scale))
-                        return arrow::Status::IOError(
-                            "quantization failed for ", t.name);
-                    global_nvfp4.push_back(std::move(r));
-                } else {
-                    global_raw.push_back(
-                        TensorRecord{t.name, t.dtype, t.shape, std::move(data)});
-                }
+                // Raw in every profile: see CosmosTensorIsNvfp4. Quantizing an
+                // edge here is not a precision preference, it is an artifact the
+                // loader cannot upload (its vocabulary gather reads an FP16
+                // plane) — so this branch has no NVFP4 path on purpose.
+                global_raw.push_back(
+                    TensorRecord{t.name, t.dtype, t.shape, std::move(data)});
                 ++total_pinned;
                 break;
             }
@@ -784,17 +1074,11 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
                     p.kind == TensorKind::AttnO ? "self_attn.o_proj.weight"
                                                 : LayerSuffix(t.name);
                 if (quantize && CosmosTensorIsNvfp4(p.kind)) {
-                    DenseNvfp4Record r;
-                    r.name = out_name;
-                    r.shape = t.shape;
-                    r.dtype = t.dtype;
-                    if (!gpu::quantize_tensor_gpu(data.data(), t.numel(),
-                                                  t.dtype, nullptr, t.shape,
-                                                  {}, r.packed, r.scales,
-                                                  r.global_scale))
-                        return arrow::Status::IOError(
-                            "quantization failed for ", t.name);
-                    nvfp4_by_layer[p.layer].push_back(std::move(r));
+                    const int planes =
+                        CosmosResidualOn(residual, p.kind) ? residual_planes : 0;
+                    ARROW_RETURN_NOT_OK(QuantizeWithResiduals(
+                        data, t.numel(), t.dtype, t.shape, out_name, planes,
+                        &nvfp4_by_layer[p.layer]));
                 } else {
                     TensorRecord r;
                     r.name = out_name;
@@ -824,7 +1108,29 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
         const std::vector<int64_t> &qs = q_shape[layer];
         if (qs.size() != 2 || qs[1] <= 0)
             return arrow::Status::Invalid("to_q must be a rank-2 [rows, cols]");
-        const int64_t row_bytes = qs[1] * 2;   // BF16/FP16 element width
+        // Element width from the declared dtype, and all three must agree: rows
+        // of q, k and v are concatenated as BYTES, so a mismatched width would
+        // splice one row into another with no error anywhere.
+        const std::string &qd = q_dtype[layer];
+        const std::string &kd = k_dtype[layer];
+        const std::string &vd = v_dtype[layer];
+        if (kd != qd || vd != qd)
+            return arrow::Status::Invalid(
+                absl::StrFormat("layer %d: q/k/v dtypes disagree (%s/%s/%s); "
+                                "the fused record is a byte concatenation and "
+                                "cannot mix element widths",
+                                layer, qd.c_str(), kd.c_str(), vd.c_str()));
+        const int64_t elem = TensorDtypeBytes(qd);
+        if (elem != 2)
+            return arrow::Status::Invalid(
+                absl::StrFormat("layer %d: q/k/v dtype '%s'; this ingest fuses "
+                                "2-byte projections only (the loader widens "
+                                "BF16 to FP16 at upload through "
+                                "CvKind::kBf16ToHalf, so another 2-byte dtype "
+                                "would be reinterpreted, and a wider one would "
+                                "not fit the device handle)",
+                                layer, qd.c_str()));
+        const int64_t row_bytes = qs[1] * elem;
         if (q.size() % static_cast<size_t>(row_bytes) != 0 ||
             itk->second.size() % static_cast<size_t>(row_bytes) != 0 ||
             itv->second.size() % static_cast<size_t>(row_bytes) != 0)
@@ -843,21 +1149,22 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
         fused.insert(fused.end(), itv->second.begin(), itv->second.end());
 
         if (quantize) {
-            DenseNvfp4Record r;
-            r.name = "self_attn.qkv_proj.weight";
-            r.shape = {total_rows, qs[1]};
-            r.dtype = "BF16";
-            if (!gpu::quantize_tensor_gpu(fused.data(), total_rows * qs[1], "BF16",
-                                          nullptr, r.shape, {}, r.packed,
-                                          r.scales, r.global_scale))
-                return arrow::Status::IOError(
-                    "qkv quantization failed for layer ", std::to_string(layer));
-            nvfp4_by_layer[layer].push_back(std::move(r));
+            // The fused record is a q|k|v CONCATENATION, so its residual planes
+            // are quantized from the same concatenation: taken per projection and
+            // then fused they would be indistinguishable here, and taken from a
+            // re-split copy they could disagree with the base's rows.
+            const int planes = CosmosResidualOn(residual, TensorKind::AttnQ)
+                                   ? residual_planes
+                                   : 0;
+            const std::vector<int64_t> shape{total_rows, qs[1]};
+            ARROW_RETURN_NOT_OK(QuantizeWithResiduals(
+                fused, total_rows * qs[1], qd, shape,
+                "self_attn.qkv_proj.weight", planes, &nvfp4_by_layer[layer]));
         } else {
             TensorRecord r;
             r.name = "self_attn.qkv_proj.weight";
             r.shape = {total_rows, qs[1]};
-            r.dtype = "BF16";
+            r.dtype = qd;
             r.data = std::move(fused);
             raw_by_layer[layer].push_back(std::move(r));
         }
@@ -868,12 +1175,6 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
         auto batch = PinnedSchema::MakeBatch(global_raw);
         if (!batch.ok()) return batch.status();
         ARROW_RETURN_NOT_OK(WriteBatch(batch, pinned_dir / "global.arrow"));
-    }
-    if (!global_nvfp4.empty()) {
-        auto batch = DenseNvfp4Schema::MakeBatch(global_nvfp4);
-        if (!batch.ok()) return batch.status();
-        ARROW_RETURN_NOT_OK(
-            WriteBatch(batch, pinned_dir / "global_nvfp4.arrow"));
     }
     for (auto &[layer, recs] : raw_by_layer) {
         auto batch = PinnedSchema::MakeBatch(recs);
@@ -910,22 +1211,18 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
                         {t.name, t.numel(), t.byte_size()});
 
         // The estimate must describe the profile that was actually written: a
-        // bf16 tree keeps every byte, an nvfp4 tree halves the linears. Asking
-        // the nvfp4 predicate about a bf16 tree under-reports by ~2x, and the
-        // governor lease is sized from this number.
-        const VramTensorPolicy nvfp4_policy{
-            +[](const std::string &n) {
-                return CosmosTensorIsNvfp4(ClassifyCosmosTensor(n).kind);
-            },
-            nullptr, nullptr};
-        const VramTensorPolicy raw_policy{
-            +[](const std::string &) { return false; }, nullptr, nullptr};
-
-        top.vram = EstimateVram(vram_inventory,
-                                quantize ? nvfp4_policy : raw_policy, vg);
+        // bf16 tree keeps every byte (edges included), an nvfp4 tree halves the
+        // layer linears and keeps the edges at FP16. Asking the nvfp4 predicate
+        // about a bf16 tree under-reports by ~2x, and the governor lease is
+        // sized from this number.
+        top.vram =
+            EstimateVram(vram_inventory,
+                         CosmosVramPolicy(quantize, residual, residual_planes), vg);
     }
 
-    ARROW_RETURN_NOT_OK(WriteCosmosModelIndex(output_root, top, deferred));
+    ARROW_RETURN_NOT_OK(WriteCosmosModelIndex(
+        output_root, top, deferred, lsxcommon::CodecProfileName(profile),
+        residual, residual_planes));
 
     fs::path tok_path = root / "text_tokenizer" / "tokenizer.json";
     if (!fs::exists(tok_path)) tok_path = root / "tokenizer.json";
@@ -1023,7 +1320,10 @@ arrow::Status RecomputeCosmosVram(const std::string &input_path,
 
     const VramProfile profile = EstimateVram(
         vram_inventory,
-        {+[](const std::string &) { return false; }, nullptr, nullptr}, vg);
+        CosmosVramPolicy(TreeHasNvfp4Planes(fs::path(output_root) / "pinned"),
+                         ReadResidualPlacement(json),
+                         ReadResidualPlanes(json)),
+        vg);
 
     std::ofstream out(idx, std::ios::trunc);
     if (!out) return arrow::Status::IOError("cannot write ", idx.string());
