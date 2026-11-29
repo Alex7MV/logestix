@@ -5,8 +5,6 @@
 #include <string_view>
 #include <vector>
 
-#include <simdjson.h>
-
 #include "lsxcommon/chat_conversation.h"
 #include "lsxcommon/tokenizer.h"
 
@@ -51,14 +49,15 @@ std::string NeutralizeControlMarkers(
 
 /// Escapes one string as a Python json.dumps(ensure_ascii=True) literal.
 void PyJsonString(std::string_view s, std::string &out);
-/// Serializes a simdjson DOM element in the Python tojson shape.
-void PyJsonValue(const simdjson::dom::element &v, std::string &out);
 /// Parses @p json and re-emits it in the Python tojson shape; {} on parse error.
 std::string PyJsonDumps(std::string_view json);
 
-/// Compact JSON serializer (JsonEscape, %.17g doubles) — the deepseek/gemma/
-/// gigachat tool-format shape. NOT the Python shape above.
-std::string SerializeJson(simdjson::dom::element e);
+// The two DOM-typed helpers (PyJsonValue and SerializeJson) live in
+// lsxcommon/tool_format_simdjson.h, NOT here: their signatures name
+// simdjson::dom::element, so this header would have to include <simdjson.h>,
+// which reaches GCC's <arm_neon.h> on aarch64 — a header nvcc's device front
+// end cannot parse. model.h includes this one, so every .cu that includes
+// model.h would break on Orin (ten device TUs did).
 
 /// Jinja `tojson` string escaping: control chars \u00XX, everything else
 /// (including UTF-8 and HTML-significant bytes) verbatim.

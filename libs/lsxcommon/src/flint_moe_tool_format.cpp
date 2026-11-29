@@ -3,6 +3,7 @@
 #include "flint_moe_constants.h"
 
 #include "lsxcommon/tool_format.h"
+#include "lsxcommon/tool_format_simdjson.h"  // DOM-typed helpers
 
 #include <lsxnetwork/json_escape.h>
 

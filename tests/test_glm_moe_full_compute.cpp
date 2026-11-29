@@ -286,7 +286,11 @@ std::vector<CpuRouted> CpuRouter(const std::vector<__half> &normed,
 #if defined(_MSC_VER)
 inline float GlmRsqrtHost(float v) { return 1.0f / std::sqrt(v); }
 #else
-inline float GlmRsqrtHost(float v) { return rsqrtf(v); }
+// 1.0f/std::sqrt, not rsqrtf: glibc implements rsqrtf exactly this way
+// (s_rsqrt_template.c), so the value is bit-identical — while rsqrtf itself is a
+// glibc/CUDA extension that aarch64 GCC 11 does not declare at all (JetPack
+// 6.2.1), which is what broke this file there. One spelling for both hosts.
+inline float GlmRsqrtHost(float v) { return 1.0f / std::sqrt(v); }
 #endif
 std::vector<__half> RmsNormFP32(const std::vector<__half> &x,
                                 const std::vector<__half> &w, int dim)

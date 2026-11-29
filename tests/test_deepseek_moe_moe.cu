@@ -378,8 +378,10 @@ static void ref_routed_expert_nvfp4(
         float uv = static_cast<float>(u[static_cast<size_t>(i)]);
         gv = std::fminf(gv, 10.0f);
         uv = std::fminf(std::fmaxf(uv, -10.0f), 10.0f);
+        // `std::exp` (not `std::expf`): identical float operation, and the C99
+        // spelling is not a member of namespace std (breaks on GCC 11/aarch64).
         h[static_cast<size_t>(i)] =
-            (gv / (1.0f + std::expf(-gv))) * uv * weight;
+            (gv / (1.0f + std::exp(-gv))) * uv * weight;
     }
     const auto y2 = gemv(W2, hidden_dim, inter_dim, h);
     for (int i = 0; i < hidden_dim; ++i)

@@ -17,6 +17,9 @@ void lsx_pending_copy_drain(const void *host_ptr);
 #include <chrono>
 #include <tuple>
 #include "lsxcommon/log.h"
+// model.index.json parsing lives in a host TU: simdjson includes <arm_neon.h> on
+// aarch64, which nvcc's device front end cannot parse (see the header).
+#include "lsxcommon/deepseek_moe_index.h"
 #include <vector>
 #include <string>
 #include <sstream>
@@ -24,7 +27,6 @@ void lsx_pending_copy_drain(const void *host_ptr);
 #include <fstream>
 #include <cstdio>
 #include <cstring>
-#include <simdjson.h>
 
 namespace lsxcommon {
 namespace gpu {
@@ -201,15 +203,17 @@ ModelTopology load_topology(const std::string &model_path)
     std::string json((std::istreambuf_iterator<char>(f)),
                       std::istreambuf_iterator<char>());
 
-    simdjson::ondemand::parser parser;
-    simdjson::padded_string pad(json.data(), json.size());
-    simdjson::ondemand::document doc;
-    if (parser.iterate(pad).get(doc) != simdjson::SUCCESS) {
+    // Parsed in deepseek_moe_index.cpp: simdjson is host-only and cannot be
+    // included from this TU on aarch64 (see lsxcommon/deepseek_moe_index.h). The
+    // ORDER of the three failures is unchanged — a broken document is reported
+    // before a broken VRAM block, and that before missing counts.
+    lsxcommon::deepseek::IndexRouting routing;
+    const auto status = lsxcommon::deepseek::ParseIndexRouting(json, routing);
+    if (status == lsxcommon::deepseek::IndexParseStatus::kInvalidJson) {
         topo.error_msg = "JSON parse error in " + ipath.string();
         return topo;
     }
-    simdjson::ondemand::object root;
-    if (doc.get_object().get(root) != simdjson::SUCCESS) {
+    if (status == lsxcommon::deepseek::IndexParseStatus::kNotAnObject) {
         topo.error_msg = "Expected JSON object in " + ipath.string();
         return topo;
     }
@@ -220,19 +224,14 @@ ModelTopology load_topology(const std::string &model_path)
         failed.error_msg = verr + " in " + ipath.string();
         return failed;
     }
-    int64_t layout_v = 0;
-    if (root["layout"].get_int64().get(layout_v) == simdjson::SUCCESS)
-        topo.layout = layout_v;;
-    int64_t nl = 0, epl = 0, te = 0;
-    if (root["num_layers"].get_int64().get(nl) != simdjson::SUCCESS ||
-        root["experts_per_layer"].get_int64().get(epl) != simdjson::SUCCESS ||
-        root["total_experts"].get_int64().get(te) != simdjson::SUCCESS) {
+    if (status == lsxcommon::deepseek::IndexParseStatus::kMissingRoutingCounts) {
         topo.error_msg = "missing routing counts in " + ipath.string();
         return topo;
     }
-    topo.num_layers = static_cast<int>(nl);
-    topo.experts_per_layer = static_cast<int>(epl);
-    topo.total_experts = te;
+    topo.layout = routing.layout;
+    topo.num_layers = static_cast<int>(routing.num_layers);
+    topo.experts_per_layer = static_cast<int>(routing.experts_per_layer);
+    topo.total_experts = routing.total_experts;
     return topo;
 }
 
@@ -250,22 +249,8 @@ std::string detect_model_type(const std::string &model_path)
     std::string json((std::istreambuf_iterator<char>(f)),
                       std::istreambuf_iterator<char>());
 
-    simdjson::ondemand::parser parser;
-    simdjson::padded_string pad(json.data(), json.size());
-    simdjson::ondemand::document doc;
-    if (parser.iterate(pad).get(doc) != simdjson::SUCCESS) return result;
-    simdjson::ondemand::object root;
-    if (doc.get_object().get(root) != simdjson::SUCCESS) return result;
-
-    std::string_view name;
-    if (root["model"].get_string().get(name) != simdjson::SUCCESS) return result;
-    std::string raw(name);
-    // Normalize: "DeepSeek-V4-Flash" -> "deepseek-v4-flash"
-    for (char &c : raw) {
-        if (c == ' ') c = '-';
-        else if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    }
-    return raw;
+    // Same facade, same message order as before (deepseek_moe_index.h).
+    return lsxcommon::deepseek::ParseIndexModelName(json);
 }
 
 // No per-model parser needed: the shared ExpertStore<TEntry>::DecodeEntry()

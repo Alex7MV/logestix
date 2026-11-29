@@ -105,8 +105,14 @@ TEST_CASE("Kimi INT4 dequant zero point maps nibble 8 to 0 and nibble 9 to +1",
     uint16_t expected_zero = FloatToBf16(0.0f);
     uint16_t expected_nine = FloatToBf16(0.5f);
 
-    for (const auto &[packed_data, expected] :
-         {std::pair{&zeros, expected_zero}, {&nines, expected_nine}}) {
+    // The two nibble patterns, as an EXPLICITLY typed array. A braced-init-list
+    // of `std::pair{...}` relies on CTAD inside an initializer_list, which nvcc's
+    // front end cannot deduce for a range-based for ("cannot deduce type of range
+    // in range-based for loop") even though GCC compiles it. The explicit type is
+    // accepted by both.
+    const std::pair<std::vector<int> *, uint16_t> nibble_cases[] = {
+        {&zeros, expected_zero}, {&nines, expected_nine}};
+    for (const auto &[packed_data, expected] : nibble_cases) {
         int *d_packed = nullptr;
         uint16_t *d_scales = nullptr;
         uint16_t *d_out = nullptr;

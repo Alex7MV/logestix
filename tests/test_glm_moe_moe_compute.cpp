@@ -364,7 +364,9 @@ TEST_CASE("GLM MoE compute layers 3-77: contiguous arena, full-range loop, "
                     const float v = xt[q];
                     ss += v * v;
                 }
-                const float rinv = 1.0f / std::sqrtf(
+                // `std::sqrt` (not `std::sqrtf`): the float overload is the same
+                // operation, and the C99 name is not a member of namespace std.
+                const float rinv = 1.0f / std::sqrt(
                     ss / static_cast<float>(kHidden) + 1e-5f);
                 for (int q = 0; q < kHidden; ++q)
                     normed[static_cast<size_t>(q)] = H16(xt[q] * rinv);

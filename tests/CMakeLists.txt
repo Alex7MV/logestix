@@ -59,6 +59,25 @@ lsx_add_test(NAME test_tool_format_json LINK lsxcommon)
 # ── Neutral config/selfcheck host helpers (dedup Ф5, host-only) ────────
 lsx_add_test(NAME test_config_json LINK lsxcommon)
 
+# ── deepseek model.index.json routing counts (host-only) ───────────────
+# The facade that keeps simdjson out of the deepseek .cu loaders: nvcc cannot
+# parse <arm_neon.h> on aarch64 (see the test's header comment), so the parse
+# lives in a host TU and the loaders call these two functions.
+lsx_add_test(NAME test_model_index_routing LINK lsxcommon)
+
+# ── Host-only libraries must stay out of device TUs (host-only scan) ───
+# The aarch64 half of a rule the x86 hosts cannot see: simdjson reaches
+# <arm_neon.h>, which nvcc's device front end rejects on JetPack.
+lsx_add_test(NAME test_device_tu_includes_guard
+    LINK absl::flat_hash_map
+    DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
+
+# Guard: no `std::sqrtf`-style spelling. The C99 float-suffixed math functions
+# are not members of namespace std; C++ has float overloads of the unsuffixed
+# names. Blocked the Jetson build on GCC 11 (found on x86 only by luck).
+lsx_add_test(NAME test_portable_math_guard
+    DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
+
 # Opt-in libFuzzer harness for the safetensors header parser (tests/fuzz/ is
 # outside the naming/label guards because it is not a ctest). Off by default:
 # a fuzzer needs a corpus, a time budget and an instrumented library build —
@@ -4848,6 +4867,9 @@ set_tests_properties(
     test_converter_helpers
     test_tool_format_json
     test_config_json
+    test_model_index_routing
+    test_device_tu_includes_guard
+    test_portable_math_guard
     test_geometry_guard
     test_gpu_perf
     test_gpu_power
