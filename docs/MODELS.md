@@ -45,12 +45,13 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - geometry: `libs/lsxcommon/include/lsxcommon/cosmos_dense_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--cosmos`
 - tokenizer kind 9
-- store `nvidia/Cosmos3-Edge` (env `LSX_TEST_COSMOS_EDGE_ROOT`); `bf16` (preferred) — not built
+- store `nvidia/Cosmos3-Edge` (env `LSX_TEST_COSMOS_EDGE_ROOT`); `bf16` (preferred) — built for `nvidia:sm_87`, codecs bf16, sha256 `abbcdd397e67…`, selfcheck pass
 - lifecycle TUs: `cosmos_dense_model.cpp`, `cosmos_dense_inference.cu`
-- gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
-- perf: not seeded
+- gates: selfcheck: yes; fsi: debt; code: debt; det: debt; mcp: yes
+- perf: 2.5 t/s (r3, 2026-11-29)
+- debt: code — source degenerates before the program (see report); det — source degenerates before the answer token (see report); fsi — source degenerates before the formula (see report)
 - report: **not written** (stage-9 debt)
-- notes: text (Reasoner) tower only; gen pathway + vision encoder + VAE stripped and counted; bf16 profile because sm_87 has no FP4
+- notes: text (Reasoner) tower only; gen/vision/VAE stripped+counted; bf16
 
 ## deepseek-v4-flash
 

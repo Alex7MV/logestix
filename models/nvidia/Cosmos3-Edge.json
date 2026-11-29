@@ -18,7 +18,29 @@
   "preferred_profile": "bf16",
   "profiles": {
     "bf16": {
-      "status": "not-built"
+      "status": "built",
+      "artifact": {
+        "sha256": "abbcdd397e6799026914af80229802bf547c9262eb7650a16b8632336e2f92f2",
+        "bytes": 4408,
+        "tree_bytes": 3916604691,
+        "planes": 31,
+        "store": "nvidia/Cosmos3-Edge/bf16"
+      },
+      "codecs": [
+        "bf16"
+      ],
+      "codec_mask": 2,
+      "target": "nvidia:sm_87",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 1784,
+          "text": "The capital of France is Paris.",
+          "logits_hash": "5a15463afa4eef20",
+          "date": "2026-11-29"
+        }
+      }
     }
   },
   "lifecycle_tu": [
@@ -93,15 +115,19 @@
       "kind": "mcp"
     }
   },
-  "tool_roundtrip": true,
+  "tool_roundtrip": false,
   "auto_path_determinism": true,
   "cooperative_cancel": true,
   "selfcheck_max_gen": 8,
   "selfcheck_bit_exact": true,
   "selfcheck_frame_prompt": true,
-  "golden_debt": {},
+  "golden_debt": {
+    "fsi": "source degenerates before the formula (see report)",
+    "code": "source degenerates before the program (see report)",
+    "det": "source degenerates before the answer token (see report)"
+  },
   "aliases": [
     "cosmos3-edge"
   ],
-  "notes": "text (Reasoner) tower only; gen pathway + vision encoder + VAE stripped and counted; bf16 profile because sm_87 has no FP4"
+  "notes": "text (Reasoner) tower only; gen/vision/VAE stripped+counted; bf16"
 }

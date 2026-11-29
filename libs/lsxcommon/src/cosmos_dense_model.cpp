@@ -248,6 +248,32 @@ bool CosmosDenseModel::BuildConversationInputIds(const ArrowTokenizerDb &tok,
     QwenRenderPolicy policy;
     policy.enable_thinking = false;
     if (!RenderQwenConversation(safe, text, policy)) return false;
+
+    // The generation prompt is the checkpoint's OWN, and it differs from the
+    // qwen spelling in a way that changes the answer:
+    //     chat_template.jinja: '<|im_start|>assistant\n<think></think>'
+    //     qwen renderer:       '<|im_start|>assistant\n<think>\n\n</think>\n\n'
+    // The template leaves no newline inside or after the closed block, and a
+    // model handed the four-newline form continues a formatted block instead of
+    // answering (measured: the same prompt answers "Paris" under the template's
+    // form and degenerates under the other). Swap the suffix rather than clone
+    // the whole renderer: everything else is byte-identical.
+    constexpr std::string_view kQwenSuffix =
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    constexpr std::string_view kCosmosSuffix =
+        "<|im_start|>assistant\n<think></think>";
+    if (text.size() >= kQwenSuffix.size() &&
+        text.compare(text.size() - kQwenSuffix.size(), kQwenSuffix.size(),
+                     kQwenSuffix) == 0) {
+        text.resize(text.size() - kQwenSuffix.size());
+        text += kCosmosSuffix;
+    } else {
+        // A renderer change that stops producing that suffix must not silently
+        // ship a different prompt: say so.
+        lsxcommon::log::warn(
+            "[cosmos-model] generation prompt did not end in the expected "
+            "closed-think suffix; using the shared renderer's form verbatim");
+    }
     return AppendQwenChatIds(tok, text, out_ids);
 }
 

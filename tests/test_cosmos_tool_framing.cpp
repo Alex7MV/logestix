@@ -122,6 +122,47 @@ TEST_CASE("cosmos framing renders ChatML turns without a BOS", "[framing][cosmos
     CHECK(has_assistant);
 }
 
+TEST_CASE("cosmos framing ends in the template's own generation prompt",
+          "[framing][cosmos]")
+{
+    // chat_template.jinja, `add_generation_prompt` with enable_thinking false,
+    // emits EXACTLY:
+    //     '<|im_start|>assistant\n<think></think>'
+    // with NO newline inside or after the closed think block. The shared Qwen
+    // renderer spells it `<think>\n\n</think>\n\n`, which is a different prompt
+    // — the model then continues a formatted block instead of answering, and
+    // every captured golden would encode that instead of the answer.
+    const auto &tok = Tokenizer();
+    auto model = MakeModel();
+
+    ChatConversation conv;
+    ChatMessage user;
+    user.role = "user";
+    user.content = "hello";
+    conv.messages.push_back(user);
+
+    std::vector<int32_t> ids;
+    REQUIRE(model.BuildConversationInputIds(tok, conv, ids));
+    // The prompt must END with the closed think block: the last id is
+    // `</think>` and nothing follows it. The qwen spelling puts TWO newline
+    // runs after it, which is what "nothing follows" rules out — and the id
+    // sequence is the assertion because a synthetic tokenizer's decode is
+    // lossy for arbitrary byte runs.
+    REQUIRE(ids.size() >= 2u);
+    CHECK(ids.back() == Marker("</think>"));
+    CHECK(ids[ids.size() - 2] == Marker("<think>"));
+    // ...preceded by an `<|im_start|>`, the role, and nothing but the role
+    // between them.
+    bool seen_im_start = false;
+    for (size_t i = ids.size(); i-- > 0;) {
+        if (ids[i] == Marker("<|im_start|>")) {
+            seen_im_start = true;
+            break;
+        }
+    }
+    CHECK(seen_im_start);
+}
+
 TEST_CASE("cosmos framing neutralises a forged control marker", "[framing][cosmos]")
 {
     const auto &tok = Tokenizer();

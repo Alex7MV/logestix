@@ -6483,18 +6483,23 @@ set_tests_properties(test_manifest_generator_selftest PROPERTIES TIMEOUT 120)
 # The oracle is the SOURCE of this family's FSI/CODE/DET goldens, so its
 # arithmetic and its capture framing are instruments the suite must pin: an
 # oracle that silently changes rounding would rewrite every golden it captured.
-add_test(NAME test_cosmos_oracle_selftest
+# Named `test_source_*_cosmos_*`, NOT `test_cosmos_*`: these are model-NEUTRAL
+# instruments (an oracle and a capture tool), and a `test_<family>_` prefix marks
+# a model-suite target that test_model_suite_guard requires a manifest stage to
+# claim. The family belongs in the suffix here; the precedent is
+# test_manifest_generator_selftest / test_dedup_scan.
+add_test(NAME test_source_oracle_cosmos_selftest
          COMMAND "${LSX_PYTHON3}" "${PROJECT_SOURCE_DIR}/tools/cosmos_oracle.py"
                  --selftest)
-set_tests_properties(test_cosmos_oracle_selftest PROPERTIES LABELS fast)
-set_tests_properties(test_cosmos_oracle_selftest PROPERTIES TIMEOUT 120)
+set_tests_properties(test_source_oracle_cosmos_selftest PROPERTIES LABELS fast)
+set_tests_properties(test_source_oracle_cosmos_selftest PROPERTIES TIMEOUT 120)
 
-add_test(NAME test_cosmos_golden_capture_selftest
+add_test(NAME test_source_capture_cosmos_selftest
          COMMAND "${LSX_PYTHON3}"
                  "${PROJECT_SOURCE_DIR}/tools/cosmos_golden_capture.py"
                  --selftest)
-set_tests_properties(test_cosmos_golden_capture_selftest PROPERTIES LABELS fast)
-set_tests_properties(test_cosmos_golden_capture_selftest PROPERTIES TIMEOUT 120)
+set_tests_properties(test_source_capture_cosmos_selftest PROPERTIES LABELS fast)
+set_tests_properties(test_source_capture_cosmos_selftest PROPERTIES TIMEOUT 120)
 
 # ── Duplication-residue instrument self-test (host-only, label fast) ──────
 # tools/dedup_scan.py measures the absolute duplication residue before/after

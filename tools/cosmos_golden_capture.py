@@ -43,10 +43,11 @@ IM_END = 11
 THINK_OPEN = 12
 THINK_CLOSE = 13
 
-# The engine renders with `QwenRenderPolicy{enable_thinking = false}`, whose
-# generation prompt is this exact suffix (qwen_tool_format.cpp, end of
-# RenderQwenConversation).
-GENERATION_PROMPT = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+# The checkpoint's OWN generation prompt (chat_template.jinja, add_generation_
+# prompt with enable_thinking false): no newline inside or after the closed
+# block. cosmos_dense_model.cpp swaps the shared renderer's spelling for this
+# one, so the capture and the engine emit the same ids.
+GENERATION_PROMPT = "<|im_start|>assistant\n<think></think>"
 
 KINDS = {
     "fsi": fsi_capture,
@@ -84,8 +85,8 @@ def render_frame(tok, body):
     """
     enc = lambda s: tok.encode(s, add_special_tokens=False).ids  # noqa: E731
     ids = [IM_START] + enc("user") + enc("\n" + body) + [IM_END] + enc("\n")
-    ids += [IM_START] + enc("assistant") + enc("\n") + [THINK_OPEN] + enc(
-        "\n\n") + [THINK_CLOSE] + enc("\n\n")
+    ids += [IM_START] + enc("assistant") + enc("\n") + [THINK_OPEN] + [
+        THINK_CLOSE]
     return ids
 
 
@@ -158,8 +159,8 @@ def selftest():
             return R()
 
     ids = render_frame(FakeTok(), "hi")
-    want = [IM_START, 42, 42, IM_END, 42, IM_START, 42, 42, THINK_OPEN, 42,
-            THINK_CLOSE, 42]
+    want = [IM_START, 42, 42, IM_END, 42, IM_START, 42, 42, THINK_OPEN,
+            THINK_CLOSE]
     if ids != want:
         ok = False
         print(f"[selftest] FAIL frame: {ids} != {want}")
