@@ -81,6 +81,7 @@ Resolution ResolvePipeline(const Flags &flags)
             {"--hy_simulmt", {Pipeline::kHySimulMT, flags.hy_simulmt}},
             {"--hy4_flash", {Pipeline::kHy4Flash, flags.hy4_flash}},
             {"--flint", {Pipeline::kFlint, flags.flint}},
+            {"--mellum", {Pipeline::kMellum, flags.mellum}},
             {"--ling", {Pipeline::kLing, flags.ling}},
             {"--beam", {Pipeline::kBeam, flags.beam}},
             {"--step", {Pipeline::kStep, flags.step}},

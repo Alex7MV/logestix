@@ -38,6 +38,7 @@
 #include "lsxcommon/step_moe_convert.h"
 #include "lsxcommon/beam_moe_convert.h"
 #include "lsxcommon/flint_moe_convert.h"
+#include "lsxcommon/mellum_moe_convert.h"
 #include "lsxcommon/ling_moe_convert.h"
 #include "lsxcommon/minimax_moe_convert.h"
 #include "lsxcommon/minimax_moe_flash_convert.h"
@@ -173,6 +174,9 @@ ABSL_FLAG(bool, minimax_flash, false,
           "throughout) to logestix-minimax-nvfp4");
 ABSL_FLAG(bool, flint, false,
           "Recursive Flint (hybrid sink/SWA/no-RoPE MoE) conversion pipeline");
+ABSL_FLAG(bool, mellum, false,
+          "Mellum2-12B-A2.5B-Thinking (hybrid sliding/full GQA with two rope "
+          "tables, routed-only 64-expert MoE) to logestix-mellum-nvfp4");
 ABSL_FLAG(bool, ling, false,
           "Ling-3.1-flash (63 KDA + 9 gated MLA + 512-expert MoE) conversion "
           "pipeline");
@@ -286,6 +290,7 @@ int main(int argc, char* argv[]) {
     bool hy_simulmt = absl::GetFlag(FLAGS_hy_simulmt);
     bool hy4_flash = absl::GetFlag(FLAGS_hy4_flash);
     bool flint = absl::GetFlag(FLAGS_flint);
+    bool mellum = absl::GetFlag(FLAGS_mellum);
     bool ling = absl::GetFlag(FLAGS_ling);
     bool beam = absl::GetFlag(FLAGS_beam);
     bool step = absl::GetFlag(FLAGS_step);
@@ -413,6 +418,7 @@ int main(int argc, char* argv[]) {
     flags.hy_simulmt = hy_simulmt;
     flags.hy4_flash = hy4_flash;
     flags.flint = flint;
+    flags.mellum = mellum;
     flags.ling = ling;
     flags.beam = beam;
     flags.step = step;
@@ -1197,6 +1203,19 @@ int main(int argc, char* argv[]) {
             return finish(1);
         }
         lsxcommon::log::info("MiniMax conversion complete");
+        return finish(0);
+    }
+
+    case lsxforge::Pipeline::kMellum: {
+        lsxcommon::log::info(
+            "Mellum2-12B-A2.5B-Thinking pipeline (logestix-mellum-nvfp4 layout)");
+        auto st = lsxcommon::mellum::ConvertMellumModel(input_path, output_path);
+        if (!st.ok()) {
+            lsxcommon::log::error(
+                absl::StrFormat("mellum conversion failed: %s", st.ToString()));
+            return finish(1);
+        }
+        lsxcommon::log::info("mellum conversion complete");
         return finish(0);
     }
 

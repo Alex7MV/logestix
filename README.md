@@ -49,7 +49,7 @@ Blackwell and the RTX 5090, and to **AMD** for the EPYC 9V74 host.
 | spdlog | 1.17.0 | FetchContent | Header-only |
 | FlatBuffers | v25.12.19 | submodule (`third_party/flatbuffers`) | Static |
 | libzmq | v4.3.5 | submodule (`third_party/libzmq`) | Static |
-| simdjson | v5.2.0 | submodule (`third_party/simdjson`) | Static (`.lib`) |
+| simdjson | v5.3.0 | submodule (`third_party/simdjson`) | Static (`.lib`) |
 | NVIDIA CCCL | from CUDA Toolkit (band 3.2.x–3.5.x) | CUDA Toolkit bundle (`<include>/cccl`) | Header-only |
 | abseil-cpp | 20260817.0 | FetchContent (LTS August 2026) | Header-only + static libs |
 | Catch2 | v3.16.1 | FetchContent (test only) | Header-only |

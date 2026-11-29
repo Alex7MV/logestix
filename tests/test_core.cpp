@@ -431,7 +431,7 @@ TEST_CASE("pinned dependency versions", "[dependencies][versions]") {
 
     // simdjson
     STATIC_REQUIRE(simdjson::SIMDJSON_VERSION_MAJOR == 5);
-    STATIC_REQUIRE(simdjson::SIMDJSON_VERSION_MINOR == 2);
+    STATIC_REQUIRE(simdjson::SIMDJSON_VERSION_MINOR == 3);
     STATIC_REQUIRE(simdjson::SIMDJSON_VERSION_REVISION == 0);
 
     // Catch2

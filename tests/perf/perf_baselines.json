@@ -1466,7 +1466,7 @@
       "gpu_key": "orin",
       "os": "linux",
       "mode": "probe",
-      "tokens_per_sec": 37.38,
+      "tokens_per_sec": 37.47,
       "max_gen": 0,
       "prompt": "d2d-copy-512MiB",
       "date": "2026-11-29",
@@ -1482,13 +1482,13 @@
       "gpu_key": "orin",
       "os": "linux",
       "mode": "perf",
-      "tokens_per_sec": 5.25,
+      "tokens_per_sec": 5.26,
       "max_gen": 2048,
       "prompt": "The capital of France is",
       "date": "2026-11-29",
       "commit": "-",
       "gen_tokens": 2048,
-      "ttft_ms": 966.13,
+      "ttft_ms": 956.64,
       "avg_power_w": 0.00,
       "peak_power_w": 0.00,
       "power_samples": 0
@@ -1508,6 +1508,38 @@
       "avg_power_w": 0.00,
       "peak_power_w": 0.00,
       "power_samples": 0
+    },
+    {
+      "model_type": "mellum2-12b-a2.5b-thinking",
+      "gpu_key": "rtx 5090",
+      "os": "linux",
+      "mode": "perf",
+      "tokens_per_sec": 140.70,
+      "max_gen": 2048,
+      "prompt": "The capital of France is",
+      "date": "2026-11-29",
+      "commit": "-",
+      "gen_tokens": 2048,
+      "ttft_ms": 69.47,
+      "avg_power_w": 311.87,
+      "peak_power_w": 389.43,
+      "power_samples": 726
+    },
+    {
+      "model_type": "mellum2-12b-a2.5b-thinking",
+      "gpu_key": "rtx 5090",
+      "os": "linux",
+      "mode": "r3",
+      "tokens_per_sec": 104.88,
+      "max_gen": 2048,
+      "prompt": "The capital of France is",
+      "date": "2026-11-29",
+      "commit": "-",
+      "gen_tokens": 2048,
+      "ttft_ms": 95.13,
+      "avg_power_w": 294.02,
+      "peak_power_w": 328.58,
+      "power_samples": 974
     }
   ]
 }

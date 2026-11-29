@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Bumped simdjson v5.2.0 -> v5.3.0 (submodule `third_party/simdjson`, commit
+  `34f8a72e…`; the `test_core.cpp` version guard now asserts 5.3.0). Upstream
+  adds an On-Demand `visit()` API, compile-time trailing commas and
+  `document::validate()`, and fixes a stage-1 defect where a truncated last
+  `json_sequence` record reached stage 2. No source changes were needed here:
+  the tree uses `simdjson::dom` and `simdjson::ondemand` only, both unaffected,
+  and `SIMDJSON_ENABLE_DEPRECATED_API OFF` still configures. License texts
+  unchanged.
+
 ## [1.0.2] - 2026-11-28
 
 A converted tree is no longer "whatever a converter happened to leave in a

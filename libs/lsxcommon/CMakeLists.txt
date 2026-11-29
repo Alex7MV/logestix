@@ -159,6 +159,10 @@ add_library(lsxcommon STATIC
     src/flint_moe_load.cpp
     src/flint_moe_model.cpp
     src/flint_moe_tool_format.cpp
+    src/mellum_moe_convert.cpp
+    src/mellum_moe_load.cpp
+    src/mellum_moe_model.cpp
+    src/mellum_moe_tool_format.cpp
     src/hy_moe_flash_convert.cpp
     src/hy_moe_flash_load.cpp
     src/hy_moe_flash_model.cpp
@@ -465,6 +469,31 @@ target_compile_options(lsxcommon_flint_cu PRIVATE
 target_include_directories(lsxcommon_flint_cu PRIVATE ${LSXCOMMON_CU_INCLUDES})
 target_compile_definitions(lsxcommon_flint_cu PRIVATE ${LSXCOMMON_CU_DEFS})
 target_link_libraries(lsxcommon_flint_cu
+    "${CUDA_CUDART_LIBRARY}"
+    lsx_dep_includes
+)
+
+# Mellum2 kernels + generation pipeline (windowed GQA over TWO rope tables,
+# per-head QK-norm, routed-only 64-expert MoE with device-resident slabs).
+# -fmad=false keeps the bit-exact class the gates measure.
+add_library(lsxcommon_mellum_cu OBJECT
+    src/mellum_moe_inference_attn.cu
+    src/mellum_moe_inference_pipeline.cu
+)
+set_target_properties(lsxcommon_mellum_cu PROPERTIES
+    CUDA_ARCHITECTURES OFF
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON
+)
+target_compile_options(lsxcommon_mellum_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:${LSX_CUDA_GENCODE_FLAGS}>)
+target_compile_options(lsxcommon_mellum_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda;-fmad=false>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<PLATFORM_ID:Windows>>:-Xcompiler=/utf-8>
+)
+target_include_directories(lsxcommon_mellum_cu PRIVATE ${LSXCOMMON_CU_INCLUDES})
+target_compile_definitions(lsxcommon_mellum_cu PRIVATE ${LSXCOMMON_CU_DEFS})
+target_link_libraries(lsxcommon_mellum_cu
     "${CUDA_CUDART_LIBRARY}"
     lsx_dep_includes
 )
@@ -998,6 +1027,7 @@ target_link_libraries(lsxcommon PUBLIC lsxcommon_cu lsxcommon_glm_cu
     lsxcommon_ling_cu
     lsxcommon_step_cu
     lsxcommon_muse_cu
+    lsxcommon_mellum_cu
     lsx_tune)
 
 # Nemotron-3.5 (NemotronH hybrid) Mamba-2 / gated-RMSNorm kernels.

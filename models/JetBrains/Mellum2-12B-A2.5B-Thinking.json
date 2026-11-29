@@ -1,0 +1,177 @@
+{
+  "model_type": "mellum2-12b-a2.5b-thinking",
+  "display_name": "Mellum2-12B-A2.5B-Thinking",
+  "family": "mellum",
+  "variant": null,
+  "model_class": "MellumMoeModel",
+  "model_header": "mellum_moe_model.h",
+  "passport": "libs/lsxcommon/include/lsxcommon/mellum_moe_constants.h",
+  "namespace": "lsxcommon::mellum::frozen",
+  "format_tag": "logestix-mellum-nvfp4",
+  "forge_flag": "--mellum",
+  "tokenizer_kind": 14,
+  "vault": {
+    "org": "JetBrains",
+    "dir": "Mellum2-12B-A2.5B-Thinking",
+    "env": "LSX_TEST_MELLUM2_12B_A2_5B_THINKING_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "built",
+      "artifact": {
+        "sha256": "68b1b02cf0114a48f2bd9b2cb30eb787f98fe2a9b1a03560da9e7fabd2a30936",
+        "bytes": 243704,
+        "tree_bytes": 14084636720,
+        "planes": 1879,
+        "store": "JetBrains/Mellum2-12B-A2.5B-Thinking/nvfp4"
+      },
+      "codecs": [
+        "bf16",
+        "nvfp4",
+        "f16"
+      ],
+      "codec_mask": 34,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "logits_hash": "6554bd3ed7f0d227",
+          "top1_token": 23,
+          "date": "2026-11-29"
+        },
+        "fsi": {
+          "result": "pass",
+          "cases_passed": 3,
+          "cases_total": 3,
+          "date": "2026-11-29"
+        },
+        "code": {
+          "result": "pass",
+          "cases_passed": 3,
+          "cases_total": 3,
+          "date": "2026-11-29"
+        },
+        "det": {
+          "result": "pass",
+          "cases_passed": 3,
+          "cases_total": 3,
+          "date": "2026-11-29"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases_passed": 3,
+          "cases_total": 3,
+          "date": "2026-11-29"
+        }
+      }
+    },
+    "bf16": {
+      "status": "not-built"
+    }
+  },
+  "lifecycle_tu": [
+    "mellum_moe_model.cpp",
+    "mellum_moe_inference_pipeline.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_mellum_moe_convert"
+    ],
+    "load": [
+      "test_mellum_moe_loader",
+      "test_mellum_moe_pretokenizer",
+      "test_mellum_moe_tokenizer_parity"
+    ],
+    "model": [
+      "test_mellum_moe_model",
+      "test_mellum_moe_tool_framing"
+    ],
+    "kernels": [
+      "test_mellum_moe_kernels"
+    ],
+    "selfcheck": [
+      "test_mellum_moe_selfcheck"
+    ],
+    "fsi": [
+      "test_mellum_moe_fsi_selfcheck"
+    ],
+    "code": [
+      "test_mellum_moe_code_selfcheck"
+    ],
+    "det": [
+      "test_mellum_moe_det_selfcheck"
+    ],
+    "mcp": [
+      "test_mellum_moe_mcp_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_mellum"
+    ]
+  },
+  "target_overrides": {
+    "test_mellum_moe_pretokenizer": {
+      "label": "fast",
+      "skip": false,
+      "env": []
+    },
+    "test_mellum_moe_tokenizer_parity": {
+      "env": []
+    },
+    "test_mellum_moe_tool_framing": {
+      "label": "fast",
+      "skip": true,
+      "env": []
+    },
+    "test_mellum_moe_model": {
+      "timeout": 300,
+      "resource_lock": "gpu"
+    },
+    "test_mellum_moe_selfcheck": {
+      "timeout": 1800,
+      "resource_lock": "gpu",
+      "form": "selfcheck"
+    },
+    "test_mellum_moe_fsi_selfcheck": {
+      "timeout": 1800,
+      "resource_lock": "gpu",
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_mellum_moe_code_selfcheck": {
+      "timeout": 1800,
+      "resource_lock": "gpu",
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_mellum_moe_det_selfcheck": {
+      "timeout": 1800,
+      "resource_lock": "gpu",
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_mellum_moe_mcp_selfcheck": {
+      "timeout": 1800,
+      "resource_lock": "gpu",
+      "form": "parity",
+      "kind": "mcp"
+    }
+  },
+  "tool_roundtrip": true,
+  "auto_path_determinism": false,
+  "cooperative_cancel": true,
+  "selfcheck_frame_prompt": true,
+  "selfcheck_max_gen": 256,
+  "selfcheck_bit_exact": true,
+  "golden_debt": {},
+  "perf": {
+    "target": "test_perf_baseline_mellum",
+    "timeout": 1200
+  },
+  "aliases": [
+    "mellum2-12b-a2.5b-thinking"
+  ],
+  "report": "docs/model-reports/2026-11-29-Mellum2-12B-A2.5B-Thinking.md",
+  "notes": "hybrid sliding/full GQA, two rope tables, routed-only MoE"
+}

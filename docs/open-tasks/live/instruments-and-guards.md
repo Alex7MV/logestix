@@ -353,3 +353,38 @@ accept a *trailing* answer line when the reasoning preamble is present
 should join a trailing `*`, `+`, `/`, `-` or `=` continuation line. None of the
 three is safe to land inside a single model ingestion: all three are shared by
 every row, so each needs its own before/after sweep over the 43 manifests.
+
+### I3. A manifest's artifact digest can silently stop matching the tree (2026-11-29)
+
+`models/<org>/<model>.json` records `profiles.<name>.artifact.{sha256,bytes,
+tree_bytes,planes}` for every `built` profile, and several gates plus the model
+report quote it as *the* identity of the tree those verdicts were measured on.
+Nothing checks it against the store, so a re-conversion that leaves the manifest
+untouched makes the record describe bytes that no longer exist.
+
+Found while re-converting `mellum2-12b-a2.5b-thinking` twice: the recorded
+`sha256` still described the pre-residual-plane tree — **same size (243 704 B),
+different content** — which is the shape that makes the failure invisible
+(`bytes` matching is not evidence).
+
+A full sweep of the store on 2026-11-29 (7 `built` profiles present on disk)
+finds **one pre-existing mismatch**:
+
+| row | profile | on-disk `sha256` | manifest `sha256` | bytes |
+|---|---|---|---|---|
+| `gemma-4-12b-it` | `nvfp4` | `30a65bea7bbf…` | `304a2760d4bc…` | 7 024 (both) |
+
+The artifact's mtime and the manifest's last commit are the same day
+(2026-11-28, `426f0f9c`), so the tree was re-converted after the manifest was
+written. Its gate results are therefore **unverified against the bytes now on
+disk** — the gemma row's owner has to re-run its five gates and then refresh the
+digest, in that order. Deliberately not "fixed" here: rewriting another family's
+digest would hide exactly the signal this entry exists to raise.
+
+Fix direction: make `tools/gen_model_manifest.py` verify a `built` profile
+against the store **when the store is reachable** (`LSX_ARTIFACT_ROOT` set and the
+`store` directory present; absent store = the row is unverifiable, not wrong) and
+fail with both digests. It is not landed as fatal yet because it would go red on
+the gemma row above — a row whose verdicts nobody has re-measured — and a guard
+that is red on arrival gets disabled rather than obeyed. Sequence: re-verify
+gemma's gates, refresh its digest, then land the check.

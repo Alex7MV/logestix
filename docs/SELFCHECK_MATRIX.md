@@ -103,6 +103,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | **gemma-4-26b-a4b-it** | PASS | 3/3 | 3/3 | 3/3 | — |
 | **gemma-4-31b-it** | PASS | **2/3** (FSI-01) | 3/3 | 3/3 | — |
 | **gemma-4-12b-it** | PASS (x3, `31d7a1672d89ccdc`) | **2/3** (FSI-02) | 3/3 | 3/3 | 3/3 |
+| **mellum2-12b-a2.5b-thinking** | PASS (x3, `6554bd3ed7f0d227`) | 3/3 | 3/3 | 3/3 | 3/3 |
 | granite-4.2-30b | PASS | 3/3 | 3/3 | 3/3 | — |
 | ornith-1.5-35b-a3b | PASS | 3/3 | 3/3 | 3/3 | — |
 | phi-4 | PASS (x3, `cf51b9bbd5c913dd`) | 3/3 | 3/3 | 3/3 | 3/3 |
@@ -187,15 +188,18 @@ one in a ctest summary, which is why the debt rows are called out below.
   and the other two are 838 GB / 988 GB trees on a host at 94% disk. Re-running
   those rows needs a re-conversion, not a code change — so the cells stay as
   history and this note is the current state.
-- SelfCheck **24/24 rows** (every row above), FSI **61/66**, CODE **64/66**,
-  DET **63/66**. Counting rule: one case per prompt, three prompts per measured
-  row, so the denominators are 3 × the rows that carry a measured cell (22 —
-  `kimi-k3` and `kimi-k3.1-pro` have no parity verdict yet); a `not run` cell is
-  excluded rather than counted as a pass. The five FSI reds are gemma-4-31b
-  FSI-01, deepseek-v4-pro FSI-02, minimax-m3 FSI-01 and deepseek-v4.1-flash
-  FSI-01/02; the two CODE reds are deepseek-v4.1-flash CODE-01 and CODE-03; the
-  DET reds are granite-switch-4.1-30b DET-02,
-  granite-switch-4.1-8b DET-02 and deepseek-v4.1-flash DET-03. Both
+- SelfCheck **every row above** (no red), FSI **94/102**, CODE **99/102**,
+  DET **97/102** (recounted 2026-11-29 over §1's 36 rows). Counting rule: one
+  case per prompt, three prompts per measured row, so the denominators are 3 ×
+  the rows that carry a measured cell (34 — `kimi-k3` and `kimi-k3.1-pro` have
+  no parity verdict yet); a `not run` cell is excluded rather than counted as a
+  pass. The seven FSI reds are gemma-4-31b-it, gemma-4-12b-it,
+  deepseek-v4-pro-0813, deepseek-v4.1-flash, minimax-m3, hy4-flash and
+  gigachat4-708b-a41b, one case each; the two CODE reds are
+  deepseek-v4.1-flash and deepseek-v4.1-flash-1017; the five DET reds are
+  granite-switch-4.1-30b DET-02, granite-switch-4.1-8b DET-02,
+  deepseek-v4.1-flash DET-03, gigachat4-708b-a41b and
+  tml-d24-varloop-research. Both
   granite-switch DET-02 cells are the *source's own* answer (`CRITICAL` where the
   prompt template says `CATASTROPHIC`), so they are family behaviour, not engine
   defects.

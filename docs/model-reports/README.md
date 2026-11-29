@@ -64,3 +64,4 @@ to Evidence. Do not rewrite a gate result: a SKIP is a gap, never a pass.
 | GigaChat4-708B-A41B | `2026-11-27-GigaChat4-708B-A41B.md` |
 | Gemma-4-12B-IT | `2026-11-28-Gemma-4-12B-IT.md` |
 | Cosmos3-Edge (text tower) | `2026-11-29-Cosmos3-Edge.md` |
+| Mellum2-12B-A2.5B-Thinking | `2026-11-29-Mellum2-12B-A2.5B-Thinking.md` |

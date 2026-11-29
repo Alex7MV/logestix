@@ -350,4 +350,36 @@ private:
     uint32_t error_ = 0;
 };
 
+// Mellum2 pre-tokenizer (tokenizer_kind 14). The checkpoint's tokenizer.json
+// declares a COMPOSITE, not one regex:
+//
+//   Sequence[ Digits(individual_digits=true), ByteLevel(use_regex=true) ]
+//
+// so the reference pipeline first cuts every \p{N} codepoint into its own
+// chunk and only then runs the original GPT-2 pattern inside each chunk. That
+// order is observable and is why " 12" is {" ", "1", "2"} and not {" 1", "2"}:
+// byte-level's `' '? \p{N}+` alternative never gets to cross a digit chunk edge.
+//
+// Streaming contract as the other streams: this class does the chunking, then
+// applies the Gpt2OriginalWordStream matcher bounded by the current non-digit
+// chunk. A digit is always exactly one span (any Unicode Nd, not ASCII only).
+class MellumWordStream {
+public:
+    MellumWordStream(const char *text, size_t length);
+
+    bool next(WordSpan &word);
+    uint32_t error() const { return error_; }
+
+private:
+    // Match inside [pos, chunk_end): the original GPT-2 alternatives.
+    bool match(size_t pos, size_t chunk_end, size_t &len) const;
+    // End of the non-digit chunk starting at `pos`, or `end_`.
+    const char *chunk_end(size_t pos) const;
+
+    const char *const begin_;
+    const char *const end_;
+    size_t pos_ = 0;
+    uint32_t error_ = 0;
+};
+
 } // namespace lsxcommon

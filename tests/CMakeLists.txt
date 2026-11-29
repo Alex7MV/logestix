@@ -5345,6 +5345,101 @@ set_target_properties(test_flint_moe_kernels PROPERTIES LINKER_LANGUAGE CXX)
 target_link_libraries(test_flint_moe_kernels PRIVATE test_flint_cu lsxcommon
     Catch2::Catch2WithMain)
 
+# ── Mellum2 pretokenizer (tokenizer_kind 14: Digits + ByteLevel composite) ──
+add_executable(test_mellum_moe_pretokenizer test_mellum_moe_pretokenizer.cpp)
+target_include_directories(test_mellum_moe_pretokenizer PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_link_libraries(test_mellum_moe_pretokenizer PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Mellum2 converter (synthetic checkpoint; label convert, bounded TIMEOUT) ──
+add_executable(test_mellum_moe_convert test_mellum_moe_convert.cpp)
+target_include_directories(test_mellum_moe_convert PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../libs/lsxcommon/src)
+target_compile_definitions(test_mellum_moe_convert PRIVATE
+    "LSX_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+target_link_libraries(test_mellum_moe_convert PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Mellum2 tool codec (host-only, synthetic tokenizer) ──
+add_executable(test_mellum_moe_tool_framing test_mellum_moe_tool_framing.cpp)
+target_include_directories(test_mellum_moe_tool_framing PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_mellum_moe_tool_framing PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/data")
+target_link_libraries(test_mellum_moe_tool_framing PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Mellum2 tokenizer parity (golden captured from the checkpoint) ──
+add_executable(test_mellum_moe_tokenizer_parity
+    test_mellum_moe_tokenizer_parity.cpp)
+target_include_directories(test_mellum_moe_tokenizer_parity PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_mellum_moe_tokenizer_parity PRIVATE
+    "LSX_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\""
+    "LSX_MELLUM_FIXTURE_DIR=\"${CMAKE_SOURCE_DIR}/tests/fixtures/mellum\"")
+target_link_libraries(test_mellum_moe_tokenizer_parity PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Mellum2 loader stage (synthetic converted tree; no vault) ──
+add_executable(test_mellum_moe_loader test_mellum_moe_loader.cpp)
+target_include_directories(test_mellum_moe_loader PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_mellum_moe_loader PRIVATE
+    LSX_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(test_mellum_moe_loader PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Mellum2 model stage (synthetic converted tree; lifecycle contract) ──
+add_executable(test_mellum_moe_model test_mellum_moe_model.cpp)
+target_include_directories(test_mellum_moe_model PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_mellum_moe_model PRIVATE
+    LSX_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(test_mellum_moe_model PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Mellum2 numeric kernels (window / two rope tables / GQA) ──
+add_library(test_mellum_cu OBJECT
+    test_mellum_moe_kernels.cu
+)
+set_target_properties(test_mellum_cu PROPERTIES
+    CUDA_SEPARABLE_COMPILATION OFF
+    CUDA_ARCHITECTURES OFF
+)
+target_compile_options(test_mellum_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:${LSX_CUDA_GENCODE_FLAGS}>)
+target_compile_options(test_mellum_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>)
+target_include_directories(test_mellum_cu PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/include"
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_link_libraries(test_mellum_cu PRIVATE Catch2::Catch2WithMain
+        lsx_dep_includes
+    arrow_shared)
+
+add_executable(test_mellum_moe_kernels)
+set_target_properties(test_mellum_moe_kernels PROPERTIES LINKER_LANGUAGE CXX)
+target_link_libraries(test_mellum_moe_kernels PRIVATE test_mellum_cu lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Mellum2 parity gates (shared driver, per-model constants) ──
+lsx_add_parity_gate(NAME test_mellum_moe_fsi_selfcheck
+                    MODEL mellum2-12b-a2.5b-thinking KIND fsi)
+lsx_add_parity_gate(NAME test_mellum_moe_code_selfcheck
+                    MODEL mellum2-12b-a2.5b-thinking KIND code)
+lsx_add_parity_gate(NAME test_mellum_moe_det_selfcheck
+                    MODEL mellum2-12b-a2.5b-thinking KIND det)
+lsx_add_parity_gate(NAME test_mellum_moe_mcp_selfcheck
+                    MODEL mellum2-12b-a2.5b-thinking KIND mcp)
+add_executable(test_mellum_moe_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_mellum_moe_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_mellum_moe_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_mellum_moe_selfcheck PRIVATE "LSX_SELFCHECK_MODEL=\"mellum2-12b-a2.5b-thinking\"")
+
 # ── Inkling-2-Small numeric kernels (depth mix / L2 clip / rel bias / sink
 # attention / two short-conv tap orders / softcapped SwiGLU / router) ──
 add_library(test_inkling_cu OBJECT

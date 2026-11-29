@@ -1670,4 +1670,110 @@ bool KimiWordStream::next(WordSpan &word)
     return true;
 }
 
+// ── Mellum2 composite (tokenizer_kind 14) ──────────────────────────────────
+//
+// Digits(individual_digits=true) then ByteLevel(use_regex=true). The chunking
+// is the load-bearing part: each \p{N} codepoint is its own chunk, everything
+// else forms maximal non-digit chunks, and the original GPT-2 matcher runs
+// inside one chunk at a time (so the `' '? \p{N}+` alternative cannot absorb
+// the space before a digit).
+MellumWordStream::MellumWordStream(const char *text, size_t length)
+    : begin_(text), end_(text + length)
+{
+}
+
+const char *MellumWordStream::chunk_end(size_t pos) const
+{
+    const size_t n = static_cast<size_t>(end_ - begin_);
+    size_t p = pos;
+    while (p < n) {
+        size_t cl = 0;
+        const uint32_t cp = decode_utf8(begin_ + p, n - p, &cl);
+        if (cp == kInvalidUtf8) break;
+        if (unicode::classify(cp) == unicode::CharClass::Number) break;
+        p += cl;
+    }
+    return begin_ + p;
+}
+
+bool MellumWordStream::match(size_t pos, size_t chunk_end_off,
+                             size_t &len) const
+{
+    const char *cend = begin_ + chunk_end_off;
+    const size_t n = static_cast<size_t>(cend - begin_);
+    if (pos >= n) return false;
+    size_t cl = 0;
+    const uint32_t cp = decode_utf8(begin_ + pos, n - pos, &cl);
+    if (cp == kInvalidUtf8) return false;
+
+    // alt1: 's|'t|'re|'ve|'m|'ll|'d  (case-SENSITIVE, as in original GPT-2)
+    if (MatchContractionAlt(begin_, cend, pos, len, /*case_insensitive=*/false))
+        return true;
+
+    const size_t p = (cp == 0x20) ? pos + cl : pos;   // '?': one ASCII space
+    if (p < n) {
+        size_t q = 0;
+        const uint32_t c2 = decode_utf8(begin_ + p, n - p, &q);
+        const unicode::CharClass k2 = unicode::classify(c2);
+        // alt2: ' '? \p{L}+
+        if (c2 != kInvalidUtf8 && k2 == unicode::CharClass::Letter) {
+            len = ConsumeLetters(begin_, cend, p, /*include_marks=*/false) - pos;
+            return true;
+        }
+        // alt3: ' '? \p{N}+  (a digit run cannot cross a chunk edge, and a
+        // chunk holds no digits at all, so this arm never fires here — kept so
+        // the matcher stays a faithful transcription of the GPT-2 pattern).
+        if (c2 != kInvalidUtf8 && k2 == unicode::CharClass::Number) {
+            len = ConsumeDigits(begin_, cend, p, 0) - pos;
+            return true;
+        }
+        // alt4: ' '? [^\s\p{L}\p{N}]+
+        size_t e = p;
+        while (e < n) {
+            size_t r = 0;
+            const uint32_t c3 = decode_utf8(begin_ + e, n - e, &r);
+            if (c3 == kInvalidUtf8) break;
+            const unicode::CharClass k = unicode::classify(c3);
+            if (k == unicode::CharClass::Whitespace ||
+                k == unicode::CharClass::Letter ||
+                k == unicode::CharClass::Number)
+                break;
+            e += r;
+        }
+        if (e > p) {
+            len = e - pos;
+            return true;
+        }
+    }
+
+    // alt5-6: \s+(?!\S) | \s+   (no CRLF alternative in the original pattern)
+    return MatchWhitespaceAlts(begin_, cend, pos, len, /*crlf_alt=*/false);
+}
+
+bool MellumWordStream::next(WordSpan &word)
+{
+    if (error_) return false;
+    const size_t n = static_cast<size_t>(end_ - begin_);
+    if (pos_ >= n) return false;
+    size_t cl = 0;
+    const uint32_t cp = decode_utf8(begin_ + pos_, n - pos_, &cl);
+    if (cp == kInvalidUtf8) { error_ = 1; return false; }
+
+    // One digit codepoint = one chunk = one span.
+    if (unicode::classify(cp) == unicode::CharClass::Number) {
+        word = WordSpan{begin_ + pos_, cl};
+        pos_ += cl;
+        return true;
+    }
+
+    const char *cend = chunk_end(pos_);
+    const size_t cend_off = static_cast<size_t>(cend - begin_);
+    size_t len = 0;
+    if (!match(pos_, cend_off, len) || len == 0) len = cl;
+    if (pos_ + len > cend_off) len = cend_off - pos_;
+    word = WordSpan{begin_ + pos_, len};
+    pos_ += len;
+    return true;
+}
+
 } // namespace lsxcommon
