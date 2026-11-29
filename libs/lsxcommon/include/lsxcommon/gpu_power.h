@@ -32,8 +32,22 @@ bool ReadGpuPowerWatts(double &out_w);
 // Returns false when NVML or the temperature query is unavailable.
 bool ReadGpuTemperatureC(double &out_c);
 
-// True when the NVML library loaded and a device handle was resolved.
+// True when the NVML library loaded and a device handle was resolved. NOTE: this
+// is NOT "power is readable" — see GpuPowerReadingSupported().
 bool GpuPowerAvailable();
+
+// True when an instantaneous power read actually succeeds — i.e. NVML loaded, the
+// device handle resolved AND `nvmlDeviceGetPowerUsage` is supported by this
+// board's driver.
+//
+// Separate from GpuPowerAvailable() because the two diverge on Jetson: the Orin
+// BSP ships libnvidia-ml.so.1 (dlopen + nvmlInit succeed, a device handle
+// resolves, so GpuPowerAvailable() is TRUE) but it exposes no power sensor
+// through NVML — board power there is an INA3221 hwmon (VDD_IN in tegrastats).
+// Callers that gate work on power measurement must ask this, not the library's
+// presence, or they take the measuring path on a board that can never answer.
+// The result is probed once and cached (one query, no polling).
+bool GpuPowerReadingSupported();
 
 // State threaded through the cooldown wait (see CooldownStep).
 struct CooldownState {

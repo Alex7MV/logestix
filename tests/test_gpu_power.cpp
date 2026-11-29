@@ -14,6 +14,7 @@ using lsxcommon::perf::CooldownState;
 using lsxcommon::perf::CooldownStep;
 using lsxcommon::perf::CoolDownGpu;
 using lsxcommon::perf::GpuPowerAvailable;
+using lsxcommon::perf::GpuPowerReadingSupported;
 using lsxcommon::perf::GpuPowerSampler;
 using lsxcommon::perf::PowerStats;
 using lsxcommon::perf::ReadGpuPowerWatts;
@@ -152,9 +153,32 @@ TEST_CASE("NVML: live temperature read is plausible", "[gpu_power]")
     REQUIRE(c < 200.0);
 }
 
+TEST_CASE("NVML: power reading capability is reported, not assumed",
+          "[gpu_power]")
+{
+    // GpuPowerAvailable() answers "is NVML loaded", which on a Jetson is TRUE
+    // while nvmlDeviceGetPowerUsage still fails: the Orin BSP ships
+    // libnvidia-ml.so.1 (so dlopen and nvmlInit succeed) but exposes no power
+    // sensor through NVML — board power there is an INA3221 hwmon (VDD_IN in
+    // tegrastats), not an NVML field. A capability predicate has to reflect the
+    // CALL, not the library, or every caller that gates on it is wrong on this
+    // board while looking right on x86.
+    const bool capability = GpuPowerReadingSupported();
+    double w = -1.0;
+    // The two must agree: the predicate is exactly the readability of a value.
+    CHECK(capability == ReadGpuPowerWatts(w));
+    if (!capability) {
+        INFO("NVML is loaded=" << GpuPowerAvailable()
+             << "; nvmlDeviceGetPowerUsage is unsupported on this board");
+    }
+}
+
 TEST_CASE("NVML: live board power read is plausible", "[gpu_power]")
 {
-    if (!GpuPowerAvailable()) SKIP("NVML/driver unavailable");
+    if (!GpuPowerReadingSupported())
+        SKIP("nvmlDeviceGetPowerUsage unsupported (Jetson exposes board power "
+             "through the INA3221 hwmon, not NVML); NVML loaded="
+                 << GpuPowerAvailable());
     double w = -1.0;
     REQUIRE(ReadGpuPowerWatts(w));
     REQUIRE(w >= 0.0);
@@ -163,7 +187,9 @@ TEST_CASE("NVML: live board power read is plausible", "[gpu_power]")
 
 TEST_CASE("NVML: live sampler observes power", "[gpu_power]")
 {
-    if (!GpuPowerAvailable()) SKIP("NVML/driver unavailable");
+    if (!GpuPowerReadingSupported())
+        SKIP("nvmlDeviceGetPowerUsage unsupported on this board; NVML loaded="
+                 << GpuPowerAvailable());
     GpuPowerSampler sampler({}, 10);
     sampler.Start();
     std::this_thread::sleep_for(std::chrono::milliseconds(100));

@@ -159,6 +159,18 @@ bool CoolDownGpu(int timeout_s, int poll_ms, int stable_polls, double eps_c,
 
 bool GpuPowerAvailable() { return Api().ready; }
 
+bool GpuPowerReadingSupported()
+{
+    // Probed once: the answer is a property of the board and driver, which do not
+    // change at run time, and the probe is a real NVML query rather than a guess
+    // about the library's presence (see the header for why those differ on
+    // Jetson). A cached false keeps the sampler's per-tick path from re-asking.
+    static const bool supported = [] {
+        double w = 0.0;
+        return ReadGpuPowerWatts(w);
+    }();
+    return supported;
+}
 double GpuPowerLimitW()
 {
     NvmlApi &api = Api();

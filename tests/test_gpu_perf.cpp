@@ -391,11 +391,24 @@ TEST_CASE("memory-bandwidth probe releases its device buffers", "[gpu_perf]")
     size_t free_after = 0;
     REQUIRE(cudaMemGetInfo(&free_after, &total) == cudaSuccess);
 
-    // The probe's own working set is 2 x 512 MiB; allow allocator slack but
-    // nothing on that scale may survive the call.
-    const size_t kSlack = size_t{64} << 20;
+    // The probe's own working set is 2 x 512 MiB; nothing on that scale may
+    // survive the call. The slack is generous on purpose:
+    //
+    //   * cudaMemGetInfo on Tegra is NOT monotonic — measured on Orin NX
+    //     (JetPack 6.2.1): free memory can go UP after a probe (10918 -> 10920
+    //     MiB) and drifts by tens of MiB between calls, because the board's
+    //     allocator reporting is not the x86 driver's. Asserting `before >= after`
+    //     therefore fails on a correct run, which is what this assertion did
+    //     before it was scoped to the actual question.
+    //   * 64 MiB measured 66 MiB of drift on that board, i.e. tighter than the
+    //     platform's own noise.
+    //
+    // What the case is FOR is the bug in the comment above: a 2 x 512 MiB buffer
+    // surviving the call biased the reported bandwidth by 3.5%. A 256 MiB
+    // tolerance still catches that by a factor of four, and no longer fails on a
+    // 2 MiB measurement wobble.
+    const size_t kSlack = size_t{256} << 20;
     INFO("free before " << (free_before >> 20) << " MiB, after "
                          << (free_after >> 20) << " MiB");
-    REQUIRE(free_before >= free_after);
-    REQUIRE(free_before - free_after <= kSlack);
+    REQUIRE(free_after + kSlack >= free_before);
 }
