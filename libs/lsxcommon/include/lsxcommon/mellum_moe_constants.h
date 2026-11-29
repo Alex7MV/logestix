@@ -50,6 +50,12 @@ namespace frozen {
 
 inline constexpr char kType[] = "mellum2-12b-a2.5b-thinking";
 inline constexpr char kFormatTag[] = "logestix-mellum-nvfp4";
+// The vault directory. model.index.json's "model" field carries THIS, not the
+// display name: gpu::detect_model_type folds it (lower-case, spaces -> '-') and
+// the result must be a registered factory key, or loading a model BY PATH dies
+// with "no registered model for type 'jetbrains-mellum2-...'". Verified against
+// the two existing artifacts (Qwen3.5-9B, Phi-4), which both write the directory.
+inline constexpr char kModelDir[] = "Mellum2-12B-A2.5B-Thinking";
 inline constexpr char kModelName[] = "JetBrains Mellum2 12B A2.5B Thinking";
 
 // ── Frozen backbone geometry ────────────────────────────────────────────────

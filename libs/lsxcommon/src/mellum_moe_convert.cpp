@@ -778,7 +778,7 @@ arrow::Status ConvertMellumModel(const std::string &input_dir,
     {
         std::ostringstream j;
         j << "{\n  \"layout\": 2,\n"
-          << "  \"model\": \"" << frozen::kModelName << "\",\n"
+          << "  \"model\": \"" << frozen::kModelDir << "\",\n"
           << "  \"model_type\": \"" << frozen::kType << "\",\n"
           << "  \"num_layers\": " << top.num_layers << ",\n  \"layer_types\": [";
         for (size_t i = 0; i < top.layer_types.size(); ++i) {
@@ -823,7 +823,10 @@ arrow::Status ConvertMellumModel(const std::string &input_dir,
           << ",\n  \"moe_intermediate_size\": " << top.moe_intermediate_size
           << ",\n  \"norm_topk_prob\": true"
           << ",\n  \"eos_token_id\": " << top.eos_token_id
-          << ",\n  \"bos_token_id\": " << top.bos_token_id
+          // -1, not the config's 0: the reference tokenizer prepends NO bos
+          // (add_special_tokens=True on "Hello" is {7995}) and the chat template
+          // spells <|im_start|> itself, so an auto-BOS would duplicate the frame.
+          << ",\n  \"bos_token_id\": " << frozen::kBosId
           << ",\n  \"pad_token_id\": " << top.pad_token_id
           << ",\n  \"vram\": {\n    \"min_bytes\": " << vram.min_bytes
           << ",\n    \"optimal_bytes\": " << vram.optimal_bytes

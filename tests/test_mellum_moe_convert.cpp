@@ -367,6 +367,22 @@ TEST_CASE("mellum conversion writes the expert store, the pinned side and the "
     ss << f.rdbuf();
     const std::string idx = ss.str();
     CHECK(idx.find("\"layout\": 2") != std::string::npos);
+    // The index's "model" field is what gpu::detect_model_type folds into a
+    // factory key: writing the DISPLAY name here made loading by path fail with
+    // "no registered model for type 'jetbrains-mellum2-...'". It must fold to
+    // the registered kType.
+    {
+        std::string folded = "Mellum2-12B-A2.5B-Thinking";
+        for (char &c : folded) {
+            if (c == ' ')
+                c = '-';
+            else if (c >= 'A' && c <= 'Z')
+                c = static_cast<char>(c - 'A' + 'a');
+        }
+        CHECK(folded == frozen::kType);
+        CHECK(idx.find("\"model\": \"Mellum2-12B-A2.5B-Thinking\"") !=
+              std::string::npos);
+    }
     CHECK(idx.find("\"rope_theta_sliding\": 500000") != std::string::npos);
     // Numeric comparison, not a string match: the passport carries the factor
     // as float32 (that is the precision the table is built and stored in), so
@@ -382,6 +398,12 @@ TEST_CASE("mellum conversion writes the expert store, the pinned side and the "
     CHECK(idx.find("\"yarn_factor\": 16") != std::string::npos);
     CHECK(idx.find("\"sliding_window\": 8") != std::string::npos);
     CHECK(idx.find("\"num_experts\": 8") != std::string::npos);
+    // -1, not the config's bos_token_id: the reference tokenizer prepends no BOS
+    // and the frame spells <|im_start|> itself.
+    CHECK(number_after("bos_token_id") == -1.0);
+    // The fixture config carries pad_token_id 0; the real checkpoint omits it.
+    CHECK(number_after("pad_token_id") ==
+          static_cast<double>(mellum_test::TestCfg().pad));
     CHECK(idx.find("\"layer_types\": [\"sliding_attention\","
                    "\"sliding_attention\",\"sliding_attention\","
                    "\"full_attention\"]") != std::string::npos);

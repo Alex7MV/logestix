@@ -5259,6 +5259,18 @@ target_compile_definitions(test_mellum_moe_tool_framing PRIVATE
 target_link_libraries(test_mellum_moe_tool_framing PRIVATE lsxcommon
     Catch2::Catch2WithMain)
 
+# ── Mellum2 tokenizer parity (golden captured from the checkpoint) ──
+add_executable(test_mellum_moe_tokenizer_parity
+    test_mellum_moe_tokenizer_parity.cpp)
+target_include_directories(test_mellum_moe_tokenizer_parity PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_mellum_moe_tokenizer_parity PRIVATE
+    "LSX_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\""
+    "LSX_MELLUM_FIXTURE_DIR=\"${CMAKE_SOURCE_DIR}/tests/fixtures/mellum\"")
+target_link_libraries(test_mellum_moe_tokenizer_parity PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
 # ── Mellum2 loader stage (synthetic converted tree; no vault) ──
 add_executable(test_mellum_moe_loader test_mellum_moe_loader.cpp)
 target_include_directories(test_mellum_moe_loader PRIVATE

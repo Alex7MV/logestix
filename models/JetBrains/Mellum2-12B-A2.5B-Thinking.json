@@ -18,7 +18,21 @@
   "preferred_profile": "nvfp4",
   "profiles": {
     "nvfp4": {
-      "status": "not-built"
+      "status": "built",
+      "artifact": {
+        "sha256": "8e26f631f3cf195544ff81ca575c5f81a53cf7af40205cd4f5a29996b2ebd0b1",
+        "bytes": 243704,
+        "tree_bytes": 7506925724,
+        "planes": 1851,
+        "store": "JetBrains/Mellum2-12B-A2.5B-Thinking/nvfp4"
+      },
+      "codecs": [
+        "bf16",
+        "nvfp4",
+        "f16"
+      ],
+      "codec_mask": 34,
+      "target": "nvidia:sm_120"
     },
     "bf16": {
       "status": "not-built"
@@ -34,7 +48,8 @@
     ],
     "load": [
       "test_mellum_moe_loader",
-      "test_mellum_moe_pretokenizer"
+      "test_mellum_moe_pretokenizer",
+      "test_mellum_moe_tokenizer_parity"
     ],
     "model": [
       "test_mellum_moe_model",
@@ -114,13 +129,13 @@
   "auto_path_determinism": false,
   "cooperative_cancel": true,
   "selfcheck_frame_prompt": true,
-  "selfcheck_max_gen": 2,
+  "selfcheck_max_gen": 256,
   "selfcheck_bit_exact": true,
   "golden_debt": {
-    "fsi": "captured in plan task 9",
-    "code": "captured in plan task 9",
-    "det": "captured in plan task 9",
-    "mcp": "captured in plan task 9"
+    "fsi": "task 9",
+    "code": "task 9",
+    "det": "task 9",
+    "mcp": "task 9"
   },
   "perf": {
     "target": "test_perf_baseline_mellum",

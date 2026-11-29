@@ -143,12 +143,15 @@ gpu::InferenceResult MellumMoeModel::Infer(const ModelRequest &req)
 gpu::InferenceResult MellumMoeModel::SelfCheck(const ModelRequest &req)
 {
     // A thinking chat model: frame the control prompt with the checkpoint's own
-    // template and accept "Paris" inside a short window (the probe values are
-    // measured against the source model, never copied from a sibling).
+    // template and accept "Paris" inside the reasoning budget. MEASURED on this
+    // checkpoint (2026-11-29): the first decoded token is `<think>` and the
+    // answer arrives well past token 64, so a 32-token window reports a false
+    // negative on a correct model. The budget is the number recorded in the
+    // manifest's selfcheck_max_gen.
     const runtime::ParisSelfCheckOptions opts{
         .frame_prompt = true,
-        .min_tokens = 32,
-        .answer_window = 32,
+        .min_tokens = 256,
+        .answer_window = 256,
         .substring_match = true,
     };
     return runtime::RunParisSelfCheck(*this, req, opts);
