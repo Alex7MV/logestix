@@ -85,7 +85,7 @@ template is valid for the runtime that ships with it.
 | artifact | 3.66 GiB, 31 planes, codec mask `bf16`, target `nvidia:sm_87` |
 | resident on device | 3892547584 B (3.62 GiB) weights; 3740–4160 MiB with KV at 2048 gen tokens |
 | SelfCheck (Paris) | **PASS × 3, bit-exact**, `logits_hash 5a15463afa4eef20`, top-1 1784, text `The capital of France is Paris.` |
-| throughput, canonical 2048-token protocol | **5.25 t/s** (per-GPU auto policy), **2.5 t/s** bit-exact |
+| throughput, canonical 2048-token protocol | **5.25 t/s** (per-GPU auto policy), **5.26 t/s** bit-exact (a 2.50 t/s reading was taken first, on a tree still competing with the oracle run; the row records the harness re-run) |
 | time to first token | 966 ms (auto) / 960 ms (bit-exact) |
 | power | not reported: this board's NVML exposes no power sample |
 | FSI / CODE / DET | declared debt, **measured reason** (see below) |
@@ -139,7 +139,7 @@ template is valid for the runtime that ships with it.
 * Artifact: `<artifact root>/nvidia/Cosmos3-Edge/bf16`.
 * Matrix row: `docs/SELFCHECK_MATRIX.md` §2 (declared debt).
 * Perf rows: `tests/perf/perf_baselines.json` — `cosmos-edge` / `orin`,
-  modes `perf` (5.25 t/s) and `r3` (2.50 t/s), seeded by running
+  modes `perf` (5.25 t/s) and `r3` (5.26 t/s), seeded by running
   `test_perf_baseline_cosmos_edge`, never by hand.
 * SelfCheck: `test_cosmos_dense_selfcheck` → 3 cycles, identical
   `final_logits`, `logits_hash 5a15463afa4eef20`, `n = 131072`, `tok = 1784`.

@@ -7,7 +7,7 @@ Model: `nvidia/Cosmos3-Edge`, ingested 2026-11-29 as `cosmos-edge` (family
 
 The row is green where the SOURCE let it be green: Paris SelfCheck ×3 bit-exact
 (`logits_hash 5a15463afa4eef20`) and a harness-seeded perf row on a Jetson Orin
-NX 16 GB (5.25 t/s auto / 2.50–5.26 t/s bit-exact, ttft ≈ 966 ms). Three gaps
+NX 16 GB (5.25 t/s auto / 5.26 t/s bit-exact, ttft ≈ 966 ms). Three gaps
 remain, and none of them is a kernel question.
 
 ## R23 — FSI/CODE/DET goldens cannot be captured from this source
