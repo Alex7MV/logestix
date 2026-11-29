@@ -122,12 +122,13 @@
   "selfcheck_bit_exact": true,
   "selfcheck_frame_prompt": true,
   "golden_debt": {
-    "fsi": "source degenerates before the formula (see report)",
-    "code": "source degenerates before the program (see report)",
-    "det": "source degenerates before the answer token (see report)"
+    "fsi": "source degenerates before the formula (report)",
+    "code": "source degenerates before the program (report)",
+    "det": "source degenerates before the answer token (report)"
   },
   "aliases": [
     "cosmos3-edge"
   ],
-  "notes": "text (Reasoner) tower only; gen/vision/VAE stripped+counted; bf16"
+  "notes": "text (Reasoner) tower; gen/vision/VAE stripped+counted; bf16",
+  "report": "docs/model-reports/2026-11-29-Cosmos3-Edge.md"
 }

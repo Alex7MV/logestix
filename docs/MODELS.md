@@ -49,9 +49,9 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - lifecycle TUs: `cosmos_dense_model.cpp`, `cosmos_dense_inference.cu`
 - gates: selfcheck: yes; fsi: debt; code: debt; det: debt; mcp: yes
 - perf: 2.5 t/s (r3, 2026-11-29)
-- debt: code — source degenerates before the program (see report); det — source degenerates before the answer token (see report); fsi — source degenerates before the formula (see report)
-- report: **not written** (stage-9 debt)
-- notes: text (Reasoner) tower only; gen/vision/VAE stripped+counted; bf16
+- debt: code — source degenerates before the program (report); det — source degenerates before the answer token (report); fsi — source degenerates before the formula (report)
+- report: `docs/model-reports/2026-11-29-Cosmos3-Edge.md`
+- notes: text (Reasoner) tower; gen/vision/VAE stripped+counted; bf16
 
 ## deepseek-v4-flash
 
