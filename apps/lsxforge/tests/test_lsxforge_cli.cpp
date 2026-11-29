@@ -119,6 +119,16 @@ TEST_CASE("forge cli: every family flag maps to its own pipeline",
     }
 }
 
+TEST_CASE("forge cli: --cosmos selects the Cosmos3-Edge text-tower pipeline",
+          "[lsxforge][cli]")
+{
+    Flags f = Base();
+    f.cosmos = true;
+    const auto r = ResolvePipeline(f);
+    CHECK(r.error.empty());
+    CHECK(r.pipeline == Pipeline::kCosmos);
+}
+
 TEST_CASE("forge cli: --inkling_base selects the Inkling base pipeline",
           "[lsxforge][cli]")
 {

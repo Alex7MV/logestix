@@ -1274,6 +1274,15 @@ target_link_libraries(test_phi_dense_convert PRIVATE lsxcommon Catch2::Catch2Wit
 lsx_copy_arrow_dlls(test_phi_dense_convert)
 
 
+# ── Cosmos3-Edge converter test (und pathway only, ballast counted) ──
+add_executable(test_cosmos_dense_convert test_cosmos_dense_convert.cpp)
+target_compile_definitions(test_cosmos_dense_convert PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+)
+target_link_libraries(test_cosmos_dense_convert PRIVATE lsxcommon Catch2::Catch2WithMain)
+lsx_copy_arrow_dlls(test_cosmos_dense_convert)
+
+
 # ── Granite-4.2-30B loader test (pinned upload, topology, fused gate_up) ──
 add_executable(test_granite_dense_loader test_granite_dense_loader.cpp)
 target_compile_definitions(test_granite_dense_loader PRIVATE

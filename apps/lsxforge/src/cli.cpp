@@ -19,7 +19,8 @@ Resolution ResolvePipeline(const Flags &flags)
         flags.gemma4dense ||
         flags.nemotron || flags.nemotron_nvfp4 || flags.gigachat ||
         flags.gigachat4 || flags.gigachat4_708b ||
-        flags.glmflash || flags.granite || flags.phi || flags.dory || flags.mimo ||
+        flags.glmflash || flags.granite || flags.phi || flags.dory ||
+        flags.cosmos || flags.mimo ||
         flags.alice || flags.minimax || flags.minimax_flash || flags.hy ||
         flags.hy_simulmt ||
         flags.flint ||
@@ -67,6 +68,7 @@ Resolution ResolvePipeline(const Flags &flags)
              {Pipeline::kGraniteSwitch, flags.granite_switch}},
             {"--phi", {Pipeline::kPhi, flags.phi}},
             {"--dory", {Pipeline::kDory, flags.dory}},
+            {"--cosmos", {Pipeline::kCosmos, flags.cosmos}},
             {"--alice", {Pipeline::kAlice, flags.alice}},
             {"--xing", {Pipeline::kXing, flags.xing}},
             {"--mistral", {Pipeline::kMistral, flags.mistral}},

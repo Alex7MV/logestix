@@ -43,6 +43,7 @@ add_library(lsxcommon STATIC
     src/phi_dense_convert.cpp
     src/phi_dense_load.cpp
     src/phi_dense_model.cpp
+    src/cosmos_dense_convert.cpp
     src/dory_dense_convert.cpp
     src/dory_dense_load.cpp
     src/dory_dense_model.cpp

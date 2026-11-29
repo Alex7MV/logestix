@@ -58,6 +58,7 @@
 #include "lsxcommon/granite_dense_switch_convert.h"
 #include "lsxcommon/phi_dense_convert.h"
 #include "lsxcommon/dory_dense_convert.h"
+#include "lsxcommon/cosmos_dense_convert.h"
 #include "lsxcommon/deepseek_moe_repack.h"
 #include "lsxcommon/deepseek_moe_v41_convert.h"
 #include "lsxcommon/deepseek_moe_pro_convert.h"
@@ -131,6 +132,10 @@ ABSL_FLAG(bool, phi, false, "phi-4 (dense) conversion pipeline");
 ABSL_FLAG(bool, dory, false,
           "NVIDIA-Nemotron-Labs-Dory1.0-4B (looped nGPT) conversion "
           "pipeline");
+ABSL_FLAG(bool, cosmos, false,
+          "nvidia/Cosmos3-Edge text (Reasoner) tower conversion pipeline: "
+          "reads <ckpt>/transformer/, strips and counts the generation "
+          "pathway, the vision encoder and the VAE");
 ABSL_FLAG(bool, mimo, false,
           "MiMo-V2.6-Flash-RL (hybrid SWA/full sparse MoE) conversion pipeline");
 ABSL_FLAG(bool, kimi_k3, false,
@@ -262,6 +267,7 @@ int main(int argc, char* argv[]) {
     bool granite_switch = absl::GetFlag(FLAGS_granite_switch);
     bool phi = absl::GetFlag(FLAGS_phi);
     bool dory = absl::GetFlag(FLAGS_dory);
+    bool cosmos_flag = absl::GetFlag(FLAGS_cosmos);
     bool mimo = absl::GetFlag(FLAGS_mimo);
     bool kimi_k3 = absl::GetFlag(FLAGS_kimi_k3);
     bool kimi_k31_pro = absl::GetFlag(FLAGS_kimi_k31_pro);
@@ -388,6 +394,7 @@ int main(int argc, char* argv[]) {
     flags.granite_switch = granite_switch;
     flags.phi = phi;
     flags.dory = dory;
+    flags.cosmos = cosmos_flag;
     flags.mimo = mimo;
     flags.kimi_k3 = kimi_k3;
     flags.kimi_k31_pro = kimi_k31_pro;
@@ -697,6 +704,11 @@ int main(int argc, char* argv[]) {
             st = lsxcommon::phi::RecomputePhiVram(input_path, output_path);
         else if (json.find("logestix-dory") != std::string::npos)
             st = lsxcommon::dory::RecomputeDoryVram(input_path, output_path);
+        // cosmos writes no format tag (layout 2 + model name is the identity),
+        // so the dispatch is on the index's `model` field, which the converter
+        // pins to "Cosmos3-Edge".
+        else if (json.find("\"model\": \"Cosmos3-Edge\"") != std::string::npos)
+            st = lsxcommon::cosmos::RecomputeCosmosVram(input_path, output_path);
         else
             st = lsxcommon::RecomputeVramBlock(input_path, output_path);
         if (!st.ok()) {
@@ -1004,6 +1016,21 @@ int main(int argc, char* argv[]) {
             return finish(1);
         }
         lsxcommon::log::info("dory conversion complete");
+        return finish(0);
+    }
+
+    case lsxforge::Pipeline::kCosmos: {
+        lsxcommon::log::info(
+            "Cosmos3-Edge text-tower pipeline (und pathway only; gen/vision/"
+            "VAE stripped and counted)");
+        auto st = lsxcommon::cosmos::ConvertCosmosModel(input_path, output_path,
+                                                        codec_profile);
+        if (!st.ok()) {
+            lsxcommon::log::error(
+                absl::StrFormat("cosmos conversion failed: %s", st.ToString()));
+            return finish(1);
+        }
+        lsxcommon::log::info("cosmos conversion complete");
         return finish(0);
     }
 

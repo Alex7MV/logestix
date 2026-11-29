@@ -46,6 +46,7 @@ enum class Pipeline {
     kGraniteSwitch,
     kPhi,
     kDory,
+    kCosmos,
     kMimo,
     kAlice,
     kXing,
@@ -104,6 +105,7 @@ struct Flags {
     bool granite_switch = false;
     bool phi = false;
     bool dory = false;
+    bool cosmos = false;
     bool mimo = false;
     bool alice = false;
     bool xing = false;
