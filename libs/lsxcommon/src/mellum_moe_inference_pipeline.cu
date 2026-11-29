@@ -6,7 +6,6 @@
 // a fresh object, on an already-freed object and after a failed Load.
 #include "lsxcommon/mellum_moe_inference_pipeline.h"
 
-#include "lsx_kernels_act.cuh"
 #include "lsx_kernels_math.cuh"
 
 #include "lsxcommon/lsx_attn_inference.h"
@@ -214,6 +213,70 @@ inline cudaError_t RoutedAccumulate(cudaStream_t stream, float *acc,
     return cudaGetLastError();
 }
 
+// Fused FFN intermediate: silu(gate)*up in FP32, block absmax, power-of-two
+// prescale, FP16 store — ONE launch. The unfused form was four launches per
+// layer per token (112 per token across 28 layers), each a 1-block kernel, and
+// at ~2 us of launch latency that is ~3% of a 7 ms step.
+//
+// One block is enough because the intermediate is K*I = 7168 elements: 28 per
+// thread at 256 threads. The product is written to a scratch row so the second
+// pass re-reads it after the reduction instead of keeping 28 floats per thread
+// live across __syncthreads.
+__global__ void swiglu_prescale_kernel(const __half *__restrict__ gate,
+                                       const __half *__restrict__ up,
+                                       float *__restrict__ sw,
+                                       __half *__restrict__ out, int n,
+                                       float *__restrict__ alpha_out)
+{
+    __shared__ float red[256];
+    float local = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float g = __half2float(gate[i]);
+        const float u = __half2float(up[i]);
+        // expf, not __expf: this is the neutral SwigluF32Kernel's
+        // ExpFlavor::Precise form. The fast exp moved the logits hash, which is
+        // the bit-exactness the gates record.
+        const float v = __fdiv_rn(g, __fadd_rn(1.0f, expf(-g))) * u;
+        sw[i] = v;
+        local = fmaxf(local, fabsf(v));
+    }
+    red[threadIdx.x] = local;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (threadIdx.x < s)
+            red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + s]);
+        __syncthreads();
+    }
+    // Smallest power of two keeping absmax/alpha inside the FP16 headroom; the
+    // reciprocal is exact, so the store and the later accumulate round-trip
+    // without losing bits (see MellumFfnInvPrescale for the host contract).
+    if (threadIdx.x == 0) {
+        const float a = red[0];
+        float alpha = 1.0f;
+        if (a > kFfnFp16Headroom) {
+            int k = 0;
+            for (float t = kFfnFp16Headroom; t < a && k < 60; t *= 2.0f) ++k;
+            alpha = ldexpf(1.0f, k);
+        }
+        red[0] = alpha;
+        *alpha_out = alpha;
+    }
+    __syncthreads();
+    const float inv = 1.0f / red[0];
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        out[i] = __float2half(__fmul_rn(sw[i], inv));
+}
+
+inline cudaError_t SwigluPrescale(cudaStream_t stream, const __half *gate,
+                                  const __half *up, float *sw, __half *out,
+                                  int n, float *alpha_out)
+{
+    if (n <= 0 || n > 65536) return cudaErrorInvalidValue;
+    swiglu_prescale_kernel<<<1, 256, 0, stream>>>(gate, up, sw, out, n,
+                                                  alpha_out);
+    return cudaGetLastError();
+}
+
 // ── FP32 residual stream ────────────────────────────────────────────────────
 //
 // The residual is FP32, not the checkpoint's own BF16. Measured, not assumed:
@@ -408,7 +471,7 @@ gpu::InferenceResult RunMellumInference(
         // + alpha/inv_alpha. The F32 product is what lets the intermediate be
         // pre-scaled instead of overflowing FP16 (measured, see the header).
         const size_t float_bytes = (static_cast<size_t>(2) * H +
-                                    static_cast<size_t>(K) * I + 2) *
+                                    static_cast<size_t>(K) * I + 1) *
                                    sizeof(float);
         const size_t need = half_bytes + float_bytes + 64;
         if (scratch.arena_bytes < need) {
@@ -437,8 +500,7 @@ gpu::InferenceResult RunMellumInference(
         float *d_resid = reinterpret_cast<float *>(h);
         float *d_acc = d_resid + H;
         float *d_sw = d_acc + H;               // [K*I] F32 swiglu product
-        float *d_alpha = d_sw + static_cast<size_t>(K) * I;
-        float *d_inv_alpha = d_alpha + 1;      // [1] each
+        float *d_alpha = d_sw + static_cast<size_t>(K) * I;   // [1]
 
         const MellumAttnScratch attn_scratch{d_q, d_k, d_v, d_attn};
 
@@ -515,8 +577,11 @@ gpu::InferenceResult RunMellumInference(
                 // The second plane is a property of the TREE, not a runtime
                 // switch: a loader that found it always uses it, so no env knob
                 // can silently degrade the numerics a gate measured.
-                const bool has_res = lw.expert_res_slab != nullptr &&
-                                     !lw.packed_gate_res.empty();
+                // Per-projection planes: a tree may carry a subset.
+                const bool has_res_gate = lw.has_res_gate;
+                const bool has_res_up = lw.has_res_up;
+                const bool has_res_down = lw.has_res_down;
+                const bool has_res = has_res_gate || has_res_up || has_res_down;
                 const auto tag = [&](const char *what) {
                     return absl::StrCat(what, " l", l);
                 };
@@ -607,19 +672,30 @@ gpu::InferenceResult RunMellumInference(
                     sc_down[static_cast<size_t>(k)] = lw.scales_down[ui];
                     gs_down[static_cast<size_t>(k)] = lw.gs_down[ui];
                     if (has_res) {
-                        pk_gate_r[static_cast<size_t>(k)] =
-                            lw.packed_gate_res[ui];
-                        sc_gate_r[static_cast<size_t>(k)] =
-                            lw.scales_gate_res[ui];
-                        gs_gate_r[static_cast<size_t>(k)] = lw.gs_gate_res[ui];
-                        pk_up_r[static_cast<size_t>(k)] = lw.packed_up_res[ui];
-                        sc_up_r[static_cast<size_t>(k)] = lw.scales_up_res[ui];
-                        gs_up_r[static_cast<size_t>(k)] = lw.gs_up_res[ui];
-                        pk_down_r[static_cast<size_t>(k)] =
-                            lw.packed_down_res[ui];
-                        sc_down_r[static_cast<size_t>(k)] =
-                            lw.scales_down_res[ui];
-                        gs_down_r[static_cast<size_t>(k)] = lw.gs_down_res[ui];
+                        if (has_res_gate) {
+                            pk_gate_r[static_cast<size_t>(k)] =
+                                lw.packed_gate_res[ui];
+                            sc_gate_r[static_cast<size_t>(k)] =
+                                lw.scales_gate_res[ui];
+                            gs_gate_r[static_cast<size_t>(k)] =
+                                lw.gs_gate_res[ui];
+                        }
+                        if (has_res_up) {
+                            pk_up_r[static_cast<size_t>(k)] =
+                                lw.packed_up_res[ui];
+                            sc_up_r[static_cast<size_t>(k)] =
+                                lw.scales_up_res[ui];
+                            gs_up_r[static_cast<size_t>(k)] =
+                                lw.gs_up_res[ui];
+                        }
+                        if (has_res_down) {
+                            pk_down_r[static_cast<size_t>(k)] =
+                                lw.packed_down_res[ui];
+                            sc_down_r[static_cast<size_t>(k)] =
+                                lw.scales_down_res[ui];
+                            gs_down_r[static_cast<size_t>(k)] =
+                                lw.gs_down_res[ui];
+                        }
                     }
                 }
 
@@ -628,7 +704,7 @@ gpu::InferenceResult RunMellumInference(
                     stream, d_normed, pk_gate.data(), sc_gate.data(),
                     gs_gate.data(), K, 0, d_gate, H, I, false);
                 if (e != cudaSuccess) return fail(e, tag("w1"));
-                if (has_res) {
+                if (has_res_gate) {
                     // Second plane: ONE more batched GEMV with acc=true, so the
                     // arithmetic is "base dot rounds, then the residual dot adds
                     // and rounds once more" — the ~8-effective-bit class.
@@ -641,45 +717,28 @@ gpu::InferenceResult RunMellumInference(
                     stream, d_normed, pk_up.data(), sc_up.data(), gs_up.data(), K,
                     0, d_up, H, I, false);
                 if (e != cudaSuccess) return fail(e, tag("w3"));
-                if (has_res) {
+                if (has_res_up) {
                     e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatch(
                         stream, d_normed, pk_up_r.data(), sc_up_r.data(),
                         gs_up_r.data(), K, 0, d_up, H, I, true);
                     if (e != cudaSuccess) return fail(e, tag("w3 res"));
                 }
                 {
-                    const int64_t kn = static_cast<int64_t>(K) * I;
-                    const int blocks = static_cast<int>((kn + 255) / 256);
-                    // F32 product -> absmax -> power-of-two prescale -> FP16.
-                    // Storing the product straight into FP16 overflows: measured
-                    // 1211 NaN + 1096 inf of 18432 at layer 26 on the real tree,
-                    // max finite 45184 against a 65504 ceiling.
-                    lsxcommon::kernels::SwigluF32Kernel
-                        <<<blocks, 256, 0, stream>>>(d_gate, d_up, d_sw,
-                                                     static_cast<int>(kn), 0.0f);
-                    e = cudaGetLastError();
-                    if (e != cudaSuccess) return fail(e, tag("swiglu f32"));
-                    lsxcommon::kernels::SwigluAbsMaxKernel<<<1, 256, 0, stream>>>(
-                        d_sw, d_alpha + 1, static_cast<int>(kn));
-                    e = cudaGetLastError();
-                    if (e != cudaSuccess) return fail(e, tag("swiglu absmax"));
-                    // Absmax lands in d_alpha[1] temporarily; AlphaKernel writes
-                    // alpha into [0] and 1/alpha into [1] (in place).
-                    lsxcommon::kernels::SwigluAlphaKernel<<<1, 1, 0, stream>>>(
-                        d_alpha + 1, d_alpha, d_inv_alpha);
-                    e = cudaGetLastError();
-                    if (e != cudaSuccess) return fail(e, tag("swiglu alpha"));
-                    lsxcommon::kernels::SwigluStoreScaledKernel
-                        <<<blocks, 256, 0, stream>>>(d_sw, d_inv_alpha, d_gate,
-                                                     static_cast<int>(kn));
-                    e = cudaGetLastError();
-                    if (e != cudaSuccess) return fail(e, tag("swiglu store"));
+                    // F32 product -> absmax -> power-of-two prescale -> FP16, in
+                    // ONE launch. Storing the product straight into FP16
+                    // overflows: measured 1211 NaN + 1096 inf of 18432 at layer
+                    // 26 on the real tree, max finite 45184 against a 65504
+                    // ceiling.
+                    const int kn = K * I;
+                    e = SwigluPrescale(stream, d_gate, d_up, d_sw, d_gate, kn,
+                                       d_alpha);
+                    if (e != cudaSuccess) return fail(e, tag("swiglu"));
                 }
                 e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatch(
                     stream, d_gate, pk_down.data(), sc_down.data(),
                     gs_down.data(), K, I, d_exp, I, H, false);
                 if (e != cudaSuccess) return fail(e, tag("w2"));
-                if (has_res) {
+                if (has_res_down) {
                     e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatch(
                         stream, d_gate, pk_down_r.data(), sc_down_r.data(),
                         gs_down_r.data(), K, I, d_exp, I, H, true);

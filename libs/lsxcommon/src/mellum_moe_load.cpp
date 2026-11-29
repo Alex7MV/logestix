@@ -642,6 +642,7 @@ bool LoadMellumWeights(const std::string &model_path, MellumPinnedWeights &pw,
                     MellumExpertRecord rec;
                 };
                 std::vector<ResStaged> rstaged(static_cast<size_t>(E));
+                bool has_gate = false, has_up = false, has_down = false;
                 int64_t rtotal = 0;
                 for (int k = 0; k < E; ++k) {
                     const std::string stem =
@@ -650,44 +651,62 @@ bool LoadMellumWeights(const std::string &model_path, MellumPinnedWeights &pw,
                     st.w1 = FindNvfp4Suffix(*rv, stem + "gate_proj.weight.res");
                     st.w3 = FindNvfp4Suffix(*rv, stem + "up_proj.weight.res");
                     st.w2 = FindNvfp4Suffix(*rv, stem + "down_proj.weight.res");
-                    if (!st.w1 || !st.w2 || !st.w3) {
+                    // A subset is a legitimate tree (the converter writes the
+                    // cheapest placement that clears the gates), but EVERY expert
+                    // must agree on which projections carry one — a per-expert
+                    // disagreement is a broken artifact.
+                    const int present = (st.w1 ? 1 : 0) + (st.w2 ? 1 : 0) +
+                                        (st.w3 ? 1 : 0);
+                    if (k == 0) {
+                        has_gate = st.w1 != nullptr;
+                        has_up = st.w3 != nullptr;
+                        has_down = st.w2 != nullptr;
+                    } else if ((has_gate != (st.w1 != nullptr)) ||
+                               (has_up != (st.w3 != nullptr)) ||
+                               (has_down != (st.w2 != nullptr))) {
                         error = absl::StrCat("layer_", l, " residual: expert ", k,
-                                             " incomplete");
+                                             " disagrees with expert 0 about "
+                                             "which projections carry a plane");
+                        pw.Free();
+                        return false;
+                    }
+                    if (present == 0) {
+                        error = absl::StrCat("layer_", l, " residual: expert ", k,
+                                             " carries no plane at all");
                         pw.Free();
                         return false;
                     }
                     const int64_t want = gate_elems / 2;
-                    if (st.w1->packed_bytes != want ||
-                        st.w3->packed_bytes != want ||
-                        st.w2->packed_bytes != want) {
-                        error = absl::StrCat("layer_", l, " residual: expert ", k,
-                                             " packed size mismatch");
-                        pw.Free();
-                        return false;
-                    }
+                    for (const DenseNvfp4View *v : {st.w1, st.w2, st.w3})
+                        if (v && v->packed_bytes != want) {
+                            error = absl::StrCat("layer_", l, " residual: expert ",
+                                                 k, " packed size mismatch");
+                            pw.Free();
+                            return false;
+                        }
                     auto &r = st.rec;
-                    r.w1_off = rtotal;
-                    r.w1_bytes = st.w1->packed_bytes;
-                    rtotal += r.w1_bytes;
-                    r.w2_off = rtotal;
-                    r.w2_bytes = st.w2->packed_bytes;
-                    rtotal += r.w2_bytes;
-                    r.w3_off = rtotal;
-                    r.w3_bytes = st.w3->packed_bytes;
-                    rtotal += r.w3_bytes;
-                    r.gs1 = st.w1->global_scale;
-                    r.gs2 = st.w2->global_scale;
-                    r.gs3 = st.w3->global_scale;
+                    auto place = [&rtotal](const DenseNvfp4View *v, int64_t &off,
+                                           int64_t &bytes, float &gs) {
+                        if (!v) { off = rtotal; bytes = 0; gs = 1.0f; return; }
+                        off = rtotal;
+                        bytes = v->packed_bytes;
+                        gs = v->global_scale;
+                        rtotal += bytes;
+                    };
+                    place(st.w1, r.w1_off, r.w1_bytes, r.gs1);
+                    place(st.w2, r.w2_off, r.w2_bytes, r.gs2);
+                    place(st.w3, r.w3_off, r.w3_bytes, r.gs3);
                     rtotal = AlignUp16(rtotal);
-                    r.s1_off = rtotal;
-                    r.s1_bytes = st.w1->scale_bytes;
-                    rtotal += r.s1_bytes;
-                    r.s2_off = rtotal;
-                    r.s2_bytes = st.w2->scale_bytes;
-                    rtotal += r.s2_bytes;
-                    r.s3_off = rtotal;
-                    r.s3_bytes = st.w3->scale_bytes;
-                    rtotal += r.s3_bytes;
+                    auto place_s = [&rtotal](const DenseNvfp4View *v, int64_t &off,
+                                             int64_t &bytes) {
+                        if (!v) { off = rtotal; bytes = 0; return; }
+                        off = rtotal;
+                        bytes = v->scale_bytes;
+                        rtotal += bytes;
+                    };
+                    place_s(st.w1, r.s1_off, r.s1_bytes);
+                    place_s(st.w2, r.s2_off, r.s2_bytes);
+                    place_s(st.w3, r.s3_off, r.s3_bytes);
                 }
                 void *rslab = nullptr;
                 if (cudaMalloc(&rslab, static_cast<size_t>(rtotal)) !=
@@ -704,12 +723,18 @@ bool LoadMellumWeights(const std::string &model_path, MellumPinnedWeights &pw,
                     const auto &st = rstaged[static_cast<size_t>(k)];
                     const auto &r = st.rec;
                     for (const auto [off, bytes, src] :
-                         {std::tuple{r.w1_off, r.w1_bytes, st.w1->packed},
-                          {r.w2_off, r.w2_bytes, st.w2->packed},
-                          {r.w3_off, r.w3_bytes, st.w3->packed},
-                          {r.s1_off, r.s1_bytes, st.w1->scales},
-                          {r.s2_off, r.s2_bytes, st.w2->scales},
-                          {r.s3_off, r.s3_bytes, st.w3->scales}}) {
+                         {std::tuple{r.w1_off, r.w1_bytes,
+                                     st.w1 ? st.w1->packed : nullptr},
+                          {r.w2_off, r.w2_bytes,
+                           st.w2 ? st.w2->packed : nullptr},
+                          {r.w3_off, r.w3_bytes,
+                           st.w3 ? st.w3->packed : nullptr},
+                          {r.s1_off, r.s1_bytes,
+                           st.w1 ? st.w1->scales : nullptr},
+                          {r.s2_off, r.s2_bytes,
+                           st.w2 ? st.w2->scales : nullptr},
+                          {r.s3_off, r.s3_bytes,
+                           st.w3 ? st.w3->scales : nullptr}}) {
                         if (bytes == 0) continue;
                         if (cudaMemcpy(lw.expert_res_slab + off, src,
                                        static_cast<size_t>(bytes),
@@ -722,6 +747,9 @@ bool LoadMellumWeights(const std::string &model_path, MellumPinnedWeights &pw,
                     }
                     lw.experts_res.push_back(r);
                 }
+                lw.has_res_gate = has_gate;
+                lw.has_res_up = has_up;
+                lw.has_res_down = has_down;
                 const size_t rn = static_cast<size_t>(E);
                 lw.packed_gate_res.assign(rn, nullptr);
                 lw.packed_down_res.assign(rn, nullptr);
@@ -734,12 +762,18 @@ bool LoadMellumWeights(const std::string &model_path, MellumPinnedWeights &pw,
                 lw.gs_up_res.assign(rn, 1.0f);
                 for (size_t k = 0; k < rn; ++k) {
                     const auto &r = lw.experts_res[k];
-                    lw.packed_gate_res[k] = lw.expert_res_slab + r.w1_off;
-                    lw.scales_gate_res[k] = lw.expert_res_slab + r.s1_off;
-                    lw.packed_down_res[k] = lw.expert_res_slab + r.w2_off;
-                    lw.scales_down_res[k] = lw.expert_res_slab + r.s2_off;
-                    lw.packed_up_res[k] = lw.expert_res_slab + r.w3_off;
-                    lw.scales_up_res[k] = lw.expert_res_slab + r.s3_off;
+                    lw.packed_gate_res[k] =
+                        has_gate ? lw.expert_res_slab + r.w1_off : nullptr;
+                    lw.scales_gate_res[k] =
+                        has_gate ? lw.expert_res_slab + r.s1_off : nullptr;
+                    lw.packed_down_res[k] =
+                        has_down ? lw.expert_res_slab + r.w2_off : nullptr;
+                    lw.scales_down_res[k] =
+                        has_down ? lw.expert_res_slab + r.s2_off : nullptr;
+                    lw.packed_up_res[k] =
+                        has_up ? lw.expert_res_slab + r.w3_off : nullptr;
+                    lw.scales_up_res[k] =
+                        has_up ? lw.expert_res_slab + r.s3_off : nullptr;
                     lw.gs_gate_res[k] = r.gs1;
                     lw.gs_down_res[k] = r.gs2;
                     lw.gs_up_res[k] = r.gs3;

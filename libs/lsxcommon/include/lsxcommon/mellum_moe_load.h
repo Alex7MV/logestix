@@ -78,6 +78,10 @@ struct MellumLayerWeights {
     std::vector<const uint8_t *> packed_down_res, scales_down_res;
     std::vector<const uint8_t *> packed_up_res, scales_up_res;
     std::vector<float> gs_gate_res, gs_down_res, gs_up_res;
+    // Which projections actually carry a plane. A tree may carry a SUBSET: the
+    // converter writes the cheapest set that clears the gates (measured, see
+    // docs/model-reports), and the decode then accumulates only those.
+    bool has_res_gate = false, has_res_up = false, has_res_down = false;
     bool loaded = false;
 };
 

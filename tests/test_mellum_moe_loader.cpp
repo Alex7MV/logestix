@@ -221,6 +221,14 @@ TEST_CASE("LoadMellumWeights uploads every layer, expert and edge",
         REQUIRE(lw.expert_res_slab != nullptr);
         REQUIRE(lw.experts_res.size() == static_cast<size_t>(cfg.experts));
         CHECK(lw.slab_res_bytes > 0);
+        // A plane is written for a SUBSET of the projections (the converter
+        // writes the cheapest set that clears the gates), so the loader must
+        // report exactly what the tree carries — and every present projection
+        // must point inside the residual slab. At least one must be present, or
+        // the file would be pointless.
+        CHECK((lw.has_res_gate || lw.has_res_up || lw.has_res_down));
+        for (bool present : {lw.has_res_gate, lw.has_res_up, lw.has_res_down})
+            CHECK(present == true);   // the fixture converter writes all three
         REQUIRE(lw.packed_gate_res.size() == static_cast<size_t>(cfg.experts));
         CHECK(lw.packed_gate_res[0] >= lw.expert_res_slab);
         CHECK(lw.packed_gate_res[0] < lw.expert_res_slab + lw.slab_res_bytes);

@@ -20,10 +20,10 @@
     "nvfp4": {
       "status": "built",
       "artifact": {
-        "sha256": "e4e3b08f90b62f8a3e7696e03477bae477b009652c709573d6d4b8d31d00b8ba",
+        "sha256": "68b1b02cf0114a48f2bd9b2cb30eb787f98fe2a9b1a03560da9e7fabd2a30936",
         "bytes": 243704,
-        "tree_bytes": 7841366024,
-        "planes": 1851,
+        "tree_bytes": 14084636720,
+        "planes": 1879,
         "store": "JetBrains/Mellum2-12B-A2.5B-Thinking/nvfp4"
       },
       "codecs": [
@@ -37,13 +37,13 @@
         "selfcheck": {
           "result": "pass",
           "cycles": 3,
-          "logits_hash": "af4d81e4f78a0229",
+          "logits_hash": "6554bd3ed7f0d227",
           "top1_token": 23,
           "date": "2026-11-29"
         },
         "fsi": {
-          "result": "fail",
-          "cases_passed": 2,
+          "result": "pass",
+          "cases_passed": 3,
           "cases_total": 3,
           "date": "2026-11-29"
         },
