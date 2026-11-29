@@ -153,10 +153,25 @@ if(NOT DEFINED CUDAToolkit_INCLUDE_DIRS)
 endif()
 list(GET CUDAToolkit_INCLUDE_DIRS 0 _lsx_cuda_inc)
 # Band = the CCCL minors the repository accepts from the toolkit. Floor tracks
-# the CTK floor (13.2 -> CCCL 3.2.0, see test_cuda_toolkit_guard); ceiling is the
-# first unvalidated minor — a forward jump past it forces a deliberate
-# re-validation (fast suite + a device selfcheck) before the band is widened.
-set(LSX_CCCL_BAND_MIN 3002000)
+# the OLDEST supported toolkit, which is JetPack 6.2.1's CUDA 12.6 and therefore
+# CCCL 2.5.0 — the same floor the CUDA-runtime check carries (kMinCudaRuntime ==
+# 12060 in tests/test_cuda_toolkit_rules.h). The ceiling is the first unvalidated
+# minor — a forward jump past it forces a deliberate re-validation (fast suite +
+# a device selfcheck) before the band is widened.
+#
+# WHY THE FLOOR MOVED DOWN RATHER THAN A SECOND BAND BEING ADDED
+#
+# The band has always been monotone ("CCCL >= floor and < ceiling"), not an
+# allowlist of exact versions, so it now spans 2.5.0 (Orin) .. 3.5.x (CUDA 13.5).
+# A toolkit in between (CCCL 2.6-3.1) is accepted by construction; none ships in
+# a supported toolkit, and inventing a hole there would need two intervals and a
+# second predicate in three places for no operator-visible gain.
+#
+# The four numbers below are mirrored in tests/test_cuda_toolkit_rules.h
+# (kCcclFloor / kCcclCeiling) because CMake cannot read a C++ header;
+# `toolkit rules: the CCCL band spans both supported toolkit families` fails the
+# moment the two disagree.
+set(LSX_CCCL_BAND_MIN 2005000)
 set(LSX_CCCL_BAND_MAX 3006000)
 # CUDA 13 bundles CCCL under <include>/cccl (cub/cuda/nv/thrust); other layouts
 # (and some Windows installs) place it at the include root. Accept either so the

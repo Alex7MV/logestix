@@ -1641,7 +1641,12 @@ lsx_add_test(NAME test_arch_support_guard LABEL fast LINK lsxcommon
 
 lsx_add_test(NAME test_cuda_toolkit_rules LABEL fast
     INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}"
-    DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
+    DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\""
+    # The band, from the same variables the configure-time guard reads: the
+    # arithmetic cases pin kCcclFloor/kCcclCeiling AND compare them to these, so
+    # a CMake-side drift is a red test rather than a silent divergence.
+    DEFINE "LSX_CCCL_VERSION_MIN=${LSX_CCCL_BAND_MIN}"
+    DEFINE "LSX_CCCL_VERSION_MAX=${LSX_CCCL_BAND_MAX}")
 
 # One OBJECT lib + executable per .cu test file. The previous shared
 # `test_qwen_cu` object library linked ALL 14 files into EVERY executable:

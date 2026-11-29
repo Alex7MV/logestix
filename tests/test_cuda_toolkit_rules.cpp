@@ -25,12 +25,22 @@
 #include <vector>
 
 namespace fs = std::filesystem;
+using cuda_toolkit::CcclBandProblem;
 using cuda_toolkit::kFp4HeaderRuntime;
 using cuda_toolkit::kMinCudaRuntime;
 using cuda_toolkit::RuntimeFloorProblem;
 
 #ifndef LSX_SOURCE_DIR
 #define LSX_SOURCE_DIR "."
+#endif
+
+// Handed in by tests/CMakeLists.txt from the SAME variables the configure-time
+// guard uses (root CMakeLists.txt), so a drift between the two is a red test.
+#ifndef LSX_CCCL_VERSION_MIN
+#error "tests/CMakeLists.txt must pass LSX_CCCL_VERSION_MIN"
+#endif
+#ifndef LSX_CCCL_VERSION_MAX
+#error "tests/CMakeLists.txt must pass LSX_CCCL_VERSION_MAX"
 #endif
 
 namespace {
@@ -93,6 +103,37 @@ TEST_CASE("toolkit rules: the floor is CUDA 12.6, not a vendor release",
     CHECK(below.find("12.6") != std::string::npos);
     CHECK_FALSE(RuntimeFloorProblem(11080).empty());
     CHECK_FALSE(RuntimeFloorProblem(0).empty());
+}
+
+TEST_CASE("toolkit rules: the CCCL band spans both supported toolkit families",
+          "[cuda_toolkit_rules]") {
+    // Two toolkit families build this tree: JetPack 6.2.1 / CUDA 12.6 on Orin
+    // (bundles CCCL 2.5.0) and CUDA 13.2-13.5 on x86 (bundles CCCL 3.2-3.5).
+    // A band whose floor sat at 3.2.0 refused the JetPack toolkit at configure
+    // time, so the floor moves down to the JetPack bundle — the same place the
+    // CUDA-runtime floor sits (kMinCudaRuntime == 12060), for the same reason.
+    CHECK(cuda_toolkit::kCcclFloor == 2005000);
+    CHECK(cuda_toolkit::kCcclCeiling == 3006000);
+
+    // Both validated toolkits inside the band.
+    CHECK(CcclBandProblem(2005000).empty());   // JetPack 6.2.1 / CUDA 12.6
+    CHECK(CcclBandProblem(3002000).empty());   // CUDA 13.2
+    CHECK(CcclBandProblem(3005000).empty());   // CUDA 13.5
+
+    // Below the floor and at/above the ceiling are refused, and the message
+    // names the numbers so the operator learns what to install instead.
+    const auto stale = CcclBandProblem(2004000);
+    CHECK_FALSE(stale.empty());
+    CHECK(stale.find("2005000") != std::string::npos);
+    const auto ahead = CcclBandProblem(3006000);
+    CHECK_FALSE(ahead.empty());
+    CHECK(ahead.find("3006000") != std::string::npos);
+
+    // ONE source of truth: the numbers the root CMakeLists.txt hands to the
+    // configure-time guard (and to test_core's STATIC_REQUIREs) must be these,
+    // or the two halves of the guard drift apart silently.
+    CHECK(LSX_CCCL_VERSION_MIN == cuda_toolkit::kCcclFloor);
+    CHECK(LSX_CCCL_VERSION_MAX == cuda_toolkit::kCcclCeiling);
 }
 
 TEST_CASE("toolkit rules: the fp4 header threshold is a fact about the header",
