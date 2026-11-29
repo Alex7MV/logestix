@@ -336,8 +336,13 @@ cudaError_t CosmosKvCache::Allocate(const CosmosPinnedWeights &pw,
 {
     Free();
     if (max_total_rows <= 0 || pw.layers.empty()) return cudaErrorInvalidValue;
-    const size_t row_elems =
-        static_cast<size_t>(frozen::kKvSize);
+    // The row width comes from the ARTIFACT's topology, never from the frozen
+    // passport: a synthetic fixture is 2 kv-heads x 8 dims, and sizing the cache
+    // from the passport (1024) would allocate 64x too much while a smaller
+    // passport would have written past the end.
+    const size_t row_elems = static_cast<size_t>(pw.top.num_key_value_heads) *
+                             static_cast<size_t>(pw.top.head_dim);
+    if (row_elems == 0) return cudaErrorInvalidValue;
     const size_t elems = pw.layers.size() * static_cast<size_t>(max_total_rows) *
                          row_elems;
     const size_t bytes = elems * sizeof(__half);
