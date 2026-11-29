@@ -158,6 +158,8 @@ bool mellum_tensor_has_residual(MellumTensorKind kind)
            kind == MellumTensorKind::AttnV || kind == MellumTensorKind::AttnO;
 }
 
+bool mellum_experts_have_residual() { return true; }
+
 // ── config.json ─────────────────────────────────────────────────────────────
 
 MellumTopology ParseMellumConfig(const std::string &input_dir)
@@ -659,6 +661,12 @@ arrow::Status ConvertMellumModel(const std::string &input_dir,
     int experts_done = 0;
     int last_pct = -1;
     for (int l = 0; l < top.num_layers; ++l) {
+        // Residual planes of this layer's experts, collected here and written as
+        // ONE file beside the expert files (DenseNvfp4Schema, `.res` names). A
+        // separate file per layer keeps the shared ExpertSchema untouched while
+        // giving the decode a second plane to accumulate with acc=true.
+        std::vector<DenseNvfp4Record> layer_res;
+        layer_res.reserve(static_cast<size_t>(top.num_experts) * 3);
         for (int e = 0; e < top.num_experts; ++e) {
             const int pct =
                 experts_total > 0 ? (100 * experts_done) / experts_total : 100;
@@ -707,6 +715,29 @@ arrow::Status ConvertMellumModel(const std::string &input_dir,
                                    recs[k].dtype, recs[k]))
                     return arrow::Status::IOError("quantize failed: ", name);
             }
+            // Residual planes for the three projections, computed from the
+            // source bytes and the base triple just quantized.
+            for (int k = 0; k < 3; ++k) {
+                const std::string name = stem + kLeaf[k];
+                auto it = expert_index.find(name);
+                auto data2 = ReadTensorData(input_dir, *it->second.shard,
+                                            *it->second.info);
+                if (data2.empty()) return arrow::Status::IOError(
+                    "failed to re-read expert tensor: ", name);
+                DenseNvfp4Record res;
+                res.name = name + ".res";
+                res.shape = recs[k].shape;
+                res.dtype = recs[k].dtype;
+                if (!gpu::quantize_residual_tensor_gpu(
+                        data2.data(), it->second.info->numel(),
+                        recs[k].dtype, recs[k].shape, recs[k].packed,
+                        recs[k].scales, recs[k].global_scale, res.packed,
+                        res.scales, res.global_scale))
+                    return arrow::Status::IOError(
+                        "GPU residual quantization failed for ", name);
+                layer_res.push_back(std::move(res));
+            }
+
             PackedExpert pe;
             pe.w1_packed = std::move(recs[0].packed);
             pe.w1_scales = std::move(recs[0].scales);
@@ -723,6 +754,10 @@ arrow::Status ConvertMellumModel(const std::string &input_dir,
             ARROW_RETURN_NOT_OK(
                 WriteExpertArrow(ExpertArrowPath(base, l, e), pe));
         }
+        // This layer's residual planes, in the same record schema.
+        ARROW_RETURN_NOT_OK(WriteBatch(
+            DenseNvfp4Schema::MakeBatch(layer_res),
+            base / "experts" / absl::StrCat("layer_", l) / "residual.arrow"));
     }
 
     // (4) Dense-side artifacts.

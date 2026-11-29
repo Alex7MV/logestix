@@ -225,6 +225,21 @@ void FreeMellumPinnedWeights(MellumPinnedWeights &pw)
         lw.router_bytes = 0;
         if (lw.expert_slab) { cudaFree(lw.expert_slab); lw.expert_slab = nullptr; }
         lw.slab_bytes = 0;
+        if (lw.expert_res_slab) {
+            cudaFree(lw.expert_res_slab);
+            lw.expert_res_slab = nullptr;
+        }
+        lw.slab_res_bytes = 0;
+        lw.experts_res.clear();
+        lw.packed_gate_res.clear();
+        lw.packed_down_res.clear();
+        lw.packed_up_res.clear();
+        lw.scales_gate_res.clear();
+        lw.scales_down_res.clear();
+        lw.scales_up_res.clear();
+        lw.gs_gate_res.clear();
+        lw.gs_down_res.clear();
+        lw.gs_up_res.clear();
         if (lw.d_row_table) { cudaFree(lw.d_row_table); lw.d_row_table = nullptr; }
         lw.experts.clear();
         lw.packed_gate.clear();
@@ -604,6 +619,132 @@ bool LoadMellumWeights(const std::string &model_path, MellumPinnedWeights &pw,
                 }
             }
             lw.experts.push_back(r);
+        }
+
+        // ── Second plane: the experts' residual (optional) ──
+        {
+            const fs::path res_path =
+                base / "experts" / absl::StrCat("layer_", l) / "residual.arrow";
+            if (fs::exists(res_path)) {
+                auto rv = LoadDenseNvfp4BatchViews(res_path);
+                if (!rv.ok()) {
+                    error = absl::StrCat("layer_", l, " residual.arrow: ",
+                                         rv.status().ToString());
+                    pw.Free();
+                    return false;
+                }
+                // Same record layout as the base slab, derived from the view
+                // order the converter wrote: expert-major, gate/up/down.
+                struct ResStaged {
+                    const DenseNvfp4View *w1 = nullptr;
+                    const DenseNvfp4View *w2 = nullptr;
+                    const DenseNvfp4View *w3 = nullptr;
+                    MellumExpertRecord rec;
+                };
+                std::vector<ResStaged> rstaged(static_cast<size_t>(E));
+                int64_t rtotal = 0;
+                for (int k = 0; k < E; ++k) {
+                    const std::string stem =
+                        absl::StrCat("model.layers.", l, ".mlp.experts.", k, ".");
+                    auto &st = rstaged[static_cast<size_t>(k)];
+                    st.w1 = FindNvfp4Suffix(*rv, stem + "gate_proj.weight.res");
+                    st.w3 = FindNvfp4Suffix(*rv, stem + "up_proj.weight.res");
+                    st.w2 = FindNvfp4Suffix(*rv, stem + "down_proj.weight.res");
+                    if (!st.w1 || !st.w2 || !st.w3) {
+                        error = absl::StrCat("layer_", l, " residual: expert ", k,
+                                             " incomplete");
+                        pw.Free();
+                        return false;
+                    }
+                    const int64_t want = gate_elems / 2;
+                    if (st.w1->packed_bytes != want ||
+                        st.w3->packed_bytes != want ||
+                        st.w2->packed_bytes != want) {
+                        error = absl::StrCat("layer_", l, " residual: expert ", k,
+                                             " packed size mismatch");
+                        pw.Free();
+                        return false;
+                    }
+                    auto &r = st.rec;
+                    r.w1_off = rtotal;
+                    r.w1_bytes = st.w1->packed_bytes;
+                    rtotal += r.w1_bytes;
+                    r.w2_off = rtotal;
+                    r.w2_bytes = st.w2->packed_bytes;
+                    rtotal += r.w2_bytes;
+                    r.w3_off = rtotal;
+                    r.w3_bytes = st.w3->packed_bytes;
+                    rtotal += r.w3_bytes;
+                    r.gs1 = st.w1->global_scale;
+                    r.gs2 = st.w2->global_scale;
+                    r.gs3 = st.w3->global_scale;
+                    rtotal = AlignUp16(rtotal);
+                    r.s1_off = rtotal;
+                    r.s1_bytes = st.w1->scale_bytes;
+                    rtotal += r.s1_bytes;
+                    r.s2_off = rtotal;
+                    r.s2_bytes = st.w2->scale_bytes;
+                    rtotal += r.s2_bytes;
+                    r.s3_off = rtotal;
+                    r.s3_bytes = st.w3->scale_bytes;
+                    rtotal += r.s3_bytes;
+                }
+                void *rslab = nullptr;
+                if (cudaMalloc(&rslab, static_cast<size_t>(rtotal)) !=
+                    cudaSuccess) {
+                    error = absl::StrCat("layer_", l,
+                                         " residual slab alloc failed");
+                    pw.Free();
+                    return false;
+                }
+                lw.expert_res_slab = static_cast<uint8_t *>(rslab);
+                lw.slab_res_bytes = static_cast<size_t>(rtotal);
+                bytes_acc += static_cast<std::uint64_t>(rtotal);
+                for (int k = 0; k < E; ++k) {
+                    const auto &st = rstaged[static_cast<size_t>(k)];
+                    const auto &r = st.rec;
+                    for (const auto [off, bytes, src] :
+                         {std::tuple{r.w1_off, r.w1_bytes, st.w1->packed},
+                          {r.w2_off, r.w2_bytes, st.w2->packed},
+                          {r.w3_off, r.w3_bytes, st.w3->packed},
+                          {r.s1_off, r.s1_bytes, st.w1->scales},
+                          {r.s2_off, r.s2_bytes, st.w2->scales},
+                          {r.s3_off, r.s3_bytes, st.w3->scales}}) {
+                        if (bytes == 0) continue;
+                        if (cudaMemcpy(lw.expert_res_slab + off, src,
+                                       static_cast<size_t>(bytes),
+                                       cudaMemcpyHostToDevice) != cudaSuccess) {
+                            error =
+                                absl::StrCat("layer_", l, " residual H2D failed");
+                            pw.Free();
+                            return false;
+                        }
+                    }
+                    lw.experts_res.push_back(r);
+                }
+                const size_t rn = static_cast<size_t>(E);
+                lw.packed_gate_res.assign(rn, nullptr);
+                lw.packed_down_res.assign(rn, nullptr);
+                lw.packed_up_res.assign(rn, nullptr);
+                lw.scales_gate_res.assign(rn, nullptr);
+                lw.scales_down_res.assign(rn, nullptr);
+                lw.scales_up_res.assign(rn, nullptr);
+                lw.gs_gate_res.assign(rn, 1.0f);
+                lw.gs_down_res.assign(rn, 1.0f);
+                lw.gs_up_res.assign(rn, 1.0f);
+                for (size_t k = 0; k < rn; ++k) {
+                    const auto &r = lw.experts_res[k];
+                    lw.packed_gate_res[k] = lw.expert_res_slab + r.w1_off;
+                    lw.scales_gate_res[k] = lw.expert_res_slab + r.s1_off;
+                    lw.packed_down_res[k] = lw.expert_res_slab + r.w2_off;
+                    lw.scales_down_res[k] = lw.expert_res_slab + r.s2_off;
+                    lw.packed_up_res[k] = lw.expert_res_slab + r.w3_off;
+                    lw.scales_up_res[k] = lw.expert_res_slab + r.s3_off;
+                    lw.gs_gate_res[k] = r.gs1;
+                    lw.gs_down_res[k] = r.gs2;
+                    lw.gs_up_res[k] = r.gs3;
+                }
+            }
         }
 
         // Host pointer tables + the device [3E] pointer row table.

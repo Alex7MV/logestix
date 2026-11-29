@@ -14,6 +14,7 @@
 
 #include <absl/strings/str_cat.h>
 
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -182,6 +183,56 @@ inline int BuildSyntheticCheckpoint(const std::filesystem::path &dir,
     if (!a.empty()) synthtest::WriteSafetensors(dir, "model-00001.safetensors", a);
     if (!b.empty()) synthtest::WriteSafetensors(dir, "model-00002.safetensors", b);
     return total;
+}
+
+// ── Host NVFP4 decode + error metric (the residual-plane proof) ─────────────
+//
+// A second plane only earns its bytes if base+res reconstructs the SOURCE
+// better than base alone. That question cannot be answered by the engine's own
+// kernels (they would agree with themselves), so the codec is decoded here from
+// the record bytes.
+
+// E2M1 magnitudes (the 3-bit index of the nibble's low bits).
+inline const float *E2m1Magnitudes()
+{
+    static const float kMag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    return kMag;
+}
+
+// E4M3 (1-4-3, no sign) -> float. The block scales are unsigned E4M3.
+inline float E4m3ToFloat(uint8_t b)
+{
+    const int exp = (b >> 3) & 0x0F;
+    const int man = b & 0x07;
+    if (exp == 0) return std::ldexp(static_cast<float>(man), -9);
+    return std::ldexp(1.0f + static_cast<float>(man) / 8.0f, exp - 7);
+}
+
+inline std::vector<float> DecodeNvfp4(const uint8_t *packed,
+                                      const uint8_t *scales,
+                                      int64_t elems, float global_scale)
+{
+    const float *kMag = E2m1Magnitudes();
+    std::vector<float> out(static_cast<size_t>(elems));
+    for (int64_t i = 0; i < elems; ++i) {
+        const uint8_t byte = packed[i >> 1];
+        const int nib = (i & 1) ? (byte >> 4) : (byte & 0x0F);
+        const float mag = kMag[nib & 7] * ((nib & 8) ? -1.0f : 1.0f);
+        const float scale = E4m3ToFloat(scales[i >> 4]);
+        out[static_cast<size_t>(i)] = mag * scale * global_scale;
+    }
+    return out;
+}
+
+inline float RelL2(const std::vector<float> &a, const std::vector<float> &b)
+{
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+        num += d * d;
+        den += static_cast<double>(b[i]) * b[i];
+    }
+    return den > 0.0 ? static_cast<float>(std::sqrt(num / den)) : 0.0f;
 }
 
 } // namespace mellum_test

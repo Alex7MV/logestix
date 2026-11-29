@@ -458,3 +458,99 @@ TEST_CASE("mellum conversion refuses an unrecognised tensor", "[mellum][convert]
     fs::remove_all(in, ec);
     fs::remove_all(out, ec);
 }
+
+// ── Expert residual plane (the FSI-01 parity fix) ──────────────────────────
+//
+// MEASURED on real weights 2026-11-29: the engine's logits sit 0.69 logits
+// (1 sigma) away from the source's, and FSI-01's fork is a 0.75-logit gap
+// between "CF" and "2" — a tie inside the noise floor, decided by the 4-bit
+// expert body. The attention projections already carry a plane and it did not
+// move the answer, so the plane goes where the parameters are: the 11.09 B
+// routed-expert body.
+//
+// Stored FAMILY-LOCALLY (`experts/layer_NNN/residual.arrow`, the same
+// DenseNvfp4 schema) rather than by widening the shared ExpertSchema, so no
+// other family's expert store changes shape.
+TEST_CASE("mellum expert residual plane halves the 4-bit reconstruction error",
+          "[mellum][convert]")
+{
+    const auto c = BuildConverted();
+    const auto &cfg = mellum_test::TestCfg();
+    const int64_t gate_elems = int64_t{cfg.moe_inter} * cfg.hidden;
+
+    // One residual file per layer, beside the expert files.
+    const fs::path res0 = c.out / "experts" / "layer_0" / "residual.arrow";
+    REQUIRE(fs::is_regular_file(res0));
+    CHECK(fs::is_regular_file(c.out / "experts" / "layer_3" / "residual.arrow"));
+
+    auto batch = lsxcommon::ReadRecordBatchFromFile(res0);
+    INFO(batch.status().ToString());
+    REQUIRE(batch.ok());
+    auto recs = lsxcommon::DenseNvfp4Schema::UnpackBatch(*batch);
+    INFO(recs.status().ToString());
+    REQUIRE(recs.ok());
+    // 64 experts x 3 projections, each with a ".res" suffix.
+    REQUIRE(recs->size() == static_cast<size_t>(cfg.experts) * 3);
+    for (const auto &r : *recs) {
+        CHECK(r.name.size() > 4);
+        CHECK(r.name.compare(r.name.size() - 4, 4, ".res") == 0);
+        CHECK(static_cast<int64_t>(r.packed.size()) == gate_elems / 2);
+        CHECK(static_cast<int64_t>(r.scales.size()) == gate_elems / 16);
+        // A residual plane has its own global scale; reusing the base one would
+        // leave the residual's dynamic range unrepresented.
+        CHECK(r.global_scale > 0.0f);
+    }
+
+    // The plane must MEASURABLY improve the reconstruction of one expert's gate
+    // projection. This is the whole justification for its bytes.
+    const std::vector<uint64_t> base_bytes = {};
+    (void)base_bytes;
+    auto base_file = lsxcommon::ReadRecordBatchFromFile(
+        c.out / "experts" / "layer_0" / "exp_0.arrow");
+    REQUIRE(base_file.ok());
+    auto base = lsxcommon::ExpertSchema::UnpackBatch(*base_file, 16);
+    REQUIRE(base.ok());
+
+    // The source's bytes for that tensor, read back from the synthetic fixture.
+    auto tensors = mellum_test::Tensors();
+    const std::vector<uint8_t> *src = nullptr;
+    for (const auto &t : tensors)
+        if (t.name == "model.layers.0.mlp.experts.0.gate_proj.weight")
+            src = &t.data;
+    REQUIRE(src != nullptr);
+    std::vector<float> truth(static_cast<size_t>(gate_elems));
+    for (int64_t i = 0; i < gate_elems; ++i) {
+        // The fixture writes plain BF16 bit patterns; reinterpret as bf16.
+        const uint16_t bits = static_cast<uint16_t>(
+            (*src)[static_cast<size_t>(i) * 2] |
+            (static_cast<uint16_t>((*src)[static_cast<size_t>(i) * 2 + 1]) << 8));
+        uint32_t f = static_cast<uint32_t>(bits) << 16;
+        float v;
+        std::memcpy(&v, &f, sizeof(v));
+        truth[static_cast<size_t>(i)] = v;
+    }
+
+    const std::string want = "model.layers.0.mlp.experts.0.gate_proj.weight";
+    const lsxcommon::DenseNvfp4Record *res = nullptr;
+    for (const auto &r : *recs)
+        if (r.name == want + ".res") res = &r;
+    REQUIRE(res != nullptr);
+
+    const auto dq_base = mellum_test::DecodeNvfp4(
+        base->w1_packed.data(), base->w1_scales.data(), gate_elems,
+        base->w1_global_scale);
+    const auto dq_res = mellum_test::DecodeNvfp4(
+        res->packed.data(), res->scales.data(), gate_elems, res->global_scale);
+    std::vector<float> sum(truth.size());
+    for (size_t i = 0; i < sum.size(); ++i) sum[i] = dq_base[i] + dq_res[i];
+
+    const float e_base = mellum_test::RelL2(dq_base, truth);
+    const float e_res = mellum_test::RelL2(sum, truth);
+    INFO("gate_proj: base relL2=" << e_base << " base+res=" << e_res);
+    CHECK(e_base > 0.0f);
+    CHECK(e_res < e_base * 0.5f);
+
+    std::error_code ec;
+    fs::remove_all(c.in, ec);
+    fs::remove_all(c.out, ec);
+}

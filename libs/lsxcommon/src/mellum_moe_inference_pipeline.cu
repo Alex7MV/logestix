@@ -24,6 +24,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -122,25 +124,32 @@ using lsxcommon::moe::MoERoutedSlot;
 __global__ void routed_accumulate_kernel(float *__restrict__ acc,
                                          const __half *__restrict__ y,
                                          const MoERoutedSlot *__restrict__ slots,
-                                         int count, int hidden)
+                                         int count, int hidden,
+                                         const float *__restrict__ out_scale)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= hidden) return;
     float s = 0.0f;
     for (int k = 0; k < count; ++k)
         s += slots[k].coeff * __half2float(y[static_cast<int64_t>(k) * hidden + i]);
-    acc[i] = s;
+    // The FFN intermediate was stored pre-scaled by a power of two; restoring it
+    // HERE keeps the whole path in FP32. Descaling into the FP16 expert output
+    // would put the value back above the ceiling that the prescale exists to
+    // avoid. `out_scale == 1` is an exact multiply, so an unscaled run is
+    // bit-identical.
+    acc[i] = s * (out_scale ? *out_scale : 1.0f);
 }
 
 // Partial (held by the caller, one warp per layer in flint): tiny helper so the
 // step loop reads as one line per op.
 inline cudaError_t RoutedAccumulate(cudaStream_t stream, float *acc,
                                     const __half *y, const MoERoutedSlot *slots,
-                                    int count, int hidden)
+                                    int count, int hidden,
+                                    const float *out_scale)
 {
     const int threads = 256;
     routed_accumulate_kernel<<<(hidden + threads - 1) / threads, threads, 0,
-                               stream>>>(acc, y, slots, count, hidden);
+                               stream>>>(acc, y, slots, count, hidden, out_scale);
     return cudaGetLastError();
 }
 
@@ -334,8 +343,12 @@ gpu::InferenceResult RunMellumInference(
                                   static_cast<size_t>(I) * K * 2 +     // gate, up
                                   static_cast<size_t>(H) * K;          // expert out
         const size_t half_bytes = ((half_elems + 7) / 8) * 8 * sizeof(__half);
-        // resid[H] + the routed accumulator[H]
-        const size_t float_bytes = static_cast<size_t>(2) * H * sizeof(float);
+        // resid[H] + the routed accumulator[H] + the F32 swiglu product[K*I]
+        // + alpha/inv_alpha. The F32 product is what lets the intermediate be
+        // pre-scaled instead of overflowing FP16 (measured, see the header).
+        const size_t float_bytes = (static_cast<size_t>(2) * H +
+                                    static_cast<size_t>(K) * I + 2) *
+                                   sizeof(float);
         const size_t need = half_bytes + float_bytes + 64;
         if (scratch.arena_bytes < need) {
             if (scratch.arena) cudaFree(scratch.arena);
@@ -362,6 +375,9 @@ gpu::InferenceResult RunMellumInference(
         __half *d_exp = take(H * K);
         float *d_resid = reinterpret_cast<float *>(h);
         float *d_acc = d_resid + H;
+        float *d_sw = d_acc + H;               // [K*I] F32 swiglu product
+        float *d_alpha = d_sw + static_cast<size_t>(K) * I;
+        float *d_inv_alpha = d_alpha + 1;      // [1] each
 
         const MellumAttnScratch attn_scratch{d_q, d_k, d_v, d_attn};
 
@@ -397,6 +413,14 @@ gpu::InferenceResult RunMellumInference(
             sc_down(static_cast<size_t>(K));
         std::vector<float> gs_gate(static_cast<size_t>(K)),
             gs_up(static_cast<size_t>(K)), gs_down(static_cast<size_t>(K));
+        // Second plane (expert residual) tables, filled only when the layer
+        // carries one.
+        std::vector<const uint8_t *> pk_gate_r(static_cast<size_t>(K)),
+            sc_gate_r(static_cast<size_t>(K)), pk_up_r(static_cast<size_t>(K)),
+            sc_up_r(static_cast<size_t>(K)), pk_down_r(static_cast<size_t>(K)),
+            sc_down_r(static_cast<size_t>(K));
+        std::vector<float> gs_gate_r(static_cast<size_t>(K)),
+            gs_up_r(static_cast<size_t>(K)), gs_down_r(static_cast<size_t>(K));
 
         std::vector<int32_t> tokens;
         tokens.reserve(static_cast<size_t>(max_gen_tokens));
@@ -425,6 +449,11 @@ gpu::InferenceResult RunMellumInference(
 
             for (int l = 0; l < L; ++l) {
                 const MellumLayerWeights &lw = pw.layers[static_cast<size_t>(l)];
+                // The second plane is a property of the TREE, not a runtime
+                // switch: a loader that found it always uses it, so no env knob
+                // can silently degrade the numerics a gate measured.
+                const bool has_res = lw.expert_res_slab != nullptr &&
+                                     !lw.packed_gate_res.empty();
                 const auto tag = [&](const char *what) {
                     return absl::StrCat(what, " l", l);
                 };
@@ -499,6 +528,21 @@ gpu::InferenceResult RunMellumInference(
                     pk_down[static_cast<size_t>(k)] = lw.packed_down[ui];
                     sc_down[static_cast<size_t>(k)] = lw.scales_down[ui];
                     gs_down[static_cast<size_t>(k)] = lw.gs_down[ui];
+                    if (has_res) {
+                        pk_gate_r[static_cast<size_t>(k)] =
+                            lw.packed_gate_res[ui];
+                        sc_gate_r[static_cast<size_t>(k)] =
+                            lw.scales_gate_res[ui];
+                        gs_gate_r[static_cast<size_t>(k)] = lw.gs_gate_res[ui];
+                        pk_up_r[static_cast<size_t>(k)] = lw.packed_up_res[ui];
+                        sc_up_r[static_cast<size_t>(k)] = lw.scales_up_res[ui];
+                        gs_up_r[static_cast<size_t>(k)] = lw.gs_up_res[ui];
+                        pk_down_r[static_cast<size_t>(k)] =
+                            lw.packed_down_res[ui];
+                        sc_down_r[static_cast<size_t>(k)] =
+                            lw.scales_down_res[ui];
+                        gs_down_r[static_cast<size_t>(k)] = lw.gs_down_res[ui];
+                    }
                 }
 
                 // gate/up per expert -> SwiGLU -> down per expert.
@@ -506,28 +550,68 @@ gpu::InferenceResult RunMellumInference(
                     stream, d_normed, pk_gate.data(), sc_gate.data(),
                     gs_gate.data(), K, 0, d_gate, H, I, false);
                 if (e != cudaSuccess) return fail(e, tag("w1"));
+                if (has_res) {
+                    // Second plane: ONE more batched GEMV with acc=true, so the
+                    // arithmetic is "base dot rounds, then the residual dot adds
+                    // and rounds once more" — the ~8-effective-bit class.
+                    e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatch(
+                        stream, d_normed, pk_gate_r.data(), sc_gate_r.data(),
+                        gs_gate_r.data(), K, 0, d_gate, H, I, true);
+                    if (e != cudaSuccess) return fail(e, tag("w1 res"));
+                }
                 e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatch(
                     stream, d_normed, pk_up.data(), sc_up.data(), gs_up.data(), K,
                     0, d_up, H, I, false);
                 if (e != cudaSuccess) return fail(e, tag("w3"));
+                if (has_res) {
+                    e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatch(
+                        stream, d_normed, pk_up_r.data(), sc_up_r.data(),
+                        gs_up_r.data(), K, 0, d_up, H, I, true);
+                    if (e != cudaSuccess) return fail(e, tag("w3 res"));
+                }
                 {
                     const int64_t kn = static_cast<int64_t>(K) * I;
-                    lsxcommon::kernels::SwigluKernel<__half,
-                                                     lsxcommon::kernels::ExpFlavor::Fast,
-                                                     false>
-                        <<<(int)((kn + 255) / 256), 256, 0, stream>>>(
-                            d_gate, d_up, d_gate, kn, 0.0f);
+                    const int blocks = static_cast<int>((kn + 255) / 256);
+                    // F32 product -> absmax -> power-of-two prescale -> FP16.
+                    // Storing the product straight into FP16 overflows: measured
+                    // 1211 NaN + 1096 inf of 18432 at layer 26 on the real tree,
+                    // max finite 45184 against a 65504 ceiling.
+                    lsxcommon::kernels::SwigluF32Kernel
+                        <<<blocks, 256, 0, stream>>>(d_gate, d_up, d_sw,
+                                                     static_cast<int>(kn), 0.0f);
                     e = cudaGetLastError();
-                    if (e != cudaSuccess) return fail(e, tag("swiglu"));
+                    if (e != cudaSuccess) return fail(e, tag("swiglu f32"));
+                    lsxcommon::kernels::SwigluAbsMaxKernel<<<1, 256, 0, stream>>>(
+                        d_sw, d_alpha + 1, static_cast<int>(kn));
+                    e = cudaGetLastError();
+                    if (e != cudaSuccess) return fail(e, tag("swiglu absmax"));
+                    // Absmax lands in d_alpha[1] temporarily; AlphaKernel writes
+                    // alpha into [0] and 1/alpha into [1] (in place).
+                    lsxcommon::kernels::SwigluAlphaKernel<<<1, 1, 0, stream>>>(
+                        d_alpha + 1, d_alpha, d_inv_alpha);
+                    e = cudaGetLastError();
+                    if (e != cudaSuccess) return fail(e, tag("swiglu alpha"));
+                    lsxcommon::kernels::SwigluStoreScaledKernel
+                        <<<blocks, 256, 0, stream>>>(d_sw, d_inv_alpha, d_gate,
+                                                     static_cast<int>(kn));
+                    e = cudaGetLastError();
+                    if (e != cudaSuccess) return fail(e, tag("swiglu store"));
                 }
                 e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatch(
                     stream, d_gate, pk_down.data(), sc_down.data(),
                     gs_down.data(), K, I, d_exp, I, H, false);
                 if (e != cudaSuccess) return fail(e, tag("w2"));
+                if (has_res) {
+                    e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatch(
+                        stream, d_gate, pk_down_r.data(), sc_down_r.data(),
+                        gs_down_r.data(), K, I, d_exp, I, H, true);
+                    if (e != cudaSuccess) return fail(e, tag("w2 res"));
+                }
 
                 // Weighted accumulate into FP32, then ONE rounding into the
                 // FP16 residual. There is no shared expert in this checkpoint.
-                e = RoutedAccumulate(stream, d_acc, d_exp, scratch.d_slots, K, H);
+                e = RoutedAccumulate(stream, d_acc, d_exp, scratch.d_slots, K, H,
+                                     d_alpha);
                 if (e != cudaSuccess) return fail(e, tag("acc"));
                 e = AddF32(stream, resid, d_acc, H);
                 if (e != cudaSuccess) return fail(e, tag("res2"));
@@ -536,6 +620,7 @@ gpu::InferenceResult RunMellumInference(
             // ── final norm + lm_head (FP16 weights, FP32 accumulate) ──
             e = NormF32In(stream, resid, pw.d_final_norm, d_normed, H, eps);
             if (e != cudaSuccess) return fail(e, "final norm");
+
             e = gemv::RunLxGemmVec(stream, pw.d_head, d_normed, 1, V, H,
                                    gemv::LxDtype::kF16, gemv::LxDtype::kF16, 1.0f,
                                    scratch.d_logits, gemv::LxDtype::kF32, 0.0f);
@@ -567,8 +652,41 @@ gpu::InferenceResult RunMellumInference(
                 first_maxv = maxv;
                 cudaEventRecord(ev_first, stream);
             }
+            // Diagnostic seam (LSX_MELLUM_DUMP_LOGITS=<dir>): write the full
+            // [V] f32 logits row of each decoded step. Used by the parity
+            // investigation to compare the engine's distribution against the
+            // SOURCE checkpoint's at the same position — a top-1 comparison
+            // cannot tell a near-tie from a structural defect.
+            if (const char *dump_dir = std::getenv("LSX_MELLUM_DUMP_LOGITS")) {
+                std::vector<float> row(static_cast<size_t>(V));
+                cudaError_t de = cudaMemcpyAsync(
+                    row.data(), scratch.d_logits,
+                    sizeof(float) * static_cast<size_t>(V),
+                    cudaMemcpyDeviceToHost, stream);
+                if (de == cudaSuccess) de = cudaStreamSynchronize(stream);
+                if (de != cudaSuccess) return fail(de, "logits dump");
+                // The prompt length tags the file: a gate that runs several
+                // cases in one process would otherwise overwrite step_0.f32.
+                const std::string path =
+                    absl::StrCat(dump_dir, "/np", input_ids.size(), "_step_",
+                                 generated, ".f32");
+                if (FILE *fh = std::fopen(path.c_str(), "wb")) {
+                    std::fwrite(row.data(), sizeof(float), row.size(), fh);
+                    std::fclose(fh);
+                }
+            }
             tokens.push_back(tok);
-            if (gs) {
+            bool is_eos = false;
+            if (!ignore_eos) {
+                for (int32_t id : eos_ids)
+                    if (tok == id) is_eos = true;
+            }
+            // The turn's own stop id stays in `gen_tokens` but is NOT streamed:
+            // the shared contract (lsx_moe_inference_pipeline.cu, and
+            // tests/test_streaming_assert.h) is "the stream is gen_tokens minus
+            // its trailing EOS", so a token that ends the turn is published as
+            // output, not as content.
+            if (gs && !is_eos) {
                 gs->Emit(static_cast<std::uint32_t>(tok),
                          static_cast<std::uint32_t>(generated), maxv);
                 if (gs->Aborted()) {
@@ -577,14 +695,9 @@ gpu::InferenceResult RunMellumInference(
                 }
             }
             ++generated;
-            if (!ignore_eos) {
-                bool stop = false;
-                for (int32_t id : eos_ids)
-                    if (tok == id) stop = true;
-                if (stop) {
-                    eos_terminated = true;
-                    break;
-                }
+            if (is_eos) {
+                eos_terminated = true;
+                break;
             }
             cur = tok;
         }

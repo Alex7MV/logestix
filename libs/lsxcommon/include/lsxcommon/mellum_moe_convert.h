@@ -68,6 +68,14 @@ bool mellum_tensor_is_routed_expert(MellumTensorKind kind);
 // 6.24 GiB the decode streams for every token and buy the same gate.
 bool mellum_tensor_has_residual(MellumTensorKind kind);
 
+// True when the converter also writes a residual plane for the ROUTED EXPERTS
+// (`experts/layer_NNN/residual.arrow`, same DenseNvfp4 schema, `.res` names).
+// Measured need, not symmetry: the attention plane alone left the FSI-01 fork
+// untouched, and the experts are where 11.09 B of the 12.1 B parameters live.
+// Stored family-locally so the shared ExpertSchema keeps its shape for every
+// other family.
+bool mellum_experts_have_residual();
+
 // This checkpoint has no shared expert on any layer (`mlp_layer_types` is
 // "sparse" throughout). Exposed so the loader/model can assert the absence
 // instead of carrying dead code for a tensor that does not exist.

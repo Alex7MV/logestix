@@ -212,6 +212,30 @@ TEST_CASE("LoadMellumWeights uploads every layer, expert and edge",
     CHECK(pw.layers[0].attn.q_res.global_scale !=
           pw.layers[0].attn.q.global_scale);
 
+    // The expert residual plane: a SECOND slab beside the base one, with the
+    // same per-expert record layout, and its own pointer tables. A tree without
+    // it must still load (legacy single-plane), so the loader treats it as
+    // optional — but when the converter wrote it, it is resident.
+    for (int l = 0; l < cfg.layers; ++l) {
+        const auto &lw = pw.layers[static_cast<size_t>(l)];
+        REQUIRE(lw.expert_res_slab != nullptr);
+        REQUIRE(lw.experts_res.size() == static_cast<size_t>(cfg.experts));
+        CHECK(lw.slab_res_bytes > 0);
+        REQUIRE(lw.packed_gate_res.size() == static_cast<size_t>(cfg.experts));
+        CHECK(lw.packed_gate_res[0] >= lw.expert_res_slab);
+        CHECK(lw.packed_gate_res[0] < lw.expert_res_slab + lw.slab_res_bytes);
+        CHECK(lw.gs_gate_res[0] > 0.0f);
+        // The residual slab tiles exactly like the base one.
+        int64_t covered = 0;
+        for (const auto &r : lw.experts_res)
+            covered += r.w1_bytes + r.w2_bytes + r.w3_bytes + r.s1_bytes +
+                       r.s2_bytes + r.s3_bytes;
+        CHECK(covered == static_cast<int64_t>(lw.slab_res_bytes));
+        // Base and residual planes carry different scales (the residual's own
+        // dynamic range), so they cannot be swapped silently.
+        CHECK(lw.gs_gate_res[0] != lw.gs_gate[0]);
+    }
+
     // The router is raw BF16 (it decides the top-k SELECTION), never NVFP4.
     CHECK(pw.layers[0].router_bytes ==
           static_cast<int64_t>(cfg.experts) * cfg.hidden * 2);
@@ -270,6 +294,7 @@ TEST_CASE("LoadMellumWeights uploads every layer, expert and edge",
     recount += static_cast<std::uint64_t>(cfg.hidden) * 2;
     for (const auto &lw : pw.layers) {
         recount += static_cast<std::uint64_t>(lw.slab_bytes);
+        recount += static_cast<std::uint64_t>(lw.slab_res_bytes);
         recount += static_cast<std::uint64_t>(lw.router_bytes);
         recount += static_cast<std::uint64_t>(lw.attn.arena_bytes);
         for (const auto *w : {&lw.attn.q, &lw.attn.k, &lw.attn.v, &lw.attn.o,

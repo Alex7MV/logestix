@@ -495,3 +495,52 @@ TEST_CASE("mellum residual plane accumulates on top of the base plane",
     cudaFree(dx);
     cudaFree(dy);
 }
+
+
+// ── FFN prescale contract (the FP16 overflow fix) ─────────────────────────
+//
+// MEASURED failure this pins: with an accurate 4-bit body the checkpoint's
+// silu(gate)*up reaches ~1.4e4 and the 896-term down projection overflowed the
+// FP16 intermediate (1211 NaN + 1096 inf of 18432 at layer 26, max finite
+// 45184). The fix is the flint/gemma power-of-two prescale, so the contract is
+// asserted directly: the scale is a POWER OF TWO (exact round-trip) and the
+// scaled value always lands inside the headroom.
+TEST_CASE("mellum FFN prescale keeps the intermediate inside FP16",
+          "[mellum][kernels]")
+{
+    using lsxcommon::mellum::kFfnFp16Headroom;
+    using lsxcommon::mellum::MellumFfnInvPrescale;
+    using lsxcommon::mellum::MellumFfnPrescale;
+
+    // Anything that already fits is left alone (scale exactly 1, no rounding).
+    for (float a : {0.0f, 1.0f, 6.0f, 1000.0f, kFfnFp16Headroom})
+        CHECK(MellumFfnInvPrescale(a) == 1.0f);
+
+    // Above the headroom the scale is the smallest power of two that fits.
+    const struct {
+        float absmax;
+        float inv;
+    } kCases[] = {
+        {kFfnFp16Headroom * 1.5f, 0.5f},
+        {kFfnFp16Headroom * 2.0f, 0.5f},
+        {kFfnFp16Headroom * 2.5f, 0.25f},
+        {kFfnFp16Headroom * 4.0f, 0.25f},
+        {14000.0f * 4.0f, 0.25f},   // the measured worst case, ~5.6e4
+        {65504.0f, 0.25f},
+        {1.0e6f, 1.0f / 64.0f},
+    };
+    for (const auto &c : kCases) {
+        const float inv = MellumFfnInvPrescale(c.absmax);
+        INFO("absmax=" << c.absmax << " inv=" << inv);
+        CHECK(inv == c.inv);
+        // Power of two => the round trip is exact (no precision lost to the fix).
+        const float back = MellumFfnPrescale(c.absmax);
+        CHECK(back * inv == 1.0f);
+        // And the scaled magnitude fits the headroom with room to spare.
+        CHECK(c.absmax * inv <= kFfnFp16Headroom);
+    }
+
+    // A NaN absmax must not produce a negative factor (the guard in the
+    // comparison form covers it): the intermediate then stays unscaled.
+    CHECK(MellumFfnInvPrescale(std::nanf("")) == 1.0f);
+}

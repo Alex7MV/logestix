@@ -68,6 +68,16 @@ struct MellumLayerWeights {
     std::vector<float> gs_gate, gs_down, gs_up;
     // Device-resident [3E] pointer table ([gate E][down E][up E]).
     lsx_nvfp4::LsxExpertPtrRow *d_row_table = nullptr;
+    // SECOND plane: the expert residual (w - dequant(base)), same per-expert
+    // record layout, its own slab and pointer tables. Null on a tree the
+    // converter wrote without it, and the decode then skips the accumulate pass.
+    uint8_t *expert_res_slab = nullptr;
+    size_t slab_res_bytes = 0;
+    std::vector<MellumExpertRecord> experts_res;
+    std::vector<const uint8_t *> packed_gate_res, scales_gate_res;
+    std::vector<const uint8_t *> packed_down_res, scales_down_res;
+    std::vector<const uint8_t *> packed_up_res, scales_up_res;
+    std::vector<float> gs_gate_res, gs_down_res, gs_up_res;
     bool loaded = false;
 };
 

@@ -125,6 +125,38 @@ inline double MellumInvFreq(int i, const MellumRopeParams &p)
     return interpolation * (1.0 - ef) + extrapolation * ef;
 }
 
+// ── FFN intermediate prescale ──────────────────────────────────────────────
+//
+// The checkpoint's `silu(gate) * up` reaches ~1.4e4 on its own, and the down
+// projection sums 896 of those terms, so the FP16 intermediate overflows:
+// measured on the real tree (2026-11-29) the expert output held 1211 NaN and
+// 1096 inf of 18432 elements at layer 26 with max finite 45184 — right at the
+// 65504 ceiling. Once the body planes are accurate this is reachable, so the
+// intermediate is stored PRE-SCALED by the smallest power of two that keeps it
+// inside a 1/4-of-FP16 headroom, and the down output is multiplied back by
+// that power of two (exact: it is a power of two, so no bits are lost).
+//
+// The device-side twins live in lsx_kernels_act.cuh (SwigluF32/AbsMax/Alpha/
+// StoreScaled); this is the same formula, host-testable.
+inline constexpr float kFfnFp16Headroom = 16384.0f;
+
+// The `1/alpha` factor the swiglu product is multiplied by before the FP16
+// store (1.0 when it already fits).
+inline float MellumFfnInvPrescale(float absmax)
+{
+    if (!(absmax > kFfnFp16Headroom)) return 1.0f;   // also catches NaN
+    int k = 0;
+    for (float t = kFfnFp16Headroom; t < absmax && k < 60; t *= 2.0f) ++k;
+    return std::ldexp(1.0f, -k);
+}
+
+// The factor the down projection's output is multiplied by to restore the true
+// scale (the exact reciprocal of MellumFfnInvPrescale).
+inline float MellumFfnPrescale(float absmax)
+{
+    return 1.0f / MellumFfnInvPrescale(absmax);
+}
+
 // Builds one rope table: cos/sin as [positions][rotary_dim] FP16-shaped floats,
 // rotate-half pairing (dim i and dim i + rotary_dim/2 share a frequency), and
 // `attention_factor` folded into BOTH (that is what the checkpoint's full
