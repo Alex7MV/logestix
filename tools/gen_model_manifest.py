@@ -962,6 +962,13 @@ _NON_MODEL_TESTS = frozenset({
     # The codec contract on the two bootstrap artifacts (plan Task 9a step 2):
     # one test serving two models, so it belongs to neither model's stage list.
     "test_bootstrap_artifacts",
+    # Portability / build-hygiene guards found while bringing the tree up on
+    # JetPack 6.2.1 (aarch64, CUDA 12.6): the model.index.json facade that keeps
+    # simdjson out of the deepseek .cu loaders, the device-TU include closure
+    # (no .cu may reach simdjson/spdlog), and the <cmath> spelling guard. All are
+    # infrastructure — they own no model and appear in no stage list.
+    "test_model_index_routing", "test_device_tu_includes_guard",
+    "test_portable_math_guard",
 })
 
 

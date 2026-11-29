@@ -42,6 +42,7 @@ std::regex SchemeRegex()
         "|dequant"
         "|norm_kernels"
         "|fp8"
+        "|index"
         "|constants)";
     // Two optional variant slots, not one: granite-switch needs an architecture
     // marker (`switch`) AND a size marker (`8b`) to distinguish it from the
@@ -172,6 +173,20 @@ TEST_CASE("naming guard accepts qwen_moe_exp_* stems", "[naming][guard]")
     CHECK(m("qwen_moe_exp_model"));
     CHECK(m("qwen_moe_exp_load"));
     CHECK(m("qwen_moe_exp_constants"));
+}
+
+TEST_CASE("naming guard accepts deepseek_moe_* stems", "[naming][guard]")
+{
+    auto m = [](const std::string &s) { return std::regex_match(s, SchemeRegex()); };
+    CHECK(m("deepseek_moe_load"));
+    CHECK(m("deepseek_moe_model"));
+    CHECK(m("deepseek_moe_inference"));
+    CHECK(m("deepseek_moe_v41_load"));
+    CHECK(m("deepseek_moe_pro_load"));
+    // `index`: model.index.json parsing, shared by the v4-flash and v4-pro
+    // loaders. A role, not a variant — the family and the type are unchanged, and
+    // the file serves both sizes, so no variant slot applies.
+    CHECK(m("deepseek_moe_index"));
 }
 
 TEST_CASE("naming guard accepts muse_dense_* stems", "[naming][guard]")

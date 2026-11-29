@@ -15,6 +15,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "lsxcommon/tool_format.h"
+#include "lsxcommon/tool_format_simdjson.h"  // DOM-typed helpers
 
 #include <string>
 

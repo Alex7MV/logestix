@@ -6,6 +6,7 @@ add_library(lsxcommon STATIC
     src/core.cpp
     src/common.cpp
     src/deepseek_moe_model.cpp
+    src/deepseek_moe_index.cpp
     src/deepseek_moe_pro_convert.cpp
     src/deepseek_moe_pro_model.cpp
     src/deepseek_moe_v41_convert.cpp

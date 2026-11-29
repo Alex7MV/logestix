@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "lsxcommon/tool_format.h"
+#include "lsxcommon/tool_format_simdjson.h"  // DOM-typed helpers
 
 namespace lsxcommon {
 namespace {

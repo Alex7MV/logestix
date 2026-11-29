@@ -62,4 +62,28 @@ inline constexpr bool kFp4HeaderExpectedAt(int cudartVersion)
     return cudartVersion >= kFp4HeaderRuntime;
 }
 
+// The CCCL band, mirrored from LSX_CCCL_BAND_MIN / LSX_CCCL_BAND_MAX in the root
+// CMakeLists.txt (CMake cannot read a C++ header, so the guard has two halves;
+// `toolkit rules: the CCCL band spans both supported toolkit families` compares
+// them and fails the moment they diverge).
+//
+// The floor is CCCL 2.5.0 because that is what JetPack 6.2.1's CUDA 12.6 bundles
+// — the same board that sets the CUDA-runtime floor above. The ceiling is the
+// first unvalidated minor, so a toolkit that jumps past it needs a deliberate
+// re-validation (fast suite + a device selfcheck) before the band widens.
+inline constexpr int kCcclFloor = 2005000;
+inline constexpr int kCcclCeiling = 3006000;
+
+// "" when `ccclVersion` (CCCL_VERSION's shape, e.g. 3005000) is inside the band;
+// otherwise a message naming the version and both bounds.
+inline std::string CcclBandProblem(int ccclVersion)
+{
+    if (ccclVersion >= kCcclFloor && ccclVersion < kCcclCeiling) return {};
+    return "CCCL " + std::to_string(ccclVersion) +
+           " is outside the validated band [" + std::to_string(kCcclFloor) +
+           ", " + std::to_string(kCcclCeiling) +
+           ") — re-validate on this toolkit (fast suite + a device selfcheck) "
+           "before widening it";
+}
+
 } // namespace cuda_toolkit

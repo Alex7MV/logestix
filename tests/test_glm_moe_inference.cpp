@@ -316,15 +316,12 @@ std::vector<CpuRouted> CpuRouter(const std::vector<__half> &normed,
 }
 
 // ── RMSNorm fp32 mirror of the device kernel (strided partials + butterfly) ──
-// rsqrtf is a CUDA/glibc builtin, absent from MSVC's host <cmath>; on Windows
-// fall back to the mathematically identical 1.0f/std::sqrt so this real-model
-// test still compiles there (it is SKIP'd without the model anyway). Linux
-// keeps calling rsqrtf, so its FP64 parity is unchanged.
-#if defined(_MSC_VER)
+// 1.0f/std::sqrt on every host: glibc implements rsqrtf exactly this way
+// (s_rsqrt_template.c), so the FP64 parity below is unchanged — and rsqrtf is a
+// glibc/CUDA extension that MSVC lacks AND that aarch64 GCC 11 does not declare
+// at all (JetPack 6.2.1), so one portable spelling is the only one that works
+// everywhere this tree is built.
 inline float GlmRsqrtHost(float v) { return 1.0f / std::sqrt(v); }
-#else
-inline float GlmRsqrtHost(float v) { return rsqrtf(v); }
-#endif
 std::vector<__half> RmsNormFP32(const std::vector<__half> &x,
                                 const std::vector<__half> &w, int dim)
 {

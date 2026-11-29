@@ -59,6 +59,25 @@ lsx_add_test(NAME test_tool_format_json LINK lsxcommon)
 # ── Neutral config/selfcheck host helpers (dedup Ф5, host-only) ────────
 lsx_add_test(NAME test_config_json LINK lsxcommon)
 
+# ── deepseek model.index.json routing counts (host-only) ───────────────
+# The facade that keeps simdjson out of the deepseek .cu loaders: nvcc cannot
+# parse <arm_neon.h> on aarch64 (see the test's header comment), so the parse
+# lives in a host TU and the loaders call these two functions.
+lsx_add_test(NAME test_model_index_routing LINK lsxcommon)
+
+# ── Host-only libraries must stay out of device TUs (host-only scan) ───
+# The aarch64 half of a rule the x86 hosts cannot see: simdjson reaches
+# <arm_neon.h>, which nvcc's device front end rejects on JetPack.
+lsx_add_test(NAME test_device_tu_includes_guard
+    LINK absl::flat_hash_map
+    DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
+
+# Guard: no `std::sqrtf`-style spelling. The C99 float-suffixed math functions
+# are not members of namespace std; C++ has float overloads of the unsuffixed
+# names. Blocked the Jetson build on GCC 11 (found on x86 only by luck).
+lsx_add_test(NAME test_portable_math_guard
+    DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
+
 # Opt-in libFuzzer harness for the safetensors header parser (tests/fuzz/ is
 # outside the naming/label guards because it is not a ctest). Off by default:
 # a fuzzer needs a corpus, a time budget and an instrumented library build —
@@ -189,8 +208,23 @@ target_compile_definitions(test_muse_dense_tool_framing PRIVATE
 target_link_libraries(test_muse_dense_tool_framing PRIVATE lsxcommon
     simdjson::simdjson Catch2::Catch2WithMain)
 
-# Kernel + pipeline .cu tests: one OBJECT lib each (-fmad=false, bit-exact).
-add_library(test_muse_kernels_cu OBJECT test_muse_dense_kernels.cu)
+# Kernel + pipeline tests: one OBJECT lib each (-fmad=false, bit-exact).
+#
+# test_muse_dense_kernels is a HOST translation unit: it calls the muse kernels
+# through lsxcommon's launch wrappers and checks them against a CPU reference. It
+# contains no `__global__`, no `<<<>>>`, no `__device__` — only <cuda_fp16.h> /
+# <cuda_runtime.h> types and the runtime API, both of which the host compiler
+# compiles directly. It used to be a .cu, and on aarch64 + CUDA 12.6 that made
+# nvcc's device front end (cudafe++) spin: measured >900 s for a single
+# --generate-code pass on this 4-core board with no output, against 6 s for the
+# same file through the host compiler. The `.cu` suffix bought nothing (there is
+# no device code to compile) and cost minutes per pass, twice (86 and 87), so the
+# file is a .cpp. Keep it that way: a device-free test TU belongs to the host
+# compiler.
+#
+# The CUDA-only options below are generator-expression-gated, so they simply do
+# not apply now; the target keeps its name and position in the binary list.
+add_library(test_muse_kernels_cu OBJECT test_muse_dense_kernels.cpp)
 set_target_properties(test_muse_kernels_cu PROPERTIES
     CUDA_SEPARABLE_COMPILATION OFF CUDA_ARCHITECTURES OFF)
 target_compile_options(test_muse_kernels_cu PRIVATE
@@ -1641,7 +1675,12 @@ lsx_add_test(NAME test_arch_support_guard LABEL fast LINK lsxcommon
 
 lsx_add_test(NAME test_cuda_toolkit_rules LABEL fast
     INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}"
-    DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
+    DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\""
+    # The band, from the same variables the configure-time guard reads: the
+    # arithmetic cases pin kCcclFloor/kCcclCeiling AND compare them to these, so
+    # a CMake-side drift is a red test rather than a silent divergence.
+    DEFINE "LSX_CCCL_VERSION_MIN=${LSX_CCCL_BAND_MIN}"
+    DEFINE "LSX_CCCL_VERSION_MAX=${LSX_CCCL_BAND_MAX}")
 
 # One OBJECT lib + executable per .cu test file. The previous shared
 # `test_qwen_cu` object library linked ALL 14 files into EVERY executable:
@@ -4843,6 +4882,9 @@ set_tests_properties(
     test_converter_helpers
     test_tool_format_json
     test_config_json
+    test_model_index_routing
+    test_device_tu_includes_guard
+    test_portable_math_guard
     test_geometry_guard
     test_gpu_perf
     test_gpu_power
