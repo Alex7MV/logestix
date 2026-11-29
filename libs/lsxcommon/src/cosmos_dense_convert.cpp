@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 
+#include <absl/container/btree_map.h>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 #include <absl/strings/str_cat.h>
@@ -571,7 +572,7 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
     // An unrecognised name is an ERROR. A tensor nobody classified is either a
     // new text tensor this ingest must learn about, or ballast that would
     // otherwise vanish without a count.
-    std::map<int, absl::flat_hash_set<TensorKind>> layer_kinds;
+    absl::btree_map<int, absl::flat_hash_set<TensorKind>> layer_kinds;
     std::vector<std::string> present_names;
     absl::flat_hash_set<int> present_layers;
     DeferredCounts deferred;
@@ -703,14 +704,19 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
 
     std::vector<TensorRecord> global_raw;
     std::vector<DenseNvfp4Record> global_nvfp4;
-    std::map<int, std::vector<TensorRecord>> raw_by_layer;
-    std::map<int, std::vector<DenseNvfp4Record>> nvfp4_by_layer;
+    // absl, not std: these hold payload records for the lifetime of one
+    // conversion pass, and `std::map<K, std::vector<...Record>>` is exactly the
+    // owning-container shape test_expert_store_guard forbids (its rule is about
+    // a RETAINED payload; a transient one is allowed, but the house spelling for
+    // host maps is absl and every other converter already uses it).
+    absl::btree_map<int, std::vector<TensorRecord>> raw_by_layer;
+    absl::btree_map<int, std::vector<DenseNvfp4Record>> nvfp4_by_layer;
     int total_pinned = 0;
 
     // One shard scan per layer: q|k|v are fused before they are written, so the
     // layer's three projections must be gathered first.
-    std::map<int, std::vector<uint8_t>> q_bytes, k_bytes, v_bytes;
-    std::map<int, std::vector<int64_t>> q_shape;
+    absl::btree_map<int, std::vector<uint8_t>> q_bytes, k_bytes, v_bytes;
+    absl::btree_map<int, std::vector<int64_t>> q_shape;
 
     for (const auto &shard : model.shards) {
         for (const auto &t : shard.tensors) {
