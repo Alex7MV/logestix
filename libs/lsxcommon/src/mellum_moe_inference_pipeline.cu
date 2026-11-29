@@ -243,16 +243,6 @@ inline cudaError_t EmbedF32(cudaStream_t stream, const __half *table, int32_t id
     return cudaGetLastError();
 }
 
-// Embedding lookup FP16 -> FP16.
-inline cudaError_t EmbedRow(cudaStream_t stream, const __half *table,
-                            int32_t id, __half *out, int hidden)
-{
-    return qwen::RunAttnEmbed(stream, table, nullptr, out, 1, hidden) ==
-                   cudaSuccess
-               ? cudaSuccess
-               : cudaGetLastError();
-}
-
 } // namespace
 
 gpu::InferenceResult RunMellumInference(
@@ -433,7 +423,6 @@ gpu::InferenceResult RunMellumInference(
             // it, and only the projections see FP16.
             float *resid = d_resid;
 
-            int full_idx = 0;
             for (int l = 0; l < L; ++l) {
                 const MellumLayerWeights &lw = pw.layers[static_cast<size_t>(l)];
                 const auto tag = [&](const char *what) {
@@ -468,7 +457,6 @@ gpu::InferenceResult RunMellumInference(
                                        scale, layer_k, layer_v, layer_geom,
                                        d_attn_out);
                 if (e != cudaSuccess) return fail(e, tag("attn"));
-                ++full_idx;
 
                 e = AddHalfToF32(stream, resid, d_attn_out, H);
                 if (e != cudaSuccess) return fail(e, tag("res1"));
