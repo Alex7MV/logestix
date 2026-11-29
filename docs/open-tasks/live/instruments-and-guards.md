@@ -221,8 +221,10 @@ evidence if the ~4% is real.
 ### G9. `test_gpu_perf`'"'"'s bandwidth-probe case is flaky under a PARALLEL fast
 sweep (2026-11-10)
 
-**Status: open. Pre-existing, not caused by any model branch** — reproduced with
-every `dory` target excluded from the run.
+**Status: CLOSED 2026-11-29 — same instrument class as `I2`, fixed by the same
+lock; the two "attribute the delta" alternatives are refuted by measurement (see
+`I2`, section *Resolution* below, and the note at the end of this entry). Pre-existing, not caused
+by any model branch** — reproduced with every `dory` target excluded from the run.
 
 `tests/test_gpu_perf.cpp` case *"memory-bandwidth probe releases its device
 buffers"* (added in `d56305d3`) asserts
@@ -257,6 +259,27 @@ Do not "fix" it by widening `kSlack`: 300 MiB of foreign churn would still fail,
 and a slack large enough to absorb it also hides the 1 GiB leak the case exists
 to catch.
 
+#### Closed 2026-11-29
+
+Option 1 (assert the leak, not the delta) is **not implementable** on this tree,
+measured rather than assumed: the device default pool reports `reserved=0
+used=0` across a 64 MiB `cudaMalloc`/free and a failing 1 PiB `cudaMalloc`, so
+there is no process-local byte counter for plain `cudaMalloc`; and a sentinel
+alloc/free inside the case does not absorb foreign churn — with a 64 MiB sentinel
+held and an unrelated 512 MiB allocation made between samples, the delta reads
+`64 MiB, 512 MiB`. Both variants therefore fail at exactly the thing they were
+chosen for.
+
+Option 2 (the lock) was rejected above on two grounds, and both are now measured
+false for **this** case: the cost is zero (`47.5 s → 47.3 s` on a 199-target
+sweep with the lock added), and "it just moves the problem to whatever runs
+next" is prevented structurally — `test_ctest_labels_guard` now fails any target
+that calls `cudaMemGetInfo` without the lock, so the next such test cannot be
+registered unlocked at all. Three consecutive sweeps are 199/199 green.
+
+What the lock does *not* fix is two concurrent ctest invocations sharing the card
+(`G1`); that stays an operator rule, as it is for every other GPU gate.
+
 ### I1. The CODE gate's regex anchor is order-sensitive (2026-11-22, open)
 
 **Status: open — an instruments gap that produces a false red, no defect in any
@@ -290,7 +313,8 @@ the case it exists for.
 
 ### I2. Global-`cudaMemGetInfo` leak probes are red inside a parallel sweep (2026-11-22)
 
-**Status: open — the same defect class as `G9`, now with two more victims.**
+**Status: CLOSED 2026-11-29 — fixed by the lock, with both "attribute the delta"
+alternatives refuted by measurement (see *Resolution* at the end).**
 
 Three `fast` targets assert a leak by comparing the **device-wide** free-VRAM
 figures taken around their own alloc/free:
@@ -316,6 +340,54 @@ The fix direction is the one `G9` already argues for: attribute the delta to the
 process (a pool snapshot, or an alloc/free of a same-sized sentinel *inside* the
 case, so the slack belongs to the sentinel). Widening `kSlack` is explicitly not
 the answer.
+
+#### Resolution (2026-11-29)
+
+**Root cause, in the generator rather than in any test.** `Target::_target`
+(`tools/gen_model_manifest.py`) strips the resource lock whenever a row is
+relabelled `fast`:
+
+```python
+if label == "fast" and "resource_lock" not in ov:
+    lock = ""          # host-only: see the note above
+```
+
+The assumption is "`fast` ⇒ host-only". It is false for these three: they are
+GPU targets whose *label* was changed to fit the fast sweep, so they lost the
+lock and then ran beside the heavyweight locked loaders — whose model uploads are
+hundreds of MiB per test. `test_ctest_labels_guard` already states the correct
+policy ("a target that allocates on the GPU must hold the lock; the opposite
+direction was tried and is wrong — six model loaders are `fast` AND locked").
+
+**Both "attribute the delta" alternatives are not implementable here**, measured
+2026-11-29 on this box:
+
+| alternative | measurement | verdict |
+|---|---|---|
+| pool snapshot (`cudaMemPoolAttrReservedMemCurrent` on the device default pool) | `cudaMalloc` 64 MiB, then free, then a deliberately failing 1 PiB `cudaMalloc`: `reserved=0 used=0` throughout | **refuted** — plain `cudaMalloc` does not draw from the default pool, so there is no process-local byte counter to read |
+| a same-sized sentinel alloc/free *inside* the case | sentinel 64 MiB, then an unrelated 512 MiB allocation, then sample again: the delta reads `sentinel 64 MiB, foreign 512 MiB` | **refuted** — a sentinel does not absorb foreign churn; the neighbour's bytes still land in the window |
+
+**Fix.** `RESOURCE_LOCK "gpu"` on the three targets, declared through the manifest
+override (the pattern the six loaders already use) and, for `test_gpu_perf`, in
+its hand-written registration. Plus a **structural guard** so the class cannot
+come back by relabelling: `ctest labels guard: global-VRAM probes declare
+RESOURCE_LOCK` (in `test_ctest_labels_guard`) scans every registered target's
+source — comments and literals stripped, so the rule does not flag its own prose —
+and fails any target that *calls* `cudaMemGetInfo` without the lock. It was red on
+exactly the three victims (`test_deepseek_moe_loader`,
+`test_deepseek_moe_pro_loader`, `test_gpu_perf`) and green after.
+
+**Measured after.** Three consecutive `ctest --preset linux-debug -j 24` sweeps:
+**199/199 green, 0 failed** each (before: red in every sweep run that day, varying
+which of the three). Sweep wall time **47.5 s → 47.2–47.4 s**, i.e. the lock costs
+nothing — the three targets are short and were never on the critical path, which
+is the empirical answer to `G9`'s "it costs a lock on a label that stays parallel"
+objection.
+
+**Residual risk, stated rather than hidden.** The lock is per ctest *process*
+(`G1`): two concurrent sweeps still share the card, so this class is only closed
+for the single-invocation case — which is the one the entry reported, and the one
+`AGENTS.md` already forbids running twice.
 
 ### I3. The DET/FSI extractors resolve a reasoning model's *preamble*, not its answer (2026-11-27, open)
 

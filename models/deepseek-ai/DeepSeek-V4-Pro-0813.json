@@ -67,7 +67,8 @@
     "test_deepseek_moe_pro_loader": {
       "label": "fast",
       "skip": false,
-      "env": []
+      "env": [],
+      "resource_lock": "gpu"
     },
     "test_deepseek_moe_pro_load_fast": {
       "skip": false,

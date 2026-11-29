@@ -879,6 +879,178 @@ TEST_CASE("ctest labels guard: every test labeled exactly once",
     REQUIRE(v.empty());
 }
 
+// ── Global-VRAM probes must hold the GPU lock (OPEN_TASKS §I2) ─────────────
+//
+// A test that asserts a leak by comparing `cudaMemGetInfo` before and after its
+// own work is measuring DEVICE-WIDE free memory, so any neighbour allocation
+// inside that window lands in its delta. `test_deepseek_moe_loader`,
+// `test_deepseek_moe_pro_loader` and `test_gpu_perf` were all labelled `fast`
+// AND unlocked, so ctest ran them beside the heavyweight locked loaders and
+// they reported "loader leaks 486 MiB" when the leak was a neighbour's model
+// upload. The card was otherwise idle; only the sweep was busy.
+//
+// The lock is the instrument's precondition, not a performance knob: it is what
+// makes the two samples describe the same world. `fast` does not exempt a
+// target from it — six model loaders are `fast` AND locked for exactly this
+// reason (they upload weights), and the label answers a different question.
+//
+// A target that genuinely must read global VRAM without serialising carries a
+// reason in `GlobalVramProbeExempt()`; there is no such target today, and the
+// map exists so that "we could not be bothered" has to be written down.
+const std::map<std::string, std::string>& GlobalVramProbeExempt()
+{
+    static const std::map<std::string, std::string> v = {};
+    return v;
+}
+
+// Drops comments and string/char literals, so the scan sees CODE and not prose.
+// Without this the rule flags its own documentation: `test_ctest_labels_guard`
+// names the API inside string literals and `test_governor_unified_memory` inside
+// a comment, and a guard that reports itself is a guard people switch off.
+std::string StripCommentsAndLiterals(const std::string& text)
+{
+    std::string out;
+    out.reserve(text.size());
+    enum { kCode, kLine, kBlock, kStr, kChr } st = kCode;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        const char n = i + 1 < text.size() ? text[i + 1] : '\0';
+        switch (st) {
+        case kCode:
+            if (c == '/' && n == '/') { st = kLine; ++i; }
+            else if (c == '/' && n == '*') { st = kBlock; ++i; }
+            else if (c == '"') { st = kStr; out += ' '; }
+            else if (c == '\'') { st = kChr; out += ' '; }
+            else out += c;
+            break;
+        case kLine:
+            if (c == '\n') { st = kCode; out += c; }
+            break;
+        case kBlock:
+            if (c == '*' && n == '/') { st = kCode; ++i; }
+            break;
+        case kStr:
+            if (c == '\\') { ++i; }
+            else if (c == '"') { st = kCode; out += ' '; }
+            break;
+        case kChr:
+            if (c == '\\') { ++i; }
+            else if (c == '\'') { st = kCode; out += ' '; }
+            break;
+        }
+    }
+    return out;
+}
+
+// Does this source CALL cudaMemGetInfo (not merely mention it)?
+bool MeasuresGlobalVram(const std::string& text)
+{
+    return StripCommentsAndLiterals(text).find("cudaMemGetInfo") !=
+           std::string::npos;
+}
+
+std::vector<std::string> CheckGlobalVramProbesHoldLock(
+    const std::vector<std::pair<std::string, std::string>>& name_and_source,
+    const std::set<std::string>& locked)
+{
+    std::vector<std::string> v;
+    const auto& exempt = GlobalVramProbeExempt();
+    for (const auto& [name, text] : name_and_source) {
+        if (!MeasuresGlobalVram(text)) continue;
+        if (locked.count(name) != 0) continue;
+        if (exempt.count(name) != 0) continue;
+        v.push_back(name +
+                    ": measures device-global free VRAM (cudaMemGetInfo) but "
+                    "declares no RESOURCE_LOCK \"gpu\" — its before/after "
+                    "delta is a neighbour's allocation, not its own leak (add "
+                    "the lock, or record why it must stay unlocked in "
+                    "GlobalVramProbeExempt)");
+    }
+    return v;
+}
+
+TEST_CASE("ctest labels guard: global-VRAM probes declare RESOURCE_LOCK",
+          "[labels][guard]")
+{
+    const fs::path root(LSX_SOURCE_DIR);
+    const fs::path generated(LSX_MANIFEST_GENERATED_DIR "/model_targets.cmake");
+
+    // Every registered target, from BOTH sources of truth.
+    std::set<std::string> registered;
+    std::set<std::string> locked;
+    const std::string hand = ReadFileOrThrow(root / "tests" / "CMakeLists.txt");
+    for (const auto& c : ParseLabelCalls(hand))
+        for (const auto& n : c.names) registered.insert(n);
+    for (const auto& n : LocksDeclared(hand)) locked.insert(n);
+    std::error_code ec;
+    if (fs::exists(generated, ec)) {
+        const std::string frag = ReadFileOrThrow(generated);
+        for (const auto& c : ParseLabelCalls(frag))
+            for (const auto& n : c.names) registered.insert(n);
+        for (const auto& n : LocksDeclared(frag)) locked.insert(n);
+    }
+    REQUIRE(registered.size() > 200);
+
+    std::vector<std::pair<std::string, std::string>> name_and_source;
+    for (const auto& n : registered) {
+        for (const char* ext : {".cpp", ".cu"}) {
+            const fs::path p = root / "tests" / (n + ext);
+            if (!fs::exists(p, ec)) continue;
+            name_and_source.emplace_back(n, ReadFileOrThrow(p));
+            break;
+        }
+    }
+    // Non-vacuity: the scan must actually have found the instrument somewhere,
+    // or an empty violation list would mean "no probe exists", not "all locked".
+    std::size_t probes = 0;
+    for (const auto& [n, t] : name_and_source)
+        if (MeasuresGlobalVram(t)) ++probes;
+    INFO("sources scanned: " << name_and_source.size()
+                             << ", global-VRAM probes: " << probes);
+    REQUIRE(probes >= 3);
+
+    auto v = CheckGlobalVramProbesHoldLock(name_and_source, locked);
+    std::string joined;
+    for (const auto& s : v) joined += s + "\n";
+    INFO("global-VRAM probes without the GPU lock (" << v.size()
+                                                     << "):\n" << joined);
+    CHECK(v.empty());
+}
+
+TEST_CASE("ctest labels guard: the global-VRAM rule bites", "[labels][guard]")
+{
+    // The predicate is exercised on synthetic input so the check above cannot
+    // pass by scanning nothing.
+    const std::set<std::string> locked = {"locked_probe"};
+    CHECK(!CheckGlobalVramProbesHoldLock({{"free_probe", "cudaMemGetInfo(&f,&t);"}},
+                                         locked)
+               .empty());
+    CHECK(CheckGlobalVramProbesHoldLock({{"locked_probe", "cudaMemGetInfo(&f,&t);"}},
+                                        locked)
+              .empty());
+    CHECK(CheckGlobalVramProbesHoldLock({{"no_probe", "no device here"}}, locked)
+              .empty());
+    // Prose is not a call: a comment or a string literal must not make a target
+    // look like a probe (the guard itself and the governor test are both prose
+    // mentions, and reporting them would be a false positive).
+    CHECK(CheckGlobalVramProbesHoldLock(
+              {{"commented", "// we compute cudaMemGetInfo elsewhere\n"}},
+              locked)
+              .empty());
+    CHECK(CheckGlobalVramProbesHoldLock(
+              {{"quoted", "const char* s = \"cudaMemGetInfo(&f,&t);\";"}},
+              locked)
+              .empty());
+    CHECK(CheckGlobalVramProbesHoldLock(
+              {{"blocked", "/* cudaMemGetInfo */ int x = 1;"}}, locked)
+              .empty());
+    // ...but a call in code still counts, even next to prose.
+    CHECK(!CheckGlobalVramProbesHoldLock(
+               {{"mixed", "// note\ncudaMemGetInfo(&f, &t);"}},
+               locked)
+               .empty());
+}
+
 TEST_CASE("ctest labels guard: GPU targets declare RESOURCE_LOCK",
           "[labels][guard]")
 {
