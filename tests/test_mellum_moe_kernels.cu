@@ -544,3 +544,148 @@ TEST_CASE("mellum FFN prescale keeps the intermediate inside FP16",
     // comparison form covers it): the intermediate then stays unscaled.
     CHECK(MellumFfnInvPrescale(std::nanf("")) == 1.0f);
 }
+
+// ── R2: ring-buffered KV for the sliding layers ────────────────────────────
+//
+// The 21 sliding layers only ever attend to the last `window` positions, so
+// storing the whole context for them wastes memory that grows with the session:
+// at the checkpoint's 131 072-token ceiling the full-length rows cost 7.5 GiB
+// where the window needs 1.9 GiB (7 full layers still keep everything).
+//
+// The whole risk of a ring is SILENTLY attending to the wrong rows, so the test
+// is an equivalence: the same 16 positions written absolute and written wrapped
+// into a `window`-sized ring must produce the SAME attention output.
+TEST_CASE("mellum ring KV matches full-length KV inside the window",
+          "[mellum][attn]")
+{
+    const int heads = 2, kv_heads = 1, head_dim = 8;
+    const int window = 8;          // == ring size
+    const int rows = 16;           // two ring turns
+    const float scale = 0.35355339f;
+
+    const size_t qn = static_cast<size_t>(heads) * head_dim;
+    const size_t kn = static_cast<size_t>(rows) * kv_heads * head_dim;
+    std::vector<__half> hq(qn), hk(kn), hv(kn);
+    for (size_t i = 0; i < qn; ++i)
+        hq[i] = __float2half(std::sin(0.31f * static_cast<float>(i)));
+    for (size_t i = 0; i < kn; ++i) {
+        hk[i] = __float2half(std::cos(0.17f * static_cast<float>(i)));
+        hv[i] = __float2half(std::sin(0.07f * static_cast<float>(i) + 0.2f));
+    }
+
+    // Absolute cache: row j holds position j.
+    std::vector<__half> abs_k(kn), abs_v(kn);
+    for (int j = 0; j < rows; ++j)
+        for (int d = 0; d < kv_heads * head_dim; ++d) {
+            abs_k[static_cast<size_t>(j) * kv_heads * head_dim + d] =
+                hk[static_cast<size_t>(j) * kv_heads * head_dim + d];
+            abs_v[static_cast<size_t>(j) * kv_heads * head_dim + d] =
+                hv[static_cast<size_t>(j) * kv_heads * head_dim + d];
+        }
+
+    // Ring cache: slot (j % window) holds position j, written in ascending
+    // order, so the LAST writer of a slot is the newest position in it.
+    std::vector<__half> ring_k(kn), ring_v(kn);
+    for (int j = 0; j < rows; ++j) {
+        const int slot = j % window;
+        for (int d = 0; d < kv_heads * head_dim; ++d) {
+            ring_k[static_cast<size_t>(slot) * kv_heads * head_dim + d] =
+                hk[static_cast<size_t>(j) * kv_heads * head_dim + d];
+            ring_v[static_cast<size_t>(slot) * kv_heads * head_dim + d] =
+                hv[static_cast<size_t>(j) * kv_heads * head_dim + d];
+        }
+    }
+
+    auto geom_abs = lsxcommon::KvCacheGeometry::Make(
+        lsxcommon::KvCacheLayout::kPosMajor, rows, kv_heads, head_dim, 1);
+
+    __half *dq = nullptr, *dak = nullptr, *dav = nullptr, *drk = nullptr,
+           *drv = nullptr, *dout_a = nullptr, *dout_r = nullptr;
+    REQUIRE(cudaMalloc(&dq, qn * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dak, kn * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dav, kn * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&drk, kn * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&drv, kn * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dout_a, qn * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dout_r, qn * 2) == cudaSuccess);
+    REQUIRE(cudaMemcpy(dq, hq.data(), qn * 2, cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(dak, abs_k.data(), kn * 2, cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(dav, abs_v.data(), kn * 2, cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(drk, ring_k.data(), kn * 2, cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(drv, ring_v.data(), kn * 2, cudaMemcpyHostToDevice) == cudaSuccess);
+
+    // Query at the last position (15): its window [8,15] is exactly one full
+    // ring, which is the case a ring must get right.
+    const int pos = rows - 1;
+    REQUIRE(lsxcommon::mellum::RunMellumWindowedAttn(
+                /*stream=*/nullptr, dq, dak, dav, dout_a, 1, heads, head_dim,
+                kv_heads, scale, pos, window, geom_abs, /*ring_rows=*/0) ==
+            cudaSuccess);
+    REQUIRE(lsxcommon::mellum::RunMellumWindowedAttn(
+                /*stream=*/nullptr, dq, drk, drv, dout_r, 1, heads, head_dim,
+                kv_heads, scale, pos, window, geom_abs, /*ring_rows=*/window) ==
+            cudaSuccess);
+
+    std::vector<__half> out_a(qn), out_r(qn);
+    REQUIRE(cudaMemcpy(out_a.data(), dout_a, qn * 2, cudaMemcpyDeviceToHost) ==
+            cudaSuccess);
+    REQUIRE(cudaMemcpy(out_r.data(), dout_r, qn * 2, cudaMemcpyDeviceToHost) ==
+            cudaSuccess);
+    for (size_t i = 0; i < qn; ++i)
+        CHECK(__half2float(out_r[i]) ==
+              Catch::Approx(__half2float(out_a[i])).margin(1e-6));
+
+    // And it must still agree once the session has wrapped many times. The
+    // engine decodes ONE token per step, so the query is always the LAST written
+    // position — that is the case a ring has to get right, and the one below
+    // writes 64 positions into a window-8 ring (8 wraps) and queries pos 63,
+    // whose window [56,63] occupies slots 0..7 exactly once.
+    if (true) {
+        std::vector<__half> big_k(64 * kv_heads * head_dim),
+            big_v(64 * kv_heads * head_dim);
+        std::vector<__half> bigrk(64 * kv_heads * head_dim),
+            bigrv(64 * kv_heads * head_dim);
+        for (int j = 0; j < 64; ++j)
+            for (int d = 0; d < kv_heads * head_dim; ++d) {
+                const size_t src = static_cast<size_t>(j) * kv_heads * head_dim + d;
+                big_k[src] = hk[src % kn];
+                big_v[src] = hv[src % kn];
+                const size_t slot =
+                    static_cast<size_t>(j % window) * kv_heads * head_dim + d;
+                bigrk[slot] = big_k[src];
+                bigrv[slot] = big_v[src];
+            }
+        __half *bk = nullptr, *bv = nullptr, *rk = nullptr, *rv = nullptr;
+        REQUIRE(cudaMalloc(&bk, big_k.size() * 2) == cudaSuccess);
+        REQUIRE(cudaMalloc(&bv, big_v.size() * 2) == cudaSuccess);
+        REQUIRE(cudaMalloc(&rk, bigrk.size() * 2) == cudaSuccess);
+        REQUIRE(cudaMalloc(&rv, bigrv.size() * 2) == cudaSuccess);
+        REQUIRE(cudaMemcpy(bk, big_k.data(), big_k.size() * 2,
+                           cudaMemcpyHostToDevice) == cudaSuccess);
+        REQUIRE(cudaMemcpy(bv, big_v.data(), big_v.size() * 2,
+                           cudaMemcpyHostToDevice) == cudaSuccess);
+        REQUIRE(cudaMemcpy(rk, bigrk.data(), bigrk.size() * 2,
+                           cudaMemcpyHostToDevice) == cudaSuccess);
+        REQUIRE(cudaMemcpy(rv, bigrv.data(), bigrv.size() * 2,
+                           cudaMemcpyHostToDevice) == cudaSuccess);
+        auto geom_big = lsxcommon::KvCacheGeometry::Make(
+            lsxcommon::KvCacheLayout::kPosMajor, 64, kv_heads, head_dim, 1);
+        REQUIRE(lsxcommon::mellum::RunMellumWindowedAttn(
+                    nullptr, dq, bk, bv, dout_a, 1, heads, head_dim, kv_heads,
+                    scale, 63, window, geom_big, 0) == cudaSuccess);
+        REQUIRE(lsxcommon::mellum::RunMellumWindowedAttn(
+                    nullptr, dq, rk, rv, dout_r, 1, heads, head_dim, kv_heads,
+                    scale, 63, window, geom_big, window) == cudaSuccess);
+        REQUIRE(cudaMemcpy(out_a.data(), dout_a, qn * 2,
+                           cudaMemcpyDeviceToHost) == cudaSuccess);
+        REQUIRE(cudaMemcpy(out_r.data(), dout_r, qn * 2,
+                           cudaMemcpyDeviceToHost) == cudaSuccess);
+        for (size_t i = 0; i < qn; ++i)
+            CHECK(__half2float(out_r[i]) ==
+                  Catch::Approx(__half2float(out_a[i])).margin(1e-6));
+        cudaFree(bk); cudaFree(bv); cudaFree(rk); cudaFree(rv);
+    }
+
+    cudaFree(dq); cudaFree(dak); cudaFree(dav); cudaFree(drk); cudaFree(drv);
+    cudaFree(dout_a); cudaFree(dout_r);
+}

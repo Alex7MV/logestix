@@ -62,11 +62,26 @@ cudaError_t RunMellumRopeTable(cudaStream_t stream, __half *q, int seq,
 // the strides come from KvCacheGeometry, so choosing head-major instead of
 // pos-major is a change of two numbers (see lsx_kv_cache.h). Deterministic:
 // block-wide reduction in a fixed order, no atomics.
+// `ring_rows` selects the cache's addressing mode. 0 = absolute: cached
+// position j lives in row j (the full-attention layers, which see everything).
+// > 0 = ring: position j lives in row j % ring_rows, which is how the SLIDING
+// layers bound their storage to the window instead of the whole context. A ring
+// is only correct when ring_rows >= window, and the launcher refuses otherwise:
+// a ring smaller than the window would silently attend to overwritten rows.
 cudaError_t RunMellumWindowedAttn(cudaStream_t stream, const __half *q,
                                   const __half *k, const __half *v, __half *out,
                                   int seq, int heads, int head_dim, int kv_heads,
                                   float scale, int kv_base, int window,
-                                  const KvCacheGeometry &geom);
+                                  const KvCacheGeometry &geom,
+                                  int ring_rows = 0);
+
+// Where a cached position lives in `kv` (the SAME mapping the attention kernel
+// uses, exported so the append path cannot disagree with the read path).
+// ring_rows == 0 -> the absolute row.
+inline int64_t MellumKvRow(int64_t pos, int ring_rows)
+{
+    return ring_rows > 0 ? (pos % ring_rows) : pos;
+}
 
 // Runs one attention layer into `d_out` (the residual is added by the caller):
 //   1. q/k/v projections (NVFP4 GEMM, FP32 accumulate)
@@ -83,7 +98,7 @@ cudaError_t RunMellumAttention(cudaStream_t stream,
                                const MellumRopeTableDev &rope, int kv_base,
                                int window, float scale, __half *kv_k,
                                __half *kv_v, const KvCacheGeometry &geom,
-                               __half *d_out);
+                               int ring_rows, __half *d_out);
 
 } // namespace mellum
 } // namespace lsxcommon

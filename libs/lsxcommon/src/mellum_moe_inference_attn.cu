@@ -121,7 +121,7 @@ __global__ void window_attn_kernel(const __half *__restrict__ q,
                                    __half *__restrict__ out, int seq, int heads,
                                    int head_dim, int kv_heads, float scale,
                                    int kv_base, int window,
-                                   KvCacheGeometry geom)
+                                   KvCacheGeometry geom, int ring_rows)
 {
     const int t = blockIdx.x;
     const int h = blockIdx.y;
@@ -143,7 +143,8 @@ __global__ void window_attn_kernel(const __half *__restrict__ q,
 
     for (int i = threadIdx.x; i < nscores; i += threads) {
         const int j = j0 + i;
-        const __half *krow = kbase + geom.Offset(0, 0, j, 0);
+        const int64_t krow_i = ring_rows > 0 ? (j % ring_rows) : j;
+        const __half *krow = kbase + geom.Offset(0, 0, krow_i, 0);
         slogits[i] = HalfDotRow(qrow, krow, head_dim) * scale;
     }
     __syncthreads();
@@ -175,7 +176,8 @@ __global__ void window_attn_kernel(const __half *__restrict__ q,
         float acc = 0.0f;
         for (int i = 0; i < nscores; ++i) {
             const int j = j0 + i;
-            const __half *vrow = vbase + geom.Offset(0, 0, j, 0);
+            const int64_t vrow_i = ring_rows > 0 ? (j % ring_rows) : j;
+            const __half *vrow = vbase + geom.Offset(0, 0, vrow_i, 0);
             acc += __expf(slogits[i] - m) * inv * __half2float(vrow[d]);
         }
         out[(static_cast<int64_t>(t) * heads + h) * head_dim + d] =
@@ -214,12 +216,16 @@ cudaError_t RunMellumWindowedAttn(cudaStream_t stream, const __half *q,
                                   const __half *k, const __half *v, __half *out,
                                   int seq, int heads, int head_dim, int kv_heads,
                                   float scale, int kv_base, int window,
-                                  const KvCacheGeometry &geom)
+                                  const KvCacheGeometry &geom, int ring_rows)
 {
     if (!q || !k || !v || !out || seq <= 0 || heads <= 0 || head_dim <= 0 ||
         kv_heads <= 0 || kv_base < 0)
         return cudaErrorInvalidValue;
     if ((head_dim & (head_dim - 1)) != 0 || heads % kv_heads != 0)
+        return cudaErrorInvalidValue;
+    // A ring smaller than the window would wrap into rows the query still needs
+    // to read: refuse rather than return plausible nonsense.
+    if (ring_rows < 0 || (ring_rows > 0 && ring_rows < window))
         return cudaErrorInvalidValue;
     // Worst case is the full context (window <= 0 or wider than the cache).
     const size_t smem = static_cast<size_t>(kv_base + seq) * sizeof(float);
@@ -228,7 +234,7 @@ cudaError_t RunMellumWindowedAttn(cudaStream_t stream, const __half *q,
     const dim3 grid(static_cast<unsigned>(seq), static_cast<unsigned>(heads));
     window_attn_kernel<<<grid, threads, smem, stream>>>(
         q, k, v, out, seq, heads, head_dim, kv_heads, scale, kv_base, window,
-        geom);
+        geom, ring_rows);
     return cudaGetLastError();
 }
 
@@ -240,7 +246,7 @@ cudaError_t RunMellumAttention(cudaStream_t stream,
                                const MellumRopeTableDev &rope, int kv_base,
                                int window, float scale, __half *kv_k,
                                __half *kv_v, const KvCacheGeometry &geom,
-                               __half *d_out)
+                               int ring_rows, __half *d_out)
 {
     if (!d_normed || !kv_k || !kv_v || !d_out || seq <= 0)
         return cudaErrorInvalidValue;
@@ -300,7 +306,10 @@ cudaError_t RunMellumAttention(cudaStream_t stream,
     // copy is done per position instead of as one block).
     const size_t row_bytes = static_cast<size_t>(kv_width) * sizeof(__half);
     for (int t = 0; t < seq; ++t) {
-        const int64_t dst = geom.Offset(0, 0, kv_base + t, 0);
+        // Same mapping as the read path (MellumKvRow): a ring writes into
+        // (pos % ring_rows), so an append and a read can never disagree.
+        const int64_t dst =
+            geom.Offset(0, 0, MellumKvRow(kv_base + t, ring_rows), 0);
         e = cudaMemcpyAsync(kv_k + dst, scratch.d_k + static_cast<int64_t>(t) * kv_width,
                             row_bytes, cudaMemcpyDeviceToDevice, stream);
         if (e != cudaSuccess) return e;
@@ -312,7 +321,7 @@ cudaError_t RunMellumAttention(cudaStream_t stream,
     // 5) Attention over the window.
     e = RunMellumWindowedAttn(stream, scratch.d_q, kv_k, kv_v, scratch.d_attn,
                               seq, heads, head_dim, kv_heads, scale, kv_base,
-                              window, geom);
+                              window, geom, ring_rows);
     if (e != cudaSuccess) return e;
 
     // 6) o_proj back into the residual width.

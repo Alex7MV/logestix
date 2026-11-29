@@ -41,12 +41,17 @@ void MellumSession::Free()
 {
     if (d_kv_k) { cudaFree(d_kv_k); d_kv_k = nullptr; }
     if (d_kv_v) { cudaFree(d_kv_v); d_kv_v = nullptr; }
+    if (d_kv_k_ring) { cudaFree(d_kv_k_ring); d_kv_k_ring = nullptr; }
+    if (d_kv_v_ring) { cudaFree(d_kv_v_ring); d_kv_v_ring = nullptr; }
     geom = KvCacheGeometry{};
+    ring_geom = KvCacheGeometry{};
+    ring_rows = 0;
     capacity = 0;
     kv_rows = 0;
     last_tok = -1;
     gen_tail.clear();
     cache_bytes = 0;
+    cache_bytes_ring_ = 0;
 }
 
 void MellumSession::Reset()
@@ -65,52 +70,108 @@ cudaError_t MellumSession::EnsureCapacity(const MellumTopology &top,
     const int64_t new_capacity = std::max(wanted, capacity);
     if (new_capacity <= 0) return cudaErrorInvalidValue;
 
+    // Split the cache by layer kind. The topology's layer table decides which
+    // layers are sliding, and the sliding ones only ever read the last `window`
+    // positions — so they get a window-sized ring, not `capacity` rows.
+    int n_sliding = 0, n_full = 0;
+    for (int l = 0; l < top.num_layers && l < static_cast<int>(top.layer_types.size());
+         ++l) {
+        if (top.layer_types[static_cast<size_t>(l)] == "full_attention")
+            ++n_full;
+        else
+            ++n_sliding;
+    }
+    const int window = top.sliding_window;
+    const int64_t ring_cap = (n_sliding > 0 && window > 0) ? window : 0;
+
     const KvCacheGeometry g = MellumKvGeometry(top, new_capacity);
-    const size_t elems = static_cast<size_t>(g.Elements());
-    const size_t bytes = elems * sizeof(__half);
+    const KvCacheGeometry rg =
+        ring_cap > 0 ? MellumKvGeometry(top, ring_cap) : KvCacheGeometry{};
+    const size_t full_bytes =
+        static_cast<size_t>(n_full) * static_cast<size_t>(g.LayerStride()) *
+        sizeof(__half);
+    const size_t ring_bytes =
+        ring_cap > 0
+            ? static_cast<size_t>(n_sliding) *
+                  static_cast<size_t>(rg.LayerStride()) * sizeof(__half)
+            : 0;
 
     __half *k = nullptr;
     __half *v = nullptr;
-    cudaError_t e = cudaMalloc(reinterpret_cast<void **>(&k), bytes);
-    if (e != cudaSuccess) return e;
-    e = cudaMalloc(reinterpret_cast<void **>(&v), bytes);
-    if (e != cudaSuccess) {
-        cudaFree(k);
-        return e;
+    __half *rk = nullptr;
+    __half *rv = nullptr;
+    cudaError_t e = cudaSuccess;
+    if (full_bytes > 0) {
+        e = cudaMalloc(reinterpret_cast<void **>(&k), full_bytes);
+        if (e != cudaSuccess) return e;
+        e = cudaMalloc(reinterpret_cast<void **>(&v), full_bytes);
+        if (e != cudaSuccess) { cudaFree(k); return e; }
     }
-    // The cache is addressed by absolute position, so a grown buffer must carry
-    // the rows already written. Copy them layer by layer (both layouts are an
-    // affine 3-stride index, so a per-layer contiguous span is correct).
-    if (allocated() && kv_rows > 0) {
-        const size_t old_layer = static_cast<size_t>(geom.LayerStride());
-        const size_t new_layer = static_cast<size_t>(g.LayerStride());
-        const int64_t layers = std::min<int64_t>(geom.layers, g.layers);
-        for (int64_t l = 0; l < layers; ++l) {
-            e = cudaMemcpyAsync(
-                reinterpret_cast<uint8_t *>(k) + static_cast<size_t>(l) * new_layer * sizeof(__half),
-                reinterpret_cast<const uint8_t *>(d_kv_k) + static_cast<size_t>(l) * old_layer * sizeof(__half),
-                old_layer * sizeof(__half), cudaMemcpyDeviceToDevice, stream);
-            if (e != cudaSuccess) break;
-            e = cudaMemcpyAsync(
-                reinterpret_cast<uint8_t *>(v) + static_cast<size_t>(l) * new_layer * sizeof(__half),
-                reinterpret_cast<const uint8_t *>(d_kv_v) + static_cast<size_t>(l) * old_layer * sizeof(__half),
-                old_layer * sizeof(__half), cudaMemcpyDeviceToDevice, stream);
-            if (e != cudaSuccess) break;
+    if (ring_bytes > 0) {
+        e = cudaMalloc(reinterpret_cast<void **>(&rk), ring_bytes);
+        if (e != cudaSuccess) { cudaFree(k); cudaFree(v); return e; }
+        e = cudaMalloc(reinterpret_cast<void **>(&rv), ring_bytes);
+        if (e != cudaSuccess) {
+            cudaFree(k); cudaFree(v); cudaFree(rk);
+            return e;
+        }
+    }
+
+    // A grown buffer must carry the rows already written. The full cache is
+    // addressed by absolute position, so a per-layer contiguous span carries
+    // over; the ring is position-modulo, so an unchanged ring size needs NO
+    // copy at all (and a changed one is rebuilt from scratch below).
+    if (kv_rows > 0) {
+        if (k && d_kv_k && n_full > 0) {
+            const size_t old_layer = static_cast<size_t>(geom.LayerStride());
+            const size_t new_layer = static_cast<size_t>(g.LayerStride());
+            for (int l = 0; l < n_full; ++l) {
+                e = cudaMemcpyAsync(
+                    reinterpret_cast<uint8_t *>(k) + l * new_layer * sizeof(__half),
+                    reinterpret_cast<const uint8_t *>(d_kv_k) +
+                        l * old_layer * sizeof(__half),
+                    old_layer * sizeof(__half), cudaMemcpyDeviceToDevice, stream);
+                if (e != cudaSuccess) break;
+                e = cudaMemcpyAsync(
+                    reinterpret_cast<uint8_t *>(v) + l * new_layer * sizeof(__half),
+                    reinterpret_cast<const uint8_t *>(d_kv_v) +
+                        l * old_layer * sizeof(__half),
+                    old_layer * sizeof(__half), cudaMemcpyDeviceToDevice, stream);
+                if (e != cudaSuccess) break;
+            }
+        }
+        // Ring: same size -> copy verbatim; different size -> the mapping of
+        // every stored position changed, so copying would corrupt it. Resetting
+        // is correct because a ring only ever holds history a sliding layer can
+        // still see, and a changed size means the caller is re-basing anyway.
+        if (rk && d_kv_k_ring && ring_bytes == static_cast<size_t>(cache_bytes_ring_)) {
+            e = cudaMemcpyAsync(rk, d_kv_k_ring, ring_bytes,
+                                cudaMemcpyDeviceToDevice, stream);
+            if (e == cudaSuccess)
+                e = cudaMemcpyAsync(rv, d_kv_v_ring, ring_bytes,
+                                    cudaMemcpyDeviceToDevice, stream);
         }
         if (e == cudaSuccess) e = cudaStreamSynchronize(stream);
         if (e != cudaSuccess) {
-            cudaFree(k);
-            cudaFree(v);
+            cudaFree(k); cudaFree(v); cudaFree(rk); cudaFree(rv);
             return e;
         }
-        cudaFree(d_kv_k);
-        cudaFree(d_kv_v);
+        if (d_kv_k) cudaFree(d_kv_k);
+        if (d_kv_v) cudaFree(d_kv_v);
+        if (d_kv_k_ring) cudaFree(d_kv_k_ring);
+        if (d_kv_v_ring) cudaFree(d_kv_v_ring);
     }
     d_kv_k = k;
     d_kv_v = v;
+    d_kv_k_ring = rk;
+    d_kv_v_ring = rv;
     geom = g;
+    ring_geom = rg;
+    ring_rows = ring_cap;
     capacity = new_capacity;
-    cache_bytes = static_cast<std::int64_t>(bytes) * 2;
+    cache_bytes = static_cast<std::int64_t>(full_bytes) * 2 +
+                  static_cast<std::int64_t>(ring_bytes) * 2;
+    cache_bytes_ring_ = ring_bytes;
     return cudaSuccess;
 }
 
@@ -447,6 +508,8 @@ gpu::InferenceResult RunMellumInference(
             // it, and only the projections see FP16.
             float *resid = d_resid;
 
+            int full_idx = 0;
+            int slide_idx = 0;
             for (int l = 0; l < L; ++l) {
                 const MellumLayerWeights &lw = pw.layers[static_cast<size_t>(l)];
                 // The second plane is a property of the TREE, not a runtime
@@ -470,21 +533,36 @@ gpu::InferenceResult RunMellumInference(
                         : MellumRopeTableDev{scratch.d_rope_cos_sliding,
                                              scratch.d_rope_sin_sliding,
                                              frozen::kRotaryDim};
-                // Per-layer slice of the persistent cache: one geometry per
-                // layer, layers == 1, so the base pointer is the layer's rows.
-                __half *layer_k =
-                    session.d_kv_k + static_cast<int64_t>(l) *
-                                         session.geom.LayerStride();
-                __half *layer_v =
-                    session.d_kv_v + static_cast<int64_t>(l) *
-                                         session.geom.LayerStride();
-                const KvCacheGeometry layer_geom = KvCacheGeometry::Make(
-                    KvCacheLayout::kPosMajor, session.capacity, NKV, HD, 1);
+                // Per-layer slice of the persistent cache. The layer KIND picks
+                // which cache it lives in: full-attention layers address their
+                // rows absolutely, sliding layers use a window-sized ring
+                // (position j -> row j % window) so their storage does not grow
+                // with the session.
+                __half *layer_k = nullptr;
+                __half *layer_v = nullptr;
+                KvCacheGeometry layer_geom{};
+                int layer_ring = 0;
+                if (lw.is_full_attn) {
+                    layer_k = session.d_kv_k + full_idx * session.geom.LayerStride();
+                    layer_v = session.d_kv_v + full_idx * session.geom.LayerStride();
+                    layer_geom = KvCacheGeometry::Make(
+                        KvCacheLayout::kPosMajor, session.capacity, NKV, HD, 1);
+                    ++full_idx;
+                } else {
+                    layer_k = session.d_kv_k_ring +
+                              slide_idx * session.ring_geom.LayerStride();
+                    layer_v = session.d_kv_v_ring +
+                              slide_idx * session.ring_geom.LayerStride();
+                    layer_geom = KvCacheGeometry::Make(
+                        KvCacheLayout::kPosMajor, session.ring_rows, NKV, HD, 1);
+                    layer_ring = static_cast<int>(session.ring_rows);
+                    ++slide_idx;
+                }
                 e = RunMellumAttention(stream, lw.attn, 1, H, NH, NKV, HD,
                                        d_normed, attn_scratch, rope,
                                        static_cast<int>(kv_base), lw.window,
                                        scale, layer_k, layer_v, layer_geom,
-                                       d_attn_out);
+                                       layer_ring, d_attn_out);
                 if (e != cudaSuccess) return fail(e, tag("attn"));
 
                 e = AddHalfToF32(stream, resid, d_attn_out, H);

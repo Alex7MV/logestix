@@ -350,3 +350,50 @@ TEST_CASE("mellum model round-trips through the factory and fills its result",
     fs2::remove_all(f.in, ec);
     fs2::remove_all(f.out, ec);
 }
+
+TEST_CASE("mellum session keeps sliding-layer KV to the window, not the context",
+          "[mellum][model]")
+{
+    // R2: the 21 sliding layers only read the last `window` positions, so their
+    // storage must not grow with the session. The fixture has 4 layers of which
+    // 1 is full-attention, so a 131 072-token session must cost ONE full-length
+    // cache plus ONE window-sized ring — not four full-length caches.
+    const auto f = BuildConverted();
+    Driver d;
+    REQUIRE(LoadDriver(f, d));
+
+    const auto &cfg = mellum_test::TestCfg();
+    const int64_t big = 131072;
+    REQUIRE(d.session.EnsureCapacity(d.pw.top, big, nullptr) == cudaSuccess);
+
+    // The slot count the ring holds, and the row count the absolute cache holds.
+    CHECK(d.session.ring_rows == cfg.window);
+    CHECK(d.session.capacity == big);
+
+    int n_sliding = 0, n_full = 0;
+    for (const auto &lw : d.pw.layers)
+        if (lw.is_full_attn) ++n_full; else ++n_sliding;
+    CHECK(n_sliding == 3);
+    CHECK(n_full == 1);
+
+    const int64_t row_bytes = int64_t{cfg.kv_heads} * cfg.head_dim * 2 * 2;
+
+    // What a full-length cache for EVERY layer would have cost.
+    const int64_t full_length_everywhere =
+        int64_t{cfg.layers} * big * row_bytes;
+    // What this session actually holds.
+    const int64_t expected = int64_t{n_full} * big * row_bytes +
+                             int64_t{n_sliding} * cfg.window * row_bytes;
+    CHECK(d.session.Bytes() == expected);
+    CHECK(d.session.Bytes() < full_length_everywhere / 3);
+
+    // And the ring is not a rounding error in the accounting: it is the small
+    // term, which is the whole point.
+    const int64_t ring_bytes = int64_t{n_sliding} * cfg.window * row_bytes;
+    CHECK(ring_bytes * 100 < d.session.Bytes());
+
+    d.session.Free();
+    std::error_code ec;
+    fs2::remove_all(f.in, ec);
+    fs2::remove_all(f.out, ec);
+}

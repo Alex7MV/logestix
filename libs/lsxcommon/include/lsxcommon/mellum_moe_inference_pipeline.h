@@ -27,16 +27,31 @@ namespace mellum {
 // optimisation with its own follow-up, not part of ingestion); `window` bounds
 // the attention range, not the storage.
 struct MellumSession {
-    __half *d_kv_k = nullptr;   // [layers][capacity][kv_heads][head_dim]
-    __half *d_kv_v = nullptr;   // same
-    KvCacheGeometry geom;       // pos-major; the layout this engine builds
+    // TWO caches, because the two layer kinds see different amounts of history:
+    //   full   — the 7 full-attention layers keep every position: [layers]
+    //            [capacity][kv_heads][head_dim]
+    //   ring   — the 21 sliding layers only ever attend to the last `window`
+    //            positions, so they keep a window-sized ring and position j
+    //            lives in row j % window. At the checkpoint's 131 072-token
+    //            ceiling that is 1.9 GiB instead of 7.5 GiB.
+    __half *d_kv_k = nullptr;        // full layers
+    __half *d_kv_v = nullptr;
+    __half *d_kv_k_ring = nullptr;   // sliding layers
+    __half *d_kv_v_ring = nullptr;
+    KvCacheGeometry geom;            // full-layer geometry (capacity rows)
+    KvCacheGeometry ring_geom;       // sliding-layer geometry (window rows)
+    int64_t ring_rows = 0;           // 0 when the model has no sliding layers
     int64_t capacity = 0;
     int64_t kv_rows = 0;        // positions cached so far
-    int64_t cache_bytes = 0;    // K + V, both directions
+    int64_t cache_bytes = 0;    // K + V of BOTH caches, both directions
+    int64_t cache_bytes_ring_ = 0;  // the ring half, to decide copy-vs-rebuild
     int32_t last_tok = -1;      // last generated token (session continuation)
     std::vector<int32_t> gen_tail;   // last call's generated tokens
 
-    bool allocated() const { return d_kv_k != nullptr; }
+    bool allocated() const
+    {
+        return d_kv_k != nullptr && (ring_rows == 0 || d_kv_k_ring != nullptr);
+    }
     std::int64_t Bytes() const;
     void Free();
     // Grows (never shrinks) the cache to `capacity`; a fresh session allocates.
