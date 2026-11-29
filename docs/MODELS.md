@@ -420,7 +420,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - geometry: `libs/lsxcommon/include/lsxcommon/mellum_moe_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-mellum-nvfp4`, forge `--mellum`
 - tokenizer kind 14
-- store `JetBrains/Mellum2-12B-A2.5B-Thinking` (env `LSX_TEST_MELLUM2_12B_A2_5B_THINKING_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs bf16|nvfp4|f16, sha256 `8e26f631f3cf…`, selfcheck pass, fsi fail, code pass, det pass, mcp pass; `bf16` — not built
+- store `JetBrains/Mellum2-12B-A2.5B-Thinking` (env `LSX_TEST_MELLUM2_12B_A2_5B_THINKING_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs bf16|nvfp4|f16, sha256 `e4e3b08f90b6…`, selfcheck pass, fsi fail, code pass, det pass, mcp pass; `bf16` — not built
 - lifecycle TUs: `mellum_moe_model.cpp`, `mellum_moe_inference_pipeline.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
 - perf: 126.9 t/s (r3, 2026-11-29)

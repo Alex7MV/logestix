@@ -20,9 +20,9 @@
     "nvfp4": {
       "status": "built",
       "artifact": {
-        "sha256": "8e26f631f3cf195544ff81ca575c5f81a53cf7af40205cd4f5a29996b2ebd0b1",
+        "sha256": "e4e3b08f90b62f8a3e7696e03477bae477b009652c709573d6d4b8d31d00b8ba",
         "bytes": 243704,
-        "tree_bytes": 7506925724,
+        "tree_bytes": 7841366024,
         "planes": 1851,
         "store": "JetBrains/Mellum2-12B-A2.5B-Thinking/nvfp4"
       },
