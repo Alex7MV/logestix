@@ -197,6 +197,21 @@ TEST_CASE("LoadMellumWeights uploads every layer, expert and edge",
     CHECK(pw.layers[0].attn.d_q_norm != nullptr);
     CHECK(pw.layers[0].attn.d_k_norm != nullptr);
 
+    // The residual plane is uploaded beside the base for every attention
+    // projection, and the expert slab carries NO plane (R1's read-volume rule:
+    // the experts are the bytes the decode streams for every token).
+    CHECK(pw.layers[0].attn.q_res.d_packed != nullptr);
+    CHECK(pw.layers[0].attn.k_res.d_packed != nullptr);
+    CHECK(pw.layers[0].attn.v_res.d_packed != nullptr);
+    CHECK(pw.layers[0].attn.o_res.d_packed != nullptr);
+    CHECK(pw.layers[0].attn.q_res.rows == pw.layers[0].attn.q.rows);
+    CHECK(pw.layers[0].attn.q_res.cols == pw.layers[0].attn.q.cols);
+    CHECK(pw.layers[0].attn.q_res.packed_bytes ==
+          pw.layers[0].attn.q.packed_bytes);
+    CHECK(pw.layers[0].attn.q_res.global_scale > 0.0f);
+    CHECK(pw.layers[0].attn.q_res.global_scale !=
+          pw.layers[0].attn.q.global_scale);
+
     // The router is raw BF16 (it decides the top-k SELECTION), never NVFP4.
     CHECK(pw.layers[0].router_bytes ==
           static_cast<int64_t>(cfg.experts) * cfg.hidden * 2);
@@ -257,7 +272,9 @@ TEST_CASE("LoadMellumWeights uploads every layer, expert and edge",
         recount += static_cast<std::uint64_t>(lw.slab_bytes);
         recount += static_cast<std::uint64_t>(lw.router_bytes);
         recount += static_cast<std::uint64_t>(lw.attn.arena_bytes);
-        for (const auto *w : {&lw.attn.q, &lw.attn.k, &lw.attn.v, &lw.attn.o})
+        for (const auto *w : {&lw.attn.q, &lw.attn.k, &lw.attn.v, &lw.attn.o,
+                             &lw.attn.q_res, &lw.attn.k_res, &lw.attn.v_res,
+                             &lw.attn.o_res})
             recount += static_cast<std::uint64_t>(w->packed_bytes + w->scale_bytes);
         // The device pointer row table: 3E rows, one per (projection, expert).
         recount += static_cast<std::uint64_t>(3 * cfg.experts) *

@@ -32,7 +32,40 @@
         "f16"
       ],
       "codec_mask": 34,
-      "target": "nvidia:sm_120"
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "logits_hash": "af4d81e4f78a0229",
+          "top1_token": 23,
+          "date": "2026-11-29"
+        },
+        "fsi": {
+          "result": "fail",
+          "cases_passed": 2,
+          "cases_total": 3,
+          "date": "2026-11-29"
+        },
+        "code": {
+          "result": "pass",
+          "cases_passed": 3,
+          "cases_total": 3,
+          "date": "2026-11-29"
+        },
+        "det": {
+          "result": "pass",
+          "cases_passed": 3,
+          "cases_total": 3,
+          "date": "2026-11-29"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases_passed": 3,
+          "cases_total": 3,
+          "date": "2026-11-29"
+        }
+      }
     },
     "bf16": {
       "status": "not-built"
@@ -131,12 +164,7 @@
   "selfcheck_frame_prompt": true,
   "selfcheck_max_gen": 256,
   "selfcheck_bit_exact": true,
-  "golden_debt": {
-    "fsi": "task 9",
-    "code": "task 9",
-    "det": "task 9",
-    "mcp": "task 9"
-  },
+  "golden_debt": {},
   "perf": {
     "target": "test_perf_baseline_mellum",
     "timeout": 1200
@@ -144,6 +172,6 @@
   "aliases": [
     "mellum2-12b-a2.5b-thinking"
   ],
-  "report": "",
+  "report": "docs/model-reports/2026-11-29-Mellum2-12B-A2.5B-Thinking.md",
   "notes": "hybrid sliding/full GQA, two rope tables, routed-only MoE"
 }

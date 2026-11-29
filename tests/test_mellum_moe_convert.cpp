@@ -332,7 +332,7 @@ TEST_CASE("mellum conversion writes the expert store, the pinned side and the "
         c.out / "pinned" / "layer_0_nvfp4.arrow");
     INFO(nv.status().ToString());
     REQUIRE(nv.ok());
-    CHECK(nv->records.size() == 4);   // q, k, v, o
+    CHECK(nv->records.size() >= 4);   // q, k, v, o (+ their .res planes)
     const lsxcommon::DenseNvfp4View *q = nullptr;
     for (const auto &r : nv->records)
         if (r.name.find("q_proj") != std::string_view::npos) q = &r;
@@ -359,6 +359,24 @@ TEST_CASE("mellum conversion writes the expert store, the pinned side and the "
     INFO(glob.status().ToString());
     REQUIRE(glob.ok());
     CHECK(glob->tensors.size() == 3);
+
+    // (3b) Every attention projection carries a SECOND NVFP4 plane holding the
+    // residual w - dequant(base). This is the parity fix for the FSI fork
+    // (symbolic-vs-numeric on one prompt): the base plane alone is ~4 bits of
+    // body precision, which is enough for a near-tie to flip. The routed experts
+    // deliberately get NO plane, so the decode read volume is untouched.
+    {
+        bool saw_q_res = false, saw_o_res = false;
+        for (const auto &r : nv->records) {
+            if (r.name.find("q_proj.weight.res") != std::string_view::npos)
+                saw_q_res = true;
+            if (r.name.find("o_proj.weight.res") != std::string_view::npos)
+                saw_o_res = true;
+        }
+        CHECK(saw_q_res);
+        CHECK(saw_o_res);
+        CHECK(nv->records.size() == 8);   // q,k,v,o + q.res,k.res,v.res,o.res
+    }
 
     // (4) The index carries the two rope blocks and the hybrid layer table.
     std::ifstream f(c.out / "model.index.json");

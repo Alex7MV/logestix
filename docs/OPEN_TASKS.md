@@ -28,6 +28,7 @@ through the `Retired IDs` table in `open-tasks/README.md`.
 | model | file | state |
 |---|---|---|
 | Beam-1.0-501B-A23B | [`beam-1.0-501b-a23b`](open-tasks/live/models/beam-1.0-501b-a23b.md) | `R8` FSI/CODE/DET are declared debt — the 934 GB source exceeds 750 GB of RAM; 1.61 t/s |
+| Mellum2-12B-A2.5B-Thinking | [`mellum2-12b-a2.5b-thinking`](open-tasks/live/models/mellum2-12b-a2.5b-thinking.md) | `R1` FSI-01 red: the model inlines the numeric constants where the source echoes the template (2.6-logit fork, expert-body precision); `R2` the 21 sliding layers keep full-length KV rows (fine at 2048, wasteful at 131 k) |
 | DeepSeek-V4-Pro-0813 | [`deepseek-v4-pro-0813`](open-tasks/live/models/deepseek-v4-pro-0813.md) | `R3` FSI-02 red: the model inlines the constants instead of the symbolic form; 0.77 t/s, host-store bound |
 | DeepSeek-V4.1-Flash | [`deepseek-v4.1-flash`](open-tasks/live/models/deepseek-v4.1-flash.md) | `A2` a cancelled request used to poison the next one (fix in, verification pending); `Q` FSI 1/3, CODE 1/3, DET 2/3 on the E4M3FN tree |
 | DeepSeek-V4.1-Flash-1017 | [`deepseek-v4.1-flash-1017`](open-tasks/live/models/deepseek-v4.1-flash-1017.md) | `S1` CODE-03 is a false red (the model answers `[A-F0-9]`, the extractor's anchor is literal `[0-9A-F]`) → instruments item `I1`; FSI 3/3, DET 3/3, SelfCheck Paris ×3; 16.27 t/s |

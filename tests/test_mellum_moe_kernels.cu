@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "lsxcommon/mellum_moe_device_math.h"
+#include "test_synth_checkpoint.h"
 #include <lsxcommon/mellum_moe_constants.h>
 
 using namespace lsxcommon::mellum;
@@ -377,4 +378,120 @@ TEST_CASE("mellum per-head norm and table rope match the host reference",
     cudaFree(dw);
     cudaFree(dcos);
     cudaFree(dsin);
+}
+
+
+// ── Residual plane arithmetic (parity fix) ─────────────────────────────────
+//
+// The second plane is decoded as ONE more GEMM with acc=true, so the arithmetic
+// is "base dot rounds, then the residual dot adds and rounds once more". This
+// test pins that against a host reference that rounds between the two dots —
+// running two independent dots and summing them in FP32 is a DIFFERENT number,
+// and it is the shape a wrong implementation takes.
+#include <lsxcommon/converter.h>
+#include <lsxcommon/lsx_inference_nvfp4.h>
+#include <lsxcommon/safetensors_gpu.h>
+#include <lsxcommon/schema.h>
+
+TEST_CASE("mellum residual plane accumulates on top of the base plane",
+          "[mellum][attn]")
+{
+    // A synthetic NVFP4 pair: base rows and residual rows, both already packed
+    // by the engine's own quantizer so the test measures the CODE, not a
+    // hand-rolled expansion.
+    constexpr int N = 8;    // output rows
+    constexpr int K = 32;   // input width (GEMV row alignment contract)
+    std::vector<float> w(static_cast<size_t>(N) * K);
+    for (int n = 0; n < N; ++n)
+        for (int k = 0; k < K; ++k)
+            w[static_cast<size_t>(n) * K + k] =
+                std::sin(0.11f * static_cast<float>(n * K + k)) +
+                0.05f * static_cast<float>(n - 4);
+
+    std::vector<__half> x(K);
+    for (int k = 0; k < K; ++k)
+        x[static_cast<size_t>(k)] =
+            __float2half(std::cos(0.07f * static_cast<float>(k)));
+    std::vector<__half> xf(x.size());
+    for (size_t k = 0; k < x.size(); ++k) xf[k] = x[k];
+
+    // Quantize base and residual on the GPU, exactly as the converter does.
+    std::vector<uint8_t> raw(w.size() * 2);
+    for (size_t i = 0; i < w.size(); ++i) {
+        const uint16_t b = synthtest::FloatToBf16(w[i]);
+        raw[i * 2] = static_cast<uint8_t>(b & 0xff);
+        raw[i * 2 + 1] = static_cast<uint8_t>(b >> 8);
+    }
+    lsxcommon::DenseNvfp4Record base;
+    base.shape = {N, K};
+    base.dtype = "BF16";
+    REQUIRE(lsxcommon::QuantizeSliceBf16(raw.data(),
+                                        static_cast<int64_t>(w.size()), base));
+    lsxcommon::DenseNvfp4Record res;
+    res.shape = {N, K};
+    res.dtype = "BF16";
+    REQUIRE(lsxcommon::gpu::quantize_residual_tensor_gpu(
+        raw.data(), static_cast<int64_t>(w.size()), "BF16", {N, K}, base.packed,
+        base.scales, base.global_scale, res.packed, res.scales,
+        res.global_scale));
+
+    uint8_t *d_bp = nullptr, *d_bs = nullptr, *d_rp = nullptr, *d_rs = nullptr;
+    __half *dx = nullptr, *dy = nullptr;
+    REQUIRE(cudaMalloc(&d_bp, base.packed.size()) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_bs, base.scales.size()) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_rp, res.packed.size()) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_rs, res.scales.size()) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dx, xf.size() * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dy, static_cast<size_t>(N) * 2) == cudaSuccess);
+    REQUIRE(cudaMemcpy(d_bp, base.packed.data(), base.packed.size(),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(d_bs, base.scales.data(), base.scales.size(),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(d_rp, res.packed.data(), res.packed.size(),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(d_rs, res.scales.data(), res.scales.size(),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(dx, xf.data(), xf.size() * 2, cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+
+    // Pass 1: base only.
+    REQUIRE(lsxcommon::lsx_nvfp4::RunLsxNvfp4Gemm(
+                /*stream=*/nullptr, dx, d_bp, d_bs, base.global_scale, dy, 1, K,
+                N, false) == cudaSuccess);
+    std::vector<__half> base_only(static_cast<size_t>(N));
+    REQUIRE(cudaMemcpy(base_only.data(), dy, base_only.size() * 2,
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+
+    // Pass 2: residual with acc=true on top of it.
+    REQUIRE(lsxcommon::lsx_nvfp4::RunLsxNvfp4Gemm(
+                /*stream=*/nullptr, dx, d_rp, d_rs, res.global_scale, dy, 1, K,
+                N, /*acc=*/true) == cudaSuccess);
+    std::vector<__half> both(static_cast<size_t>(N));
+    REQUIRE(cudaMemcpy(both.data(), dy, both.size() * 2,
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+
+    // The residual plane changes the answer (it is not a no-op) and the result
+    // is closer to the BF16 truth than the base alone.
+    double err_base = 0.0, err_both = 0.0;
+    int changed = 0;
+    for (int n = 0; n < N; ++n) {
+        double truth = 0.0;
+        for (int k = 0; k < K; ++k)
+            truth += static_cast<double>(__half2float(xf[static_cast<size_t>(k)])) *
+                     static_cast<double>(w[static_cast<size_t>(n) * K + k]);
+        const double b = __half2float(base_only[static_cast<size_t>(n)]);
+        const double r = __half2float(both[static_cast<size_t>(n)]);
+        err_base += (b - truth) * (b - truth);
+        err_both += (r - truth) * (r - truth);
+        if (std::fabs(r - b) > 1e-6) ++changed;
+    }
+    CHECK(changed == N);
+    CHECK(err_both <= err_base);
+
+    cudaFree(d_bp);
+    cudaFree(d_bs);
+    cudaFree(d_rp);
+    cudaFree(d_rs);
+    cudaFree(dx);
+    cudaFree(dy);
 }

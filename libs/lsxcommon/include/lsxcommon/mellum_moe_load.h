@@ -40,6 +40,9 @@ struct MellumExpertRecord {
 // the router is BF16 (it decides the top-k selection).
 struct MellumAttnWeights {
     lsx_nvfp4::LsxNvfp4Weight q, k, v, o;   // [NH*HD,H] / [NKV*HD,H] / [H,NH*HD]
+    // Second NVFP4 plane (w - dequant(base)), decoded with acc=true. Null on a
+    // legacy single-plane tree; the decode then skips the accumulate pass.
+    lsx_nvfp4::LsxNvfp4Weight q_res, k_res, v_res, o_res;
     __half *d_input_norm = nullptr;         // [H]
     __half *d_post_norm = nullptr;          // [H]
     __half *d_q_norm = nullptr;             // [HD]

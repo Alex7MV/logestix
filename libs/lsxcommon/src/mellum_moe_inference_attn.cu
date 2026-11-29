@@ -257,11 +257,23 @@ cudaError_t RunMellumAttention(cudaStream_t stream,
                                           wt.d_scales, wt.global_scale, dst, seq,
                                           wt.cols, wt.rows);
     };
+    // Second plane: one more GEMM with acc=true. The arithmetic is "base dot
+    // rounds, then the residual dot adds and rounds once more" — NOT two
+    // independent dots summed in FP32. Skipped on a legacy single-plane tree
+    // (d_packed null), so an older artifact keeps loading.
+    auto gemm_res = [&](const lsx_nvfp4::LsxNvfp4Weight &res, __half *dst) {
+        if (!res.d_packed || !res.d_scales) return cudaSuccess;
+        if (res.cols != hidden || res.rows == 0) return cudaErrorInvalidValue;
+        return lsx_nvfp4::RunLsxNvfp4Gemm(stream, d_normed, res.d_packed,
+                                          res.d_scales, res.global_scale, dst,
+                                          seq, res.cols, res.rows, /*acc=*/true);
+    };
     cudaError_t e = gemm(w.q, scratch.d_q);
-    if (e != cudaSuccess) return e;
-    e = gemm(w.k, scratch.d_k);
-    if (e != cudaSuccess) return e;
-    e = gemm(w.v, scratch.d_v);
+    if (e == cudaSuccess) e = gemm_res(w.q_res, scratch.d_q);
+    if (e == cudaSuccess) e = gemm(w.k, scratch.d_k);
+    if (e == cudaSuccess) e = gemm_res(w.k_res, scratch.d_k);
+    if (e == cudaSuccess) e = gemm(w.v, scratch.d_v);
+    if (e == cudaSuccess) e = gemm_res(w.v_res, scratch.d_v);
     if (e != cudaSuccess) return e;
 
     // 2) Per-head RMSNorm on q and k (NOT on v), before the rotary.
@@ -307,9 +319,19 @@ cudaError_t RunMellumAttention(cudaStream_t stream,
     (void)q_width;
     if (!w.o.d_packed || !w.o.d_scales || w.o.cols != heads * head_dim)
         return cudaErrorInvalidValue;
-    return lsx_nvfp4::RunLsxNvfp4Gemm(stream, scratch.d_attn, w.o.d_packed,
-                                      w.o.d_scales, w.o.global_scale, d_out, seq,
-                                      w.o.cols, w.o.rows);
+    e = lsx_nvfp4::RunLsxNvfp4Gemm(stream, scratch.d_attn, w.o.d_packed,
+                                   w.o.d_scales, w.o.global_scale, d_out, seq,
+                                   w.o.cols, w.o.rows);
+    if (e != cudaSuccess) return e;
+    if (w.o_res.d_packed && w.o_res.d_scales) {
+        if (w.o_res.cols != heads * head_dim || w.o_res.rows == 0)
+            return cudaErrorInvalidValue;
+        e = lsx_nvfp4::RunLsxNvfp4Gemm(stream, scratch.d_attn, w.o_res.d_packed,
+                                       w.o_res.d_scales, w.o_res.global_scale,
+                                       d_out, seq, w.o_res.cols, w.o_res.rows,
+                                       /*acc=*/true);
+    }
+    return e;
 }
 
 } // namespace mellum

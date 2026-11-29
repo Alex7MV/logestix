@@ -211,6 +211,10 @@ void FreeMellumPinnedWeights(MellumPinnedWeights &pw)
         lw.attn.k.Free();
         lw.attn.v.Free();
         lw.attn.o.Free();
+        lw.attn.q_res.Free();
+        lw.attn.k_res.Free();
+        lw.attn.v_res.Free();
+        lw.attn.o_res.Free();
         if (lw.attn.d_arena) { cudaFree(lw.attn.d_arena); lw.attn.d_arena = nullptr; }
         lw.attn.d_input_norm = nullptr;
         lw.attn.d_post_norm = nullptr;
@@ -475,6 +479,30 @@ bool LoadMellumWeights(const std::string &model_path, MellumPinnedWeights &pw,
             !up("self_attn.v_proj.weight", lw.attn.v, NKV * HD, H) ||
             !up("self_attn.o_proj.weight", lw.attn.o, H, NH * HD)) {
             error = absl::StrCat("layer_", l, ": attention weights: ", job_error);
+            pw.Free();
+            return false;
+        }
+        // Optional second plane. A tree WITHOUT it still loads (the decode skips
+        // the accumulate pass), which is what keeps an older artifact usable.
+        auto up_res = [&](const char *suffix, lsx_nvfp4::LsxNvfp4Weight &w,
+                          int rows, int cols) {
+            const auto *view = FindNvfp4Suffix(*nv, suffix);
+            if (!view) return true;   // legacy single-plane tree
+            if (UploadNvfp4Weight(view, w, stream, ring, bytes_acc, &job_error) !=
+                cudaSuccess) {
+                error = absl::StrCat("layer_", l, " residual: ", job_error);
+                return false;
+            }
+            if (w.rows != rows || w.cols != cols) {
+                error = absl::StrCat("layer_", l, " residual shape mismatch");
+                return false;
+            }
+            return true;
+        };
+        if (!up_res("self_attn.q_proj.weight.res", lw.attn.q_res, NH * HD, H) ||
+            !up_res("self_attn.k_proj.weight.res", lw.attn.k_res, NKV * HD, H) ||
+            !up_res("self_attn.v_proj.weight.res", lw.attn.v_res, NKV * HD, H) ||
+            !up_res("self_attn.o_proj.weight.res", lw.attn.o_res, H, NH * HD)) {
             pw.Free();
             return false;
         }

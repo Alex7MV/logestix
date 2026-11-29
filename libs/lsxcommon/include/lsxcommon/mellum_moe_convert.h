@@ -61,6 +61,13 @@ bool mellum_tensor_is_nvfp4(MellumTensorKind kind);
 // True when `kind` is a routed-expert payload.
 bool mellum_tensor_is_routed_expert(MellumTensorKind kind);
 
+// True when the converter writes a SECOND NVFP4 plane carrying the residual
+// (w - dequant(base), decoded with acc=true). Placement is measured, not
+// assumed: the attention projections only. They are 0.33 GiB at NVFP4, so the
+// plane costs ~0.33 GiB — while a plane on the routed experts would double the
+// 6.24 GiB the decode streams for every token and buy the same gate.
+bool mellum_tensor_has_residual(MellumTensorKind kind);
+
 // This checkpoint has no shared expert on any layer (`mlp_layer_types` is
 // "sparse" throughout). Exposed so the loader/model can assert the absence
 // instead of carrying dead code for a tensor that does not exist.

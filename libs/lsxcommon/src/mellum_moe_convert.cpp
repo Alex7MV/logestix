@@ -6,6 +6,7 @@
 #include "lsxcommon/log.h"
 #include "lsxcommon/model_integrity.h"
 #include "lsxcommon/safetensors.h"
+#include "lsxcommon/safetensors_gpu.h"
 #include "lsxcommon/schema.h"
 #include "lsxcommon/synthetic_geometry.h"
 #include "lsxcommon/vram_estimate.h"
@@ -150,6 +151,12 @@ bool mellum_tensor_is_routed_expert(MellumTensorKind kind)
 }
 
 bool mellum_tensor_has_shared_expert() { return false; }
+
+bool mellum_tensor_has_residual(MellumTensorKind kind)
+{
+    return kind == MellumTensorKind::AttnQ || kind == MellumTensorKind::AttnK ||
+           kind == MellumTensorKind::AttnV || kind == MellumTensorKind::AttnO;
+}
 
 // ── config.json ─────────────────────────────────────────────────────────────
 
@@ -610,6 +617,26 @@ arrow::Status ConvertMellumModel(const std::string &input_dir,
                 if (!QuantizeSlice(data.data(), t.numel(), t.dtype, r))
                     return arrow::Status::IOError(
                         "GPU quantization failed for ", t.name);
+                const bool residual = mellum_tensor_has_residual(p.kind);
+                if (residual) {
+                    // Second plane: the residual w - dequant(base), decoded with
+                    // acc=true. ~8 effective bits for 2x the bytes, no new
+                    // codec, schema or kernel.
+                    DenseNvfp4Record res;
+                    res.name = t.name + ".res";
+                    res.shape = t.shape;
+                    res.dtype = t.dtype;
+                    if (!gpu::quantize_residual_tensor_gpu(
+                            data.data(), t.numel(), t.dtype, t.shape, r.packed,
+                            r.scales, r.global_scale, res.packed, res.scales,
+                            res.global_scale))
+                        return arrow::Status::IOError(
+                            "GPU residual quantization failed for ", t.name);
+                    nvfp4_by_layer[p.layer].push_back(std::move(r));
+                    nvfp4_by_layer[p.layer].push_back(std::move(res));
+                    total_pinned += 2;
+                    break;
+                }
                 nvfp4_by_layer[p.layer].push_back(std::move(r));
                 ++total_pinned;
                 break;
@@ -769,7 +796,9 @@ arrow::Status ConvertMellumModel(const std::string &input_dir,
          +[](const std::string &) -> VramTensorClass {
              return VramTensorClass::Resident;
          },
-         nullptr},
+         +[](const std::string &n) {
+             return mellum_tensor_has_residual(classify_mellum_tensor(n).kind);
+         }},
         vg);
 
     // (7) Structural manifest (deterministic byte content). BOTH rope blocks are
@@ -832,6 +861,7 @@ arrow::Status ConvertMellumModel(const std::string &input_dir,
           << ",\n    \"optimal_bytes\": " << vram.optimal_bytes
           << ",\n    \"max_bytes\": " << vram.max_bytes
           << ",\n    \"context_tokens\": " << vram.context_tokens << "\n  }"
+          << ",\n  \"residual\": \"attn\""
           << ",\n  \"skipped_visual_tensors\": " << top.skipped_ballast_tensors
           << ",\n  \"tokenizer\": \"" << (tokenizer_ok ? "binary" : "fixture")
           << "\""
