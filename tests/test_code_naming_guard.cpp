@@ -24,7 +24,7 @@ bool StartsWith(const std::string& s, const std::string& p)
 
 std::regex SchemeRegex()
 {
-    const std::string fam    = "(?:glm|qwen|gemma|kimi|deepseek|nemotron|gigachat|ornith|granite|mimo|phi|dory|alice|xing|mistral|minimax|hy|flint|ling|beam|step|inkling|muse)";
+    const std::string fam    = "(?:glm|qwen|gemma|kimi|deepseek|nemotron|gigachat|ornith|granite|mimo|phi|dory|alice|xing|mistral|minimax|hy|flint|ling|beam|step|inkling|muse|cosmos)";
     const std::string type   = "(?:moe|dense)";
     const std::string var    = "(?:27b|12b|31b|37b|708b|8b|flash|36|v41|pro|nvfp4|switch|simulmt|large4|k3|ultra|base|loop|varloop|1017)";
     const std::string subsys = "(?:attn|csa|head|moe|pipeline|exp|indexer)";
@@ -58,7 +58,8 @@ const std::vector<std::string>& FamilyStems()
     static const std::vector<std::string> v =
         {"glm", "qwen", "gemma", "kimi", "deepseek", "nemotron", "gigachat",
          "ornith", "granite", "mimo", "phi", "dory", "alice", "xing",
-         "mistral", "minimax", "hy", "flint", "ling", "beam", "step", "muse"};
+         "mistral", "minimax", "hy", "flint", "ling", "beam", "step", "muse",
+         "cosmos"};
     return v;
 }
 
@@ -185,6 +186,19 @@ TEST_CASE("naming guard accepts deepseek_moe_* stems", "[naming][guard]")
     // loaders. A role, not a variant — the family and the type are unchanged, and
     // the file serves both sizes, so no variant slot applies.
     CHECK(m("deepseek_moe_index"));
+}
+
+TEST_CASE("naming guard accepts cosmos_dense_* stems", "[naming][guard]")
+{
+    auto m = [](const std::string &s) { return std::regex_match(s, SchemeRegex()); };
+    CHECK(m("cosmos_dense_constants"));
+    CHECK(m("cosmos_dense_convert"));
+    CHECK(m("cosmos_dense_load"));
+    CHECK(m("cosmos_dense_model"));
+    CHECK(m("cosmos_dense_inference"));
+    CHECK(IsFamilyPrefixed("cosmos_dense_model"));
+    CHECK(std::find(FamilyStems().begin(), FamilyStems().end(), "cosmos") !=
+          FamilyStems().end());
 }
 
 TEST_CASE("naming guard accepts muse_dense_* stems", "[naming][guard]")
