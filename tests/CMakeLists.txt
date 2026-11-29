@@ -208,8 +208,23 @@ target_compile_definitions(test_muse_dense_tool_framing PRIVATE
 target_link_libraries(test_muse_dense_tool_framing PRIVATE lsxcommon
     simdjson::simdjson Catch2::Catch2WithMain)
 
-# Kernel + pipeline .cu tests: one OBJECT lib each (-fmad=false, bit-exact).
-add_library(test_muse_kernels_cu OBJECT test_muse_dense_kernels.cu)
+# Kernel + pipeline tests: one OBJECT lib each (-fmad=false, bit-exact).
+#
+# test_muse_dense_kernels is a HOST translation unit: it calls the muse kernels
+# through lsxcommon's launch wrappers and checks them against a CPU reference. It
+# contains no `__global__`, no `<<<>>>`, no `__device__` — only <cuda_fp16.h> /
+# <cuda_runtime.h> types and the runtime API, both of which the host compiler
+# compiles directly. It used to be a .cu, and on aarch64 + CUDA 12.6 that made
+# nvcc's device front end (cudafe++) spin: measured >900 s for a single
+# --generate-code pass on this 4-core board with no output, against 6 s for the
+# same file through the host compiler. The `.cu` suffix bought nothing (there is
+# no device code to compile) and cost minutes per pass, twice (86 and 87), so the
+# file is a .cpp. Keep it that way: a device-free test TU belongs to the host
+# compiler.
+#
+# The CUDA-only options below are generator-expression-gated, so they simply do
+# not apply now; the target keeps its name and position in the binary list.
+add_library(test_muse_kernels_cu OBJECT test_muse_dense_kernels.cpp)
 set_target_properties(test_muse_kernels_cu PROPERTIES
     CUDA_SEPARABLE_COMPILATION OFF CUDA_ARCHITECTURES OFF)
 target_compile_options(test_muse_kernels_cu PRIVATE
