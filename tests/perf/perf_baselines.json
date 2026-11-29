@@ -1488,7 +1488,7 @@
       "date": "2026-11-29",
       "commit": "-",
       "gen_tokens": 2048,
-      "ttft_ms": 962.28,
+      "ttft_ms": 972.63,
       "avg_power_w": 0.00,
       "peak_power_w": 0.00,
       "power_samples": 0
