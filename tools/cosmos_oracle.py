@@ -224,6 +224,43 @@ class Oracle:
         # x: [seq, heads, hd]
         return x * cos[:, None, :] + self._rotate_half(x) * sin[:, None, :]
 
+    def forward(self, ids):
+        """Full pass over a prompt; returns the last row's logits."""
+        return self._run(ids, pos_offset=0, cache=None)
+
+    def _run(self, ids, pos_offset, cache):
+        """One pass; `cache` (when given) carries and extends the K/V history.
+
+        `ids` are the NEW tokens: their positions are pos_offset..pos_offset+n-1
+        and every layer's attention sees the cache rows [0, pos_offset) first,
+        which is what makes the incremental decode one pass per token.
+        """
+        seq = len(ids)
+        x = self.embed[np.asarray(ids, dtype=np.int64)]
+        pos = np.arange(pos_offset, pos_offset + seq, dtype=np.float64)
+        cos, sin = self.rope_tables(pos)
+        for li, lw in enumerate(self.layers_w):
+            h = self.rms_norm(x, lw["ln1"])
+            q = (h @ lw["q"].T).reshape(seq, self.heads, self.head_dim)
+            k = (h @ lw["k"].T).reshape(seq, self.kv_heads, self.head_dim)
+            v = (h @ lw["v"].T).reshape(seq, self.kv_heads, self.head_dim)
+            q = self.rope(q, cos, sin)
+            k = self.rope(k, cos, sin)
+            if cache is not None:
+                k_all = np.concatenate([cache["k"][li], k], axis=0)
+                v_all = np.concatenate([cache["v"][li], v], axis=0)
+                cache["k"][li], cache["v"][li] = k_all, v_all
+            else:
+                k_all, v_all = k, v
+            a = self.attend(q, k_all, v_all, pos_offset)
+            x = x + a @ lw["o"].T
+            h2 = self.rms_norm(x, lw["ln2"])
+            up = h2 @ lw["up"].T
+            act = np.square(np.maximum(up, 0.0))     # relu2
+            x = x + act @ lw["down"].T
+        h = self.rms_norm(x[-1], self.norm)
+        return h @ self.head.T
+
     def attend(self, q, k_all, v_all, kv_base):
         """Causal GQA over `k_all`/`v_all` ([rows, kv_heads, hd]) for queries
         starting at row `kv_base`. No mask is needed for a single-row query."""
