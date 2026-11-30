@@ -495,12 +495,17 @@ if(BUILD_TESTING)
 endif()
 
 # ── DEPENDENCIES: cpp-httplib via FetchContent (host-only HTTP server) ────────
-# Header-only. OpenSSL/Zlib/Brotli integrations are OFF so no extra system deps
-# leak in (the bridge is plaintext HTTP + SSE).
+# Header-only. OpenSSL/Zlib/Brotli/Zstd integrations are OFF so no extra system
+# deps leak in (the bridge is plaintext HTTP + SSE). Upstream defaults every
+# *_IF_AVAILABLE option to ON and probes the system, so each one has to be named
+# here: Zstd in particular links libzstd.a statically, which is invisible to
+# `ldd` on the resulting binary, and it was reaching this tree while the comment
+# above claimed otherwise.
 set(HTTPLIB_REQUIRE_OPENSSL OFF CACHE INTERNAL "")
 set(HTTPLIB_USE_OPENSSL_IF_AVAILABLE OFF CACHE INTERNAL "")
 set(HTTPLIB_USE_ZLIB_IF_AVAILABLE OFF CACHE INTERNAL "")
 set(HTTPLIB_USE_BROTLI_IF_AVAILABLE OFF CACHE INTERNAL "")
+set(HTTPLIB_USE_ZSTD_IF_AVAILABLE OFF CACHE INTERNAL "")
 FetchContent_Declare(
     httplib
     GIT_REPOSITORY "https://github.com/yhirose/cpp-httplib.git"

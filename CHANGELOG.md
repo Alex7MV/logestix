@@ -23,6 +23,18 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
   attacker-chosen `host:port` used to slip through), and `stop()` now cancels
   an in-flight connect/handshake instead of waiting out the 300 s timeout.
 
+### Fixed
+
+- cpp-httplib was linking `libzstd.a` into every binary that includes it, while
+  the pin block claimed "no extra system deps leak in". `HTTPLIB_USE_ZSTD_IF_
+  AVAILABLE` defaults to ON upstream and probes the system, so a host with
+  zstd's CMake package got zstd deflate support — and `CPPHTTPLIB_ZSTD_SUPPORT`
+  defined in the consumer TUs — that nothing here asked for and no test
+  depends on. It was invisible to `ldd` because the archive is static. Named
+  off alongside OpenSSL/Zlib/Brotli, which is what the comment always said.
+  Pre-dates this release (v0.66.0 pulled it in the same way); found while
+  checking the pin block during the bump.
+
 ## [1.1.0] - 2026-11-30
 
 The runtime stops being one codec on one card. Two hardware families are now
