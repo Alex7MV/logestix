@@ -441,7 +441,11 @@ inline bool AppendStoredPlaneJobs(const TensorBatchViews &raw, const char *suffi
     if (w->dtype == "I8") {
         const std::string scale_name = std::string(suffix) + ".scale";
         const TensorView *s = FindTensorSuffix(raw, scale_name);
-        if (s == nullptr || s->rank < 1 ||
+        // The companion's dtype is part of the contract, not an implementation
+        // detail: the kernels read these bytes as fp32, so a BF16 or F32-typed
+        // mismatch would multiply codes by reinterpreting garbage instead of
+        // failing here.
+        if (s == nullptr || s->rank < 1 || s->dtype != "F32" ||
             s->bytes < static_cast<size_t>(w->shape[0]) * 4)
             return false;
         out->dtype = gemv::LxDtype::kI8;
