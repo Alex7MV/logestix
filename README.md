@@ -5,7 +5,7 @@ Multi-app monorepo: **lsxfabric** (B2B inference engine), **lsxforge** (data pre
 ### Verified end-to-end C++/CUDA inference
 
 logestix is a deterministic C++20/CUDA runtime for native NVFP4 inference. The
-catalogue holds **47 registered model rows across 22 orgs** at the time of
+catalogue holds **50 registered model rows across 23 orgs** at the time of
 writing, and `docs/MODELS.md` — generated from the per-model manifests — is the
 count to trust, not this line. A row describes a model that has been **triaged
 and ingested** (converter, frozen geometry, tokenizer bridge, parity goldens);
@@ -13,15 +13,27 @@ whether its artifact has actually been **built** is a separate, recorded fact
 per codec profile. Model ingestion is largely agent-driven, but every claim
 rests on a measured oracle, not on the agent's word.
 
+Three states are routinely confused, so they are named apart here: a row can
+exist with **no built profile**; a profile can be **built with a red gate**
+(`nvidia/Cosmos3-Edge/nvfp4` is built and its SelfCheck is a measured `fail`);
+and a profile can be **built with every gate green**. The manifest records which
+one applies, per profile, and a `built` status never implies a pass.
+
 What an ingestion has to establish — and what each manifest records either as
 done or as declared **debt** — is the same for every profile:
 
 - **SelfCheck** — the canonical `"The capital of France is"` probe answers
   `Paris`, with bit-exact token/text/last-logits determinism across ≥ 3 stress
   cycles.
-- **Parity gates** — FSI, CODE and DET, each a separate target with its own
-  golden. A gate whose golden was never captured is declared **debt** in the
-  manifest; it is not silently absent.
+- **Parity gates** — **FSI, CODE, DET and MCP**, each an independent target with
+  its own golden: a financial formula, a program, a single-token dataset answer,
+  and the three JSON-RPC 2.0 payloads an agent harness emits. MCP has the same
+  standing as the other three (it is in the suite guard's `kRequired`, not a
+  pilot), but its golden is **protocol-defined** — the spec fixes the fields, so
+  key order is free, the comparison is on JSON documents rather than bytes, and
+  it is captured tokenizer-only with no forward pass. A gate whose golden was
+  never captured is declared **debt** in the manifest, per kind; it is not
+  silently absent.
 - **Native tool round-trip** — the checkpoint's own chat/tool template, rendered
   and parsed on real weights, not the generic fallback.
 - **A seeded throughput row** at the canonical 2048-token protocol.
@@ -31,17 +43,25 @@ Measured verdicts, including the red and debt cells, live in
 `tests/perf/perf_baselines.json`. **A SKIP is not a pass**, and a registry row
 beats anything written in prose here.
 
-The reference milestone is **GLM-5.3-Flash** (registry `glm-5.3-flash`): ingested
-from its raw distributed `safetensors` checkpoint into the K64-slab NVFP4
-layout, bit-exact SelfCheck, FSI/CODE/DET 3/3 against goldens captured from the
-source checkpoint, and decode accelerated by VRAM-sized LRU expert caching,
-weight-streaming NVFP4 GEMV and kernel tuning. Its current numbers — and every
-other model's — are in the two registries named above. What is *not* guaranteed
-is enumerated as reproducibility levels in
+The reference milestone is **Mellum2-12B-A2.5B-Thinking** (registry
+`mellum2-12b-a2.5b-thinking`): a 12.1 B total / ~2.5 B active routed-expert MoE
+(64 experts, top-8) with hybrid sliding/full attention, ingested from its raw
+`transformers` checkpoint into the `logestix-mellum-nvfp4` layout — NVFP4 body
+with a residual plane on the attention projections, BF16 router, FP16 norms and
+edges. It is **built** and it is **green on all five gates**: SelfCheck bit-exact
+across three cycles and FSI/CODE/DET/MCP 3/3, at **140.7 t/s** on one RTX 5090
+with 13.12 GiB of weights resident (nothing streamed — decode is compute-bound).
+Its numbers — and every other model's — are in the two registries named above,
+and its narrative is `docs/model-reports/2026-11-29-Mellum2-12B-A2.5B-Thinking.md`.
+**GLM-5.3-Flash** holds the wider architecture and its measurements are still in
+the matrix, but its row is `not-built` today: no artifact for it sits in the
+store, so there is nothing to run the gates against. What is
+*not* guaranteed is enumerated as reproducibility levels in
 [`docs/numeric-contract.md`](docs/numeric-contract.md).
 
-Thanks to the **GLM-5.3-Flash** authors for the architecture, to **NVIDIA** for
-Blackwell and the RTX 5090, and to **AMD** for the EPYC 9V74 host.
+Thanks to **JetBrains** for the Mellum2 architecture, to the **GLM-5.3-Flash**
+authors, to **NVIDIA** for Blackwell and the RTX 5090, and to **AMD** for the
+EPYC 9V74 host.
 
 | Dependency | Version | Source | Type |
 |---|---|---|---|
@@ -50,7 +70,7 @@ Blackwell and the RTX 5090, and to **AMD** for the EPYC 9V74 host.
 | FlatBuffers | v25.12.19 | submodule (`third_party/flatbuffers`) | Static |
 | libzmq | v4.3.5 | submodule (`third_party/libzmq`) | Static |
 | simdjson | v5.3.0 | submodule (`third_party/simdjson`) | Static (`.lib`) |
-| NVIDIA CCCL | from CUDA Toolkit (band 3.2.x–3.5.x) | CUDA Toolkit bundle (`<include>/cccl`) | Header-only |
+| NVIDIA CCCL | from CUDA Toolkit (band 2.5.0–3.5.x) | CUDA Toolkit bundle (`<include>/cccl`) | Header-only |
 | abseil-cpp | 20260817.0 | FetchContent (LTS August 2026) | Header-only + static libs |
 | Catch2 | v3.16.1 | FetchContent (test only) | Header-only |
 | cpp-httplib | v0.66.0 | FetchContent (host-only HTTP) | Header-only |
@@ -187,8 +207,8 @@ its device case SKIPs where no GPU exists.
 
 Counts move with every ingestion, so read them instead of trusting this page:
 `ctest --test-dir <build-dir> -N` prints the target total, and `-L <label>`
-narrows to one label. For orientation only, the tree on 2026-11-28 registered
-**663 targets: 184 `fast`, 48 `convert`, 376 `inference`, 55 `perf`**.
+narrows to one label. For orientation only, the tree on 2026-11-30 registered
+**753 targets: 199 `fast`, 51 `convert`, 445 `inference`, 58 `perf`**.
 
 ```powershell
 ctest --preset windows-debug    # Windows 11 — fast label only
@@ -282,10 +302,25 @@ directory and `--output` is ignored; without it the converter writes into
 `docs/MODELS.md` is the authority: each row names its store path
 (`<org>/<model>`), its env override (`LSX_TEST_<MODEL>_ROOT`) and, per profile,
 whether it is **built** — with the codec mask, sha256 and each gate's verdict —
-or **not built**. At the time of writing 2 of the registered rows have a built
-artifact (`microsoft/phi-4/nvfp4`, `Qwen/Qwen3.5-9B/nvfp4`); the rest are
-`not built` because no conversion has been run for them, which is a fact the
-registry records rather than a gap in the code.
+or **not built**. At the time of writing **6 of the 50 rows hold a built
+artifact, across 9 codec profiles**:
+
+| model | built profiles |
+|---|---|
+| `microsoft/phi-4` | `nvfp4`, `bf16` |
+| `Qwen/Qwen3.5-9B` | `nvfp4`, `bf16` |
+| `nvidia/Cosmos3-Edge` | `bf16`, `nvfp4` |
+| `google/gemma-4-12B-it` | `nvfp4` |
+| `JetBrains/Mellum2-12B-A2.5B-Thinking` | `nvfp4` |
+| `nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16` | `bf16` |
+
+The remaining rows are `not built` because no conversion has been run for them,
+which is a fact the registry records rather than a gap in the code. Two
+properties of that table are worth reading carefully: a row may hold **several**
+profiles of one checkpoint (a wide-vocabulary or Ampere-constrained model ships
+`bf16` beside `nvfp4`, because sm_86/87 has no FP4 tensor core), and `built`
+does **not** mean green — `nvidia/Cosmos3-Edge/nvfp4` is built and carries a
+measured `selfcheck: fail`, with the reason recorded in its manifest gate entry.
 
 The apps and the real-weight tests resolve a model by **the registry**, so
 `--model`/`--localmodel` accept an artifact directory, a path inside one, a
