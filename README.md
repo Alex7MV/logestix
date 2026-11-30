@@ -56,15 +56,6 @@ Measured verdicts, including the red and debt cells, live in
 `tests/perf/perf_baselines.json`. **A SKIP is not a pass**, and a registry row
 beats anything written in prose here.
 
-The reference milestone is **GLM-5.3-Flash** (registry `glm-5.3-flash`): ingested
-from its raw distributed `safetensors` checkpoint into the K64-slab NVFP4
-layout, bit-exact SelfCheck, FSI/CODE/DET 3/3 against goldens captured from the
-source checkpoint, and decode accelerated by VRAM-sized LRU expert caching,
-weight-streaming NVFP4 GEMV and kernel tuning. Its measurements — and every
-other model's — are in the two registries named above. What is *not* guaranteed
-is enumerated as reproducibility levels in
-[`docs/numeric-contract.md`](docs/numeric-contract.md).
-
 Thanks to the **GLM-5.3-Flash** authors for the architecture, to **NVIDIA** for
 Blackwell and the RTX 5090, and to **AMD** for the EPYC 9V74 host.
 
