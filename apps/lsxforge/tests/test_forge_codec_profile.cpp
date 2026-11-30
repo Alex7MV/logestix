@@ -83,9 +83,18 @@ TEST_CASE("the nvfp4 profile declares nvfp4 planes, the bf16 one does not",
     CHECK_FALSE(AnyCodec(bf, static_cast<uint64_t>(PlaneCodec::kNvFp4)));
 }
 
-TEST_CASE("int8-w8a16 is not offered while it has no quantizer",
+TEST_CASE("int8-w8a16 declares I8 weights plus BF16/F32 companions, dense only",
           "[forge_profile]") {
-    CHECK(DeclaredPlanes(CodecProfile::kInt8W8A16, PipelineKind::kDense, 40).empty());
+    const auto dense =
+        DeclaredPlanes(CodecProfile::kInt8W8A16, PipelineKind::kDense, 40);
+    REQUIRE_FALSE(dense.empty());
+    CHECK(AnyCodec(dense, Mask(PlaneCodec::kI8Sym)));
+    CHECK(AnyCodec(dense, Mask(PlaneCodec::kBF16)));
+    CHECK(AnyCodec(dense, Mask(PlaneCodec::kF32)));
+    CHECK_FALSE(AnyCodec(dense, Mask(PlaneCodec::kNvFp4)));
+    // MoE experts have no int8 kernel path yet, so the profile must refuse the
+    // pipeline BEFORE a conversion starts rather than publish a tree no loader
+    // can execute.
     CHECK(DeclaredPlanes(CodecProfile::kInt8W8A16, PipelineKind::kMoe, 40).empty());
 }
 

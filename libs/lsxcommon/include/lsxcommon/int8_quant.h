@@ -27,6 +27,8 @@
 // no Arrow, no logging.
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #include <cuda_runtime.h>
 
@@ -64,6 +66,24 @@ cudaError_t RunInt8QuantizePerChannel(cudaStream_t stream, const void *src,
 // Bound on |dequant(q) - w| for a row whose maximum absolute weight is
 // `max_abs_per_channel`: half a quantisation step, i.e. max_abs / 254.
 float Int8MaxAbsErrorBound(float max_abs_per_channel);
+
+// ── Converter-side wrapper (host memory in, host memory out) ───────────────
+//
+// Quantizes one 2-D weight [rows, cols] held in host memory as `dtype`
+// ("BF16", "F16" or "F32") and returns the two planes a `PinnedSchema` record
+// pair carries: `q` = rows*cols int8 codes, `scale_f32` = rows*4 bytes of fp32.
+// The scale tensor is what the converter writes as `<name>.scale` with
+// dtype "F32".
+//
+// Returns false — leaving both outputs in an unspecified state — for a rank
+// other than 2, an unsupported dtype, or a CUDA failure. A converter must treat
+// false as a hard conversion error: writing a half-armed plane is how a
+// plausible-looking artifact fails at load time instead of here.
+bool QuantizeWeightToPlane(const uint8_t *raw_data, int64_t numel,
+                           const std::string &dtype,
+                           const std::vector<int64_t> &shape,
+                           std::vector<uint8_t> &q,
+                           std::vector<uint8_t> &scale_f32);
 
 } // namespace int8q
 } // namespace lsxcommon

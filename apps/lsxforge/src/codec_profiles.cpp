@@ -19,6 +19,7 @@ namespace {
 // fails that test rather than silently mislabelling an artifact).
 constexpr uint64_t kF32 = 1ull << 0;
 constexpr uint64_t kBF16 = 1ull << 1;
+constexpr uint64_t kI8Sym = 1ull << 3;
 constexpr uint64_t kNvFp4 = 1ull << 5;
 
 } // namespace
@@ -59,10 +60,18 @@ std::vector<lsx::storage::PlaneDecl> DeclaredPlanes(CodecProfile p,
             planes.push_back({"expert.routed", kBF16, "experts", 0});
         return planes;
     }
-    case CodecProfile::kInt8W8A16:
-        // Not implemented: needs a per-channel quantizer and a W8A16 kernel
-        // (Branch 3). Empty means the CLI refuses before converting.
-        return {};
+    case CodecProfile::kInt8W8A16: {
+        // Per-channel INT8 weights + F32 scale companions, activations and
+        // everything else BF16/F32 (design §2.6). Dense only: the expert plane
+        // needs its own int8 kernel path, so a MoE pipeline declares nothing and
+        // the CLI refuses it before any work starts.
+        if (kind != PipelineKind::kDense) return {};
+        std::vector<PlaneDecl> planes;
+        planes.push_back({"dense.mlp.int8", kI8Sym, "pinned/i8.planes", 0});
+        planes.push_back({"dense.residual", kBF16, "pinned/bf16.planes", 0});
+        planes.push_back({"norm", kF32, "pinned/f32.planes", 0});
+        return planes;
+    }
     }
     return {};
 }

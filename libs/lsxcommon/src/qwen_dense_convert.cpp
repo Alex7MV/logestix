@@ -4,6 +4,7 @@
 #include "lsxcommon/safetensors_gpu.h"
 #include "lsxcommon/schema.h"
 #include "lsxcommon/converter.h"
+#include "lsxcommon/int8_quant.h"
 #include "lsxcommon/log.h"
 
 #include <simdjson.h>
@@ -430,6 +431,7 @@ arrow::Status ConvertQwenModel(const std::string &input_path, const std::string 
 
     // ONE branch for the weight encoding (design §2.6); see the phi twin.
     const bool quantize = lsxcommon::ProfileUsesNvfp4Weights(profile);
+    const bool int8_weights = profile == lsxcommon::CodecProfile::kInt8W8A16;
     lsxcommon::log::info(absl::StrFormat(
         "qwen conversion: codec profile '%s' (%s weights)",
         lsxcommon::CodecProfileName(profile),
@@ -686,6 +688,27 @@ arrow::Status ConvertQwenModel(const std::string &input_path, const std::string 
                                               r.packed, r.scales, r.global_scale))
                     r.packed.clear();
                 nvfp4_by_layer[layer].push_back(std::move(r));
+            } else if (int8_weights && qwen_tensor_is_nvfp4(p.kind)) {
+                // `int8-w8a16`: I8 weights + one F32 scale per output row, as a
+                // sibling record in the same PinnedSchema file (see
+                // lsxcommon/int8_quant.h for the arithmetic).
+                TensorRecord r;
+                r.name = t.name;
+                r.dtype = "I8";
+                r.shape = t.shape;
+                std::vector<uint8_t> scale_bytes;
+                if (!int8q::QuantizeWeightToPlane(
+                        data.data(), t.numel(), t.dtype, t.shape, r.data,
+                        scale_bytes))
+                    return arrow::Status::IOError(
+                        "int8 quantisation failed for ", t.name);
+                TensorRecord srec;
+                srec.name = t.name + ".scale";
+                srec.dtype = "F32";
+                srec.shape = {t.shape[0]};
+                srec.data = std::move(scale_bytes);
+                raw_by_layer[layer].push_back(std::move(r));
+                raw_by_layer[layer].push_back(std::move(srec));
             } else {
                 TensorRecord r;
                 r.name = t.name; r.dtype = t.dtype; r.shape = t.shape; r.data = std::move(data);
