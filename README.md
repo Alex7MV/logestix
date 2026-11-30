@@ -23,14 +23,9 @@ writing, and `docs/MODELS.md` — generated from the per-model manifests — is 
 count to trust, not this line. A row describes a model that has been **triaged
 and ingested** (converter, frozen geometry, tokenizer bridge, parity goldens);
 whether its artifact has actually been **built** is a separate, recorded fact
-per codec profile. Model ingestion is largely agent-driven, but every claim
-rests on a measured oracle, not on the agent's word.
-
-Three states are routinely confused, so they are named apart here: a row can
-exist with **no built profile**; a profile can be **built with a red gate**
-(`nvidia/Cosmos3-Edge/nvfp4` is built and its SelfCheck is a measured `fail`);
-and a profile can be **built with every gate green**. The manifest records which
-one applies, per profile, and a `built` status never implies a pass.
+per codec profile, and `built` never implies a pass. Model ingestion is largely
+agent-driven, but every claim rests on a measured oracle, not on the agent's
+word.
 
 What an ingestion has to establish — and what each manifest records either as
 done or as declared **debt** — is the same for every profile:
