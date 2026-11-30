@@ -248,6 +248,21 @@ TEST_CASE("w8a16 gemm handles an M, N and K tail without reading past them")
     CHECK(rel < 2e-4);
 }
 
+TEST_CASE("w8a16 gemm stages an unaligned K through the scalar path")
+{
+    // K = 40 makes the weight rows 40 bytes wide, so every odd row starts at an
+    // address that is NOT 16-byte aligned: the cp.async path must decline those
+    // segments (a misaligned 16-byte cp.async is undefined, not slow) and the
+    // scalar fill must produce the same tile. N = 24 also exercises the N tail.
+    const Problem p = MakeProblem(2, 40, 24, /*exact=*/true);
+    const auto ref = GemvRows(p, p.w, p.scale);
+    const GemmRun r = CallGemm(p, {}, false);
+    REQUIRE(r.status == cudaSuccess);
+    const double rel = RelL2(r.y, ref);
+    INFO("unaligned-K relative L2 vs fp32 GEMV = " << rel);
+    CHECK(rel < 2e-4);
+}
+
 TEST_CASE("w8a16 gemm accumulate mode adds the existing destination")
 {
     const Problem p = MakeProblem(4, 128, 64, true);

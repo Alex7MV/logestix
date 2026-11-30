@@ -88,6 +88,15 @@ __device__ __forceinline__ void MmaM16N8K16(float *c, const uint32_t *a,
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
+// cp.async with a 16-byte transfer requires BOTH addresses 16-byte aligned
+// (PTX ISA: the .cg/.ca forms are alignment-checked, and a misaligned one is
+// undefined, not "slow"). The shared-memory side is by construction; the global
+// side depends on the row stride, so the caller asks.
+__device__ __forceinline__ bool Aligned16(const void *p)
+{
+    return (reinterpret_cast<uintptr_t>(p) & 0xF) == 0;
+}
+
 __device__ __forceinline__ void CpAsync16(void *smem, const void *gmem)
 {
     const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
@@ -150,8 +159,9 @@ __global__ void W8A16GemmKernel(const int8_t *__restrict__ w,
             const int quad = seg & 3;            // 4 segments per 32-wide row
             const int m = m0 + row;
             const int kk = k0 + quad * 8;
-            if (m < seq && kk + 8 <= K) {
-                CpAsync16(&s_a[row][quad * 8], x + (int64_t)m * K + kk);
+            const XT *src = m < seq ? x + (int64_t)m * K + kk : nullptr;
+            if (src != nullptr && kk + 8 <= K && Aligned16(src)) {
+                CpAsync16(&s_a[row][quad * 8], src);
             } else {
                 for (int i = 0; i < 8; ++i) {
                     const int kx = kk + i;
@@ -169,8 +179,9 @@ __global__ void W8A16GemmKernel(const int8_t *__restrict__ w,
             const int half = seg & 1;
             const int n = n0 + row;
             const int kk = k0 + half * 16;
-            if (n < N && kk + 16 <= K) {
-                CpAsync16(&s_w[row][half * 16], w + (int64_t)n * K + kk);
+            const int8_t *wsrc = n < N ? w + (int64_t)n * K + kk : nullptr;
+            if (wsrc != nullptr && kk + 16 <= K && Aligned16(wsrc)) {
+                CpAsync16(&s_w[row][half * 16], wsrc);
             } else {
                 for (int i = 0; i < 16; ++i) {
                     const int kx = kk + i;
