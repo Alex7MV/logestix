@@ -6,6 +6,8 @@
 // declared side of that comparison auditable at a glance.
 #include "codec_profiles.h"
 
+#include <absl/strings/str_format.h>
+
 #include <array>
 
 namespace lsxforge {
@@ -22,7 +24,160 @@ constexpr uint64_t kBF16 = 1ull << 1;
 constexpr uint64_t kI8Sym = 1ull << 3;
 constexpr uint64_t kNvFp4 = 1ull << 5;
 
+// The CLI spelling of the pipelines a refusal can name, so the operator's next
+// command is derivable from the message.
+const char *PipelineLabel(Pipeline p)
+{
+    switch (p) {
+    case Pipeline::kVersion: return "version";
+    case Pipeline::kGenerate: return "generate";
+    case Pipeline::kTokenizer: return "tokenizer";
+    case Pipeline::kVramRecompute: return "vram-recompute";
+    case Pipeline::kRepackShared: return "repack-shared";
+    case Pipeline::kRepackRouted: return "repack-routed";
+    case Pipeline::kDeepseekNvfp4: return "deepseek-nvfp4";
+    case Pipeline::kDeepseekV41: return "deepseek-v41";
+    case Pipeline::kDeepseekPro: return "deepseek-pro";
+    case Pipeline::kGlm: return "glm";
+    case Pipeline::kGlmFlash: return "glm-flash";
+    case Pipeline::kKimi: return "kimi";
+    case Pipeline::kKimiK3: return "kimi-k3";
+    case Pipeline::kKimiK31Pro: return "kimi-k3-1-pro";
+    case Pipeline::kQwenDense: return "qwen";
+    case Pipeline::kQwen35Moe: return "qwen35moe";
+    case Pipeline::kQwen36Moe: return "qwen36moe";
+    case Pipeline::kOrnith: return "ornith";
+    case Pipeline::kQwen38FlashNext: return "qwen38flashnext";
+    case Pipeline::kGemma4: return "gemma4";
+    case Pipeline::kGemma4Dense: return "gemma4-dense";
+    case Pipeline::kNemotron: return "nemotron";
+    case Pipeline::kNemotronNvfp4: return "nemotron-nvfp4";
+    case Pipeline::kNemotronUltra: return "nemotron-ultra";
+    case Pipeline::kGigachat: return "gigachat";
+    case Pipeline::kGigachat4: return "gigachat4";
+    case Pipeline::kGigachat4_708B: return "gigachat4-708b";
+    case Pipeline::kGranite: return "granite";
+    case Pipeline::kGraniteSwitch: return "granite-switch";
+    case Pipeline::kPhi: return "phi";
+    case Pipeline::kDory: return "dory";
+    case Pipeline::kCosmos: return "cosmos";
+    case Pipeline::kMimo: return "mimo";
+    case Pipeline::kAlice: return "alice";
+    case Pipeline::kXing: return "xing";
+    case Pipeline::kMistral: return "mistral";
+    case Pipeline::kMistralLarge4: return "mistral-large4";
+    case Pipeline::kMinimax: return "minimax";
+    case Pipeline::kMinimaxFlash: return "minimax-flash";
+    case Pipeline::kHy: return "hy";
+    case Pipeline::kHySimulMT: return "hy-simulmt";
+    case Pipeline::kHy4Flash: return "hy4-flash";
+    case Pipeline::kFlint: return "flint";
+    case Pipeline::kMellum: return "mellum";
+    case Pipeline::kLing: return "ling";
+    case Pipeline::kBeam: return "beam";
+    case Pipeline::kStep: return "step";
+    case Pipeline::kInkling: return "inkling";
+    case Pipeline::kInklingBase: return "inkling-base";
+    case Pipeline::kInklingLoop: return "inkling-loop";
+    case Pipeline::kInklingVarloop: return "inkling-varloop";
+    case Pipeline::kMuse: return "muse";
+    case Pipeline::kGeneric: return "generic";
+    case Pipeline::kError: break;
+    }
+    return "this";
+}
+
 } // namespace
+
+PipelineKind PipelineKindOf(Pipeline p)
+{
+    // Everything with an experts subtree. A dense family that grows one has to
+    // be added here — the consequence of forgetting is that the declared-plane
+    // cross-check loses the routed-expert plane, which the emitter would then
+    // report as "the tree holds more than the profile declares".
+    switch (p) {
+    case Pipeline::kDeepseekNvfp4:
+    case Pipeline::kDeepseekV41:
+    case Pipeline::kDeepseekPro:
+    case Pipeline::kGlm:
+    case Pipeline::kGlmFlash:
+    case Pipeline::kKimi:
+    case Pipeline::kKimiK3:
+    case Pipeline::kKimiK31Pro:
+    case Pipeline::kQwen35Moe:
+    case Pipeline::kQwen36Moe:
+    case Pipeline::kOrnith:
+    case Pipeline::kQwen38FlashNext:
+    case Pipeline::kGemma4:
+    case Pipeline::kNemotron:
+    case Pipeline::kNemotronNvfp4:
+    case Pipeline::kNemotronUltra:
+    case Pipeline::kGigachat:
+    case Pipeline::kGigachat4:
+    case Pipeline::kGigachat4_708B:
+    case Pipeline::kMimo:
+    case Pipeline::kAlice:
+    case Pipeline::kXing:
+    case Pipeline::kMistral:
+    case Pipeline::kMistralLarge4:
+    case Pipeline::kMinimax:
+    case Pipeline::kMinimaxFlash:
+    case Pipeline::kHy:
+    case Pipeline::kHySimulMT:
+    case Pipeline::kHy4Flash:
+    case Pipeline::kFlint:
+    case Pipeline::kMellum:
+    case Pipeline::kLing:
+    case Pipeline::kBeam:
+    case Pipeline::kStep:
+    case Pipeline::kInkling:
+    case Pipeline::kInklingBase:
+    case Pipeline::kInklingLoop:
+    case Pipeline::kInklingVarloop:
+        return PipelineKind::kMoe;
+    default:
+        return PipelineKind::kDense;
+    }
+}
+
+bool PipelineConsumesProfile(Pipeline p)
+{
+    // Exactly the four converters whose signature takes a `lsxcommon::CodecProfile`.
+    // A family that starts honouring the flag adds itself here in the same commit
+    // that teaches its converter — the two must never disagree.
+    switch (p) {
+    case Pipeline::kPhi:
+    case Pipeline::kDory:
+    case Pipeline::kCosmos:
+    case Pipeline::kQwenDense:
+        return true;
+    default:
+        return false;
+    }
+}
+
+std::string ProfileRefusal(Pipeline pipeline, CodecProfile profile)
+{
+    const CodecProfile resolved = ResolveCodecProfile(profile);
+    // Every converter in this tree writes the NVFP4 layout unless it was taught
+    // otherwise, so asking for it is never a lie about what will land on disk —
+    // including a flagless run (kDefault resolves here).
+    if (resolved == CodecProfile::kNvFp4) return std::string();
+    if (!PipelineConsumesProfile(pipeline)) {
+        return absl::StrFormat(
+            "--codec-profile %s is not implemented for the %s pipeline: its "
+            "converter writes the historical nvfp4 layout and does not read a "
+            "codec profile; nothing was converted",
+            CodecProfileName(resolved), PipelineLabel(pipeline));
+    }
+    if (DeclaredPlanes(resolved, PipelineKindOf(pipeline), 1).empty()) {
+        return absl::StrFormat(
+            "--codec-profile %s is not implemented for the %s pipeline; nothing "
+            "was converted",
+            CodecProfileName(resolved), PipelineLabel(pipeline));
+    }
+    return std::string();
+}
 
 CodecProfile ResolveCodecProfile(CodecProfile p)
 {

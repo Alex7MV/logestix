@@ -208,7 +208,38 @@ TEST_CASE("an undersized output plane is refused, not over-written")
 
 TEST_CASE("the documented error bound is half a quantisation step")
 {
+    // The helper is the bound the RUNTIME dequant meets, so it carries one ulp
+    // of the f32 multiply on top of the exact half-step. It must never fall
+    // below the half-step it is named for.
     CHECK(lsxcommon::int8q::Int8MaxAbsErrorBound(0.0f) == 0.0f);
-    CHECK(lsxcommon::int8q::Int8MaxAbsErrorBound(1.0f) == 1.0f / 254.0f);
-    CHECK(lsxcommon::int8q::Int8MaxAbsErrorBound(2.0f) == 2.0f / 254.0f);
+    CHECK(lsxcommon::int8q::Int8MaxAbsErrorBound(1.0f) >= 1.0f / 254.0f);
+    CHECK(lsxcommon::int8q::Int8MaxAbsErrorBound(2.0f) >= 2.0f / 254.0f);
+    // ... and not by more than the one-ulp slack, or it stops being useful.
+    CHECK(lsxcommon::int8q::Int8MaxAbsErrorBound(1.0f) <=
+          (1.0f / 254.0f) * 1.001f);
+}
+
+TEST_CASE("the realised f32 bound holds on an adversarial tie", "[int8][quant]") {
+    // The exact-arithmetic contract is half a step; the dequant multiply is f32,
+    // so the realised error exceeds max_abs/254 on a tie. This row is one found
+    // by search: the naive half-step is violated, and the helper that claims to
+    // bound |dequant - w| must contain it.
+    const float mx = 0.2640061676502228f;
+    const float tie = 0.25257283449172974f;   // ~ (121.5) * s in f32
+    auto w = MakeRows({mx, mx, mx, mx}, kCols);
+    w[(size_t)0 * kCols + 5] = mx;            // the row max
+    w[(size_t)0 * kCols + 9] = tie;           // the adversarial element
+    for (int k = 0; k < kCols; ++k)           // keep every other element small
+        if (k != 5 && k != 9) w[(size_t)0 * kCols + k] = 0.0f;
+
+    const Run r = Quantize(w, kRows, kCols, lsxcommon::gemv::LxDtype::kF32);
+    REQUIRE(r.scale[0] > 0.0f);
+    const float deq = (float)r.q[(size_t)0 * kCols + 9] * r.scale[0];
+    const float err = std::fabs(deq - tie);
+    const float bound = lsxcommon::int8q::Int8MaxAbsErrorBound(mx);
+    INFO("err=" << err << " bound=" << bound << " half-step=" << mx / 254.0f);
+    // The exact half-step alone does NOT cover the f32 dequant rounding ...
+    CHECK(err > mx / 254.0f);
+    // ... so a function named "error bound" has to include the ulp it costs.
+    CHECK(err <= bound);
 }

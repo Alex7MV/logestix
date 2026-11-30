@@ -465,14 +465,17 @@ int main(int argc, char* argv[]) {
                 lsxcommon::Core::Shutdown();
                 return 2;
             }
-            if (lsxforge::DeclaredPlanes(
-                    lsxforge::ResolveCodecProfile(codec_profile),
-                    lsxforge::PipelineKind::kDense, 1)
-                    .empty()) {
-                lsxcommon::log::error(
-                    absl::StrCat("--codec-profile ", raw,
-                                 " is not implemented yet (no quantizer or "
-                                 "kernel for it); nothing was converted"));
+            // The refusal is keyed on the SELECTED pipeline, not on a hardcoded
+            // dense one: only four converters read the profile, so asking any
+            // other pipeline for bf16 or int8-w8a16 has to fail here, before
+            // identity resolution and before a byte is read. (The audit found
+            // this guard passing for a MoE model because it always asked about
+            // kDense, and the mismatch was only caught at the emitter — after
+            // the whole NVFP4 tree had been written.)
+            const std::string refusal =
+                lsxforge::ProfileRefusal(resolution.pipeline, codec_profile);
+            if (!refusal.empty()) {
+                lsxcommon::log::error(refusal);
                 lsxcommon::Core::Shutdown();
                 return 2;
             }
@@ -600,7 +603,8 @@ int main(int argc, char* argv[]) {
         // disagreement is a real finding rather than a restatement.
         uint64_t promised = 0;
         for (const auto &plane :
-             lsxforge::DeclaredPlanes(codec_profile, lsxforge::PipelineKind::kDense,
+             lsxforge::DeclaredPlanes(codec_profile,
+                                      lsxforge::PipelineKindOf(resolution.pipeline),
                                       1))
             promised |= plane.codec_bit;
         if (promised != 0 &&

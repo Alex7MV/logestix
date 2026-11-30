@@ -14,8 +14,9 @@
 //   bf16         BF16 weights, F32 norms/scales      -> every target
 //   int8-w8a16   int8 weights + f32 per-channel      -> sm_86/87, sm_120
 //
-// `int8-w8a16` needs a quantizer and a W8A16 kernel that do not exist yet, so
-// DeclaredPlanes returns nothing for it and the flag is rejected before any
+// `int8-w8a16` is produced by the phi, dory, cosmos and qwen-dense converters
+// (int8 codes + one f32 scale per output row, `int8_quant.h`). A pipeline whose
+// converter does not read a profile is refused by `ProfileRefusal` before any
 // conversion work starts.
 
 #include <cstdint>
@@ -25,6 +26,8 @@
 
 #include "lsxcommon/codec_profile.h"
 #include "lsxstorage/artifact_writer.h"
+
+#include "cli.h"
 
 namespace lsxforge {
 
@@ -58,5 +61,21 @@ CodecProfile ResolveCodecProfile(CodecProfile p);
 std::vector<lsx::storage::PlaneDecl> DeclaredPlanes(CodecProfile p,
                                                    PipelineKind kind,
                                                    int layers);
+
+// True when the selected pipeline's converter takes a codec profile at all.
+// Exactly four families do (`ConvertPhiModel`, `ConvertDoryModel`,
+// `ConvertCosmosModel`, `ConvertQwenModel`); every other pipeline writes its
+// historical NVFP4 layout and IGNORES the flag. That asymmetry is why a profile
+// has to be refused for those pipelines before the conversion runs: the
+// converter would not fail, it would write a tree that disagrees with its label.
+bool PipelineConsumesProfile(Pipeline p);
+
+// Empty when `profile` may be produced by `pipeline`; otherwise the reason to
+// print before any work starts. `kDefault` resolves to nvfp4 first, so a
+// flagless run is never refused.
+std::string ProfileRefusal(Pipeline pipeline, CodecProfile profile);
+
+// `Pipeline` -> the kind its declared-plane table is keyed by.
+PipelineKind PipelineKindOf(Pipeline p);
 
 } // namespace lsxforge

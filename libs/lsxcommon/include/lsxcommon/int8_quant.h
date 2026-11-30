@@ -19,8 +19,16 @@
 //   q[r,k]   = clamp(rint(w[r,k] / scale[r]), -127, 127)
 //
 // Symmetric: -128 is never produced, so a row's codes are symmetric around zero
-// and dequantising cannot drift. The per-element error is at most half a step —
-// `Int8MaxAbsErrorBound(max_abs)`.
+// and dequantising cannot drift. In EXACT arithmetic the per-element error is at
+// most half a step; the runtime dequantises with an f32 multiply
+// (`code * scale`), whose own rounding adds at most one ulp of the product, so
+// the realised bound carries that ulp:
+//
+//   |dequant(q) - w| <= Int8MaxAbsErrorBound(max_abs)
+//                     = max_abs * (1/254 + 2^-23)
+//
+// `tests/test_int8_quant.cu` pins an adversarial tie where the bare half-step is
+// exceeded by 2e-5 relative, which is why the helper is not max_abs/254.
 //
 // Reachable from `.cu`/`.cuh` TUs and from host converter TUs, so it carries
 // `<cstdint>`, `<cuda_runtime.h>` and the GEMV dtype vocabulary only: no absl,
@@ -64,7 +72,10 @@ cudaError_t RunInt8QuantizePerChannel(cudaStream_t stream, const void *src,
                                       Int8Plane out);
 
 // Bound on |dequant(q) - w| for a row whose maximum absolute weight is
-// `max_abs_per_channel`: half a quantisation step, i.e. max_abs / 254.
+// `max_abs_per_channel`: half a quantisation step plus one ulp of the f32
+// dequant multiply, i.e. max_abs_per_channel * (1/254 + 2^-23). The exact
+// half-step alone is what exact arithmetic would give, not what the kernel
+// meets on a tie.
 float Int8MaxAbsErrorBound(float max_abs_per_channel);
 
 // ── Converter-side wrapper (host memory in, host memory out) ───────────────
