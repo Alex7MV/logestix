@@ -2783,6 +2783,67 @@ TEST_CASE("determinism: two runs on identical input are bit-identical") { … }
 
 - [ ] **Step 5: Commit** — `feat: add deterministic per-channel symmetric int8 weight quantizer`
 
+### Task 17a: Unified execution dispatcher keyed on `HardwareTarget`
+
+> **ADDED 2026-11-30 (operator directive).** Not in the original plan. The tree decides
+> *execution* by reading device properties in four places: `lsx_tc_gemm.cu` (`prop.major != 12`
+> three times, plus `LsxTcRuntimeSupported`), `gpu_perf.cpp` (`cc_major == 12`), and
+> `resource_governor.cpp` (SM count). Each is a per-arch table written as an `if` inside the file
+> that consumes it, so a fourth arch row is a hunt and a wrong row is silent. One table, one
+> function, and a structural guard that keeps the raw spellings out of device code.
+
+**Files:**
+- Create: `libs/lsxcommon/include/lsxcommon/exec_dispatch.h` (POD + `hardware_target.h`;
+  reachable from `.cu`)
+- Create: `libs/lsxcommon/src/exec_dispatch.cpp`
+- Modify: `libs/lsxcommon/src/lsx_tc_gemm.cu` (the four capability sites → `ActiveExecPlan()`)
+- Modify: `libs/lsxcommon/src/gpu_perf.cpp` (`tc_fast_math_default`)
+- Test: `tests/test_exec_dispatch.cpp`, `tests/test_exec_dispatch_guard.cpp` (both label `fast`)
+
+**Interfaces:**
+- Produces: `namespace lsxcommon::exec`; `struct ExecPlan` with the per-target execution
+  decisions (`tc_f16_bf16`, `tc_nvfp4`, `tc_f8f6f4`, `int8_gemv`, `int8_gemm_w8a16`,
+  `tc_fast_math_default`, `smem_per_block_bytes`, `gemv_warps_per_row`, `gemv_rows_per_block`,
+  `gemm_tile_m/n/k`); `ExecPlan ResolveExecPlan(const hw::HardwareTarget &)`;
+  `const ExecPlan &ActiveExecPlan()` (resolved once from `hw::ActiveTarget()`).
+- Guard contract: no file under `libs/` ending `.cu`/`.cuh`, and no `*_inference.cu`, may spell
+  `cudaGetDeviceProperties`, `cudaDeviceProp`, `cudaDeviceGetAttribute`, `multiProcessorCount`,
+  `prop.name`, `prop.major` or `prop.minor`. Allowlist: none. The two host readers of the probe
+  (`hardware_target.cpp`, `exec_dispatch.cpp`) are `.cpp` and therefore outside the scan.
+
+- [ ] **Step 1: Failing test** — `tests/test_exec_dispatch.cpp`:
+
+```cpp
+TEST_CASE("Blackwell runs the 16-bit MMA, NVFP4 TC and W8A16 paths") {
+    const auto p = ResolveExecPlan(hw::TargetFromComputeCapability(12, 0));
+    REQUIRE(p.tc_f16_bf16); REQUIRE(p.tc_nvfp4); REQUIRE(p.int8_gemv);
+    REQUIRE(p.int8_gemm_w8a16); REQUIRE(p.smem_per_block_bytes >= 99 * 1024);
+}
+TEST_CASE("Ampere 86/87 run int8 and 16-bit MMA but never an FP4 path") {
+    for (int minor : {6, 7}) {
+        const auto p = ResolveExecPlan(hw::TargetFromComputeCapability(8, minor));
+        CHECK(p.tc_f16_bf16); CHECK_FALSE(p.tc_nvfp4); CHECK_FALSE(p.tc_f8f6f4);
+        CHECK(p.int8_gemm_w8a16);
+        // one kernel serves both: the tile budget is the SMALLER tier
+        CHECK(p.smem_per_block_bytes == 99 * 1024);
+    }
+}
+TEST_CASE("declared smem tier is a lower bound the tile must respect") { … }
+TEST_CASE("unknown and cpu targets execute no accelerator path") { … }
+TEST_CASE("ActiveExecPlan follows ActiveTarget and follows the test override") { … }
+```
+
+- [ ] **Step 2: Failing guard test** — `tests/test_exec_dispatch_guard.cpp` scans and reports
+  `file:line: spelling`; a deliberately broken temporary file proves the scanner can fail.
+
+- [ ] **Step 3: Implement** the table as one `switch` on `(vendor, arch)` with the hardware
+  reason per row, and rewrite the four `lsx_tc_gemm.cu` sites to ask the plan. No numerics changes:
+  `tc_nvfp4` is `prop.major == 12` for exactly the same targets.
+
+- [ ] **Step 4: Run, confirm pass** — `ctest -R "test_exec_dispatch|test_tc_gemm|test_gpu_perf"`.
+
+- [ ] **Step 5: Commit** — `feat: add the HardwareTarget-keyed execution dispatcher and its structural guard`
+
 ### Task 18: `int8-w8a16` codec profile — converter side
 
 > **NOT STARTED (2026-11-28).** Depends on Task 17 (quantizer), Task 15's enum move

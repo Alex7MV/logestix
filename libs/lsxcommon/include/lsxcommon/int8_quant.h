@@ -1,0 +1,69 @@
+#pragma once
+
+// ── Per-channel symmetric INT8 weight quantizer (converter side) ───────────
+//
+// The `int8-w8a16` codec profile stores a 2-D linear weight as
+//
+//   q[N,K]     int8, row-major, one output row per K-vector
+//   scale[N]   fp32, one scale per output row
+//
+// and the runtime dequantizes inside the GEMV/GEMM epilogue
+// (`RunLxGemmVecInt8` / `RunW8A16Gemm`). This is a STORAGE win only: W8A16 has
+// no mixed s8 x f16 tensor-core op on GA10x, activations stay f16/bf16 and the
+// accumulator is fp32, so the numerics are bounded by the per-channel weight
+// rounding above and are identical on every target in the {sm_86, sm_87} set.
+//
+// Arithmetic (fixed here, pinned by tests/test_int8_quant.cu):
+//
+//   scale[r] = max_abs(w[r, :]) / 127          (0 for an all-zero row)
+//   q[r,k]   = clamp(rint(w[r,k] / scale[r]), -127, 127)
+//
+// Symmetric: -128 is never produced, so a row's codes are symmetric around zero
+// and dequantising cannot drift. The per-element error is at most half a step —
+// `Int8MaxAbsErrorBound(max_abs)`.
+//
+// Reachable from `.cu`/`.cuh` TUs and from host converter TUs, so it carries
+// `<cstdint>`, `<cuda_runtime.h>` and the GEMV dtype vocabulary only: no absl,
+// no Arrow, no logging.
+
+#include <cstdint>
+
+#include <cuda_runtime.h>
+
+#include "lsxcommon/lsx_gemv.h"
+
+namespace lsxcommon {
+namespace int8q {
+
+using LxDtype = gemv::LxDtype;
+
+// A caller-owned output plane. `q_bytes` / `scale_bytes` are the CAPACITY of
+// the two buffers: the entry point refuses an undersized plane instead of
+// writing past it, because a converter that under-allocates by one row is a
+// silent heap corruption, not a visible failure.
+struct Int8Plane {
+    int8_t *q = nullptr;          // [rows, cols] row-major
+    float *scale = nullptr;       // [rows]
+    int rows = 0;
+    int cols = 0;
+    int64_t q_bytes = 0;          // >= rows * cols
+    int64_t scale_bytes = 0;      // >= rows * sizeof(float)
+};
+
+// Quantizes `src` [rows, cols] of `src_dtype` into `out`.
+//
+// Geometry is fixed and device-property-independent: one block of 256 threads
+// per row, element loop block-strided, a warp-shuffle max reduction followed by
+// a fixed 8-warp shared-memory tree. No atomics, no workspace, no heuristic —
+// two runs on the same input produce the same bits on any device, and the same
+// bits as the 3090 the profile is accepted on.
+cudaError_t RunInt8QuantizePerChannel(cudaStream_t stream, const void *src,
+                                      int rows, int cols, LxDtype src_dtype,
+                                      Int8Plane out);
+
+// Bound on |dequant(q) - w| for a row whose maximum absolute weight is
+// `max_abs_per_channel`: half a quantisation step, i.e. max_abs / 254.
+float Int8MaxAbsErrorBound(float max_abs_per_channel);
+
+} // namespace int8q
+} // namespace lsxcommon
