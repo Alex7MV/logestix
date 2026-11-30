@@ -504,7 +504,7 @@ set(HTTPLIB_USE_BROTLI_IF_AVAILABLE OFF CACHE INTERNAL "")
 FetchContent_Declare(
     httplib
     GIT_REPOSITORY "https://github.com/yhirose/cpp-httplib.git"
-    GIT_TAG        "v0.66.0"
+    GIT_TAG        "v0.69.0"
     GIT_SHALLOW    TRUE
 )
 FetchContent_MakeAvailable(httplib)

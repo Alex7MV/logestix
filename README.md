@@ -64,7 +64,7 @@ Blackwell and the RTX 5090, and to **AMD** for the EPYC 9V74 host.
 | NVIDIA CCCL | from CUDA Toolkit (band 2.5.0–3.5.x) | CUDA Toolkit bundle (`<include>/cccl`) | Header-only |
 | abseil-cpp | 20260817.0 | FetchContent (LTS August 2026) | Header-only + static libs |
 | Catch2 | v3.16.1 | FetchContent (test only) | Header-only |
-| cpp-httplib | v0.66.0 | FetchContent (host-only HTTP) | Header-only |
+| cpp-httplib | v0.69.0 | FetchContent (host-only HTTP) | Header-only |
 
 The pins are enforced by `tests/test_core.cpp` → `TEST_CASE("pinned dependency
 versions")`; the bump procedure is skill `cuda-cmake-build-gotchas`.

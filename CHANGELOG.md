@@ -7,6 +7,22 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Changed
+
+- Bumped cpp-httplib v0.66.0 -> v0.69.0 (FetchContent pin `v0.69.0`, commit
+  `22a57ff`; the `test_core.cpp` `CPPHTTPLIB_VERSION` guard now asserts
+  0.69.0). Nothing in the tree uses TLS, Mbed TLS or WebSocket, so the 0.69.0
+  Mbed TLS threading requirement cannot reach it — that support is opt-in
+  (`HTTPLIB_USE_*_IF_AVAILABLE`, all OFF here) and the bridge is plaintext
+  HTTP + SSE. What the tree does use is `Server`/`Client`,
+  `set_chunked_content_provider`, `bind_to_any_port` and `listen_after_bind`,
+  none of whose signatures changed. Relevant to us are the client-side fixes:
+  stray bytes on a kept-alive connection are no longer read as the next
+  response, a stale `Content-Length` is no longer sent with a reframed body,
+  redirects are followed only to `http`/`https` or a `/` reference (an
+  attacker-chosen `host:port` used to slip through), and `stop()` now cancels
+  an in-flight connect/handshake instead of waiting out the 300 s timeout.
+
 ## [1.1.0] - 2026-11-30
 
 The runtime stops being one codec on one card. Two hardware families are now

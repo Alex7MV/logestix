@@ -440,7 +440,7 @@ TEST_CASE("pinned dependency versions", "[dependencies][versions]") {
     STATIC_REQUIRE(CATCH_VERSION_PATCH == 1);
 
     // cpp-httplib (FetchContent, host-only HTTP). Pin enforced here.
-    STATIC_REQUIRE(std::string_view(CPPHTTPLIB_VERSION) == "0.66.0");
+    STATIC_REQUIRE(std::string_view(CPPHTTPLIB_VERSION) == "0.69.0");
 
     // NVIDIA CCCL — no longer vendored: it comes from the CUDA toolkit bundle
     // (<toolkit-include>/cccl). The validated band is defined once in the root
