@@ -56,25 +56,17 @@ Measured verdicts, including the red and debt cells, live in
 `tests/perf/perf_baselines.json`. **A SKIP is not a pass**, and a registry row
 beats anything written in prose here.
 
-The reference milestone is **Mellum2-12B-A2.5B-Thinking** (registry
-`mellum2-12b-a2.5b-thinking`): a 12.1 B total / ~2.5 B active routed-expert MoE
-(64 experts, top-8) with hybrid sliding/full attention, ingested from its raw
-`transformers` checkpoint into the `logestix-mellum-nvfp4` layout — NVFP4 body
-with a residual plane on the attention projections, BF16 router, FP16 norms and
-edges. It is **built** and it is **green on all five gates**: SelfCheck bit-exact
-across three cycles and FSI/CODE/DET/MCP 3/3, at **140.7 t/s** on one RTX 5090
-with 13.12 GiB of weights resident (nothing streamed — decode is compute-bound).
-Its numbers — and every other model's — are in the two registries named above,
-and its narrative is `docs/model-reports/2026-11-29-Mellum2-12B-A2.5B-Thinking.md`.
-**GLM-5.3-Flash** holds the wider architecture and its measurements are still in
-the matrix, but its row is `not-built` today: no artifact for it sits in the
-store, so there is nothing to run the gates against. What is
-*not* guaranteed is enumerated as reproducibility levels in
+The reference milestone is **GLM-5.3-Flash** (registry `glm-5.3-flash`): ingested
+from its raw distributed `safetensors` checkpoint into the K64-slab NVFP4
+layout, bit-exact SelfCheck, FSI/CODE/DET 3/3 against goldens captured from the
+source checkpoint, and decode accelerated by VRAM-sized LRU expert caching,
+weight-streaming NVFP4 GEMV and kernel tuning. Its measurements — and every
+other model's — are in the two registries named above. What is *not* guaranteed
+is enumerated as reproducibility levels in
 [`docs/numeric-contract.md`](docs/numeric-contract.md).
 
-Thanks to **JetBrains** for the Mellum2 architecture, to the **GLM-5.3-Flash**
-authors, to **NVIDIA** for Blackwell and the RTX 5090, and to **AMD** for the
-EPYC 9V74 host.
+Thanks to the **GLM-5.3-Flash** authors for the architecture, to **NVIDIA** for
+Blackwell and the RTX 5090, and to **AMD** for the EPYC 9V74 host.
 
 | Dependency | Version | Source | Type |
 |---|---|---|---|
