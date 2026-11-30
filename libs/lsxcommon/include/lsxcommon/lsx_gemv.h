@@ -16,7 +16,11 @@
 namespace lsxcommon {
 namespace gemv {
 
-enum class LxDtype { kF16, kBF16, kF32 };
+// kI8 exists only for a WEIGHT handle (DenseWeight::dtype): it says "these bytes
+// are symmetric int8 codes and the row scales are in d_scale". The neutral
+// entries below reject it — an int8 weight goes through RunLxGemmVecInt8 or
+// RunW8A16Gemm, which is what RunWeightGemm dispatches to.
+enum class LxDtype { kF16, kBF16, kF32, kI8 };
 
 // y[s][n] = alpha * sum_k W[n][k] * x[s][k] + beta * y[s][n]
 //   W: [N, K] row-major, dtype wdt
@@ -41,11 +45,21 @@ struct DenseWeight {
     int rows = 0;   // N: output features
     int cols = 0;   // K: input features
     LxDtype dtype = LxDtype::kBF16;
+    // int8-w8a16 only: one f32 scale per output row (see int8_quant.h). Null for
+    // every other encoding, so `valid()` below distinguishes "an int8 plane" from
+    // "an int8 plane whose scales were never loaded" — the second must fail
+    // loudly rather than multiply codes by a garbage scale.
+    const float *d_scale = nullptr;
 
-    // A projection is present only when all three are meaningful. A default
+    // A projection is present only when all of them are meaningful. A default
     // DenseWeight is "absent", which is how a loader says "this tree has the
     // other encoding" without a separate flag.
-    bool valid() const { return d_data != nullptr && rows > 0 && cols > 0; }
+    bool valid() const
+    {
+        return d_data != nullptr && rows > 0 && cols > 0 &&
+               (dtype != LxDtype::kI8 || d_scale != nullptr);
+    }
+    bool is_int8() const { return dtype == LxDtype::kI8; }
 };
 
 // Same result, but W is stored [K, N] (K-major): y[s][n] = sum_k x[s][k]*W[k][n].

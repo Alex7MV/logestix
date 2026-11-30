@@ -2,6 +2,8 @@
 #include "lsxcommon/schema.h"
 #include "lsxcommon/log.h"
 
+#include <absl/strings/str_format.h>
+
 #include <arrow/api.h>
 #include <arrow/io/file.h>
 #include <arrow/ipc/reader.h>
@@ -214,28 +216,26 @@ cudaError_t LoadLayer(const TensorBatchViews &raw,
             {"mlp.down_proj.weight", &lw.mlp_down_bf16},
         };
         std::vector<UploadJob> djobs;
-        std::vector<const DenseJob *> owners;
+        // Encoding per projection: the `int8-w8a16` pair (I8 + `<name>.scale`)
+        // when the tree holds it, else the BF16 passthrough. rows/cols/dtype come
+        // from the tensor's own shape, so a GEMV cannot be handed a transposed
+        // view of an [N,K] plane.
+        int stored = 0;
         for (const auto &c : cand) {
             if (c.suffix == nullptr || c.out == nullptr) continue;
-            const auto *t = fastload::FindTensorSuffix(raw, c.suffix);
-            if (t == nullptr || t->rank < 2) continue;
-            djobs.push_back({t, const_cast<void **>(&c.out->d_data),
-                             CvKind::kBf16Raw});
-            owners.push_back(&c);
+            if (fastload::AppendStoredPlaneJobs(raw, c.suffix, c.out, djobs))
+                ++stored;
         }
         if (!djobs.empty()) {
+            const bool int8_planes = djobs.front().kind == CvKind::kI8Raw;
             e = fastload::RunUploadJobs(std::move(djobs), &lw.d_arena_bf16,
                                         &lw.arena_bytes_bf16, stream, ring,
                                         bytes_acc, nullptr);
             if (e != cudaSuccess) return e;
-            // rows/cols from the tensor's own shape, so a GEMV cannot be handed
-            // a transposed view of a [N,K] plane, and dtype says how to read it.
-            for (const auto *o : owners) {
-                const auto *t = fastload::FindTensorSuffix(raw, o->suffix);
-                o->out->rows = static_cast<int>(t->shape[0]);
-                o->out->cols = static_cast<int>(t->shape[1]);
-                o->out->dtype = gemv::LxDtype::kBF16;
-            }
+            lsxcommon::log::info(
+                absl::StrCat("[qwen_load] stored encoding: ", stored,
+                             " projection(s), ",
+                             int8_planes ? "int8-w8a16" : "bf16"));
         }
     }
 

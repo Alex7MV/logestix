@@ -11,6 +11,7 @@
 #include <fstream>
 
 #include "lsxcommon/fast_load.h"
+#include "lsxcommon/lsx_gemv.h"
 #include "lsxcommon/schema.h"
 
 namespace lsxcommon {
@@ -221,10 +222,12 @@ enum class CvKind {
     kF32Raw,      // raw F32 passthrough
     kF32ToHalf,   // host scalar F32 -> FP16 (tiny tensors only)
     kBf16ToF32,   // host scalar BF16 bits -> F32 (tiny tensors only)
+    kI8Raw,       // raw int8 passthrough (the int8-w8a16 weight plane)
 };
 
 inline size_t OutElemSize(CvKind k)
 {
+    if (k == CvKind::kI8Raw) return 1;
     return (k == CvKind::kF32Raw || k == CvKind::kBf16ToF32) ? 4 : 2;
 }
 
@@ -259,7 +262,10 @@ inline cudaError_t ValidateUploadJob(const UploadJob &j, int64_t &numel,
         numel *= j.t->shape[d];
     }
     const size_t in_bytes =
-        (j.kind == CvKind::kF32Raw || j.kind == CvKind::kF32ToHalf) ? 4 : 2;
+        (j.kind == CvKind::kI8Raw)
+            ? 1
+            : ((j.kind == CvKind::kF32Raw || j.kind == CvKind::kF32ToHalf) ? 4
+                                                                          : 2);
     if (j.t->bytes < static_cast<size_t>(numel) * in_bytes) {
         if (error)
             *error = "malformed tensor '" + std::string(j.t->name) +
@@ -370,6 +376,10 @@ inline cudaError_t RunUploadJobs(std::vector<UploadJob> jobs,
             e = ring.UploadRaw(j.t->data, view,
                                static_cast<size_t>(n) * 2, stream, bytes_acc);
             break;
+        case CvKind::kI8Raw:
+            e = ring.UploadRaw(j.t->data, view, static_cast<size_t>(n), stream,
+                               bytes_acc);
+            break;
         case CvKind::kF32Raw:
             e = ring.UploadRaw(j.t->data, view,
                                static_cast<size_t>(n) * 4, stream, bytes_acc);
@@ -407,6 +417,50 @@ inline cudaError_t RunUploadJobs(std::vector<UploadJob> jobs,
     }
     if (error) error->clear();
     return cudaSuccess;
+}
+
+// ── The stored encoding of one projection ──────────────────────────────────
+//
+// A tree holds ONE encoding per projection. This appends the upload jobs for
+// whichever the artifact holds, in the profile order the contract fixes:
+//
+//   * `int8-w8a16` — an I8 weight plane plus its `<suffix>.scale` F32 companion
+//     (one scale per output row). The pair is uploaded together, so a handle can
+//     never end up with codes and no scales;
+//   * `bf16`       — the checkpoint's own BF16 plane, passed through.
+//
+// Returns false when neither is present (an NVFP4 tree, or an incomplete one)
+// and leaves `out` untouched, so the caller keeps the NVFP4 handle it already
+// uploaded and a layer without any encoding stays visibly incomplete.
+inline bool AppendStoredPlaneJobs(const TensorBatchViews &raw, const char *suffix,
+                                  gemv::DenseWeight *out,
+                                  std::vector<UploadJob> &jobs)
+{
+    const TensorView *w = FindTensorSuffix(raw, suffix);
+    if (w == nullptr || w->rank < 2 || out == nullptr) return false;
+    if (w->dtype == "I8") {
+        const std::string scale_name = std::string(suffix) + ".scale";
+        const TensorView *s = FindTensorSuffix(raw, scale_name);
+        if (s == nullptr || s->rank < 1 ||
+            s->bytes < static_cast<size_t>(w->shape[0]) * 4)
+            return false;
+        out->dtype = gemv::LxDtype::kI8;
+        out->rows = static_cast<int>(w->shape[0]);
+        out->cols = static_cast<int>(w->shape[1]);
+        jobs.push_back({w, const_cast<void **>(&out->d_data), CvKind::kI8Raw,
+                        nullptr, nullptr});
+        jobs.push_back({s,
+                        reinterpret_cast<void **>(
+                            const_cast<float **>(&out->d_scale)),
+                        CvKind::kF32Raw, nullptr, nullptr});
+        return true;
+    }
+    out->dtype = gemv::LxDtype::kBF16;
+    out->rows = static_cast<int>(w->shape[0]);
+    out->cols = static_cast<int>(w->shape[1]);
+    jobs.push_back({w, const_cast<void **>(&out->d_data), CvKind::kBf16Raw,
+                    nullptr, nullptr});
+    return true;
 }
 
 // Single-tensor upload through the shared job engine (the nemotron/nemotron-
