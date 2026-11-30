@@ -14,8 +14,9 @@
 //   bf16         BF16 weights, F32 norms/scales      -> every target
 //   int8-w8a16   int8 weights + f32 per-channel      -> sm_86/87, sm_120
 //
-// `int8-w8a16` needs a quantizer and a W8A16 kernel that do not exist yet, so
-// DeclaredPlanes returns nothing for it and the flag is rejected before any
+// `int8-w8a16` is produced by the phi, dory, cosmos and qwen-dense converters
+// (int8 codes + one f32 scale per output row, `int8_quant.h`). A pipeline whose
+// converter does not read a profile is refused by `ProfileRefusal` before any
 // conversion work starts.
 
 #include <cstdint>
