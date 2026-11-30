@@ -21,6 +21,7 @@
 
 #include <simdjson.h>
 
+#include "lsxcommon/exec_dispatch.h"
 #include "lsxcommon/lsx_inference_nvfp4.h"
 #include "lsxcommon/lsx_tc_gemm.h"
 #include "lsxcommon/path_registry.h"
@@ -112,7 +113,12 @@ LsxPerfKnobSet HeuristicKnobs(const GpuPerfProfile &g)
     // identical numeric path. Only non-numeric knobs (expert-cache residency,
     // H2D/compute overlap) may be device-derived.
     LsxPerfKnobs k;
-    k.tc_fast_math_default = (g.cc_major == 12);
+    // The one execution table (exec_dispatch.h) answers this, so a card's
+    // compute capability is mapped to a HardwareTarget in exactly one place.
+    k.tc_fast_math_default =
+        exec::ResolveExecPlan(hw::TargetFromComputeCapability(g.cc_major,
+                                                             g.cc_minor))
+            .tc_fast_math_default;
     k.seq1_gemv_default = true;
     k.gemv_large_default = true;   // canonical (was base-only)
     k.gemv_max_mib = 32;           // canonical (was bandwidth-scaled)

@@ -969,6 +969,13 @@ _NON_MODEL_TESTS = frozenset({
     # infrastructure — they own no model and appear in no stage list.
     "test_model_index_routing", "test_device_tu_includes_guard",
     "test_portable_math_guard",
+    # The HardwareTarget-keyed execution dispatcher and its structural guard
+    # (plan Task 17a): one table for every target, plus the scan that keeps raw
+    # device-property checks out of device TUs. Neither owns a model.
+    "test_exec_dispatch", "test_exec_dispatch_guard",
+    # The per-channel INT8 weight quantizer (plan Task 17): the converter side of
+    # the int8-w8a16 profile, shared by every dense family that ships it.
+    "test_int8_quant",
 })
 
 

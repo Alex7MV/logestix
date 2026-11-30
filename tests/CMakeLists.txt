@@ -3253,6 +3253,16 @@ lsx_add_test(NAME test_index_fields LABEL fast LINK lsxcommon
 lsx_add_test(NAME test_index_layout LABEL fast LINK lsxcommon
     DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
 
+# ── The execution dispatcher (Task 17a) ───────────────────────────────────
+# Host-only: the table is a pure function of a HardwareTarget, so every row is
+# testable on a machine with no accelerator attached.
+lsx_add_test(NAME test_exec_dispatch LABEL fast LINK lsxcommon)
+
+# Structural guard: device code asks the dispatcher, never the device. Scans
+# libs/**/*.cu + *.cuh, so it needs only the source tree.
+lsx_add_test(NAME test_exec_dispatch_guard LABEL fast
+    DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
+
 # ── Path shape: no `logestix` segment anywhere (Task 4a) ──────────────────
 # Scans libs/, apps/ and tests/, so it needs only lsxstorage (for IsArtifactDir)
 # and the source-tree define.
