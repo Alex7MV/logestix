@@ -143,8 +143,14 @@ cudaError_t RunInt8QuantizePerChannel(cudaStream_t stream, const void *src,
 float Int8MaxAbsErrorBound(float max_abs_per_channel)
 {
     if (!(max_abs_per_channel > 0.0f)) return 0.0f;
-    // Half a step: (max_abs / 127) / 2.
-    return max_abs_per_channel * (0.5f / static_cast<float>(kQMax));
+    // Half a step, plus one ulp of the f32 dequant multiply: the runtime
+    // computes `q * scale` in f32, whose rounding can push |dequant - w| past
+    // max_abs/254 on a tie (measured 1.00002x on one, see
+    // tests/test_int8_quant.cu). A function that claims to BOUND the error has
+    // to include that, or it is describing exact arithmetic the kernel does not
+    // perform.
+    return max_abs_per_channel * (0.5f / static_cast<float>(kQMax) +
+                                  0x1p-23f);
 }
 
 } // namespace int8q
