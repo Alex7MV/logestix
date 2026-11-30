@@ -7,6 +7,78 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-11-30
+
+The runtime stops being one codec on one card. Two hardware families are now
+supported (Blackwell consumer and Ampere GA10x), a `bf16` codec profile joins
+`nvfp4` so a card without FP4 tensor cores runs a native tree instead of
+refusing one, and the artifact layer learns to pick a profile by what the device
+can actually execute. 71 commits, 239 files, 48 registered models -> **50**.
+
+### Added
+
+**Ampere GA10x, the second supported family**
+
+- `LSX_CUDA_ARCH` accepts `sm_86`/`sm_87` and emits both SASS targets, and the
+  arch-`a` tensor-core objects are emitted only when a 12x arch is targeted —
+  so a 3090 or Orin tree does not carry objects for a die it cannot use.
+- Presets `linux-release-sm86` (RTX 3090) and `jetson-orin-release` (JetPack
+  6.2.1, aarch64, toolchain in `cmake/toolchains/jetson-orin.cmake`).
+- The CCCL band widens to `[2.5.0, 3.5.x)`: the floor is JetPack's CUDA 12.6,
+  which ships CCCL 2.5.0, so a single monotone interval covers both supported
+  toolkit families instead of a second band and a second predicate.
+- `test_cuda_toolkit_guard` becomes toolchain- and arch-agnostic: it reports a
+  toolkit/driver minor-version skew (13.5 headers on a 13.4 driver) rather than
+  failing on it, and fails only on a major mismatch.
+- The governor models unified memory, so an Orin's shared LPDDR is not counted
+  as if it were a separate VRAM pool.
+
+**The `bf16` codec profile**
+
+- `--codec-profile bf16` for the phi, qwen and dory dense converters and their
+  loaders: weights stay the high-precision planes they arrived as, which is the
+  most-compressed encoding sm_86/87 executes natively.
+- Defect `A3.13` closed: a `bf16` artifact used to gate cleanly and then load
+  with empty projections, because the loader only knew the NVFP4 path. That was
+  a loader defect, not a hardware limit, and `RunWeightGemm` now dispatches to
+  either encoding from one call site.
+
+**Profile selection and artifact truth**
+
+- An artifact profile is selected by the target's capability mask, and
+  `--explain-artifact` states why one profile was chosen over its siblings
+  (honouring an explicitly named profile instead of re-ranking it).
+- The codec map lives only in `artifact.fb`, and `--verify` enforces it. An
+  expert plane now declares its own codec, so the verifier stops assuming NVFP4
+  and a mixed tree (NVFP4 + MXFP8 experts) verifies for what it is.
+- Eight MoE converters stop writing `mtp/` ballast and **count** what they drop,
+  so their artifacts pass the scan and the deferred tensors stay auditable.
+
+**Two new model rows**
+
+- `nvidia/Cosmos3-Edge` — the text (Reasoner) tower of an omni-modal diffusers
+  pipeline, ingested as a dense family with the generation pathway, vision
+  encoder and VAE stripped and counted (961 ballast tensors). `bf16` is the
+  profile every gate was measured on; `nvfp4` is a second artifact built for
+  Blackwell.
+- `JetBrains/Mellum2-12B-A2.5B-Thinking` — 12.1 B total / ~2.5 B active
+  routed-expert MoE (64 experts, top-8) with hybrid sliding/full attention and
+  two rope tables. Green on all five gates, 140.7 t/s on one RTX 5090 with
+  every expert device-resident.
+
+**`nvfp4` on Blackwell for Cosmos3-Edge**
+
+- A second codec profile for a checkpoint that already had one, which is the
+  first test of "one checkpoint, N native trees" on a real model: 2.50 GiB
+  against the `bf16` tree's 3.66 GiB, 4-bit linears with one residual plane and
+  the edges kept FP16.
+- The residual plane is a measured placement, with the depth experiment recorded
+  rather than guessed: a second residual (`.res2`) cuts the per-projection
+  reconstruction error another 10x and moves the model-level logits cosine
+  against `bf16` by 2e-5, which located the floor at the FP16 representation of
+  the dequantized weight instead of the plane count. Depth 2 was rejected on
+  that measurement; the machinery stays and is tested.
+
 ### Changed
 
 - Bumped simdjson v5.2.0 -> v5.3.0 (submodule `third_party/simdjson`, commit
@@ -17,6 +89,35 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
   the tree uses `simdjson::dom` and `simdjson::ondemand` only, both unaffected,
   and `SIMDJSON_ENABLE_DEPRECATED_API OFF` still configures. License texts
   unchanged.
+- The synthetic-geometry escape hatch is a **test** property, set through the
+  test environment, not a shell knob a production binary honours.
+- Host-only libraries and C99 spellings stay out of the nvcc path, and the
+  device-free muse kernel test compiles as host C++.
+
+### Fixed
+
+- The three global-`cudaMemGetInfo` probes now hold the GPU resource lock: the
+  generator stripped it when those targets were relabelled `fast`, so a parallel
+  sweep measured VRAM while another target held the card (`I2`/`G9`). A guard
+  fails any future unlocked probe.
+- The power sampler asks NVML whether power is *readable*, not whether the
+  library loaded — on a board that exposes no power sample the previous check
+  passed and then reported zeros as if they were measurements.
+- The Cosmos3-Edge KV cache is sized from the artifact's topology rather than
+  the frozen passport, so a synthetic fixture allocates for its own geometry and
+  a smaller passport cannot write past the end.
+- The inkling expert split is derived from the bytes rather than the index, and
+  `--explain-artifact` no longer re-ranks an explicitly named profile.
+
+### Notes
+
+- Debt, not silence, where the source cannot support a gate: Cosmos3-Edge's
+  FSI/CODE/DET goldens are declared in its manifest with a measured reason (that
+  4B checkpoint degenerates into a repeating run inside ~40 tokens on all nine
+  prompts), and its MCP gate is measured red for the same cause. The `nvfp4`
+  profile of that model is `built` with a measured `selfcheck: fail` — the probe
+  decides on a 0.18-nat tie that the 4-bit body's 0.19-std logit noise flips.
+  A `built` status never implies a pass, in the registry or here.
 
 ## [1.0.2] - 2026-11-28
 
@@ -312,8 +413,6 @@ and both stores are org-nested.
   `test_deepseek_moe_pro_loader` and `test_gpu_perf` go red only inside a
   parallel sweep (the documented `I2` VRAM probes; each passes at `-j1`), and
   `tools/check_open_tasks.py` reports `G5` and `V` as both live and retired.
-
-## [Unreleased]
 
 ## [1.0.1] - 2026-11-27
 
