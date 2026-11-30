@@ -979,6 +979,7 @@ _NON_MODEL_TESTS = frozenset({
     # The W8A16 decode GEMV (plan Task 19) and prefill GEMM (Task 20): shared
     # kernel-layer parity tests, owned by no model.
     "test_lsx_gemv_int8",
+    "test_gemm_w8a16",
 })
 
 

@@ -255,6 +255,7 @@ add_library(lsxcommon_cu OBJECT
     src/lsx_gemv.cu
     src/int8_quant.cu
     src/lsx_gemv_int8.cu
+    src/lsx_gemm_w8a16.cu
     src/perf_calibration.cu
     src/safetensors_gpu.cu
     src/deepseek_moe_load.cu

@@ -1771,6 +1771,7 @@ foreach(qt
     test_lsx_nvfp4_dispatch
     test_lsx_gemv
     test_lsx_gemv_int8
+    test_gemm_w8a16
     test_perf_knobs_apply
     test_int8_quant
     test_blackwell_micro_gemm)
