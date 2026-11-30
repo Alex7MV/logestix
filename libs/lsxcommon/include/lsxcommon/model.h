@@ -116,6 +116,14 @@ public:
 
     virtual const std::string &Type() const = 0;
 
+    // The codec profile this instance was loaded from ("nvfp4", "bf16",
+    // "int8-w8a16", ...), or empty when it holds no artifact — a test fake, or a
+    // model whose load never reached the gate. Parity goldens are per profile
+    // (design §4 amendment), so every reader asks this instead of assuming the
+    // historical default: a bf16 artifact must not be graded against the nvfp4
+    // golden unless it says so.
+    virtual std::string ArtifactProfile() const { return std::string(); }
+
     // The KV cache layout this instance actually uses. The knob is neutral
     // (ModelInitConfig::kv_cache_layout), so a family that does not keep a KV
     // cache - or whose attention blocking cannot use the requested layout - has

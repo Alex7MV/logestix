@@ -5,6 +5,7 @@ add_library(lsxcommon STATIC
     src/converter.cpp
     src/core.cpp
     src/exec_dispatch.cpp
+    src/golden_profile.cpp
     src/int8_quant_convert.cpp
     src/common.cpp
     src/deepseek_moe_model.cpp

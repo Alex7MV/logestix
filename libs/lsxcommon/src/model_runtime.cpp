@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "lsxcommon/golden_profile.h"
 #include "lsxcommon/gpu_power.h"
 #include "lsxcommon/log.h"
 #include "lsxcommon/model_factory.h"
@@ -21,6 +22,27 @@
 #include "lsxcommon/mcp_selfcheck.h"
 
 namespace lsxcommon {
+
+namespace {
+
+// One golden-resolution site for all four parity gates. The rule (and the
+// fallback to the historical un-suffixed name) is in golden_profile.h; what
+// matters here is that the reason is LOGGED, so a run that used another
+// profile's golden says so instead of looking profile-specific.
+std::string GoldenPathOrLog(const IModel &model, const char *dir)
+{
+    const std::string profile =
+        GoldenProfileFor(model.Type(), model.ArtifactProfile());
+    const GoldenChoice g = ResolveGoldenPath(model.Type(), profile, dir);
+    log::info(absl::StrFormat(
+        "golden: %s (profile '%s'%s)", g.path.c_str(), profile.c_str(),
+        g.profile_specific
+            ? ""
+            : ", no profile-specific file: using the historical golden"));
+    return g.path;
+}
+
+} // namespace
 namespace runtime {
 
 namespace {
@@ -302,8 +324,7 @@ int RunCliFsiSelfCheck(const GenerationCliArgs &args)
     }
     CliModel m = CreateCliModel(args.model_path, FastMathMode::kOff);
     if (!m.ok) return 1;
-    const std::string golden_path =
-        std::string(dir) + "/" + m.model->Type() + ".json";
+    const std::string golden_path = GoldenPathOrLog(*m.model, dir);
     fsi::FsiGolden golden;
     std::string err;
     if (!fsi::LoadFsiGoldenFile(golden_path, golden, &err)) {
@@ -336,8 +357,7 @@ int RunCliCodeSelfCheck(const GenerationCliArgs &args)
     }
     CliModel m = CreateCliModel(args.model_path, FastMathMode::kOff);
     if (!m.ok) return 1;
-    const std::string golden_path =
-        std::string(dir) + "/" + m.model->Type() + ".json";
+    const std::string golden_path = GoldenPathOrLog(*m.model, dir);
     code::CodeGolden golden;
     std::string err;
     if (!code::LoadCodeGoldenFile(golden_path, golden, &err)) {
@@ -371,8 +391,7 @@ int RunCliMcpSelfCheck(const GenerationCliArgs &args)
     }
     CliModel m = CreateCliModel(args.model_path, FastMathMode::kOff);
     if (!m.ok) return 1;
-    const std::string golden_path =
-        std::string(dir) + "/" + m.model->Type() + ".json";
+    const std::string golden_path = GoldenPathOrLog(*m.model, dir);
     mcp::McpGolden golden;
     std::string err;
     if (!mcp::LoadMcpGoldenFile(golden_path, golden, &err)) {
@@ -406,8 +425,7 @@ int RunCliDetSelfCheck(const GenerationCliArgs &args)
     }
     CliModel m = CreateCliModel(args.model_path, FastMathMode::kOff);
     if (!m.ok) return 1;
-    const std::string golden_path =
-        std::string(dir) + "/" + m.model->Type() + ".json";
+    const std::string golden_path = GoldenPathOrLog(*m.model, dir);
     det::DetGolden golden;
     std::string err;
     if (!det::LoadDetGoldenFile(golden_path, golden, &err)) {

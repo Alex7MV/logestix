@@ -3255,6 +3255,11 @@ lsx_add_test(NAME test_index_fields LABEL fast LINK lsxcommon
 lsx_add_test(NAME test_index_layout LABEL fast LINK lsxcommon
     DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
 
+# ── Per-profile parity goldens (plan Task 21) ─────────────────────────────
+# Host-only: the rule is a path question, and both readers (the CLI and the
+# parity-gate driver) call this one function.
+lsx_add_test(NAME test_golden_profile_resolution LABEL fast LINK lsxcommon)
+
 # ── The execution dispatcher (Task 17a) ───────────────────────────────────
 # Host-only: the table is a pure function of a HardwareTarget, so every row is
 # testable on a machine with no accelerator attached.
