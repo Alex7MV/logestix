@@ -296,30 +296,14 @@ lands beside its source. With `--codec-profile` the output is the profile
 directory and `--output` is ignored; without it the converter writes into
 `--output` directly.
 
-### Which artifacts are built, and how a run finds them
+### How a run finds an artifact
 
-`docs/MODELS.md` is the authority: each row names its store path
-(`<org>/<model>`), its env override (`LSX_TEST_<MODEL>_ROOT`) and, per profile,
-whether it is **built** — with the codec mask, sha256 and each gate's verdict —
-or **not built**. At the time of writing **6 of the 50 rows hold a built
-artifact, across 9 codec profiles**:
-
-| model | built profiles |
-|---|---|
-| `microsoft/phi-4` | `nvfp4`, `bf16` |
-| `Qwen/Qwen3.5-9B` | `nvfp4`, `bf16` |
-| `nvidia/Cosmos3-Edge` | `bf16`, `nvfp4` |
-| `google/gemma-4-12B-it` | `nvfp4` |
-| `JetBrains/Mellum2-12B-A2.5B-Thinking` | `nvfp4` |
-| `nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16` | `bf16` |
-
-The remaining rows are `not built` because no conversion has been run for them,
-which is a fact the registry records rather than a gap in the code. Two
-properties of that table are worth reading carefully: a row may hold **several**
-profiles of one checkpoint (a wide-vocabulary or Ampere-constrained model ships
-`bf16` beside `nvfp4`, because sm_86/87 has no FP4 tensor core), and `built`
-does **not** mean green — `nvidia/Cosmos3-Edge/nvfp4` is built and carries a
-measured `selfcheck: fail`, with the reason recorded in its manifest gate entry.
+`docs/MODELS.md` is the authority for what exists: each row names its store path
+(`<org>/<model>`), its env override (`LSX_TEST_<MODEL>_ROOT`) and, per codec
+profile, whether that profile is **built** — with the codec mask, sha256 and
+each gate's verdict — or **not built**. That is a per-machine fact (it changes
+every time a conversion runs), so it is read from the generated catalogue and
+never restated here.
 
 The apps and the real-weight tests resolve a model by **the registry**, so
 `--model`/`--localmodel` accept an artifact directory, a path inside one, a
