@@ -4,8 +4,21 @@ Multi-app monorepo: **lsxfabric** (B2B inference engine), **lsxforge** (data pre
 
 ### Verified end-to-end C++/CUDA inference
 
-logestix is a deterministic C++20/CUDA runtime for native NVFP4 inference. The
-catalogue holds **50 registered model rows across 23 orgs** at the time of
+logestix is a deterministic C++20/CUDA runtime for **native low-precision
+inference across two hardware families**, not one codec on one card. The
+resident compute encodings are *dense* FP16/BF16/FP32 through the neutral GEMM
+and **NVFP4** (E2M1 nibbles, block-16 E4M3 scales, per-tensor global scale, plus
+optional residual planes) through the neutral NVFP4 layer; the converters ingest
+**BF16, FP8 E4M3 (per-128 scale tiles), pre-quantized ModelOpt NVFP4, MXFP8 and
+MXFP4** source checkpoints and fold them into that layout. What runs is decided
+by the device: Blackwell consumer (`sm_120`/`sm_121`, RTX 5090/5060 Ti) executes
+FP4 and FP8 tensor-core work, while Ampere GA10x (`sm_86`/`sm_87`, RTX 3090 and
+Jetson Orin) has neither — its hardware mask covers `f32`/`bf16`/`f16`/`i8`, and
+the profile it can actually run today is `bf16`. A 4-bit tree there is
+**refused at load**, naming the profiles that would work, because the engine
+never emulates a codec in software.
+
+The catalogue holds **50 registered model rows across 23 orgs** at the time of
 writing, and `docs/MODELS.md` — generated from the per-model manifests — is the
 count to trust, not this line. A row describes a model that has been **triaged
 and ingested** (converter, frozen geometry, tokenizer bridge, parity goldens);
@@ -272,10 +285,13 @@ more (that was the pre-split layout, where conversion wrote inside the
 checkpoint): a profile directory holds `artifact.fb`, `model.index.json`,
 `pinned/`, and — self-sufficiency invariant, so a converted tree loads with the
 source store unmounted — the tokenizer and chat template it was built with.
-Profile names are `nvfp4` (default), `bf16`, `int8-w8a16`; one model may hold
-several, each with its own codecs and its own measured gates, and the load gate
-refuses a profile whose codecs the active device cannot execute (naming the
-profiles that would work instead of choosing one silently).
+Profile names are `nvfp4` (default) and `bf16`; `int8-w8a16` is **declared but
+not implemented** — it needs a per-channel quantizer and a W8A16 kernel that do
+not exist yet, so the CLI refuses it before any conversion work starts rather
+than writing a tree nothing can run. One model may hold several profiles, each
+with its own codecs and its own measured gates, and the load gate refuses a
+profile whose codecs the active device cannot execute (naming the profiles that
+would work instead of choosing one silently).
 
 ### Where an artifact comes from
 
