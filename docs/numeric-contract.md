@@ -59,6 +59,21 @@ kernel:
    profile** (design §4), so an artifact's FSI/CODE/DET goldens belong to
    `(model_type, profile)`. A profile that no golden was captured for is
    *declared debt* (`docs/OPEN_TASKS.md`, item `K`), never an implicit pass.
+
+   **`int8-w8a16` (declared 2026-11-30, plan Tasks 17–20).** W8A16 is weight-only
+   quantization: activations stay f16/bf16, the int8 weight is dequantized with
+   one f32 scale per output row, and the accumulator is f32. Both kernels are
+   deterministic by construction — the decode GEMV keeps `RunLxGemmVec`'s fixed
+   warp-per-row geometry and the prefill GEMM uses ONE tile (M64/N64/K32,
+   cp.async-staged, `mma.sync.aligned.m16n8k16`) shared by every target the build
+   can emit, so no device property selects an accumulation order. It is therefore
+   **C-exact within its target group** for §2's bit-reproducibility clause (≥3
+   runs, and across `{sm_86, sm_87}`). Against a differently-tiled path (the fp32
+   GEMV) the difference is the f16 weight tile the MMA requires: measured 3.2e-4
+   relative L2 on random scales, bounded at 1e-3 by
+   `tests/test_gemm_w8a16.cu`, and 0 when the weights are f16-exact. Its goldens
+   are `<model_type>@int8-w8a16.json` per the rule above; until one is captured
+   the gate reads the historical file and its log line says so.
 5. **Deterministic launch shapes.** Grid/block sizes fixed by problem shape, not
    by device properties.
 

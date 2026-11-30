@@ -75,6 +75,15 @@ public:
                                const lsx::storage::ArtifactInfo &info,
                                std::string *why);
 
+    // artifact.fb's own profile, or empty before the gate has passed (see
+    // IModel::ArtifactProfile). Read from the artifact rather than from the
+    // directory name: the profile directory is a convention, the declaration is
+    // the contract.
+    std::string ArtifactProfile() const override
+    {
+        return artifact_ ? artifact_->profile : std::string();
+    }
+
     ArrowTokenizerDb &Tokenizer() override { return *tok_db_; }
 
     std::shared_mutex &ResidencyMutex() override { return residency_mutex_; }

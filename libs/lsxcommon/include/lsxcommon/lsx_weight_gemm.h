@@ -16,6 +16,8 @@
 //              per-tensor global scale; the path every existing artifact uses)
 //   * dense  → gemv::RunLxGemmVec (fixed-geometry GEMV: one warp per row,
 //              lane-strided K, deterministic fp32 shuffle reduction)
+//   * int8   → gemv::RunLxGemmVecInt8 at seq == 1, RunW8A16Gemm above it (the
+//              `int8-w8a16` profile: int8 codes + one f32 scale per row)
 //
 // Both are device-property-independent by construction (numeric-contract §1.1),
 // so switching encoding does not switch numerics CLASS: within a target group the

@@ -1,5 +1,7 @@
 #include "lsxcommon/lsx_weight_gemm.h"
 
+#include "lsxcommon/lsx_tc_gemm.h"
+
 namespace lsxcommon {
 
 cudaError_t RunWeightGemm(cudaStream_t stream, const __half *x,
@@ -24,6 +26,24 @@ cudaError_t RunWeightGemm(cudaStream_t stream, const __half *x,
         return lsx_nvfp4::RunLsxNvfp4Gemm(stream, x, nv.d_packed,
                                           nv.d_scales, nv.global_scale, y,
                                           shape.seq, k, n, acc);
+    }
+
+    if (dense.valid() && dense.is_int8()) {
+        if (dense.cols != shape.k || dense.rows != shape.n)
+            return cudaErrorInvalidValue;
+        // seq == 1 is the decode step: the fixed-geometry GEMV keeps the
+        // run-to-run and shape-to-shape bit identity the gates rely on. A wider
+        // call goes to the tile GEMM, which is deterministic per run but has the
+        // hardware's own accumulation order.
+        if (shape.seq == 1) {
+            return gemv::RunLxGemmVecInt8(
+                stream, static_cast<const int8_t *>(dense.d_data), dense.d_scale,
+                x, 1, shape.n, shape.k, gemv::LxDtype::kF16, 1.0f, y,
+                gemv::LxDtype::kF16, acc ? 1.0f : 0.0f);
+        }
+        return lsx_tc::RunW8A16Gemm(
+            stream, static_cast<const int8_t *>(dense.d_data), dense.d_scale, x,
+            shape.seq, shape.k, shape.n, gemv::LxDtype::kF16, y, acc);
     }
 
     if (dense.valid()) {

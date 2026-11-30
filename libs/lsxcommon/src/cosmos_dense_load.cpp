@@ -84,28 +84,32 @@ cudaError_t UploadPlanes(
     std::string *error)
 {
     std::vector<fastload::UploadJob> jobs;
-    std::vector<gemv::DenseWeight *> owners;
-    std::vector<const TensorView *> views;
+    int stored = 0;
     for (const auto &p : planes) {
+        if (p.second == nullptr) continue;
+        // One encoding per projection: the `int8-w8a16` pair (I8 +
+        // `<name>.scale`) when the tree holds it, else the stored 16-bit plane
+        // (BF16 on disk, converted to FP16 at upload).
+        if (fastload::AppendStoredPlaneJobs(raw, p.first, p.second, jobs)) {
+            ++stored;
+            continue;
+        }
         const auto *t = fastload::FindTensorSuffix(raw, p.first);
         if (t == nullptr || t->rank < 2) continue;
-        jobs.push_back(
-            {t, const_cast<void **>(&p.second->d_data), fastload::CvKind::kBf16ToHalf});
-        owners.push_back(p.second);
-        views.push_back(t);
+        p.second->dtype = gemv::LxDtype::kF16;
+        p.second->rows = static_cast<int>(t->shape[0]);
+        p.second->cols = static_cast<int>(t->shape[1]);
+        jobs.push_back({t, const_cast<void **>(&p.second->d_data),
+                        fastload::CvKind::kBf16ToHalf, nullptr, nullptr});
     }
     if (jobs.empty()) {
         if (error) *error = "no 2-D projection found in the record batch";
         return cudaErrorInvalidValue;
     }
+    (void)stored;
     cudaError_t e = fastload::RunUploadJobs(std::move(jobs), arena, arena_bytes,
                                            stream, ring, bytes_acc, error);
     if (e != cudaSuccess) return e;
-    for (size_t i = 0; i < owners.size(); ++i) {
-        owners[i]->rows = static_cast<int>(views[i]->shape[0]);
-        owners[i]->cols = static_cast<int>(views[i]->shape[1]);
-        owners[i]->dtype = gemv::LxDtype::kF16;
-    }
     return cudaSuccess;
 }
 

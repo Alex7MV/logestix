@@ -1,5 +1,7 @@
 #include "lsxcommon/cosmos_dense_convert.h"
 
+#include "lsxcommon/int8_quant.h"
+
 #include "lsxcommon/converter.h"
 #include "lsxcommon/cosmos_dense_constants.h"
 #include "lsxcommon/log.h"
@@ -824,6 +826,11 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
                                  const CosmosConvertOptions &opts)
 {
     const bool quantize = lsxcommon::ProfileUsesNvfp4Weights(profile);
+    // Third storage encoding: int8 codes + one F32 scale per output row. Only the
+    // 2-D linear weights take it; embeddings (a vocabulary gather reads an FP16
+    // plane) and norms stay in the checkpoint's dtype, exactly as the NVFP4 path
+    // leaves them.
+    const bool int8_weights = profile == lsxcommon::CodecProfile::kInt8W8A16;
     // A residual is a SECOND plane on top of an NVFP4 base: a bf16 tree has no
     // base to add it to, so the option is ignored rather than half-applied.
     const CosmosResidualPlacement residual =
@@ -996,6 +1003,35 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
     const fs::path pinned_dir = fs::path(output_root) / "pinned";
     if (!fs::exists(pinned_dir)) fs::create_directories(pinned_dir);
 
+    // One place that turns a 2-D weight into the int8 plane pair, so the fused
+    // qkv and the three single projections cannot disagree about the layout.
+    auto push_int8_plane = [](const std::string &name,
+                              const std::vector<uint8_t> &data, int64_t numel,
+                              const std::string &dtype,
+                              const std::vector<int64_t> &shape,
+                              std::vector<TensorRecord> *out) -> arrow::Status {
+        if (shape.size() != 2 || shape[0] <= 0 || shape[1] <= 0)
+            return arrow::Status::Invalid("int8 plane '", name,
+                                          "' needs a 2-D weight");
+        TensorRecord r;
+        r.name = name;
+        r.dtype = "I8";
+        r.shape = shape;
+        std::vector<uint8_t> scale_bytes;
+        if (!lsxcommon::int8q::QuantizeWeightToPlane(data.data(), numel, dtype,
+                                                     shape, r.data,
+                                                     scale_bytes))
+            return arrow::Status::IOError("int8 quantisation failed for ", name);
+        TensorRecord srec;
+        srec.name = name + ".scale";
+        srec.dtype = "F32";
+        srec.shape = {shape[0]};
+        srec.data = std::move(scale_bytes);
+        out->push_back(std::move(r));
+        out->push_back(std::move(srec));
+        return arrow::Status::OK();
+    };
+
     std::vector<TensorRecord> global_raw;
     // absl, not std: these hold payload records for the lifetime of one
     // conversion pass, and `std::map<K, std::vector<...Record>>` is exactly the
@@ -1079,6 +1115,10 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
                     ARROW_RETURN_NOT_OK(QuantizeWithResiduals(
                         data, t.numel(), t.dtype, t.shape, out_name, planes,
                         &nvfp4_by_layer[p.layer]));
+                } else if (int8_weights && CosmosTensorIsNvfp4(p.kind)) {
+                    ARROW_RETURN_NOT_OK(push_int8_plane(
+                        out_name, data, t.numel(), t.dtype, t.shape,
+                        &raw_by_layer[p.layer]));
                 } else {
                     TensorRecord r;
                     r.name = out_name;
@@ -1160,6 +1200,10 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
             ARROW_RETURN_NOT_OK(QuantizeWithResiduals(
                 fused, total_rows * qs[1], qd, shape,
                 "self_attn.qkv_proj.weight", planes, &nvfp4_by_layer[layer]));
+        } else if (int8_weights) {
+            ARROW_RETURN_NOT_OK(push_int8_plane(
+                "self_attn.qkv_proj.weight", fused, total_rows * qs[1], qd,
+                {total_rows, qs[1]}, &raw_by_layer[layer]));
         } else {
             TensorRecord r;
             r.name = "self_attn.qkv_proj.weight";

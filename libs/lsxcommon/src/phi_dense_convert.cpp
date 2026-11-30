@@ -1,6 +1,7 @@
 #include "lsxcommon/phi_dense_convert.h"
 
 #include "lsxcommon/converter.h"
+#include "lsxcommon/int8_quant.h"
 #include "lsxcommon/phi_dense_constants.h"
 #include "lsxcommon/log.h"
 #include "lsxcommon/model_integrity.h"
@@ -317,10 +318,14 @@ arrow::Status ConvertPhiModel(const std::string &input_path,
     // not change — topology, the index, the tokenizer — is written identically,
     // so an artifact of either profile loads through the same loader.
     const bool quantize = lsxcommon::ProfileUsesNvfp4Weights(profile);
+    // Three storage encodings, one branch each: NVFP4 nibbles, per-channel INT8
+    // codes (+ an F32 scale companion), or the checkpoint's own bytes.
+    const bool int8_weights = profile == lsxcommon::CodecProfile::kInt8W8A16;
     lsxcommon::log::info(absl::StrFormat(
         "phi conversion: codec profile '%s' (%s weights)",
         lsxcommon::CodecProfileName(profile),
-        quantize ? "NVFP4-packed" : "passthrough"));
+        quantize ? "NVFP4-packed"
+                 : (int8_weights ? "INT8 per-channel" : "passthrough")));
 
     auto model = lsxcommon::scan_directory(input_path);
     if (model.shards.empty())
@@ -460,6 +465,29 @@ arrow::Status ConvertPhiModel(const std::string &input_path,
                 else
                     return arrow::Status::IOError(
                         "residual quantization failed for ", t.name);
+            } else if (int8_weights && phi_tensor_is_nvfp4(p.kind)) {
+                // The `int8-w8a16` plane pair: the weight is I8 and its sibling
+                // `<name>.scale` is F32, one value per output row. Both live in
+                // the same PinnedSchema file, so a loader that finds the weight
+                // cannot miss the scale (and `--verify` counts I8, never F32, as
+                // the plane's codec — D2).
+                TensorRecord r;
+                r.name = t.name;
+                r.dtype = "I8";
+                r.shape = t.shape;
+                std::vector<uint8_t> scale_bytes;
+                if (!int8q::QuantizeWeightToPlane(
+                        data.data(), t.numel(), t.dtype, t.shape, r.data,
+                        scale_bytes))
+                    return arrow::Status::IOError(
+                        "int8 quantisation failed for ", t.name);
+                TensorRecord srec;
+                srec.name = t.name + ".scale";
+                srec.dtype = "F32";
+                srec.shape = {t.shape[0]};
+                srec.data = std::move(scale_bytes);
+                raw_by_layer[layer].push_back(std::move(r));
+                raw_by_layer[layer].push_back(std::move(srec));
             } else {
                 TensorRecord r;
                 r.name = t.name;

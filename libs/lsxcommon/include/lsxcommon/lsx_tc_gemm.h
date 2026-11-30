@@ -8,6 +8,9 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 
+// The dtype vocabulary the neutral GEMV and this GEMM share.
+#include "lsxcommon/lsx_gemv.h"
+
 namespace lsxcommon {
 namespace lsx_tc {
 
@@ -98,6 +101,29 @@ int LsxSplitKGridMin();
 
 // sm_12x runtime probe (cached): mxf4nvf4 TC path availability.
 bool LsxTcRuntimeSupported();
+
+// ── W8A16 prefill GEMM (`int8-w8a16` profile) ──────────────────────────────
+//
+// y[seq, N] = x[seq, K] · (W[N, K] · scale[N])ᵀ, accumulate-optional.
+//
+//   w        [N, K] row-major int8 codes (symmetric, see int8_quant.h)
+//   w_scale  [N] fp32, one per output row
+//   x        f16 or bf16 activations (NEVER quantized)
+//   y        f16 [seq, N]; when `accumulate` is set, y += x·Wᵀ
+//
+// ONE kernel for sm_86 and sm_87: cp.async-staged tiles, the int8 weight tile
+// dequantized to f16 in shared memory, mma.sync.aligned.m16n8k16 (f16 inputs,
+// f32 accumulate). The tile is 64x64x32 halves, ~10 KB of shared memory, sized
+// for the 99 KB sm_86 tier — the 163 KB sm_87 tier is not a licence to size for
+// Orin, because a tile that only fits Orin would change the bits on a 3090.
+//
+// No TMA, no mbarrier, no tcgen05: none exist on GA10x. Not bit-identical to
+// RunLxGemmVecInt8 (the MMA accumulation order is the hardware's), which is why
+// the decode path stays on the GEMV and this path is used for seq > 1.
+cudaError_t RunW8A16Gemm(cudaStream_t stream, const int8_t *w,
+                          const float *w_scale, const void *x, int seq, int K,
+                          int N, gemv::LxDtype x_dtype, __half *y,
+                          bool accumulate);
 
 // ── Weight-epoch: process-lifetime caches keyed by DEVICE POINTER ──────────
 // The fused-GEMM caches below (and the shared-expert `sh_cache` in

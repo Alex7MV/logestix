@@ -969,6 +969,19 @@ _NON_MODEL_TESTS = frozenset({
     # infrastructure — they own no model and appear in no stage list.
     "test_model_index_routing", "test_device_tu_includes_guard",
     "test_portable_math_guard",
+    # The HardwareTarget-keyed execution dispatcher and its structural guard
+    # (plan Task 17a): one table for every target, plus the scan that keeps raw
+    # device-property checks out of device TUs. Neither owns a model.
+    "test_exec_dispatch", "test_exec_dispatch_guard",
+    # Per-profile golden resolution (plan Task 21), shared by all four gates.
+    "test_golden_profile_resolution",
+    # The per-channel INT8 weight quantizer (plan Task 17): the converter side of
+    # the int8-w8a16 profile, shared by every dense family that ships it.
+    "test_int8_quant",
+    # The W8A16 decode GEMV (plan Task 19) and prefill GEMM (Task 20): shared
+    # kernel-layer parity tests, owned by no model.
+    "test_lsx_gemv_int8",
+    "test_gemm_w8a16",
 })
 
 

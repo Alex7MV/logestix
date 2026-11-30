@@ -4,6 +4,9 @@ set(CUDA_CUDART_LIBRARY  "${CUDAToolkit_CUDART_LIBRARY}")
 add_library(lsxcommon STATIC
     src/converter.cpp
     src/core.cpp
+    src/exec_dispatch.cpp
+    src/golden_profile.cpp
+    src/int8_quant_convert.cpp
     src/common.cpp
     src/deepseek_moe_model.cpp
     src/deepseek_moe_index.cpp
@@ -251,6 +254,9 @@ set(LSXCOMMON_CU_DEFS
 add_library(lsxcommon_cu OBJECT
     src/lsx_inference_nvfp4.cu
     src/lsx_gemv.cu
+    src/int8_quant.cu
+    src/lsx_gemv_int8.cu
+    src/lsx_gemm_w8a16.cu
     src/perf_calibration.cu
     src/safetensors_gpu.cu
     src/deepseek_moe_load.cu

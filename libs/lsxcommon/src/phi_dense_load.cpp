@@ -150,31 +150,24 @@ cudaError_t LoadLayer(const TensorBatchViews &raw,
             {"mlp.gate_up_proj.weight", &lw.mlp_gate_up_bf16},
             {"mlp.down_proj.weight", &lw.mlp_down_bf16},
         };
-        // The job and its owner travel together: RunUploadJobs is free to skip
-        // nothing, but a `continue` here would silently shift every later
-        // pointer, and the shape patch below must describe the SAME tensor.
         std::vector<UploadJob> jobs_dense;
-        std::vector<const DenseJob *> owners;
-        for (const auto &c : candidates) {
-            const auto *t = FindTensorSuffix(raw, c.suffix);
-            if (t == nullptr || t->rank < 2) continue;
-            jobs_dense.push_back({t, const_cast<void **>(&c.out->d_data),
-                                  CvKind::kBf16Raw});
-            owners.push_back(&c);
-        }
+        // AppendStoredPlaneJobs picks the encoding the tree holds: the
+        // `int8-w8a16` pair (I8 + `<name>.scale`) or the BF16 passthrough. It
+        // also fills rows/cols/dtype from the tensor's own shape, so a GEMV
+        // cannot be handed a transposed view of an [N,K] plane.
+        int stored = 0;
+        for (const auto &c : candidates)
+            if (fastload::AppendStoredPlaneJobs(raw, c.suffix, c.out, jobs_dense))
+                ++stored;
         if (!jobs_dense.empty()) {
+            const bool int8_planes = jobs_dense.front().kind == CvKind::kI8Raw;
             e = RunUploadJobs(std::move(jobs_dense), &lw.d_arena_bf16,
                               &lw.arena_bytes_bf16, stream, ring, bytes_acc,
                               nullptr);
             if (e != cudaSuccess) return e;
-            // rows/cols come from the tensor's own shape, so the GEMV cannot be
-            // handed a transposed view of a [N,K] plane.
-            for (const auto *owner : owners) {
-                const auto *t = FindTensorSuffix(raw, owner->suffix);
-                owner->out->rows = static_cast<int>(t->shape[0]);
-                owner->out->cols = static_cast<int>(t->shape[1]);
-                owner->out->dtype = gemv::LxDtype::kBF16;
-            }
+            log::info(std::string("[phi_load] stored encoding: ") +
+                      std::to_string(stored) + " projection(s), " +
+                      (int8_planes ? "int8-w8a16" : "bf16"));
         }
     }
 

@@ -1770,7 +1770,10 @@ lsx_add_test(NAME test_cuda_toolkit_rules LABEL fast
 foreach(qt
     test_lsx_nvfp4_dispatch
     test_lsx_gemv
+    test_lsx_gemv_int8
+    test_gemm_w8a16
     test_perf_knobs_apply
+    test_int8_quant
     test_blackwell_micro_gemm)
     lsx_add_cuda_test(NAME ${qt})
 endforeach()
@@ -3250,6 +3253,21 @@ lsx_add_test(NAME test_index_fields LABEL fast LINK lsxcommon
 
 # ── model.index.json declares a LAYOUT, not a per-model format tag ────────
 lsx_add_test(NAME test_index_layout LABEL fast LINK lsxcommon
+    DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
+
+# ── Per-profile parity goldens (plan Task 21) ─────────────────────────────
+# Host-only: the rule is a path question, and both readers (the CLI and the
+# parity-gate driver) call this one function.
+lsx_add_test(NAME test_golden_profile_resolution LABEL fast LINK lsxcommon)
+
+# ── The execution dispatcher (Task 17a) ───────────────────────────────────
+# Host-only: the table is a pure function of a HardwareTarget, so every row is
+# testable on a machine with no accelerator attached.
+lsx_add_test(NAME test_exec_dispatch LABEL fast LINK lsxcommon)
+
+# Structural guard: device code asks the dispatcher, never the device. Scans
+# libs/**/*.cu + *.cuh, so it needs only the source tree.
+lsx_add_test(NAME test_exec_dispatch_guard LABEL fast
     DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
 
 # ── Path shape: no `logestix` segment anywhere (Task 4a) ──────────────────
@@ -5023,7 +5041,10 @@ set_tests_properties(
     test_sampling
     test_lsx_nvfp4_dispatch
     test_lsx_gemv
+    test_lsx_gemv_int8
+    test_gemm_w8a16
     test_perf_knobs_apply
+    test_int8_quant
     test_lsx_kernels
     test_blackwell_micro_gemm
     PROPERTIES LABELS inference RESOURCE_LOCK "gpu")

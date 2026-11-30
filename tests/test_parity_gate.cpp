@@ -20,9 +20,12 @@
 #include <lsxcommon/code_selfcheck.h>
 #include <lsxcommon/det_selfcheck.h>
 #include <lsxcommon/fsi_selfcheck.h>
+#include <lsxcommon/golden_profile.h>
 #include <lsxcommon/mcp_selfcheck.h>
 #include <lsxcommon/model.h>
 #include <lsxcommon/model_factory.h>
+
+#include <lsxstorage/artifact.h>
 
 #include "test_manifest_query.h"
 #include "test_manifest_query_root.h"
@@ -70,9 +73,27 @@ std::filesystem::path GoldenDir()
     return std::filesystem::path(LSX_GOLDEN_DIR);
 }
 
-std::filesystem::path GoldenPath()
+// The artifact's own profile, read from artifact.fb without loading the model:
+// the gate must still be able to SKIP for a missing golden on a machine that
+// cannot open the weights (or has no device at all).
+std::string ArtifactProfileOf(const std::filesystem::path &root)
 {
-    return GoldenDir() / (std::string(kModel) + ".json");
+    const auto r = lsx::storage::ReadArtifact(root);
+    return r.status == lsx::storage::ReadStatus::kOk ? r.info.profile
+                                                    : std::string();
+}
+
+std::filesystem::path GoldenPath(const std::filesystem::path &root)
+{
+    // The SAME rule the CLI uses (lsxcommon/golden_profile.h): a profile with its
+    // own golden reads it, everything else reads the historical file. Two readers
+    // resolving this differently is how `lsxbenchmark --fsi-selfcheck` and this
+    // target end up grading two different files.
+    const std::string profile =
+        lsxcommon::GoldenProfileFor(std::string(kModel), ArtifactProfileOf(root));
+    return lsxcommon::ResolveGoldenPath(std::string(kModel), profile,
+                                        GoldenDir().string())
+        .path;
 }
 
 // Loads the model the manifest names and asserts it opens. Included in the
@@ -135,7 +156,7 @@ TEST_CASE("parity gate: golden answers match", "[parity][real-model]")
     if (!std::filesystem::exists(root / "model.index.json"))
         SKIP(manifest_query::SkipMessage(*row, "converted model"));
 
-    const std::filesystem::path golden_path = GoldenPath();
+    const std::filesystem::path golden_path = GoldenPath(root);
     if (!std::filesystem::exists(golden_path))
         SKIP(std::string(row->model_type) + " " + std::string(kKind) +
              " golden not captured (declared debt: " +

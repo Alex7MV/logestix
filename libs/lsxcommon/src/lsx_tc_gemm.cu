@@ -9,6 +9,7 @@
 //    from smem; the hardware MMA performs all decoding. Weights are consumed
 //    in the EXISTING repo layout ([N,K] nibbles + [N,K/16] pow2-E4M3 scales).
 #include "lsxcommon/lsx_tc_gemm.h"
+#include "lsxcommon/exec_dispatch.h"
 
 #include <cuda.h>
 
@@ -899,13 +900,10 @@ static cudaError_t TcGemmDispatch(cudaStream_t stream, const __half *x_fp16,
         return cudaErrorInvalidValue;
     if (!x_fp16 && (!ap_in || !as_in)) return cudaErrorInvalidValue;
 
-    int dev = 0;
-    cudaError_t e = cudaGetDevice(&dev);
-    if (e != cudaSuccess) return e;
-    cudaDeviceProp prop{};
-    e = cudaGetDeviceProperties(&prop, dev);
-    if (e != cudaSuccess) return e;
-    if (prop.major != 12) return cudaErrorNotSupported;
+    // Capability comes from the one execution table, never from a property read
+    // inside the file that consumes it (exec_dispatch.h, plan Task 17a).
+    if (!exec::ActiveExecPlan().tc_nvfp4) return cudaErrorNotSupported;
+    cudaError_t e = cudaSuccess;
 
     // Pre-quantized activations bypass the scratch + quant pass entirely.
     void *ap_scratch = nullptr, *as_scratch = nullptr;
@@ -1079,11 +1077,9 @@ int LsxSplitKGridMin()
 
 bool LsxTcRuntimeSupported()
 {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return false;
-    cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
-    return prop.major == 12;
+    // No device, no FP4 tensor core: the plan for a cpu:* or unknown target has
+    // tc_nvfp4 == false, which is the same answer the property probe gave.
+    return exec::ActiveExecPlan().tc_nvfp4;
 }
 
 // Weight epoch — see the contract in lsx_tc_gemm.h. Starts at 1 so a zero-epoch
@@ -1139,13 +1135,10 @@ cudaError_t TcBatchDispatch(cudaStream_t stream, const uint8_t *ap,
         k_slots <= 0 || k_slots > 16 || K <= 0 || N <= 0 || (K & 15) ||
         pack_stride <= 0 || scale_stride <= 0)
         return cudaErrorInvalidValue;
-    int dev = 0;
-    cudaError_t e = cudaGetDevice(&dev);
-    if (e != cudaSuccess) return e;
-    cudaDeviceProp prop{};
-    e = cudaGetDeviceProperties(&prop, dev);
-    if (e != cudaSuccess) return e;
-    if (prop.major != 12) return cudaErrorNotSupported;
+    // Capability comes from the one execution table, never from a property read
+    // inside the file that consumes it (exec_dispatch.h, plan Task 17a).
+    if (!exec::ActiveExecPlan().tc_nvfp4) return cudaErrorNotSupported;
+    cudaError_t e = cudaSuccess;
 
     const int split_k = LsxTcBatchSplitK(K, N);
     const dim3 grid((N + kTileN - 1) / kTileN, 1, k_slots * split_k);
