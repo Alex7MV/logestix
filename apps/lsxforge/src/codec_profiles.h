@@ -26,6 +26,8 @@
 #include "lsxcommon/codec_profile.h"
 #include "lsxstorage/artifact_writer.h"
 
+#include "cli.h"
+
 namespace lsxforge {
 
 // The enum, its spellings and its parser are lsxcommon's
@@ -58,5 +60,21 @@ CodecProfile ResolveCodecProfile(CodecProfile p);
 std::vector<lsx::storage::PlaneDecl> DeclaredPlanes(CodecProfile p,
                                                    PipelineKind kind,
                                                    int layers);
+
+// True when the selected pipeline's converter takes a codec profile at all.
+// Exactly four families do (`ConvertPhiModel`, `ConvertDoryModel`,
+// `ConvertCosmosModel`, `ConvertQwenModel`); every other pipeline writes its
+// historical NVFP4 layout and IGNORES the flag. That asymmetry is why a profile
+// has to be refused for those pipelines before the conversion runs: the
+// converter would not fail, it would write a tree that disagrees with its label.
+bool PipelineConsumesProfile(Pipeline p);
+
+// Empty when `profile` may be produced by `pipeline`; otherwise the reason to
+// print before any work starts. `kDefault` resolves to nvfp4 first, so a
+// flagless run is never refused.
+std::string ProfileRefusal(Pipeline pipeline, CodecProfile profile);
+
+// `Pipeline` -> the kind its declared-plane table is keyed by.
+PipelineKind PipelineKindOf(Pipeline p);
 
 } // namespace lsxforge

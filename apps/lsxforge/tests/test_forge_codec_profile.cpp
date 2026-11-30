@@ -7,6 +7,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "codec_profiles.h"
+#include "cli.h"
 #include "lsxcommon/hardware_target.h"
 
 #include <algorithm>
@@ -135,4 +136,49 @@ TEST_CASE("a moe profile declares the routed-expert plane and a dense one does n
 TEST_CASE("zero layers declares nothing", "[forge_profile]") {
     CHECK(DeclaredPlanes(CodecProfile::kBf16, PipelineKind::kDense, 0).empty());
     CHECK(DeclaredPlanes(CodecProfile::kBf16, PipelineKind::kDense, -1).empty());
+}
+
+TEST_CASE("an unimplementable profile is refused for the pipeline that cannot write it",
+          "[forge_profile]") {
+    // The audit finding: the CLI asked DeclaredPlanes(..., kDense, ...) for every
+    // pipeline, so a MoE model + int8-w8a16 passed the early guard and only failed
+    // at the emitter — after the whole NVFP4 tree had been written.
+    CHECK_FALSE(ProfileRefusal(Pipeline::kQwen35Moe,
+                               CodecProfile::kInt8W8A16).empty());
+    // Same class of hole for bf16: the MoE converters do not take a profile at
+    // all, so they would silently write NVFP4 under a bf16 label.
+    CHECK_FALSE(ProfileRefusal(Pipeline::kQwen35Moe, CodecProfile::kBf16).empty());
+    // The historical layout every converter writes is always acceptable.
+    CHECK(ProfileRefusal(Pipeline::kQwen35Moe, CodecProfile::kNvFp4).empty());
+    CHECK(ProfileRefusal(Pipeline::kQwen35Moe, CodecProfile::kDefault).empty());
+    CHECK(ProfileRefusal(Pipeline::kGeneric, CodecProfile::kDefault).empty());
+
+    // The four profile-aware pipelines still accept every implemented profile.
+    for (auto p : {Pipeline::kPhi, Pipeline::kDory, Pipeline::kCosmos,
+                   Pipeline::kQwenDense}) {
+        for (auto c : {CodecProfile::kDefault, CodecProfile::kNvFp4,
+                       CodecProfile::kBf16, CodecProfile::kInt8W8A16}) {
+            INFO("pipeline " << static_cast<int>(p) << " profile "
+                             << CodecProfileName(c));
+            CHECK(ProfileRefusal(p, c).empty());
+        }
+    }
+}
+
+TEST_CASE("the refusal names the profile and the pipeline", "[forge_profile]") {
+    const std::string why =
+        ProfileRefusal(Pipeline::kQwen35Moe, CodecProfile::kInt8W8A16);
+    CHECK(why.find("int8-w8a16") != std::string::npos);
+    CHECK(why.find("qwen35moe") != std::string::npos);
+}
+
+TEST_CASE("only the four converters that take a profile consume one",
+          "[forge_profile]") {
+    for (auto p : {Pipeline::kPhi, Pipeline::kDory, Pipeline::kCosmos,
+                   Pipeline::kQwenDense})
+        CHECK(PipelineConsumesProfile(p));
+    for (auto p : {Pipeline::kQwen35Moe, Pipeline::kQwen36Moe, Pipeline::kGlm,
+                   Pipeline::kKimi, Pipeline::kNemotron, Pipeline::kGeneric,
+                   Pipeline::kGranite, Pipeline::kMuse})
+        CHECK_FALSE(PipelineConsumesProfile(p));
 }
