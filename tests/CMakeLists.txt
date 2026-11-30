@@ -1770,6 +1770,7 @@ lsx_add_test(NAME test_cuda_toolkit_rules LABEL fast
 foreach(qt
     test_lsx_nvfp4_dispatch
     test_lsx_gemv
+    test_lsx_gemv_int8
     test_perf_knobs_apply
     test_int8_quant
     test_blackwell_micro_gemm)
@@ -5034,6 +5035,7 @@ set_tests_properties(
     test_sampling
     test_lsx_nvfp4_dispatch
     test_lsx_gemv
+    test_lsx_gemv_int8
     test_perf_knobs_apply
     test_int8_quant
     test_lsx_kernels

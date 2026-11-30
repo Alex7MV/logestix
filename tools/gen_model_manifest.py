@@ -976,6 +976,9 @@ _NON_MODEL_TESTS = frozenset({
     # The per-channel INT8 weight quantizer (plan Task 17): the converter side of
     # the int8-w8a16 profile, shared by every dense family that ships it.
     "test_int8_quant",
+    # The W8A16 decode GEMV (plan Task 19) and prefill GEMM (Task 20): shared
+    # kernel-layer parity tests, owned by no model.
+    "test_lsx_gemv_int8",
 })
 
 

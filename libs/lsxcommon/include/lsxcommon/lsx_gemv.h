@@ -53,5 +53,27 @@ cudaError_t RunLxGemmVecWT(cudaStream_t stream, const void *w, const void *x,
                            int seq, int N, int K, LxDtype wdt, LxDtype xdt,
                            float alpha, void *y, LxDtype ydt, float beta);
 
+// ── W8A16: the int8-w8a16 profile's decode GEMM ───────────────────────────
+//
+// y[s][n] = alpha * sum_k (w[n*K + k] * w_scale[n]) * x[s][k] + beta * y[s][n]
+//
+//   w        [N, K] row-major int8 codes (symmetric, see int8_quant.h)
+//   w_scale  [N] fp32, one scale per output row
+//   x        [seq, K], f16 or bf16 — activations are NEVER quantized
+//   y        [seq, N], f16 / bf16 / f32
+//
+// Same fixed geometry as RunLxGemmVec above: one warp per output row, lane-
+// strided K, deterministic fp32 warp-shuffle reduction, no workspace, and no
+// algorithm choice based on any device property. The dequantization is two f32
+// multiplies per element in a fixed order, so this kernel's bits are a pure
+// function of its inputs — R3 across the {sm_86, sm_87} set.
+//
+// The signature mirrors RunLxGemmVec with `w_scale` inserted after `w`; a
+// different argument order is how a family ends up with two GEMV conventions.
+cudaError_t RunLxGemmVecInt8(cudaStream_t stream, const int8_t *w,
+                             const float *w_scale, const void *x, int seq,
+                             int N, int K, LxDtype xdt, float alpha, void *y,
+                             LxDtype ydt, float beta);
+
 } // namespace gemv
 } // namespace lsxcommon

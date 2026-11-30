@@ -253,7 +253,9 @@ set(LSXCOMMON_CU_DEFS
 add_library(lsxcommon_cu OBJECT
     src/lsx_inference_nvfp4.cu
     src/lsx_gemv.cu
-    src/int8_quant.cu    src/perf_calibration.cu
+    src/int8_quant.cu
+    src/lsx_gemv_int8.cu
+    src/perf_calibration.cu
     src/safetensors_gpu.cu
     src/deepseek_moe_load.cu
     src/deepseek_moe_repack.cpp
