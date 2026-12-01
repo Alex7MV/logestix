@@ -139,6 +139,13 @@ const PerfModel kNemotronNvfp4 = {
 const PerfModel kNemotronUltra = {
     "nemotron-ultra-550b-a55b",
     "The capital of France is", 2048};
+// The same model with its routed experts computed on the HOST. Its own row
+// (mode "cpu-moe"), never the canonical one: the canonical row measures NVMe
+// streaming into a 32 GB card, this one measures AVX-512 over DDR5, and the
+// design's band for it is >= 2.3 t/s against the 1.78 above.
+const PerfModel kNemotronUltraCpuMoe = {
+    "nemotron-ultra-550b-a55b",
+    "The capital of France is", 2048};
 const PerfModel kGigachat = {
     "gigachat3.5-432b-a28b-reasoning",
     "The capital of France is", 2048};
@@ -727,6 +734,20 @@ TEST_CASE("perf baseline: nemotron-ultra-550b-a55b", "[perf]")
     // band is a regression; a row far above it means something stopped being
     // read, which is worse.
     RunPerfModel(kNemotronUltra);
+}
+
+TEST_CASE("perf baseline: nemotron-ultra-550b-a55b-cpu-moe", "[perf]")
+{
+    if (!lsxcommon::exec::ActiveExecPlan().cpu_avx512_expert_gemv)
+        SKIP("no AVX-512 expert path on this host");
+    // Empty = automatic placement; on this card (667 slots of 24 576 experts)
+    // that is "the host computes nearly everything", which is the row.
+#ifdef _WIN32
+    _putenv_s("LSX_CPU_MOE", "");
+#else
+    setenv("LSX_CPU_MOE", "", 1);
+#endif
+    RunPerfModel(kNemotronUltraCpuMoe, {"cpu-moe"});
 }
 
 TEST_CASE("perf baseline: qwen3.8-27b", "[perf]")

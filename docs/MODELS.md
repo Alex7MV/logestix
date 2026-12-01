@@ -560,7 +560,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - store `nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16` (env `LSX_TEST_NEMOTRON_ULTRA_550B_A55B_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|nvfp4, sha256 `09db0cafa0f3…`, selfcheck pass
 - lifecycle TUs: `nemotron_moe_ultra_model.cpp`, `nemotron_moe_ultra_inference_pipeline.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
-- perf: 1.75 t/s (r3, 2026-11-11)
+- perf: 1.74 t/s (cpu-moe, 2026-12-01)
 - report: `docs/model-reports/2026-11-11-NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16.md`
 - notes: separate lineage; 1.78 t/s (r3 1.75)
 

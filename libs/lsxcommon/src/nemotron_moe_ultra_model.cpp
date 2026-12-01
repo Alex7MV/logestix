@@ -2,6 +2,7 @@
 
 #include "nemotron_moe_ultra_constants.h"
 
+#include "lsxcommon/cpu_moe_hybrid.h"
 #include "lsxcommon/log.h"
 #include "lsxcommon/lsx_inference_nvfp4.h"
 #include "lsxcommon/model_runtime.h"
@@ -182,6 +183,10 @@ gpu::InferenceResult NemotronUltra550BModel::Infer(const ModelRequest &req)
         gs.abort_flag = req.abort_flag;
 
         nemotron_ultra::ResetUltraSession(session_, stream());
+        // The counters are cumulative across tokens, so a run starts from zero:
+        // the instrument line below must describe THIS run and nothing else.
+        if (session_.hybrid != nullptr)
+            lsxcommon::cpu::moe::HybridStats(session_.hybrid).Reset();
         std::vector<float> logits(static_cast<std::size_t>(idx_.vocab_size));
 
         ScopedCudaEvents ev;
@@ -275,6 +280,26 @@ gpu::InferenceResult NemotronUltra550BModel::Infer(const ModelRequest &req)
             static_cast<long long>(expert_cache_.device.hits),
             static_cast<long long>(expert_cache_.device.misses),
             expert_cache_.device.slots));
+        // The hybrid placement instruments, one line per run (design §8 item 5).
+        // Same shape as the 708B's: `dropped` non-zero is a silently wrong layer,
+        // `cpu_gbps` says whether the host is at memory speed or at decode speed,
+        // and `barrier_ms`/`wait_ms` say whether the split pays for its join.
+        if (session_.hybrid != nullptr) {
+            const auto &st = lsxcommon::cpu::moe::HybridStats(session_.hybrid);
+            const std::int64_t placed = st.experts_cpu + st.experts_gpu;
+            const double hit = placed > 0 ? 100.0 * static_cast<double>(st.experts_gpu) /
+                                                static_cast<double>(placed)
+                                          : 0.0;
+            log::info(absl::StrFormat(
+                "[cpu-moe] tokens=%d hit=%.1f%% cpu=%lld gpu=%lld dropped=%lld "
+                "cpu_gbps=%.2f barrier_ms=%.2f wait_ms=%.2f submit_ms=%.2f "
+                "cpu_ms=%.1f layers=%lld",
+                generated, hit, static_cast<long long>(st.experts_cpu),
+                static_cast<long long>(st.experts_gpu),
+                static_cast<long long>(st.experts_dropped), st.CpuGbps(),
+                st.merge_ms, st.gpu_wait_ms, st.gpu_submit_ms, st.cpu_ms,
+                static_cast<long long>(st.layers)));
+        }
         r.ok = true;
         return r;
     });
