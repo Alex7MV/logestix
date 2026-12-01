@@ -125,6 +125,93 @@ TEST_CASE("ultra expert store: the converted tree exposes views, not copies",
     store.Free();
 }
 
+TEST_CASE("ultra expert placement: non-gated view at the latent width",
+          "[ultra][hybrid]")
+{
+    // The host-CPU backend's view of ONE Ultra expert. Three properties are
+    // structural, not stylistic:
+    //   * NO gate plane. The converter writes a zero-length w1 span for this
+    //     family, so a gated view would read an empty span and produce garbage
+    //     rather than fail — the adapter leaves gate empty and the seam then
+    //     picks Activation::kRelu2Ungated.
+    //   * the expert runs at the LATENT width, not at hidden: up is
+    //     [inter, latent], down is [latent, inter]. Getting that backwards is
+    //     silent (both are >0) and wrong.
+    //   * a non-MoE layer and an out-of-range id are refused, so a bad router id
+    //     never reaches an index.
+    const auto tree = ConvertedFixture("nu_place");
+    UltraExpertCache cache;
+    LoadUltraExpertStore(tree.string(), 3, ultratest::kTExperts, cache.store);
+    cache.experts_per_layer = ultratest::kTExperts;
+    cache.moe_layers = 1;
+    cache.moe_index_of_layer = {-1, 0, -1};   // only layer 1 is MoE
+    cache.layout = PlanUltraExpertSlotFromStore(cache.store);
+    REQUIRE(cache.layout.ok);
+
+    lsxcommon::cpu::moe::Placement p;
+    REQUIRE(UltraBuildPlacement(cache, 1, 3, &p, ultratest::kTLatent,
+                                ultratest::kTI));
+    CHECK(p.valid);
+    CHECK(p.id == 3);
+    // No device cache was allocated, so this expert is host-only.
+    CHECK_FALSE(p.on_device);
+    CHECK(p.device_slot == -1);
+    CHECK(p.device.up_packed == nullptr);
+
+    CHECK_FALSE(p.view.gate.ok());
+    // Geometry, at the fixture's own widths. NOTE what cannot hold here and why:
+    // the fixture's latent is 8, and `Proj::ok()` requires cols % 16 == 0 because
+    // one UE4M3 scale byte covers 16 elements — so at latent 8 the PLANE is real
+    // but not a well-formed projection. The model's latent is 2048, and the case
+    // below proves the same adapter produces a complete view at that width.
+    REQUIRE(p.view.up.packed != nullptr);
+    CHECK(p.view.up.rows == ultratest::kTI);
+    CHECK(p.view.up.cols == ultratest::kTLatent);
+    REQUIRE(p.view.down.packed != nullptr);
+    CHECK(p.view.down.rows == ultratest::kTLatent);
+    CHECK(p.view.down.cols == ultratest::kTI);
+    CHECK(p.view.bytes > 0);
+    CHECK(p.view.up.global_scale > 0.0f);
+    CHECK(p.view.down.global_scale > 0.0f);
+
+    // The geometry the REAL model hands the adapter (moe_latent 2048, I 5120, both
+    // frozen): the view is then complete and usable, which is the property the
+    // seam actually needs. The adapter owns geometry plumbing only — it never
+    // reads the bytes, so this asserts the contract without dereferencing a
+    // fixture-sized plane.
+    lsxcommon::cpu::moe::Placement real;
+    REQUIRE(UltraBuildPlacement(cache, 1, 3, &real, /*latent=*/2048,
+                               /*inter=*/5120));
+    CHECK(real.view.Valid());          // ungated: up + down is complete
+    REQUIRE(real.view.up.ok());
+    CHECK(real.view.up.rows == 5120);
+    CHECK(real.view.up.cols == 2048);
+    REQUIRE(real.view.down.ok());
+    CHECK(real.view.down.rows == 2048);
+    CHECK(real.view.down.cols == 5120);
+    CHECK_FALSE(real.view.gate.ok());
+
+    // Distinct experts are distinct bytes: a shared pointer here would make
+    // every routed expert compute the same FFN.
+    lsxcommon::cpu::moe::Placement q;
+    REQUIRE(UltraBuildPlacement(cache, 1, 4, &q, ultratest::kTLatent,
+                               ultratest::kTI));
+    CHECK(q.view.up.packed != p.view.up.packed);
+    CHECK(q.view.down.packed != p.view.down.packed);
+
+    // Refusals: a non-MoE layer, an out-of-range id, a negative id.
+    lsxcommon::cpu::moe::Placement bad;
+    CHECK_FALSE(UltraBuildPlacement(cache, 0, 0, &bad, ultratest::kTLatent,
+                                    ultratest::kTI));
+    CHECK_FALSE(UltraBuildPlacement(cache, 1, ultratest::kTExperts, &bad,
+                                    ultratest::kTLatent, ultratest::kTI));
+    CHECK_FALSE(UltraBuildPlacement(cache, 1, -1, &bad, ultratest::kTLatent,
+                                    ultratest::kTI));
+    CHECK_FALSE(bad.valid);
+
+    cache.store.Free();
+}
+
 TEST_CASE("ultra expert cache: staging allocates slots and resolves distinct views",
           "[ultra][cache]")
 {

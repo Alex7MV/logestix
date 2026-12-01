@@ -27,10 +27,14 @@
 #include "lsxcommon/lsx_inference_nvfp4.h"
 #include "lsxcommon/nemotron_moe_ultra_expert_cache.h"
 
+#include "lsxcommon/exec_dispatch.h"
+#include "lsxcommon/lsx_kernels_moe_act.h"
+
 #include <cuda_fp16.h>
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <cmath>
 #include <string>
@@ -38,6 +42,26 @@
 
 namespace lsxcommon::nemotron_ultra {
 
+namespace {
+
+// The seam's placement resolver for this family: it stamps the model's own
+// geometry onto the cache's answer, so the seam never learns a family's widths
+// and the cache never learns the seam's activation.
+struct UltraPlacementCtx {
+    UltraExpertCache *cache = nullptr;
+    int latent = 0;
+    int inter = 0;
+};
+
+bool UltraResolvePlacement(void *user, int layer, int id,
+                           lsxcommon::cpu::moe::Placement *out)
+{
+    auto *c = static_cast<UltraPlacementCtx *>(user);
+    if (c == nullptr || c->cache == nullptr) return false;
+    return UltraBuildPlacement(*c->cache, layer, id, out, c->latent, c->inter);
+}
+
+}  // namespace
 namespace {
 
 inline int Grid1D(int n, int threads) { return (n + threads - 1) / threads; }
@@ -100,6 +124,10 @@ void FloatToHalf(const float *src, int n, __half *dst, cudaStream_t s)
 
 void UltraSession::Free()
 {
+    if (hybrid != nullptr) {
+        lsxcommon::cpu::moe::FreeHybridContext(hybrid);
+        hybrid = nullptr;
+    }
     auto free_f = [](float *&p) { cudaFree(p); p = nullptr; };
     auto free_h = [](__half *&p) { cudaFree(p); p = nullptr; };
     for (auto &p : mamba_state) free_f(p);
@@ -217,6 +245,63 @@ bool AllocUltraSession(const UltraIndex &idx, int max_seq, UltraSession &s,
         error = "session topk index alloc failed";
         s.Free();
         return false;
+    }
+
+    // ── Host-CPU routed-expert backend (design §5) ─────────────────────────
+    // Off unless the host can run it and the operator has not disabled it.
+    //
+    // This family is the reason the seam's activation is a parameter: its experts
+    // are NON-GATED relu2 MLPs at the LATENT width, so shape.in == shape.out ==
+    // latent and the gate plane is absent by construction. The two device
+    // launchers are the NEUTRAL ones, which are the same arithmetic this file's
+    // RunUltraRelu2Half / RunUltraMoeWeightedSum run — so turning the backend on
+    // changes WHERE an expert is computed and nothing else, which is the property
+    // the parity gate measures.
+    {
+        const char *mode = std::getenv("LSX_CPU_MOE");
+        const bool disabled = mode != nullptr && std::strcmp(mode, "off") == 0;
+        const auto &plan = lsxcommon::exec::ActiveExecPlan();
+        if (!disabled && plan.cpu_avx512_expert_gemv && s.topk > 0 &&
+            latent > 0 && s.moe_intermediate > 0) {
+            s.hybrid_spec.shape.in = latent;
+            s.hybrid_spec.shape.inter = s.moe_intermediate;
+            s.hybrid_spec.shape.out = latent;
+            s.hybrid_spec.shape.swiglu_limit = 0.0f;   // no gate, no clamp
+            s.hybrid_spec.shape.act =
+                lsxcommon::cpu::moe::Activation::kRelu2Ungated;
+            s.hybrid_spec.topk = s.topk;
+            s.hybrid_spec.experts_per_layer = s.num_experts;
+            s.hybrid_spec.ungated_act = &lsxcommon::moe::kernels::SeamUngatedAct;
+            s.hybrid_spec.weighted_sum = &lsxcommon::moe::kernels::SeamWeightedSum;
+            std::string herr;
+            if (lsxcommon::cpu::moe::InitHybridContext(
+                    &s.hybrid, plan.cpu_threads_default, s.topk, s.hybrid_spec,
+                    &herr)) {
+                // This tree is ~291 GB against 768 GB of RAM, so the host side has
+                // no byte limit: the page cache holds the whole expert set, and a
+                // budget here would only add a refusal path nothing can trigger.
+                lsxcommon::cpu::moe::SetHybridCpuBudget(s.hybrid, -1);
+                const bool all_cpu =
+                    mode != nullptr && std::strcmp(mode, "all-cpu") == 0;
+                const bool all_gpu =
+                    mode != nullptr && std::strcmp(mode, "all-gpu") == 0;
+                lsxcommon::cpu::moe::SetHybridMode(s.hybrid, all_gpu, all_cpu);
+                lsxcommon::log::info(absl::StrFormat(
+                    "[nemotron-ultra] hybrid routed-expert backend on: %d threads, "
+                    "mode %s, latent %d, inter %d",
+                    plan.cpu_threads_default,
+                    all_gpu ? "all-gpu" : (all_cpu ? "all-cpu" : "auto"), latent,
+                    s.moe_intermediate));
+            } else {
+                lsxcommon::log::warn(
+                    "[nemotron-ultra] hybrid backend unavailable: " + herr);
+            }
+        } else {
+            lsxcommon::log::info(absl::StrFormat(
+                "[nemotron-ultra] hybrid backend off (%s)",
+                disabled ? "LSX_CPU_MOE=off"
+                         : "host has no AVX-512 expert path"));
+        }
     }
     return true;
 }
@@ -391,33 +476,47 @@ cudaError_t UltraForwardToken(const UltraIndex &idx, const UltraWeights &w,
                 expert_in = s.latent16;
             }
 
-            // Routed experts, batched per projection. The batch entry point
-            // accepts at most kMaxExpertsPerBatch experts per launch (its own
-            // contract), and THIS model routes to top-22 — the 30B sibling's
-            // top-6 fits in one launch, so a straight copy of its call fails
-            // with cudaErrorInvalidValue here. Chunking keeps the [count, N]
-            // layout: chunk c writes rows [c*kChunk, ...) of the same buffer.
-            constexpr int kMaxExpertsPerBatch = 8;
-            for (int c = 0; c < s.topk; c += kMaxExpertsPerBatch) {
-                const int cnt = std::min(kMaxExpertsPerBatch, s.topk - c);
-                e = RunLsxNvfp4GemmSeq1GemmVExpertBatch(
-                    stream, expert_in, up_p.data() + c, up_s.data() + c,
-                    up_g.data() + c, cnt, /*x_stride=*/0,
-                    s.proj16 + static_cast<std::size_t>(c) * I, LAT, I, false);
+            // Routed experts: WHERE they run is decided by the seam when the host
+            // backend is up, and by device streaming otherwise. Both paths produce
+            // the same [LAT] routed sum in s.moe_acc, so everything below is
+            // untouched.
+            if (s.hybrid != nullptr) {
+                // top-k ids and weights are already on the device: the seam reads
+                // them itself (that is the one rendezvous it pays).
+                UltraPlacementCtx rctx{&experts, LAT, I};
+                e = lsxcommon::cpu::moe::RunRoutedMoeHybrid(
+                    s.hybrid, stream, l, s.hybrid_spec, s.topk_i, s.topk_w,
+                    expert_in, s.moe_acc, &UltraResolvePlacement, &rctx, nullptr);
                 if (e != cudaSuccess) return e;
+            } else {
+                // Routed experts, batched per projection. The batch entry point
+                // accepts at most kMaxExpertsPerBatch experts per launch (its own
+                // contract), and THIS model routes to top-22 — the 30B sibling's
+                // top-6 fits in one launch, so a straight copy of its call fails
+                // with cudaErrorInvalidValue here. Chunking keeps the [count, N]
+                // layout: chunk c writes rows [c*kChunk, ...) of the same buffer.
+                constexpr int kMaxExpertsPerBatch = 8;
+                for (int c = 0; c < s.topk; c += kMaxExpertsPerBatch) {
+                    const int cnt = std::min(kMaxExpertsPerBatch, s.topk - c);
+                    e = RunLsxNvfp4GemmSeq1GemmVExpertBatch(
+                        stream, expert_in, up_p.data() + c, up_s.data() + c,
+                        up_g.data() + c, cnt, /*x_stride=*/0,
+                        s.proj16 + static_cast<std::size_t>(c) * I, LAT, I, false);
+                    if (e != cudaSuccess) return e;
+                }
+                RunUltraRelu2Half(s.proj16, s.topk * I, stream);
+                for (int c = 0; c < s.topk; c += kMaxExpertsPerBatch) {
+                    const int cnt = std::min(kMaxExpertsPerBatch, s.topk - c);
+                    e = RunLsxNvfp4GemmSeq1GemmVExpertBatch(
+                        stream, s.proj16 + static_cast<std::size_t>(c) * I,
+                        dn_p.data() + c, dn_s.data() + c, dn_g.data() + c, cnt,
+                        /*x_stride=*/I, s.out16 + static_cast<std::size_t>(c) * LAT,
+                        I, LAT, false);
+                    if (e != cudaSuccess) return e;
+                }
+                RunUltraMoeWeightedSum(s.out16, s.topk_w, s.topk, LAT, s.moe_acc,
+                                       /*add=*/false, stream);
             }
-            RunUltraRelu2Half(s.proj16, s.topk * I, stream);
-            for (int c = 0; c < s.topk; c += kMaxExpertsPerBatch) {
-                const int cnt = std::min(kMaxExpertsPerBatch, s.topk - c);
-                e = RunLsxNvfp4GemmSeq1GemmVExpertBatch(
-                    stream, s.proj16 + static_cast<std::size_t>(c) * I,
-                    dn_p.data() + c, dn_s.data() + c, dn_g.data() + c, cnt,
-                    /*x_stride=*/I, s.out16 + static_cast<std::size_t>(c) * LAT, I,
-                    LAT, false);
-                if (e != cudaSuccess) return e;
-            }
-            RunUltraMoeWeightedSum(s.out16, s.topk_w, s.topk, LAT, s.moe_acc,
-                                   /*add=*/false, stream);
 
             // Latent -> hidden, then the shared expert at the hidden width.
             if (s.moe_latent > 0) {

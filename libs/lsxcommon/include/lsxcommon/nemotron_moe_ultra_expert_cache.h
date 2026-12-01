@@ -33,6 +33,7 @@
 
 #include <cuda_runtime.h>
 
+#include "lsxcommon/cpu_moe_hybrid.h"
 #include "lsxcommon/expert_device_cache.h"
 #include "lsxcommon/expert_store.h"
 #include "lsxcommon/gpu_perf.h"
@@ -210,5 +211,28 @@ UltraExpertView ResolveUltraExpertView(UltraExpertCache &cache, int layer, int e
 cudaError_t ResolveUltraExperts(UltraExpertCache &cache, int layer,
                                 const int *top_ids, int k, cudaStream_t stream,
                                 UltraExpertView *out, std::string &error);
+
+// ── Host-CPU placement adapter (hybrid backend) ────────────────────────────
+//
+// Resolves one router id of one layer to a placement the neutral seam can run
+// (`lsxcommon::cpu::moe::RunRoutedMoeHybrid`). Model-independent by design: the
+// seam owns the split and the arithmetic, this owns "where are this expert's
+// bytes and is it resident".
+//
+// Non-gated by construction. The converter writes NO w1 plane for this family
+// (`w1` is a zero-length span, expert_store.h RecordPlaneLocators), so the view
+// leaves `gate` empty and the seam's `Activation::kRelu2Ungated` path is the one
+// that can run it — a gated kernel reading a zero span would produce garbage
+// rather than fail loudly.
+//
+// `latent` and `inter` are the layer's geometry: the expert operates at the
+// LATENT width (fc1/fc2 bridge), so up is [inter, latent] and down is
+// [latent, inter]. They are supplied by the caller because the store entry
+// carries bytes, not shapes.
+//
+// Returns false (leaving `out` untouched) for an invalid id or a non-MoE layer,
+// so a router id that is out of range never reaches an index.
+bool UltraBuildPlacement(const UltraExpertCache &cache, int layer, int id,
+                         cpu::moe::Placement *out, int latent, int inter);
 
 } // namespace lsxcommon::nemotron_ultra

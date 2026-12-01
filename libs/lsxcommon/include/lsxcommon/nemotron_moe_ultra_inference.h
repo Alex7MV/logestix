@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "lsxcommon/cpu_moe_hybrid.h"
 #include "lsxcommon/nemotron_moe_ultra_load.h"
 
 namespace lsxcommon::nemotron_ultra {
@@ -67,6 +68,20 @@ struct UltraSession {
     __half *latent16 = nullptr;        // [moe_latent]
     __half *proj16 = nullptr;          // NVFP4 GEMV output scratch
     __half *out16 = nullptr;           // NVFP4 GEMV output scratch
+
+    // ── Host-CPU routed-expert backend (hybrid placement) ──────────────────
+    // Null when the host cannot run it or the operator disabled it
+    // (LSX_CPU_MOE=off), in which case every routed expert streams to the device
+    // exactly as before. When set, ONE layer's routed experts are computed
+    // wherever their bytes already are: the device slots for hits, AVX-512 on the
+    // host for everything else.
+    //
+    // Deliberately NOT a member of UltraExpertCache: the cache is model-lifetime
+    // (it owns the store and the slot LRU), the seam is per-generation (it owns a
+    // thread pool and pinned handoff buffers), and a benchmark that loads once and
+    // runs many generations must not re-spawn 80 threads per run.
+    lsxcommon::cpu::moe::HybridContext *hybrid = nullptr;
+    lsxcommon::cpu::moe::RoutedMoeSpec hybrid_spec;
 
     void Free();
 };

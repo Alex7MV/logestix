@@ -96,4 +96,68 @@ cudaError_t ResolveUltraExperts(UltraExpertCache &cache, int layer, const int *t
         cache, layer, top_ids, k, stream, out, error);
 }
 
+bool UltraBuildPlacement(const UltraExpertCache &cache, int layer, int id,
+                         cpu::moe::Placement *out, int latent, int inter)
+{
+    if (out == nullptr) return false;
+    if (id < 0 || id >= cache.experts_per_layer) return false;
+    if (layer < 0 ||
+        layer >= static_cast<int>(cache.moe_index_of_layer.size()))
+        return false;
+
+    // The cache indexes by MoE ordinal, the store by physical layer: a dense
+    // (mamba/attention) layer has no routed expert and must be refused rather
+    // than mapped onto some other layer's bytes.
+    const int moe_idx = cache.moe_index_of_layer[static_cast<std::size_t>(layer)];
+    if (moe_idx < 0) return false;
+
+    const std::size_t store_flat =
+        static_cast<std::size_t>(layer) *
+            static_cast<std::size_t>(cache.experts_per_layer) +
+        static_cast<std::size_t>(id);
+    if (store_flat >= cache.store.entries.size()) return false;
+    const UltraExpertEntry &e = cache.store.entries[store_flat];
+    // Up and down are the whole expert for this family; no w1.
+    if (e.host_w2 == nullptr || e.host_w3 == nullptr) return false;
+    if (e.host_w2_scales == nullptr || e.host_w3_scales == nullptr) return false;
+
+    out->id = id;
+    // Left empty on purpose: a gate plane here would read a zero-length span.
+    out->view.gate = {};
+    out->view.up = {e.host_w3, e.host_w3_scales, e.w3_global_scale, inter, latent};
+    out->view.down = {e.host_w2, e.host_w2_scales, e.w2_global_scale, latent, inter};
+    out->view.bytes = e.w2_bytes + e.w3_bytes + e.w2_scales_bytes +
+                      e.w3_scales_bytes;
+
+    // Device residency from the cache's own map, never from a guess: an expert
+    // the GPU holds is computed there, everything else where its bytes live.
+    out->on_device = false;
+    out->device_slot = -1;
+    if (cache.device.h_slot_of != nullptr) {
+        const std::size_t flat_moe =
+            static_cast<std::size_t>(moe_idx) *
+                static_cast<std::size_t>(cache.experts_per_layer) +
+            static_cast<std::size_t>(id);
+        if (flat_moe < static_cast<std::size_t>(cache.total_experts)) {
+            const std::int32_t slot = cache.device.h_slot_of[flat_moe];
+            if (slot >= 0) {
+                out->on_device = true;
+                out->device_slot = static_cast<int>(slot);
+                const UltraExpertView dv =
+                    UltraExpertSlotPointers(cache.device, slot, cache.layout);
+                out->device.up_packed = dv.up_packed;
+                out->device.up_scales = dv.up_scales;
+                out->device.down_packed = dv.down_packed;
+                out->device.down_scales = dv.down_scales;
+                out->device.up_global_scale = e.w3_global_scale;
+                out->device.down_global_scale = e.w2_global_scale;
+            }
+        }
+    }
+    // Resolved and the bytes are there: usable. The COEFFICIENT still belongs to
+    // the caller — this adapter never sees the router's weight.
+    out->valid = true;
+    return true;
+}
+
 } // namespace lsxcommon::nemotron_ultra
