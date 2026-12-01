@@ -10,11 +10,13 @@
 //
 // The kernels carry per-function `target("avx512...")` attributes instead of
 // relying on -march, because the debug preset builds without -march=znver4 and
-// would otherwise fall back to scalar silently. Dispatch is cached from
-// __builtin_cpu_supports — the only CPUID in this backend, kept in this one file
-// so test_exec_dispatch_guard's "one file" rule still holds.
+// would otherwise fall back to scalar silently. Dispatch asks the tree's ONE
+// hardware probe (hw::ActiveCpuTarget()) whether the host has AVX-512; there is
+// no CPUID in this file at all, so test_exec_dispatch_guard's single-probe rule
+// holds by construction.
 #include "lsxcommon/cpu_moe.h"
 
+#include "lsxcommon/hardware_target.h"
 #include "nvfp4_scale.h"
 
 #include <cmath>
@@ -64,12 +66,16 @@ const Tables &T()
 bool Avx512Available()
 {
 #if defined(LSX_CPU_MOE_X86)
+    // Asked of the ONE hardware probe in this tree (hardware_target.cpp's
+    // CPUID) rather than of a second `__builtin_cpu_supports` here: two probes
+    // could disagree about the host they are on, and the disagreement would
+    // present as a hybrid that plans a CPU path the kernel cannot run.
+    //
+    // ActiveCpuTarget() is the HOST's target; ActiveTarget() would be the GPU on
+    // a workstation, which is why the distinction exists.
     static const bool ok = [] {
-        __builtin_cpu_init();
-        return __builtin_cpu_supports("avx512f") &&
-               __builtin_cpu_supports("avx512bw") &&
-               __builtin_cpu_supports("avx512vl") &&
-               __builtin_cpu_supports("avx512dq");
+        const auto &cpu = hw::ActiveCpuTarget();
+        return cpu.vendor == hw::Vendor::kCpu && cpu.arch.rfind("avx512", 0) == 0;
     }();
     return ok;
 #else

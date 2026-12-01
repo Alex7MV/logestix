@@ -303,6 +303,18 @@ HardwareTarget ProbeTarget()
 
 } // namespace
 
+const HardwareTarget &ActiveCpuTarget()
+{
+    std::lock_guard<std::mutex> lock(g_target_mu);
+    static HardwareTarget cpu;
+    static bool valid = false;
+    if (!valid) {
+        cpu = ProbeCpuTarget();
+        valid = true;
+    }
+    return cpu;
+}
+
 const HardwareTarget &ActiveTarget()
 {
     std::lock_guard<std::mutex> lock(g_target_mu);

@@ -202,3 +202,89 @@ TEST_CASE("the scanner can fail: a raw check is reported, a comment is not")
     CHECK(ViolationsIn(dir / "clean_inference.cu").empty());
     fs::remove_all(dir);
 }
+
+// ── The host CPUID rule: one raw probe, in the kernel layer ───────────────
+//
+// `__builtin_cpu_supports` / cpuid answers "does THIS machine have AVX-512",
+// which is an execution decision, so it belongs next to the table that consumes
+// it — exactly like the device properties above. Two sites would let the FFN and
+// the plan disagree about the host they are on (one cached at the first call, the
+// other re-probed), and the disagreement would show up as a hybrid that plans a
+// CPU path the kernel cannot run, or the reverse.
+//
+// Scope: every host source under libs/ and apps/. The ONE allowed prober is
+// hardware_target.cpp — the tree's existing single CPUID, which feeds
+// hw::ActiveCpuTarget(). Everything else, including the AVX-512 kernel layer
+// itself and exec_dispatch.cpp, must ASK it rather than re-probe.
+namespace {
+
+bool IsHostSource(const fs::path &p)
+{
+    const auto ext = p.extension().string();
+    return ext == ".cpp" || ext == ".cc";
+}
+
+std::vector<fs::path> HostSources(const fs::path &root)
+{
+    std::vector<fs::path> out;
+    std::error_code ec;
+    for (const auto &entry : fs::recursive_directory_iterator(root, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file()) continue;
+        if (!IsHostSource(entry.path())) continue;
+        out.push_back(entry.path());
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// Returns the offending files for `root`, given the one file allowed to probe.
+std::vector<std::string> RawCpuProbes(const fs::path &root,
+                                      const std::string &allowed_name)
+{
+    std::vector<std::string> offenders;
+    for (const auto &p : HostSources(root)) {
+        if (p.filename() == allowed_name) continue;
+        const std::string src = StripComments(ReadFile(p));
+        if (src.find("__builtin_cpu_supports") != std::string::npos ||
+            src.find("__cpuid") != std::string::npos ||
+            src.find("__get_cpuid") != std::string::npos)
+            offenders.push_back(p.filename().string());
+    }
+    return offenders;
+}
+
+} // namespace
+
+TEST_CASE("only the AVX-512 kernel layer probes the host CPU") {
+    const fs::path libs = fs::path(LSX_SOURCE_DIR) / "libs";
+    const fs::path apps = fs::path(LSX_SOURCE_DIR) / "apps";
+    const auto lib_offenders = RawCpuProbes(libs, "hardware_target.cpp");
+    const auto app_offenders = RawCpuProbes(apps, "hardware_target.cpp");
+    for (const auto &f : lib_offenders) INFO("libs/" << f);
+    for (const auto &f : app_offenders) INFO("apps/" << f);
+    REQUIRE(lib_offenders.empty());
+    REQUIRE(app_offenders.empty());
+}
+
+TEST_CASE("the host CPUID scanner can fail: a raw probe is reported") {
+    // Positive and negative fixtures, so a scanner that rotted into always-empty
+    // is caught rather than trusted.
+    const fs::path tmp = fs::temp_directory_path() / "lsx-cpuid-scan-test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    {
+        std::ofstream f(tmp / "bad.cpp");
+        f << "bool x(){ return __builtin_cpu_supports(\"avx512f\"); }\n";
+    }
+    {
+        std::ofstream f(tmp / "fine.cpp");
+        f << "// __builtin_cpu_supports is documented here, not called.\n"
+             "bool x(){ return cpu::moe::HostHasAvx512(); }\n";
+    }
+    const auto offenders = RawCpuProbes(tmp, "hardware_target.cpp");
+    REQUIRE(offenders.size() == 1);
+    CHECK(offenders[0] == "bad.cpp");
+    fs::remove_all(tmp, ec);
+}

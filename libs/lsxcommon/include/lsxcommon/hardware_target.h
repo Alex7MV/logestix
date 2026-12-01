@@ -119,6 +119,16 @@ GateDecision CheckCodecs(CodecMask used, const HardwareTarget &t);
 // repeated calls are free and the answer cannot drift mid-run.
 const HardwareTarget &ActiveTarget();
 
+// The HOST CPU's own target, regardless of whether a CUDA device is present.
+//
+// Why this is separate from ActiveTarget(): on a workstation ActiveTarget() is
+// the GPU, so it cannot answer "does this machine also have AVX-512?" — and the
+// hybrid routed-expert backend needs exactly that answer (a 5090 in an EPYC box
+// is a hybrid; the same 5090 in an old Xeon box is not). Probed and cached once,
+// from the same CPUID the target table already uses, so there is still exactly
+// one CPU probe in the tree.
+const HardwareTarget &ActiveCpuTarget();
+
 // Test-only override. Deliberately not an env var and not a CLI flag: a
 // production binary must not be able to pretend it runs on another target.
 // ResetActiveTargetForTesting() drops the override AND the cached probe.
