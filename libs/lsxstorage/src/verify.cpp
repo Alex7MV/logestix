@@ -611,9 +611,17 @@ ScanReport ScanArtifactTree(const fs::path &tree_root)
         const long v = std::strtol(tv, nullptr, 10);
         if (v > 0) threads = v;
     } else {
+        // Measured on the real GigaChat4-708B tree (374 GB, 15 747 files):
+        // 1 thread ~23 MB/s, 8 threads 359 MB/s (1117 s) — and 64 threads did
+        // NOT finish in 1800 s, so more workers is not monotonically better.
+        // The work per file is one Arrow batch read (~24 MB) plus a SHA-256
+        // over the same bytes; past a point the decoders contend for memory
+        // bandwidth and the allocator, and the tail is dominated by the
+        // slowest workers. 8 is the measured knee, not a hardware guess, and
+        // it leaves the 160 logical CPUs free for the rest of the pipeline.
         const unsigned hw = std::thread::hardware_concurrency();
-        threads = hw > 0 ? static_cast<long>(hw) : 1;
-        if (threads > 64) threads = 64;
+        threads = static_cast<long>(std::max(1u, hw / 8u));
+        if (threads > 8) threads = 8;
     }
     if (threads > static_cast<long>(rels.size()))
         threads = static_cast<long>(rels.size());
