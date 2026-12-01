@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "lsxcommon/core.h"
+#include "lsxcommon/exec_dispatch.h"
 #include "lsxcommon/gpu_perf.h"
 #include "lsxcommon/gpu_power.h"
 #include "lsxcommon/model_engine.h"
@@ -147,6 +148,16 @@ const PerfModel kGigachat4 = {
 // per token stream ~12.1 GB over PCIe, so this row measures the family's
 // host-store path rather than its compute path.
 const PerfModel kGigachat4_708B = {
+    "gigachat4-708b-a41b", "The capital of France is",
+    2048};
+// The same model and protocol with the routed experts computed on the HOST
+// (design docs/superpowers/specs/2026-11-30-host-cpu-moe-backend-design.md).
+// It is a separate ROW (mode "cpu-moe" in perf_baselines.json, never the
+// canonical one) because the two measure different machinery: the canonical row
+// streams every cold expert over PCIe, this one computes it in AVX-512 out of
+// DDR5. The row is also the only place the hybrid's predicted band is testable —
+// the design's bandwidth model says >= 6.0 t/s where the streamed path holds 3.7.
+const PerfModel kGigachat4_708BCpuMoe = {
     "gigachat4-708b-a41b", "The capital of France is",
     2048};
 const PerfModel kOrnith = {
@@ -568,7 +579,12 @@ void CooldownBetweenTargets()
     lsxcommon::perf::CoolDownGpu(timeout_s);
 }
 
-void RunPerfModel(const PerfModel &m)
+// One model, one or more numeric modes. The default pair is the canonical
+// "perf" (kAuto) + "r3" (kOff, bit-exact); a row defined by a PLACEMENT rather
+// than by a fast-math policy passes its single mode, because its "r3" twin would
+// measure the same split twice.
+void RunPerfModel(const PerfModel &m,
+                  std::initializer_list<const char *> modes = {"perf", "r3"})
 {
 #ifndef NDEBUG
     // The Debug gate is HERE, not only in MeasureModel(): the cooldown and
@@ -592,9 +608,9 @@ void RunPerfModel(const PerfModel &m)
     const double probe_gbs = lsxcommon::perf::MeasureMemoryBandwidthGbs();
     const std::optional<double> probe_ref = ProbeReference(LoadTable(), gpu_key);
     if (probe_gbs > 0.0) UpdateProbeReference(probe_gbs, gpu_key);
-    // Two numeric modes, one mechanism: "perf" (kAuto) and "r3" (kOff,
-    // bit-exact). Both are recorded in perf_baselines.json, keyed by mode.
-    for (const char *mode : {"perf", "r3"}) {
+    // Both canonical modes share one mechanism and are recorded in
+    // perf_baselines.json keyed by mode.
+    for (const char *mode : modes) {
         const auto actual = MeasureModel(m, mode);
         if (actual.has_value())
             CheckAgainstBaseline(m, *actual, mode, probe_gbs, probe_ref);
@@ -741,6 +757,28 @@ TEST_CASE("perf baseline: gigachat4-37b-a4b", "[perf]")
 TEST_CASE("perf baseline: gigachat4-708b-a41b", "[perf]")
 {
     RunPerfModel(kGigachat4_708B);
+}
+
+// The host-expert placement of the same model. Its case title carries the mode
+// because a Catch2 binary cannot hold two cases of the same name, and the
+// canonical title is already the GPU row.
+TEST_CASE("perf baseline: gigachat4-708b-a41b-cpu-moe", "[perf]")
+{
+    // A row named for a placement must not silently measure another one: with no
+    // AVX-512 expert path the hybrid never starts and this would be a second copy
+    // of the canonical number under a different name.
+    if (!lsxcommon::exec::ActiveExecPlan().cpu_avx512_expert_gemv)
+        SKIP("no AVX-512 expert path on this host");
+    // Pin the placement instead of inheriting the operator's: "cpu-moe" is the
+    // row's identity, not an experiment a shell variable may cancel. Empty means
+    // automatic, which on a 32 GB card holding a 361 GB expert set is
+    // "the host computes nearly everything".
+#ifdef _WIN32
+    _putenv_s("LSX_CPU_MOE", "");
+#else
+    setenv("LSX_CPU_MOE", "", 1);
+#endif
+    RunPerfModel(kGigachat4_708BCpuMoe, {"cpu-moe"});
 }
 
 TEST_CASE("perf baseline: ornith-1.5-35b-a3b", "[perf]")

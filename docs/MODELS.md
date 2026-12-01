@@ -208,7 +208,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - store `ai-sage/GigaChat4-708B-A41B` (env `LSX_TEST_GIGACHAT4_708B_A41B_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|nvfp4, sha256 `2f41a1bf88f1…`, selfcheck pass
 - lifecycle TUs: `gigachat_moe_708b_model.cpp`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
-- perf: 3.68 t/s (r3, 2026-11-27)
+- perf: 4.66 t/s (cpu-moe, 2026-12-01)
 - report: `docs/model-reports/2026-11-27-GigaChat4-708B-A41B.md`
 - notes: GigaChat4 708B-A41B: 64 layers, 61 MoE (256 experts, top-8), 16 full-attention DSA layers; the expert set streams from host RAM
 

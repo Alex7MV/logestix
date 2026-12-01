@@ -266,6 +266,15 @@ class Manifest:
             # `<source root>/<Model>` and SKIPped with the weights on disk.
             perf_case = PERF_CASE_FMT.format(self.model_type)
         ov = self.target_overrides.get(name, {})
+        if stage == "perf" and ov.get("filter"):
+            # A SECOND perf row for the same model. Two rows of one model are
+            # keyed in perf_baselines.json by `mode` (the fast-math policy, or —
+            # as here — a placement variant), but a Catch2 case title cannot be
+            # reused inside one binary, and `PERF_CASE_FMT` is already taken by
+            # the canonical row. So the target names its own case through
+            # `filter`, which is the same field a second case over a shared
+            # binary uses; the emitter passes it as COMMAND's argument.
+            perf_case = ov["filter"]
         label = ov.get("label", label)
         if label == "fast" and "resource_lock" not in ov:
             lock = ""          # host-only: see the note above

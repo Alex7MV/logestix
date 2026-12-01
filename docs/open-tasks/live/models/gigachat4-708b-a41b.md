@@ -74,3 +74,86 @@ evidence about source parity either way.
   one-argument classifier, so on a checkpoint deeper than 32 layers every MoE
   layer past 32 read as MTP ballast; and the converter held the whole expert set
   in one map, which is 387 GB here.
+
+### G6. Host-CPU routed experts: measured 4.66 t/s, band was ≥ 6.0 — attribution
+
+Design `docs/superpowers/specs/2026-11-30-host-cpu-moe-backend-design.md`
+(§8 item 2 asks for ≥ 6.0 t/s from 3.71), branch `feat/host-cpu-moe-backend`.
+Numeric class and its bound: `docs/numeric-contract.md` §1.2 (R1, rel-L2 ≤ 5e-3,
+top-1/top-5 parity mandatory — measured 4.70e-03, both match).
+
+**The row, at the canonical 2 048-token protocol, Release/AOCC, nothing else on
+the GPU.** Separate row `mode: "cpu-moe"`; the canonical `perf`/`r3` rows are
+untouched.
+
+| row | t/s | TTFT | avg / peak power |
+|---|---|---|---|
+| `perf` (canonical, experts streamed over PCIe) | 3.71 | 11 120.85 ms | 152.89 / 155.60 W |
+| `r3` (canonical, bit-exact) | 3.68 | 11 221.12 ms | 154.52 / 157.43 W |
+| **`cpu-moe` (this work)** | **4.66** | 11 044.56 ms | 115.19 / 136.77 W |
+
+1.256× the canonical row, 78 % of the design's band. The instruments, one line,
+2048 tokens:
+
+```
+[cpu-moe] tokens=2048 hit=2.7% cpu=993153 gpu=27255 dropped=0
+          cpu_gbps=70.90 barrier_ms=1079.12 wait_ms=348.48 submit_ms=42.82
+          cpu_ms=347023.2 layers=127551
+```
+
+**Attribution of the 439.5 s (`2048 / 4.66`).**
+
+| term | per token | share | how measured |
+|---|---|---|---|
+| host expert FFN (this layer) | 169.4 ms | **79.0 %** | `stats.cpu_ms`, cumulative over the run |
+| everything else (attention, GDN, DSA indexer, 3 dense FFN layers, router, lm_head, logits readback) | 45.1 ms | 20.8 % | total − the two terms below |
+| the join with the GPU half | 0.53 ms | 0.2 % | `barrier_ms` (of which `wait_ms` 0.17 ms) |
+
+So the layer is the wall, and inside it: **24.60 TB of expert bytes over 347.0 s
+= 70.9 GB/s effective**. The per-expert figure cross-checks exactly — 24.60 TB /
+993 153 = 24.77 MB, the size of one `exp_<id>.arrow` on disk.
+
+**Why 70.9 GB/s is not the machine.** A host-only probe
+(`/tmp/opencode/probe_bw/bw_probe.c`) reads the real `layer_10` expert directory
+(256 files, 6.34 GB) through `pread` in the three thread assignments the FFN
+could use:
+
+| threads | contiguous files | round-robin files |
+|---|---|---|
+| 8 | 85.2 GB/s | 85.7 GB/s |
+| 16 | 141.5 | 147.4 |
+| 32 | 192.1 | **197.3** |
+| 64 | 185.9 | **210.1** |
+| 128 | 189.4 | 186.8 |
+
+The machine moves 210 GB/s over this store with 64 threads doing nothing but
+reads. The FFN gets 70.9 — **34 % of achievable**, so the remaining cost is in
+the kernel, not in DDR5 and not in the page cache (the store was warm: `warm:
+advised 386.9 GB over 61 layers in 518 ms`, and `/proc/meminfo` showed 386 GB in
+`buff/cache`, i.e. the whole 361 GB expert set was resident).
+
+**What the band would have needed.** 6.0 t/s means ≤ 341.3 s total, so the host
+FFN must fit in ≤ 250 s, i.e. **98.4 GB/s** effective — 41 % of the way from
+70.9 to the machine's 210. That is the honest size of the gap: not a factor of
+four, a factor of 1.4 on one term.
+
+**The measured cause, and why it is not fixed here.** `DotAvx512`
+(`libs/lsxcommon/src/cpu_moe_gemv.cpp`) replicates the device's 32-lane
+reduction shape — that shape is what the numeric bound depends on, and the two
+experiments that changed it measured 1.48e-02 and 2.78e-02 — but its
+accumulation is scalar: each 32-element chunk is stored to a stack array
+(`prod[]`), then 32 scalar adds re-index a 32-float accumulator at a *runtime*
+lane index (`lane0[c & 31]`). One f32 add and roughly two loads per element, at
+1.4 % of the core's vector peak. Vectorising the adds needs a different
+association, which is a numeric change and therefore a re-measurement of the
+4.70e-03 bound, not a mechanical rewrite. Filed as the next lever with its
+number, deliberately not bundled into this change.
+
+**Not regressed by this work.** SelfCheck on real weights is 2.19× faster
+(764.69 s → 348.73 s of target wall time); the two protocols differ (SelfCheck
+generates a handful of tokens per cycle, where the host's advantage is largest
+because the GPU path pays a fixed per-token expert-copy cost that the host does
+not). The canonical 2 048-token row is the binding number and it is 1.256×.
+All nine stage verdicts are unchanged (`2/3` FSI and `2/3` DET remain the two
+known `I3` extractor reds documented in §G5 above — no new red, no accidental
+green).

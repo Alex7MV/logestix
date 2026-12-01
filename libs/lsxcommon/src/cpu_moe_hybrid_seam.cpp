@@ -361,7 +361,9 @@ cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int laye
                 static_cast<int>(inter), static_cast<int>(out), false);
             if (e != cudaSuccess) return e;
         }
-        ctx->stats.gpu_wait_ms += MsSince(t_gpu);
+        // Submission only: the launches are asynchronous, so nothing has
+        // completed yet. Completion is paid in the join below.
+        ctx->stats.gpu_submit_ms += MsSince(t_gpu);
     }
 
     // ── 5. the CPU cold subset, concurrently with the queued GPU work ─────
@@ -399,7 +401,13 @@ cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int laye
                             out * sizeof(float), cudaMemcpyDeviceToHost,
                             stream);
         if (e != cudaSuccess) return e;
+        // The one place this layer blocks on the device. Timed separately from
+        // the submission above: `gpu_submit_ms + gpu_wait_ms` is what the split
+        // costs the host thread, and the ratio is what says whether a hit is
+        // worth having.
+        const auto t_wait = std::chrono::steady_clock::now();
         e = cudaStreamSynchronize(stream);
+        ctx->stats.gpu_wait_ms += MsSince(t_wait);
         if (e != cudaSuccess) return e;
     }
 
@@ -423,10 +431,11 @@ cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int laye
     if (const char *tr = std::getenv("LSX_CPU_MOE_TRACE"); tr && tr[0] == '1') {
         log::info(absl::StrFormat(
             "[cpu-moe] layer %d: cpu=%d gpu=%d dropped=%d refused=%d "
-            "cpu_ms=%.2f handoff_ms=%.2f",
+            "handoff_ms=%.2f cpu_ms=%.2f submit_ms=%.2f wait_ms=%.2f",
             layer, n_cpu, n_gpu, ctx->plan.dropped,
-            ctx->plan.budget_refused ? 1 : 0, ctx->stats.cpu_ms,
-            ctx->stats.handoff_ms));
+            ctx->plan.budget_refused ? 1 : 0, ctx->stats.handoff_ms,
+            ctx->stats.cpu_ms, ctx->stats.gpu_submit_ms,
+            ctx->stats.gpu_wait_ms));
     }
     return cudaSuccess;
 }

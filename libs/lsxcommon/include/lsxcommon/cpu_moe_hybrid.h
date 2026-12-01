@@ -152,7 +152,18 @@ struct MoeStats {
     std::int64_t experts_cpu = 0, experts_gpu = 0, experts_dropped = 0;
     std::int64_t cpu_bytes = 0, gpu_bytes = 0;
     std::int64_t budget_refusals = 0;
-    double cpu_ms = 0.0, gpu_wait_ms = 0.0, merge_ms = 0.0, handoff_ms = 0.0;
+    // Host wall-clock, summed over the MoE layers that ran:
+    //   handoff_ms     the rendezvous: the router's ids/coeffs and the f16
+    //                  activation come back from the device before the host half
+    //                  can start, and this is the block that pays for it;
+    //   cpu_ms         the host FFN threads' own work (the cold experts);
+    //   gpu_submit_ms  issuing the GPU hit-subset's launches — asynchronous, so
+    //                  this is submission and NOT completion;
+    //   gpu_wait_ms    blocking in the join on work that is already queued;
+    //   merge_ms       the whole join: weighted sum, D2H, the block above, the
+    //                  host-side H add and the H2D back.
+    double handoff_ms = 0.0;
+    double cpu_ms = 0.0, gpu_submit_ms = 0.0, gpu_wait_ms = 0.0, merge_ms = 0.0;
 
     // Streamed bytes over the CPU's own wall time: the number that says whether
     // the host side is running at memory speed or at decode speed.

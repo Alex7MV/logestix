@@ -295,6 +295,12 @@ void GcPipeline::Free()
     impl_->FreeAll();
 }
 
+cpu::moe::MoeStats *GcPipeline::HybridStats()
+{
+    if (!impl_ || impl_->hybrid == nullptr) return nullptr;
+    return &lsxcommon::cpu::moe::HybridStats(impl_->hybrid);
+}
+
 bool GcPipeline::Init(const GcWeights &w, const GcPipelineDims &dims,
                       int capacity, std::string &error)
 {
