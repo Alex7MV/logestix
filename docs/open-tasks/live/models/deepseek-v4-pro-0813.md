@@ -46,3 +46,65 @@ Residency note for the next operator: do NOT turn on
 750 GB of RAM; the loader caps an opt-in pool at 64 GiB for exactly that
 reason, and the default (mmap + `LSX_DEEPSEEK_PRO_MAX_OPEN`, 4096) is the
 bounded path.
+
+### D5. Attribution of the ~1 s/token remainder — and why the CPU path CAN help
+
+Design `docs/superpowers/specs/2026-11-30-host-cpu-moe-backend-design.md` §8
+item 4 requires an *attribution* of this model's remainder into {copy, host
+staging, NVMe, kernels} before an adapter is written; "the CPU path cannot help"
+is an acceptable stage-1 answer, but it has to be measured, not assumed.
+
+**Measured**: `nsys profile -t cuda`, Release/AOCC, canonical prompt, 32 tokens.
+
+| term | measured | share of wall | how |
+|---|---|---|---|
+| H2D expert copy | **54.28 s** | **59.8 %** | `cuda_gpu_mem_time_sum`, split by stream |
+| kernels | 3.34 s | 3.7 % | `cuda_gpu_kern_sum` |
+| everything else on the host (mmap, NVMe waits, routing, head) | 33.22 s | 36.6 % | wall − the two above |
+
+Wall was 90.84 s / 32 tokens = 2 839 ms/token. **The instrumented run is 2.19×
+slower than the uninstrumented baseline** (0.77 t/s = 1 299 ms/token), so these
+are RATIOS, not the production number: nsys serialises and adds per-API overhead.
+What the ratios say is unambiguous, and it is the one thing that had to be
+settled before writing code.
+
+**The copy is the wall, and it is running at NVMe speed, not PCIe speed.**
+
+```
+stream=14  H2D  n=81252  54.28 s  503.21 GB   9.3 GB/s   <- the copy lane
+stream=13  H2D  n=5016    0.99 s   28.68 GB  28.8 GB/s   <- the compute stream
+```
+
+503.21 GB / 32 tokens = **15.73 GB per token** at **9.3 GB/s**. Size buckets say
+where it goes: the 40 626 copies larger than 10 MB (447.29 GB, 15.7 GB/token —
+the routed experts) run at **8.4 GB/s**, while the 1–10 MB ones reach 38.8 GB/s.
+8.4 GB/s is *below* the Gen5 PCIe ceiling by a factor of seven and below what a
+pageable copy achieves (~19 GB/s), so the DMA engine is not the constraint — the
+SOURCE is. This tree is **837.4 GiB against 750 GB of RAM**, so most expert pages
+are not in the page cache and each copy waits on an NVMe read.
+
+**Consequence for the plan, stated plainly: the CPU path CAN help this model**,
+which is the opposite of what the plan allowed for. The host would read the same
+un-cached pages, but it would compute in place instead of (a) waiting for the DMA
+of 15.7 GB, and (b) paying the copy again. Even at this tree's NVMe-bound ~1 GB/s
+sequential read, the host needs to move 15.7 GB/token only ONCE, and the 708B's
+measured 108 GB/s shows what the kernel does with a page-cache hit.
+
+Two structural facts the adapter must respect, both established before writing it:
+
+1. `DeepSeekV4ProModel::Infer` → `RunInferenceModel` performs
+   `load_expert_index` (23 489 mmaps) and `free_expert_index` **inside every
+   call** (`deepseek_moe_pro_inference_pipeline.cu:304` / `:937`), unlike
+   GigaChat and Ultra which keep the store across calls. The placement resolver
+   must therefore take the PER-INFER `ExpertDb` as its `void *user`, and the
+   hybrid CONTEXT must be created outside the per-token loop — 80 threads and
+   pinned handoff buffers per token would swamp everything the split saves.
+2. The hash-router layers (0..2, `tid2eid`) produce ids from a token lookup, and
+   `route_scores_host` already yields them in the same `h_topk` array the
+   softmax layers use. So the hash router needs no special case in the adapter —
+   which is only true because the seam refuses an out-of-range id instead of
+   indexing it.
+
+Status: attribution DONE; adapter deliberately NOT yet written. The next lever
+for this model is removing the 15.7 GB/token copy, and the measured evidence now
+says which lever that is.
