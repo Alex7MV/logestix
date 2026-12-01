@@ -413,6 +413,53 @@ TEST_CASE("scan of a non-directory fails instead of returning an empty tree",
     CHECK_FALSE(s.problems.empty());
 }
 
+// ── The scan must be parallel AND order-independent ───────────────────────
+//
+// Why this is a contract and not a nicety: the scan runs once per conversion
+// and costs O(tree bytes) — Arrow decodes every expert file's batch and hashes
+// every plane. Measured on the real GigaChat4-708B tree (374 GB, 15 747 files)
+// that is ~6 hours single-threaded, which is longer than the conversion itself
+// and is what made the 400B-1T ingest path unusable. It also feeds artifact.fb,
+// whose plane list and digests must not depend on scheduling order — otherwise
+// two runs of the same converter produce different artifacts.
+TEST_CASE("scan uses more than one worker when asked, with identical facts",
+          "[storage_verify][scan]") {
+    TempDir d;
+    BaseSpec(d.path());
+    // Enough files that the work genuinely splits (the real trees have 15k).
+    for (int i = 0; i < 40; ++i)
+        WritePinnedArrow(d.path() / "pinned" /
+                             ("layer_" + std::to_string(2 + i) + ".arrow"),
+                         {{"mlp.down.weight", "BF16"}});
+
+    ::setenv("LSX_SCAN_THREADS", "1", 1);
+    const auto one = ScanArtifactTree(d.path());
+    REQUIRE(one.ok);
+    CHECK(one.threads_used == 1);
+    CHECK(one.files_classified >= 40);
+
+    ::setenv("LSX_SCAN_THREADS", "8", 1);
+    const auto many = ScanArtifactTree(d.path());
+    REQUIRE(many.ok);
+    CHECK(many.threads_used > 1);
+
+    // Same facts, whatever the scheduling: the plane list is sorted and the
+    // digests are per file, so artifact.fb cannot drift between runs.
+    CHECK(many.mask == one.mask);
+    CHECK(many.layer_count == one.layer_count);
+    CHECK(many.layer_codec == one.layer_codec);
+    CHECK(many.problems == one.problems);
+    REQUIRE(many.planes.size() == one.planes.size());
+    for (size_t i = 0; i < one.planes.size(); ++i) {
+        CHECK(many.planes[i].path == one.planes[i].path);
+        CHECK(many.planes[i].role == one.planes[i].role);
+        CHECK(many.planes[i].codec_bit == one.planes[i].codec_bit);
+        CHECK(many.planes[i].bytes == one.planes[i].bytes);
+        CHECK(many.planes[i].sha256 == one.planes[i].sha256);
+    }
+    ::unsetenv("LSX_SCAN_THREADS");
+}
+
 // ── Shape-first classification (the bug the first real conversion exposed) ──
 //
 // A DenseNvfp4 file carries a `dtype` column that holds the dtype the tensor was

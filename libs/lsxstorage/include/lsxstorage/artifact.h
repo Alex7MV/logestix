@@ -137,6 +137,13 @@ struct ScanReport {
     // repeated N times, because a reader asks "which codec is layer N?".
     // Size == layer_count; a layer no file mentions stays 0.
     std::vector<uint64_t> layer_codec;
+    // How many worker threads the scan actually used, and how many files it
+    // classified. Without the first number "the scan is parallel" is an
+    // assumption — the same discipline as the staging ring's engagement
+    // counters (expert_store.h): a scan that silently fell back to one thread
+    // would look like a change that simply did not help on a 374 GB tree.
+    int threads_used = 1;
+    int64_t files_classified = 0;
 };
 
 ScanReport ScanArtifactTree(const fs::path &tree_root);

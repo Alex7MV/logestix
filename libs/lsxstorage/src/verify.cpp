@@ -20,6 +20,7 @@
 #include <simdjson.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <array>
@@ -28,6 +29,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -559,9 +561,13 @@ ScanReport ScanArtifactTree(const fs::path &tree_root)
     std::set<std::string> sidecars = {"artifact.fb", "model.index.json",
                                       "chat_template.jinja", "tokenizer.json",
                                       "artifact.fb.tmp"};
-    std::map<std::string, uint64_t> per_file_mask;  // rel path -> OR of codecs
-    std::map<std::string, std::string> per_file_role;
 
+    // ── Phase 1: enumerate (serial, cheap) ────────────────────────────────
+    // Directory walking and the reachability rule are ~15k stat calls on the
+    // big trees; the cost is in phase 2, so this stays single-threaded and
+    // keeps the reachability messages in one deterministic place.
+    std::vector<std::string> rels;          // every non-sidecar file
+    std::vector<std::string> walk_problems;
     std::error_code ec;
     for (const auto &entry : fs::recursive_directory_iterator(tree_root, ec)) {
         if (ec) break;
@@ -571,140 +577,227 @@ ScanReport ScanArtifactTree(const fs::path &tree_root)
 
         const auto top = rel.substr(0, rel.find('/'));
         if (ContentDirs().count(top) == 0) {
-            out.problems.push_back(
+            walk_problems.push_back(
                 "converted tree holds a file the load path cannot reach: " + rel +
                 " (v1 ships no ballast: an unreachable plane is not written)");
             continue;
         }
+        rels.push_back(rel);
+    }
+    // Sorted, so the digest list in artifact.fb cannot depend on the order the
+    // filesystem happened to hand us — the guarantee the std::map used to give
+    // implicitly.
+    std::sort(rels.begin(), rels.end());
+
+    // ── Phase 2: classify (parallel per file) ─────────────────────────────
+    // One Arrow decode per file. Measured single-threaded on the real
+    // GigaChat4-708B tree (374 GB / 15 747 files): ~23 MB/s, i.e. ~6 h —
+    // longer than the conversion that wrote those bytes. The work is
+    // embarrassingly parallel and each worker writes only its own slot, so the
+    // result does not depend on scheduling.
+    struct Item {
+        const std::string *rel = nullptr;
+        std::string role;                   // "meta" for non-codec files
+        uint64_t mask = 0;
+        bool want_digest = false;           // a file artifact.fb must pin
+        bool readable = true;               // false: reported, never a plane
+        std::vector<std::string> problems;
+    };
+    std::vector<Item> items(rels.size());
+    for (size_t i = 0; i < rels.size(); ++i) items[i].rel = &rels[i];
+
+    long threads = 1;
+    if (const char *tv = std::getenv("LSX_SCAN_THREADS")) {
+        const long v = std::strtol(tv, nullptr, 10);
+        if (v > 0) threads = v;
+    } else {
+        const unsigned hw = std::thread::hardware_concurrency();
+        threads = hw > 0 ? static_cast<long>(hw) : 1;
+        if (threads > 64) threads = 64;
+    }
+    if (threads > static_cast<long>(rels.size()))
+        threads = static_cast<long>(rels.size());
+    if (threads < 1) threads = 1;
+    out.threads_used = static_cast<int>(threads);
+
+    const auto work = [&](size_t i) {
+        Item &it = items[i];
+        const std::string &rel = *it.rel;
+        const fs::path abs = tree_root / rel;
 
         // Tokenizer arrows are planes in their own right (the loader mmaps
         // them), but they carry no codec of their own — they are uint8 payload
         // tables — so they are recorded under role "meta".
-        const bool is_tokenizer = rel.find("tokenizer") != std::string::npos;
-        if (is_tokenizer) {
-            per_file_role[rel] = "meta";
-            continue;
+        if (rel.find("tokenizer") != std::string::npos) {
+            it.role = "meta";
+            it.want_digest = true;
+            return;
         }
-
         if (!EndsWith(rel, ".arrow")) {
-            per_file_role[rel] = "meta";
-            continue;
+            it.role = "meta";
+            it.want_digest = true;
+            return;
         }
 
         FileFacts facts;
         std::string ferr;
-        if (!ReadFileFacts(entry.path(), &facts, &ferr)) {
-            out.problems.push_back("cannot read " + rel + ": " + ferr);
-            continue;
+        if (!ReadFileFacts(abs, &facts, &ferr)) {
+            it.problems.push_back("cannot read " + rel + ": " + ferr);
+            it.readable = false;
+            return;
         }
 
         uint64_t mask = 0;
         // Shape first, dtype second: see the note in VerifyArtifact.
         if (facts.shape == SchemaShape::kDenseNvfp4) {
-            per_file_role[rel] = "dense.nvfp4";
-            per_file_mask[rel] = kNvFp4;
-            continue;
+            it.role = "dense.nvfp4";
+            it.mask = kNvFp4;
+            it.want_digest = true;
+            return;
         }
         if (facts.shape == SchemaShape::kExpert) {
             // Role follows the SHAPE (an expert plane is expert.routed in every
             // encoding); the codec follows the declared dtype.
-            per_file_role[rel] = "expert.routed";
-            VerifyReport scratch;   // problems are copied into `out` below
+            it.role = "expert.routed";
+            VerifyReport scratch;   // problems are copied into `it` below
             const uint64_t bit = ExpertCodecFromDtypes(rel, facts, &scratch);
             for (const auto &problem : scratch.problems)
-                out.problems.push_back(problem);
-            if (bit == 0) continue;
-            per_file_mask[rel] = bit;
-            continue;
+                it.problems.push_back(problem);
+            if (bit == 0) {
+                it.readable = false;
+                return;
+            }
+            it.mask = bit;
+            it.want_digest = true;
+            return;
         }
         if (facts.shape == SchemaShape::kExpertUndeclared) {
-            per_file_role[rel] = "expert.routed";
-            out.problems.push_back(
+            it.role = "expert.routed";
+            it.problems.push_back(
                 "converter wrote " + rel + " as a nine-column expert file with "
                 "no dtype column; rule D1 requires every expert record to "
                 "declare its codec (NVFP4/F8_E4M3/I8/BF16) in a trailing "
                 "`dtype` field");
-            continue;
+            it.readable = false;
+            return;
         }
         if (facts.shape == SchemaShape::kVocab || facts.shape == SchemaShape::kMerges) {
-            per_file_role[rel] = "meta";
-            continue;
+            it.role = "meta";
+            it.want_digest = true;
+            return;
         }
         if (!facts.has_dtype_column) {
-            out.problems.push_back(
+            it.problems.push_back(
                 "cannot establish a codec for " + rel + " (unknown schema shape)");
-            continue;
+            it.readable = false;
+            return;
         }
-        {
-            bool any_weight = false;
-            for (size_t i = 0; i < facts.dtypes.size(); ++i) {
-                const auto &dtype = facts.dtypes[i];
-                const std::string name =
-                    i < facts.names.size() ? facts.names[i] : std::string{};
-                if (IsCompanionName(name)) continue;
-                if (dtype == "U8") {
-                    out.problems.push_back(
-                        "converter wrote " + rel + " with dtype U8 for '" + name +
-                        "'; rule D1 requires the codec to be named "
-                        "(NVFP4/F8_E4M3/I8/BF16/F32)");
-                    continue;
-                }
-                const uint64_t bit = CodecForDtype(dtype);
-                if (bit != 0 && !StartsWith(name, "indices")) {
-                    mask |= bit;
-                    any_weight = true;
-                }
+        bool any_weight = false;
+        for (size_t k = 0; k < facts.dtypes.size(); ++k) {
+            const auto &dtype = facts.dtypes[k];
+            const std::string name =
+                k < facts.names.size() ? facts.names[k] : std::string{};
+            if (IsCompanionName(name)) continue;
+            if (dtype == "U8") {
+                it.problems.push_back(
+                    "converter wrote " + rel + " with dtype U8 for '" + name +
+                    "'; rule D1 requires the codec to be named "
+                    "(NVFP4/F8_E4M3/I8/BF16/F32)");
+                continue;
             }
-            per_file_role[rel] = any_weight ? "dense" : "meta";
+            const uint64_t bit = CodecForDtype(dtype);
+            if (bit != 0 && !StartsWith(name, "indices")) {
+                mask |= bit;
+                any_weight = true;
+            }
         }
-        per_file_mask[rel] = mask;
+        it.role = any_weight ? "dense" : "meta";
+        it.mask = mask;
+        it.want_digest = true;
+    };
+
+    std::atomic<size_t> next{0};
+    const auto runner = [&] {
+        for (;;) {
+            const size_t i = next.fetch_add(1);
+            if (i >= items.size()) return;
+            work(i);
+        }
+    };
+    if (threads <= 1) {
+        runner();
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<size_t>(threads) - 1);
+        for (long t = 1; t < threads; ++t) pool.emplace_back(runner);
+        runner();
+        for (auto &th : pool) th.join();
+    }
+    out.files_classified = static_cast<int64_t>(items.size());
+
+    // ── Phase 3: digests (parallel per file) ──────────────────────────────
+    // A second pass over the same bytes. It stays a separate pass because the
+    // classifier decides WHICH files artifact.fb must pin (a file that fails to
+    // classify is reported, not pinned).
+    std::vector<Sha256Digest> digests(items.size());
+    std::vector<char> digest_ok(items.size(), 0);
+    std::vector<int64_t> sizes(items.size(), 0);
+    std::atomic<size_t> dnext{0};
+    const auto digest_runner = [&] {
+        for (;;) {
+            const size_t i = dnext.fetch_add(1);
+            if (i >= items.size()) return;
+            if (!items[i].want_digest || !items[i].readable) continue;
+            const fs::path abs = tree_root / *items[i].rel;
+            std::error_code size_ec;
+            sizes[i] = static_cast<int64_t>(fs::file_size(abs, size_ec));
+            std::string herr;
+            digests[i] = Sha256::OfFile(abs.string(), &herr);
+            if (!herr.empty()) {
+                items[i].problems.push_back(herr);
+            } else {
+                digest_ok[i] = 1;
+            }
+        }
+    };
+    if (threads <= 1) {
+        digest_runner();
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<size_t>(threads) - 1);
+        for (long t = 1; t < threads; ++t) pool.emplace_back(digest_runner);
+        digest_runner();
+        for (auto &th : pool) th.join();
     }
 
-    // Build the plane list: one entry per file, skipping pure-metadata files
-    // that hold no codec evidence at all (nothing to declare).
-    for (const auto &[rel, mask] : per_file_mask) {
+    // Problems gather in sorted-file order (deterministic), reachability first
+    // because it is decided before any file is opened.
+    for (auto &p : walk_problems) out.problems.push_back(std::move(p));
+    for (auto &it : items)
+        for (auto &p : it.problems) out.problems.push_back(std::move(p));
+
+    // Build the plane list: one entry per file that carries a codec or is a
+    // metadata plane artifact.fb must pin.
+    for (size_t i = 0; i < items.size(); ++i) {
+        const Item &it = items[i];
+        if (!it.readable) continue;         // unreadable: reported, not a plane
+        if (it.role.empty()) continue;      // nothing decoded: not a plane
+        if (digest_ok[i] == 0) continue;    // digest failed: reported above
         PlaneInfo plane;
-        plane.codec_bit = mask;
-        plane.role = per_file_role[rel];
-        plane.path = rel;
-        std::error_code size_ec;
-        plane.bytes = fs::file_size(tree_root / rel, size_ec);
-        std::string herr;
-        const auto d = Sha256::OfFile((tree_root / rel).string(), &herr);
-        if (!herr.empty()) {
-            out.problems.push_back(herr);
-            continue;
-        }
-        plane.sha256 = d;
+        plane.codec_bit = it.mask;
+        plane.role = it.role;
+        plane.path = *it.rel;
+        plane.bytes = sizes[i];
+        plane.sha256 = digests[i];
         plane.has_digest = true;
-        out.mask |= mask;
-        out.planes.push_back(std::move(plane));
-    }
-    for (const auto &[rel, role] : per_file_role) {
-        if (role != "meta" || per_file_mask.count(rel) != 0) continue;
-        // A tokenizer/sidecar arrow: declare it with no codec so the verifier
-        // can see it is accounted for.
-        PlaneInfo plane;
-        plane.codec_bit = 0;
-        plane.role = "meta";
-        plane.path = rel;
-        std::error_code size_ec;
-        plane.bytes = fs::file_size(tree_root / rel, size_ec);
-        std::string herr;
-        const auto d = Sha256::OfFile((tree_root / rel).string(), &herr);
-        if (!herr.empty()) {
-            out.problems.push_back(herr);
-            continue;
-        }
-        plane.sha256 = d;
-        plane.has_digest = true;
+        out.mask |= it.mask;
         out.planes.push_back(std::move(plane));
     }
 
     // Recover the layer count AND the per-layer codec map from the file naming
-    // the converters use (`layer_<n>.arrow`, `layer_<nnn>.arrow`,
-    // `exp_<m>.arrow` inside `layer_<n>/`). One pass, because both answers come
-    // from the same fact: which layer a classified file belongs to.
+    // the converters use (`layer_<n>.arrow`, `layer_<nnn>.arrow`, `exp_<m>.arrow`
+    // inside `layer_<n>/`). One pass, because both answers come from the same
+    // fact: which layer a classified file belongs to.
     //
     // The map is per LAYER, not "the tree mask repeated": a mixed tree has to
     // report each layer's own codec, and the readers of artifact.fb::layer_codec
@@ -717,7 +810,9 @@ ScanReport ScanArtifactTree(const fs::path &tree_root)
         per_layer[static_cast<size_t>(idx)] |= mask;
     };
     std::error_code name_ec;
-    for (const auto &[rel, mask] : per_file_mask) {
+    for (const auto &it : items) {
+        if (it.mask == 0) continue;   // only codec-bearing files name a layer
+        const std::string &rel = *it.rel;
         // Layer index from either component: the file stem (`layer_007.arrow`)
         // or the directory (`experts/layer_7/exp_0.arrow`).
         int layer_idx = -1;
@@ -743,7 +838,7 @@ ScanReport ScanArtifactTree(const fs::path &tree_root)
         }
         if (layer_idx < 0) continue;
         out.layer_count = std::max(out.layer_count, layer_idx + 1);
-        note_layer(layer_idx, mask);
+        note_layer(layer_idx, it.mask);
         (void)name_ec;
     }
     per_layer.resize(static_cast<size_t>(out.layer_count), 0);
