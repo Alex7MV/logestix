@@ -33,7 +33,14 @@
         "nvfp4"
       ],
       "codec_mask": 51,
-      "target": "nvidia:sm_120"
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "date": "2026-12-01"
+        }
+      }
     }
   },
   "lifecycle_tu": [
