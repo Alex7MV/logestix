@@ -18,7 +18,28 @@
   "preferred_profile": "nvfp4",
   "profiles": {
     "nvfp4": {
-      "status": "not-built"
+      "status": "built",
+      "artifact": {
+        "sha256": "09db0cafa0f378273d502e580b7bca6e0974dda0fc02dc778b792ae6925be039",
+        "bytes": 3271536,
+        "tree_bytes": 312458883332,
+        "planes": 24795,
+        "store": "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16/nvfp4"
+      },
+      "codecs": [
+        "f32",
+        "bf16",
+        "nvfp4"
+      ],
+      "codec_mask": 35,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "date": "2026-12-01"
+        }
+      }
     }
   },
   "lifecycle_tu": [
