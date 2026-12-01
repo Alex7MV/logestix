@@ -78,17 +78,33 @@ stream=13  H2D  n=5016    0.99 s   28.68 GB  28.8 GB/s   <- the compute stream
 503.21 GB / 32 tokens = **15.73 GB per token** at **9.3 GB/s**. Size buckets say
 where it goes: the 40 626 copies larger than 10 MB (447.29 GB, 15.7 GB/token —
 the routed experts) run at **8.4 GB/s**, while the 1–10 MB ones reach 38.8 GB/s.
-8.4 GB/s is *below* the Gen5 PCIe ceiling by a factor of seven and below what a
-pageable copy achieves (~19 GB/s), so the DMA engine is not the constraint — the
-SOURCE is. This tree is **837.4 GiB against 750 GB of RAM**, so most expert pages
-are not in the page cache and each copy waits on an NVMe read.
+8.4 GB/s is below the Gen5 PCIe ceiling by a factor of seven and below what a
+pageable copy achieves (~19 GB/s), so the DMA engine is not the constraint.
+
+**And it is not the drive either** — measured directly on this tree with
+`O_DIRECT` (which bypasses the page cache), on DISJOINT file sets per level so a
+run cannot be served by the drive's own cache:
+
+| readers | rate |
+|---|---|
+| 1 thread | 5.30 GB/s |
+| 8 threads | 27.36 GB/s |
+| 32 threads | 27.64 GB/s |
+
+The drive delivers **27.4 GB/s** when the reads are concurrent, and **5.3 GB/s**
+when one stream pulls them in sequence. The copy path measures 8.4 GB/s, which
+sits between those two — so what limits it is **serialisation**: each expert's
+six copies are separate `cudaMemcpyAsync` calls issued one after another, and
+each one's DMA pulls page-cache pages that may first have to come off the disk.
+One stream, one read queue, ~5-8 GB/s.
 
 **Consequence for the plan, stated plainly: the CPU path CAN help this model**,
-which is the opposite of what the plan allowed for. The host would read the same
-un-cached pages, but it would compute in place instead of (a) waiting for the DMA
-of 15.7 GB, and (b) paying the copy again. Even at this tree's NVMe-bound ~1 GB/s
-sequential read, the host needs to move 15.7 GB/token only ONCE, and the 708B's
-measured 108 GB/s shows what the kernel does with a page-cache hit.
+and this measurement is why. The host FFN reads its experts across 80 threads
+concurrently — the same pattern that reached 27 GB/s above, and the same pattern
+that produced 108 GB/s on the 708B once its expert set was page-cache resident.
+The device path is structurally unable to use that concurrency for a tree that
+does not fit: it has one copy stream and a 32 GB card, so the 15.7 GB/token must
+cross one at a time.
 
 Two structural facts the adapter must respect, both established before writing it:
 
@@ -108,3 +124,32 @@ Two structural facts the adapter must respect, both established before writing i
 Status: attribution DONE; adapter deliberately NOT yet written. The next lever
 for this model is removing the 15.7 GB/token copy, and the measured evidence now
 says which lever that is.
+
+### D6. The >RAM decision table (design §9, phase 4)
+
+For a tree larger than RAM the design deferred the residency policy to a written
+table rather than a blind warm. Filled in with what was measured, one row per tree
+that has an artifact on this box:
+
+| model | tree | RAM | fits? | warm (WILLNEED) does | host path verdict |
+|---|---|---|---|---|---|
+| GigaChat4-708B-A41B | 374 GB (361 experts) | 750 GB | **yes** | whole set resident; `advised 386.9 GB in 518 ms`, `/proc/meminfo` 386 GB `buff/cache` | **WINS**: 3.71 → 6.41 t/s (1.73×) |
+| Nemotron-3-Ultra-550B | 292 GB (291 experts) | 750 GB | **yes** | whole set resident | **LOSES**: 1.78 → 1.74 t/s (0.98×) — top-22 narrow latent experts |
+| DeepSeek-V4-Pro-0813 | 838 GB (837 experts) | 750 GB | **no** (837 > 750) | cannot pin or fully warm; a warm pass would evict what it just read | **SHOULD WIN, unmeasured**: the device path is serialisation-bound at 8.4 GB/s while the drive does 27.4 GB/s concurrent (D5). Adapter not written. |
+| Mistral-Large-4-1T-A52B | — | 750 GB | unknown | — | **NOT MEASURED**: no converted artifact on this box (`/mnt/fast_storage/lsx_artifact/mistralai/` is absent), so there is no tree to warm or time. Stated as absent rather than guessed. |
+
+**The rule the table encodes.** "Fits in RAM" is necessary but not sufficient:
+the 708B wins and Ultra loses with both sets resident, so the deciding variable is
+bytes of expert per unit of host arithmetic (24.8 MB at 7168 width vs 11.8 MB at
+2048 width). "Does not fit" is not disqualifying either — it is where the host
+path has its *largest* structural advantage, because the device side cannot
+overlap more than one copy stream. What the table therefore says is: warm when the
+tree fits (cheap, and it is what makes 108 GB/s reachable), and when it does not
+fit, the reason to prefer the host is concurrency, not residency.
+
+**No neutral `WarmExpertTree` was added.** The plan sketched one; the one caller
+that needs warming (`gigachat_moe_expert_cache.cpp`, guarded by the hybrid-on
+test) already has `WarmGcExpertStore`, which bounds by budget and never pins. A
+neutral wrapper with no second caller would be surface nobody reads —
+the same rot the index audit condemned. If a second family needs it, the
+extraction is mechanical and has a reference implementation.

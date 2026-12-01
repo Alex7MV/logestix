@@ -33,6 +33,12 @@ What goes in (mandatory):
 Keep the publishable section free of repository-internal file paths; move those
 to Evidence. Do not rewrite a gate result: a SKIP is a gap, never a pass.
 
+`docs/model-reports/2026-12-01-host-cpu-moe-backend.md` is the one entry here
+that is not a model: it reports a **layer** (the host CPU routed-expert backend,
+stage 1) measured across three pilots, because the design's acceptance asks for
+one report for the layer rather than one per model. The per-model measurements it
+cites live in the pilots' open-tasks files.
+
 | model | report |
 |---|---|
 | GigaChat3.5-432B-A28B-Reasoning | `2026-10-31-GigaChat3.5-432B-A28B-Reasoning.md` |

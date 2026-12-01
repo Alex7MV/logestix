@@ -7,6 +7,31 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Added
+
+- **Host CPU (AVX-512) routed-expert backend, stage 1 (decode).** A neutral
+  `lsxcommon::cpu::moe` layer computes a MoE expert's FFN where its bytes already
+  live — memory-mapped NVFP4 in the page cache — instead of streaming them to a
+  32 GB card first. Placement is automatic from device residency (resident experts
+  stay on the GPU, everything else runs on the host; nothing is staged on a miss),
+  and the two halves run concurrently and merge in one rendezvous. The host path
+  does not pin the store: 361-837 GB of locked memory would starve the page cache
+  it reads from.
+
+  Measured on real weights at the canonical 2048-token protocol: **GigaChat4-708B
+  3.71 -> 6.41 t/s (1.73x)**, TTFT 11.1 s -> 8.3 s, host side at 108 GB/s of
+  expert reads. Nemotron-3-Ultra-550B is **2 % slower** (1.74 vs 1.78 t/s) and is
+  reported as such: its top-22 narrow latent-width experts dilute the seam's
+  per-layer fixed cost where the 708B's 8 wide experts do not. DeepSeek-V4-Pro's
+  adapter is not written; its attribution is, and it shows the copy is 59.8 % of
+  that model's wall at 8.4 GB/s while the drive does 27.4 GB/s concurrently.
+
+  Numerics are a declared class, not a claim of bit-identity:
+  `docs/numeric-contract.md` §1.2 defines `hybrid-cpu-expert` as **R1** —
+  deterministic, bit-identical across thread-pool sizes, rel-L2 <= 5e-3 against
+  the GPU reference (measured 4.70e-03) with **mandatory** top-1/top-5 parity.
+  Report: `docs/model-reports/2026-12-01-host-cpu-moe-backend.md`.
+
 ### Changed
 
 - Bumped cpp-httplib v0.66.0 -> v0.69.0 (FetchContent pin `v0.69.0`, commit
