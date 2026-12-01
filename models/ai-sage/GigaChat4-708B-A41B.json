@@ -18,7 +18,28 @@
   "preferred_profile": "nvfp4",
   "profiles": {
     "nvfp4": {
-      "status": "not-built"
+      "status": "built",
+      "artifact": {
+        "sha256": "2f41a1bf88f11afa642e28e38a0bbae3d388b7733935a58790b211fa39b2093b",
+        "bytes": 2077544,
+        "tree_bytes": 401141901582,
+        "planes": 15747,
+        "store": "ai-sage/GigaChat4-708B-A41B/nvfp4"
+      },
+      "codecs": [
+        "f32",
+        "bf16",
+        "nvfp4"
+      ],
+      "codec_mask": 34,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "date": "2026-12-01"
+        }
+      }
     }
   },
   "lifecycle_tu": [

@@ -205,7 +205,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - geometry: `libs/lsxcommon/src/gigachat_moe_708b_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-gigachat4-708b-nvfp4`, forge `--gigachat4-708b`
 - tokenizer kind 3
-- store `ai-sage/GigaChat4-708B-A41B` (env `LSX_TEST_GIGACHAT4_708B_A41B_ROOT`); `nvfp4` (preferred) — not built
+- store `ai-sage/GigaChat4-708B-A41B` (env `LSX_TEST_GIGACHAT4_708B_A41B_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|nvfp4, sha256 `2f41a1bf88f1…`, selfcheck pass
 - lifecycle TUs: `gigachat_moe_708b_model.cpp`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
 - perf: 3.68 t/s (r3, 2026-11-27)
