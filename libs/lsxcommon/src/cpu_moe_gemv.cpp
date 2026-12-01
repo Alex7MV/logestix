@@ -265,13 +265,34 @@ float HalfBitsToFloat(std::uint16_t h)
 // formed with AVX-512, then added into the lane accumulators in the device's
 // order. Using the vector's own reduction would be faster and would stop
 // matching the device, which is the one thing this function must not do.
+//
+// WHY FOUR CHUNKS AT A TIME. One chunk at a time is latency-bound, not
+// bandwidth-bound, and the arithmetic order has nothing to do with it: within a
+// chunk the 16 even adds (then the 16 odd ones) form a dependency chain through
+// ONE accumulator selected by a RUNTIME index (`lane0[c & 31]`). Consecutive
+// chunks belong to different lanes, so 64 independent chains exist but the
+// compiler cannot see them across an indexed store.
+//
+// Walking four chunks per step makes the four lanes' accumulators reachable
+// through one base pointer at compile-time offsets, so 8 chains run instead of
+// 2. Measured on a real GigaChat4-708B up-plane (2048 x 7168), best of three,
+// one thread: 5.174 ms -> 2.900 ms, i.e. 2.84 -> 5.06 G element/s. Verified BIT
+// IDENTICAL to the one-chunk form on all 2048 rows of that plane before it was
+// adopted — the order of every add is untouched, only the interleaving changes.
+//
+// Grouping by 8 measured SLOWER (3.44 G element/s) than grouping by 4: the
+// larger group spills the product staging and the lane accumulators. Four is the
+// register-fitting point, not a tuning knob.
+constexpr int kChunkGroup = 4;   // 4 * 32 = one 128-element stride
+
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float DotAvx512(
     const std::uint8_t *packed, const std::uint8_t *scales, float global_scale,
     const float *x, int cols)
 {
-    // K % 32 != 0 is outside the device's expert-batch contract; defer to the
-    // scalar path rather than summing zero chunks.
-    if (cols % 32 != 0)
+    // K % 32 != 0 is outside the device's expert-batch contract (and
+    // K % (32 * kChunkGroup) is what the grouped walk needs); defer to the
+    // scalar path rather than summing zero chunks or a partial group.
+    if (cols % (32 * kChunkGroup) != 0)
         return DotDeviceOrder(packed, scales, global_scale, x, cols);
 
     const __m512 lut = _mm512_loadu_ps(T().e2m1);
@@ -280,29 +301,39 @@ __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float DotAvx512(
 
     float lane0[32] = {0};
     float lane1[32] = {0};
-    alignas(64) float prod[32];
+    alignas(64) float prod[kChunkGroup][32];
 
-    for (int c = 0; c < chunks; ++c) {
-        const int base = c * 32;
-        const __m128i raw = _mm_loadu_si128(
-            reinterpret_cast<const __m128i *>(packed + (base >> 1)));
-        const __m128i lo = _mm_and_si128(raw, mask0f);
-        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask0f);
-        const __m128i nib_lo = _mm_unpacklo_epi8(lo, hi);
-        const __m128i nib_hi = _mm_unpackhi_epi8(lo, hi);
+    for (int c = 0; c < chunks; c += kChunkGroup) {
+        for (int j = 0; j < kChunkGroup; ++j) {
+            const int base = (c + j) * 32;
+            const __m128i raw = _mm_loadu_si128(
+                reinterpret_cast<const __m128i *>(packed + (base >> 1)));
+            const __m128i lo = _mm_and_si128(raw, mask0f);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask0f);
+            const __m128i nib_lo = _mm_unpacklo_epi8(lo, hi);
+            const __m128i nib_hi = _mm_unpackhi_epi8(lo, hi);
+            const int sb = base >> 4;
 
-        for (int half = 0; half < 2; ++half) {
-            const int b = half * 16;
-            const __m128i idx = (half == 0) ? nib_lo : nib_hi;
-            const __m512 w = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(idx), lut);
-            const __m512 xv = _mm512_loadu_ps(x + base + b);
-            const __m512 s = _mm512_set1_ps(T().e4m3[scales[(base >> 4) + half]]);
-            _mm512_store_ps(prod + b, _mm512_mul_ps(_mm512_mul_ps(w, xv), s));
+            for (int half = 0; half < 2; ++half) {
+                const __m128i idx = (half == 0) ? nib_lo : nib_hi;
+                const __m512 w =
+                    _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(idx), lut);
+                const __m512 xv = _mm512_loadu_ps(x + base + half * 16);
+                const __m512 s = _mm512_set1_ps(T().e4m3[scales[sb + half]]);
+                _mm512_store_ps(
+                    prod[j] + half * 16,
+                    _mm512_mul_ps(_mm512_mul_ps(w, xv), s));
+            }
         }
-        const int lane = c & 31;
-        for (int e = 0; e < 32; e += 2) {
-            lane0[lane] += prod[e];
-            lane1[lane] += prod[e + 1];
+        // Chunk c+j belongs to lane (c+j) & 31; with c stepping by 4 the four
+        // lanes are consecutive and never wrap inside the array.
+        float *p0 = lane0 + (c & 31);
+        float *p1 = lane1 + (c & 31);
+        for (int j = 0; j < kChunkGroup; ++j) {
+            for (int e = 0; e < 32; e += 2) {
+                p0[j] += prod[j][e];
+                p1[j] += prod[j][e + 1];
+            }
         }
     }
 

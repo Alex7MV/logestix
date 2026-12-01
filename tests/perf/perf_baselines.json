@@ -1578,16 +1578,16 @@
       "gpu_key": "rtx 5090",
       "os": "linux",
       "mode": "cpu-moe",
-      "tokens_per_sec": 4.66,
+      "tokens_per_sec": 6.41,
       "max_gen": 2048,
       "prompt": "The capital of France is",
       "date": "2026-12-01",
       "commit": "-",
       "gen_tokens": 2048,
-      "ttft_ms": 11044.56,
-      "avg_power_w": 115.19,
-      "peak_power_w": 136.77,
-      "power_samples": 21908
+      "ttft_ms": 8297.94,
+      "avg_power_w": 130.31,
+      "peak_power_w": 140.63,
+      "power_samples": 15916
     }
   ]
 }

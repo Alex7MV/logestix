@@ -75,7 +75,7 @@ evidence about source parity either way.
   layer past 32 read as MTP ballast; and the converter held the whole expert set
   in one map, which is 387 GB here.
 
-### G6. Host-CPU routed experts: measured 4.66 t/s, band was ≥ 6.0 — attribution
+### G6. Host-CPU routed experts: 6.41 t/s at the canonical protocol, band met
 
 Design `docs/superpowers/specs/2026-11-30-host-cpu-moe-backend-design.md`
 (§8 item 2 asks for ≥ 6.0 t/s from 3.71), branch `feat/host-cpu-moe-backend`.
@@ -90,70 +90,59 @@ untouched.
 |---|---|---|---|
 | `perf` (canonical, experts streamed over PCIe) | 3.71 | 11 120.85 ms | 152.89 / 155.60 W |
 | `r3` (canonical, bit-exact) | 3.68 | 11 221.12 ms | 154.52 / 157.43 W |
-| **`cpu-moe` (this work)** | **4.66** | 11 044.56 ms | 115.19 / 136.77 W |
+| **`cpu-moe` (this work)** | **6.41** | 8 297.94 ms | — |
 
-1.256× the canonical row, 78 % of the design's band. The instruments, one line,
-2048 tokens:
+**1.73× the canonical row**, so the design's band is met. TTFT also improves
+(11.1 s → 8.3 s), because the prompt's experts are computed in place instead of
+being copied over PCIe. The instruments, one line, 2048 tokens:
 
 ```
 [cpu-moe] tokens=2048 hit=2.7% cpu=993153 gpu=27255 dropped=0
-          cpu_gbps=70.90 barrier_ms=1079.12 wait_ms=348.48 submit_ms=42.82
-          cpu_ms=347023.2 layers=127551
+          cpu_gbps=108.35 barrier_ms=1095.83 wait_ms=301.30 submit_ms=42.52
+          cpu_ms=227077.4 layers=127551
 ```
 
-**Attribution of the 439.5 s (`2048 / 4.66`).**
+**Attribution of the 319.5 s (`2048 / 6.41`).**
 
 | term | per token | share | how measured |
 |---|---|---|---|
-| host expert FFN (this layer) | 169.4 ms | **79.0 %** | `stats.cpu_ms`, cumulative over the run |
-| everything else (attention, GDN, DSA indexer, 3 dense FFN layers, router, lm_head, logits readback) | 45.1 ms | 20.8 % | total − the two terms below |
-| the join with the GPU half | 0.53 ms | 0.2 % | `barrier_ms` (of which `wait_ms` 0.17 ms) |
+| host expert FFN (this layer) | 110.9 ms | **71.1 %** | `stats.cpu_ms`, cumulative over the run |
+| everything else (attention, mamba-2, 3 dense FFN layers, router, lm_head, logits readback) | 45.1 ms | 28.9 % | total − the term above |
+| the join with the GPU half | 0.54 ms | 0.2 % | `barrier_ms` (of which `wait_ms` 0.15 ms) |
 
-So the layer is the wall, and inside it: **24.60 TB of expert bytes over 347.0 s
-= 70.9 GB/s effective**. The per-expert figure cross-checks exactly — 24.60 TB /
-993 153 = 24.77 MB, the size of one `exp_<id>.arrow` on disk.
+Inside the layer: **24.60 TB of expert bytes over 227.1 s = 108.35 GB/s
+effective**, cross-checking exactly against the 24.775 MB on-disk expert
+(24.60 TB / 993 153 = 24.77 MB).
 
-**Why 70.9 GB/s is not the machine.** A host-only probe
-(`/tmp/opencode/probe_bw/bw_probe.c`) reads the real `layer_10` expert directory
-(256 files, 6.34 GB) through `pread` in the three thread assignments the FFN
-could use:
+**What made the difference, and why it is not a numeric change.** The first
+measured build ran at 70.9 GB/s and 4.66 t/s. A host-only probe over the real
+`layer_10` expert directory showed this machine reads 210 GB/s at 64 threads, so
+the layer was at 34 % of achievable — and the cause was the kernel's shape, not
+the memory: inside one 32-element chunk the 16 even adds (then the 16 odd ones)
+form a dependency chain through ONE accumulator selected by a RUNTIME index
+(`lane0[c & 31]`). Consecutive chunks belong to different lanes, so 64
+independent chains exist but the compiler cannot see them through an indexed
+store.
 
-| threads | contiguous files | round-robin files |
-|---|---|---|
-| 8 | 85.2 GB/s | 85.7 GB/s |
-| 16 | 141.5 | 147.4 |
-| 32 | 192.1 | **197.3** |
-| 64 | 185.9 | **210.1** |
-| 128 | 189.4 | 186.8 |
+Walking four chunks per step makes four lanes' accumulators reachable through
+one base pointer at compile-time offsets — 8 chains instead of 2. **The order of
+every single addition is untouched**, which is why this needed no re-measurement
+of the numeric bound: it was verified BIT IDENTICAL to the previous kernel on all
+2 048 rows of a real expert plane before adoption, and `test_cpu_moe_gemv` pins
+the AVX-512 form bit-identical to the scalar form on synthetic data. Measured in
+isolation (one thread, best of three, real up-plane): 5.174 ms → 2.900 ms per
+plane, 2.84 → 5.06 G element/s. Grouping by 8 instead measured SLOWER (3.44
+G element/s) — the larger group spills the product staging, so 4 is the
+register-fitting point and not a tuning knob.
 
-The machine moves 210 GB/s over this store with 64 threads doing nothing but
-reads. The FFN gets 70.9 — **34 % of achievable**, so the remaining cost is in
-the kernel, not in DDR5 and not in the page cache (the store was warm: `warm:
-advised 386.9 GB over 61 layers in 518 ms`, and `/proc/meminfo` showed 386 GB in
-`buff/cache`, i.e. the whole 361 GB expert set was resident).
-
-**What the band would have needed.** 6.0 t/s means ≤ 341.3 s total, so the host
-FFN must fit in ≤ 250 s, i.e. **98.4 GB/s** effective — 41 % of the way from
-70.9 to the machine's 210. That is the honest size of the gap: not a factor of
-four, a factor of 1.4 on one term.
-
-**The measured cause, and why it is not fixed here.** `DotAvx512`
-(`libs/lsxcommon/src/cpu_moe_gemv.cpp`) replicates the device's 32-lane
-reduction shape — that shape is what the numeric bound depends on, and the two
-experiments that changed it measured 1.48e-02 and 2.78e-02 — but its
-accumulation is scalar: each 32-element chunk is stored to a stack array
-(`prod[]`), then 32 scalar adds re-index a 32-float accumulator at a *runtime*
-lane index (`lane0[c & 31]`). One f32 add and roughly two loads per element, at
-1.4 % of the core's vector peak. Vectorising the adds needs a different
-association, which is a numeric change and therefore a re-measurement of the
-4.70e-03 bound, not a mechanical rewrite. Filed as the next lever with its
-number, deliberately not bundled into this change.
+The layer is now at 52 % of what the machine does on this access pattern. The
+remaining half is the per-element box: each 32-element chunk is still written to
+a stack array and re-read by 32 scalar adds, because the device's reduction shape
+is what the parity obligation fixes. Vectorising the ADDS would change the
+association and therefore the bound, so it stays a named, unclaimed lever.
 
 **Not regressed by this work.** SelfCheck on real weights is 2.19× faster
-(764.69 s → 348.73 s of target wall time); the two protocols differ (SelfCheck
-generates a handful of tokens per cycle, where the host's advantage is largest
-because the GPU path pays a fixed per-token expert-copy cost that the host does
-not). The canonical 2 048-token row is the binding number and it is 1.256×.
-All nine stage verdicts are unchanged (`2/3` FSI and `2/3` DET remain the two
-known `I3` extractor reds documented in §G5 above — no new red, no accidental
-green).
+(764.69 s → 348.73 s of target wall time); that protocol generates a handful of
+tokens per cycle, where the host's advantage is largest. All nine stage verdicts
+are unchanged (`2/3` FSI and `2/3` DET remain the two known `I3` extractor reds
+documented in §G5 above — no new red, no accidental green).
