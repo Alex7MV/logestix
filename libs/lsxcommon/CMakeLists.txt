@@ -206,6 +206,7 @@ add_library(lsxcommon STATIC
     src/cpu_thread_pool.cpp
     src/cpu_moe_gemv.cpp
     src/cpu_moe_expert.cpp
+    src/cpu_moe_hybrid.cpp
     src/arrow_tree_verify.cpp
     src/tokenizer.cpp
     src/tokenizer_arrows.cpp

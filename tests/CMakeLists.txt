@@ -1148,6 +1148,10 @@ set_tests_properties(test_cpu_moe_expert PROPERTIES
                      LABELS fast
                      ENVIRONMENT "LSX_CPU_MOE_THREADS=8")
 
+# ── Host/GPU expert placement policy (host-only, no CUDA) ───────────────
+lsx_add_test(NAME test_cpu_moe_hybrid_split LINK lsxcommon)
+set_tests_properties(test_cpu_moe_hybrid_split PROPERTIES LABELS fast)
+
 # ── Neutral elementwise cast kernels (dedup Ф3, one per direction) ──────
 lsx_add_cuda_test(NAME test_kernels_common LABEL inference)
 
