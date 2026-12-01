@@ -14,6 +14,7 @@
 
 #include "lsxcommon/cpu_moe.h"
 #include "lsxcommon/cpu_thread_pool.h"
+#include "nvfp4_codec.h"
 
 #include <atomic>
 #include <cmath>
@@ -31,20 +32,15 @@ using lsxcommon::cpu::moe::MoeShape;
 using lsxcommon::cpu::moe::Proj;
 using lsxcommon::cpu::ThreadPool;
 
-float RefE2M1(int nib)
-{
-    const unsigned code = (0xC8643210u >> static_cast<unsigned>(nib & 7) * 4u) & 0xFu;
-    const float v = static_cast<float>(code) * 0.5f;
-    return (nib & 8) ? -v : v;
-}
+// The device's own predicate, not a transcription of it.
+float RefE2M1(int nib) { return lsxcommon::gpu::nvfp4::E2M1Value(nib); }
 
+// The canonical codec, NOT a second copy of it: test_nvfp4_scale.cpp guards
+// against a local E4M3 decode appearing in any test, because a hand-copied table
+// is how a family silently diverges from the runtime.
 float RefE4M3(std::uint8_t b)
 {
-    const std::uint32_t e = (b >> 3) & 0xFu;
-    const std::uint32_t m = b & 0x7u;
-    if (e == 0u) return static_cast<float>(m) * (1.0f / 512.0f);
-    return std::ldexp(1.0f + static_cast<float>(m) / 8.0f,
-                      static_cast<int>(e) - 7);
+    return lsxcommon::nvfp4::E4m3ToFloat(b);
 }
 
 double RefDot(const Proj &p, const float *x, int row)

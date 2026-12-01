@@ -1144,6 +1144,11 @@ set_tests_properties(test_cpu_moe_gemv PROPERTIES LABELS fast)
 # The expert test builds 7168x2048 projections, so it gets the pool cap for the
 # same reason the thread-pool test does.
 lsx_add_test(NAME test_cpu_moe_expert LINK lsxcommon)
+# lsxcommon/src for nvfp4_codec.h and nvfp4_scale.h: the fixture decodes through
+# the CANONICAL codecs, because a local copy of the E4M3 table is exactly what
+# test_nvfp4_scale's single-source guard forbids (it caught this file).
+target_include_directories(test_cpu_moe_expert PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
 set_tests_properties(test_cpu_moe_expert PROPERTIES
                      LABELS fast
                      ENVIRONMENT "LSX_CPU_MOE_THREADS=8")
