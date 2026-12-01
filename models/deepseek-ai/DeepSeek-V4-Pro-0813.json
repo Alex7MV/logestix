@@ -18,7 +18,22 @@
   "preferred_profile": "nvfp4",
   "profiles": {
     "nvfp4": {
-      "status": "not-built"
+      "status": "built",
+      "artifact": {
+        "sha256": "86daae5109e507d7aad989ad0ee1b62f51fbe40e26df427727f43621dc251a09",
+        "bytes": 3099800,
+        "tree_bytes": 899169068079,
+        "planes": 23489,
+        "store": "deepseek-ai/DeepSeek-V4-Pro-0813/nvfp4"
+      },
+      "codecs": [
+        "f32",
+        "bf16",
+        "fp8",
+        "nvfp4"
+      ],
+      "codec_mask": 51,
+      "target": "nvidia:sm_120"
     }
   },
   "lifecycle_tu": [
