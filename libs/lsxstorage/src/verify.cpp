@@ -32,6 +32,13 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace fs = std::filesystem;
 
 namespace lsx::storage {
@@ -205,6 +212,56 @@ uint64_t ExpertCodecFromDtypes(const std::string &rel, const FileFacts &facts,
 // Reads the small columns only. These files are Arrow IPC record batches whose
 // tensor payloads live in the `data`/`packed`/`scales` columns; we never touch
 // those, so verification does not pay for the weights.
+//
+// `ReadFileFactsFromBuffer` is the scan's entry point: the same bytes are
+// already in memory for the digest, and mmap-ing a file a second time makes the
+// page cache thrash (measured: 738 GB buff/cache of 750 GB, 48 MB/s).
+bool ReadFileFactsFromBuffer(const uint8_t *data, int64_t len, FileFacts *facts,
+                             std::string *error)
+{
+    auto buffer = std::make_shared<arrow::Buffer>(data, len);
+    auto input = std::make_shared<arrow::io::BufferReader>(buffer);
+    auto reader_res = arrow::ipc::RecordBatchFileReader::Open(input);
+    if (!reader_res.ok()) {
+        if (error != nullptr) *error = reader_res.status().ToString();
+        return false;
+    }
+    const auto reader = *reader_res;
+    if (reader->num_record_batches() != 1) {
+        if (error != nullptr)
+            *error = "expected 1 record batch, found " +
+                     std::to_string(reader->num_record_batches());
+        return false;
+    }
+    auto batch_res = reader->ReadRecordBatch(0);
+    if (!batch_res.ok()) {
+        if (error != nullptr) *error = batch_res.status().ToString();
+        return false;
+    }
+    const auto batch = *batch_res;
+    facts->num_rows = batch->num_rows();
+
+    const auto schema = batch->schema();
+    facts->shape = ClassifyShape(schema);
+    const int dtype_idx = schema->GetFieldIndex("dtype");
+    const int name_idx = schema->GetFieldIndex("name");
+    facts->has_dtype_column = dtype_idx >= 0;
+    if (!facts->has_dtype_column) return true;
+
+    const auto dtypes = std::static_pointer_cast<arrow::StringArray>(
+        batch->column(dtype_idx));
+    for (int64_t i = 0; i < dtypes->length(); ++i)
+        facts->dtypes.push_back(dtypes->GetString(i));
+
+    if (name_idx >= 0) {
+        const auto names = std::static_pointer_cast<arrow::StringArray>(
+            batch->column(name_idx));
+        for (int64_t i = 0; i < names->length(); ++i)
+            facts->names.push_back(names->GetString(i));
+    }
+    return true;
+}
+
 bool ReadFileFacts(const fs::path &path, FileFacts *facts, std::string *error)
 {
     std::shared_ptr<arrow::io::MemoryMappedFile> mmap;
@@ -589,18 +646,20 @@ ScanReport ScanArtifactTree(const fs::path &tree_root)
     // implicitly.
     std::sort(rels.begin(), rels.end());
 
-    // ── Phase 2: classify (parallel per file) ─────────────────────────────
-    // One Arrow decode per file. Measured single-threaded on the real
-    // GigaChat4-708B tree (374 GB / 15 747 files): ~23 MB/s, i.e. ~6 h —
-    // longer than the conversion that wrote those bytes. The work is
-    // embarrassingly parallel and each worker writes only its own slot, so the
-    // result does not depend on scheduling.
+    // ── Phase 2: one read per file: digest + classify from the same bytes ──
+    // The digest pass used to be separate, which meant reading all 400 GB
+    // twice. On this box the second pass had no page cache left to hit
+    // (738 GB of 750 GB was cache, and the tree is 401 GB), so it ran at
+    // 48 MB/s. Reading each file once and feeding the SAME buffer to the
+    // hasher and to the Arrow reader removes that second read entirely.
     struct Item {
         const std::string *rel = nullptr;
         std::string role;                   // "meta" for non-codec files
         uint64_t mask = 0;
         bool want_digest = false;           // a file artifact.fb must pin
         bool readable = true;               // false: reported, never a plane
+        Sha256Digest digest{};
+        int64_t bytes = 0;
         std::vector<std::string> problems;
     };
     std::vector<Item> items(rels.size());
@@ -612,13 +671,11 @@ ScanReport ScanArtifactTree(const fs::path &tree_root)
         if (v > 0) threads = v;
     } else {
         // Measured on the real GigaChat4-708B tree (374 GB, 15 747 files):
-        // 1 thread ~23 MB/s, 8 threads 359 MB/s (1117 s) — and 64 threads did
-        // NOT finish in 1800 s, so more workers is not monotonically better.
-        // The work per file is one Arrow batch read (~24 MB) plus a SHA-256
-        // over the same bytes; past a point the decoders contend for memory
-        // bandwidth and the allocator, and the tail is dominated by the
-        // slowest workers. 8 is the measured knee, not a hardware guess, and
-        // it leaves the 160 logical CPUs free for the rest of the pipeline.
+        // 1 thread ~23 MB/s, 8 threads 359 MB/s (1117 s). More workers is NOT
+        // monotonically better — the per-file Arrow decode plus SHA-256 is
+        // memory-bandwidth bound and 64 threads made it worse. 8 is the
+        // measured knee and leaves the machine free for the rest of the
+        // pipeline.
         const unsigned hw = std::thread::hardware_concurrency();
         threads = static_cast<long>(std::max(1u, hw / 8u));
         if (threads > 8) threads = 8;
@@ -633,23 +690,72 @@ ScanReport ScanArtifactTree(const fs::path &tree_root)
         const std::string &rel = *it.rel;
         const fs::path abs = tree_root / rel;
 
+        std::error_code size_ec;
+        it.bytes = static_cast<int64_t>(fs::file_size(abs, size_ec));
+        if (size_ec || it.bytes <= 0) {
+            it.problems.push_back("cannot stat " + rel);
+            it.readable = false;
+            return;
+        }
+
+        // One read of the whole file, then both consumers work on the buffer.
+        // Hashing needs every byte; the Arrow reader needs the footer and the
+        // batch's small columns, which are inside the same bytes.
+        std::vector<uint8_t> buf(static_cast<size_t>(it.bytes));
+        {
+            const int fd = ::open(abs.c_str(), O_RDONLY
+#if defined(_WIN32)
+                                  | _O_BINARY
+#endif
+            );
+            if (fd < 0) {
+                it.problems.push_back("cannot open " + rel);
+                it.readable = false;
+                return;
+            }
+            size_t got = 0;
+            while (got < buf.size()) {
+#if defined(_WIN32)
+                const int n = _read(fd, buf.data() + got,
+                                    static_cast<unsigned>(buf.size() - got));
+#else
+                const ssize_t n = ::pread(fd, buf.data() + got, buf.size() - got,
+                                          static_cast<off_t>(got));
+#endif
+                if (n <= 0) break;
+                got += static_cast<size_t>(n);
+            }
+#if defined(_WIN32)
+            ::_close(fd);
+#else
+            ::close(fd);
+#endif
+            if (got != buf.size()) {
+                it.problems.push_back("short read on " + rel + " (" +
+                                      std::to_string(got) + "/" +
+                                      std::to_string(buf.size()) + ")");
+                it.readable = false;
+                return;
+            }
+        }
+        it.digest = Sha256::OfBytes(buf.data(), buf.size());
+        it.want_digest = true;
+
         // Tokenizer arrows are planes in their own right (the loader mmaps
         // them), but they carry no codec of their own — they are uint8 payload
         // tables — so they are recorded under role "meta".
         if (rel.find("tokenizer") != std::string::npos) {
             it.role = "meta";
-            it.want_digest = true;
             return;
         }
         if (!EndsWith(rel, ".arrow")) {
             it.role = "meta";
-            it.want_digest = true;
             return;
         }
 
         FileFacts facts;
         std::string ferr;
-        if (!ReadFileFacts(abs, &facts, &ferr)) {
+        if (!ReadFileFactsFromBuffer(buf.data(), it.bytes, &facts, &ferr)) {
             it.problems.push_back("cannot read " + rel + ": " + ferr);
             it.readable = false;
             return;
@@ -743,41 +849,6 @@ ScanReport ScanArtifactTree(const fs::path &tree_root)
     }
     out.files_classified = static_cast<int64_t>(items.size());
 
-    // ── Phase 3: digests (parallel per file) ──────────────────────────────
-    // A second pass over the same bytes. It stays a separate pass because the
-    // classifier decides WHICH files artifact.fb must pin (a file that fails to
-    // classify is reported, not pinned).
-    std::vector<Sha256Digest> digests(items.size());
-    std::vector<char> digest_ok(items.size(), 0);
-    std::vector<int64_t> sizes(items.size(), 0);
-    std::atomic<size_t> dnext{0};
-    const auto digest_runner = [&] {
-        for (;;) {
-            const size_t i = dnext.fetch_add(1);
-            if (i >= items.size()) return;
-            if (!items[i].want_digest || !items[i].readable) continue;
-            const fs::path abs = tree_root / *items[i].rel;
-            std::error_code size_ec;
-            sizes[i] = static_cast<int64_t>(fs::file_size(abs, size_ec));
-            std::string herr;
-            digests[i] = Sha256::OfFile(abs.string(), &herr);
-            if (!herr.empty()) {
-                items[i].problems.push_back(herr);
-            } else {
-                digest_ok[i] = 1;
-            }
-        }
-    };
-    if (threads <= 1) {
-        digest_runner();
-    } else {
-        std::vector<std::thread> pool;
-        pool.reserve(static_cast<size_t>(threads) - 1);
-        for (long t = 1; t < threads; ++t) pool.emplace_back(digest_runner);
-        digest_runner();
-        for (auto &th : pool) th.join();
-    }
-
     // Problems gather in sorted-file order (deterministic), reachability first
     // because it is decided before any file is opened.
     for (auto &p : walk_problems) out.problems.push_back(std::move(p));
@@ -790,13 +861,13 @@ ScanReport ScanArtifactTree(const fs::path &tree_root)
         const Item &it = items[i];
         if (!it.readable) continue;         // unreadable: reported, not a plane
         if (it.role.empty()) continue;      // nothing decoded: not a plane
-        if (digest_ok[i] == 0) continue;    // digest failed: reported above
+        if (!it.want_digest) continue;      // never read: not a plane
         PlaneInfo plane;
         plane.codec_bit = it.mask;
         plane.role = it.role;
         plane.path = *it.rel;
-        plane.bytes = sizes[i];
-        plane.sha256 = digests[i];
+        plane.bytes = it.bytes;
+        plane.sha256 = it.digest;
         plane.has_digest = true;
         out.mask |= it.mask;
         out.planes.push_back(std::move(plane));
