@@ -1,8 +1,16 @@
 #include "lsxcommon/gigachat_moe_expert_cache.h"
 
+#include "lsxcommon/exec_dispatch.h"
 #include "lsxcommon/log.h"
 
 #include <cuda_runtime.h>
+
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <absl/strings/str_format.h>
+#include <chrono>
 
 #include <cstdlib>
 
@@ -24,12 +32,29 @@ void LoadGcExpertStore(const std::string &model_path, int num_layers,
     // Lock the routed-expert payloads into host memory (Gemma/GLM/DeepSeek/Kimi
     // convention; LSX_EXPERT_PIN=0 opts out). Without pinning the mmap data is
     // faulted lazily, so the first prefill on a cold page cache reads the
-    // ~218 GiB store from disk and inflates TTFT from ~2 s (warm) to ~35 s
-    // (cold) for a 6-token prompt. Pinning moves that read to Load and leaves
-    // the per-token slot miss a true H2D copy.
+    // store from disk and inflates TTFT from ~2 s (warm) to ~35 s (cold) for a
+    // 6-token prompt. Pinning moves that read to Load and leaves the per-token
+    // slot miss a true H2D copy.
+    //
+    // The HYBRID path pins NOTHING, and that is a decision, not an omission
+    // (design §5.4): when the CPU computes most of the routed set it READS that
+    // same memory every token, so locking 361 GB starves the page cache the host
+    // side runs on — and it is what makes this model's load take 74-227 s. With
+    // the host backend active the store is served warm (see WarmGcExpertStore
+    // below) and the GPU's few staged experts read pageable memory.
+    const char *mode_env = std::getenv("LSX_CPU_MOE");
+    const bool hybrid_off = mode_env != nullptr && std::strcmp(mode_env, "off") == 0;
+    const bool host_side_active =
+        !hybrid_off && lsxcommon::exec::ActiveExecPlan().cpu_avx512_expert_gemv;
     const char *pin_env = std::getenv("LSX_EXPERT_PIN");
-    if (pin_env == nullptr || pin_env[0] != '0')
+    const bool pin_requested = pin_env == nullptr || pin_env[0] != '0';
+    if (pin_requested && !host_side_active)
         store.PinChunked<GcExpertStore::PinLayout::kStream>();
+
+    if (host_side_active)
+        lsxcommon::log::info(
+            "[gigachat_load] expert store NOT pinned: the host backend reads it "
+            "through the page cache (design §5.4)");
 }
 
 GcExpertSlotLayout PlanGcExpertSlotFromStore(const GcExpertStore &store)
@@ -70,6 +95,16 @@ bool InitGigaChatExpertCache(const std::string &model_path, int num_layers,
 
     LoadGcExpertStore(model_path, num_layers, first_k_dense, experts_per_layer,
                       cache.store);
+    // Warm before anything is resolved: the host backend reads this tree every
+    // token, and a cold start would pay an NVMe read of the whole set inside the
+    // first token. Advisory only; bounded by LSX_CPU_MOE_WARM_GB when set.
+    {
+        const char *warm_env = std::getenv("LSX_CPU_MOE_WARM_GB");
+        int64_t budget = -1;
+        if (warm_env != nullptr && warm_env[0] != '\0')
+            budget = static_cast<int64_t>(std::atoll(warm_env)) << 30;
+        (void)WarmGcExpertStore(cache.store, budget);
+    }
     if (cache.store.entries.empty())
     {
         error = "gigachat expert store is empty";
@@ -328,6 +363,117 @@ cudaError_t ResolveGcExperts(GcExpertCache &cache, int layer, const int *top_ids
             return cudaErrorInvalidValue;
     }
     return cudaSuccess;
+}
+
+
+// ── Hybrid backend adapter (design §5.7) ────────────────────────────────────
+//
+// Host-only and CUDA-free beyond the cache's own bookkeeping: the device-residency
+// question is answered from `h_slot_of`, the same table StageGcExpert consults, so
+// the seam's "on_device" and the GPU's actual read cannot disagree.
+bool GcBuildPlacement(const GcExpertCache &cache, int layer, int id,
+                      cpu::moe::Placement *out, int rows, int cols,
+                      int down_rows)
+{
+    if (out == nullptr) return false;
+    if (id < 0 || id >= cache.experts_per_layer) return false;
+    if (layer < 0 || layer >= cache.store.num_layers) return false;
+
+    // The cache indexes by MoE ordinal, the store by physical layer. Keep the two
+    // straight: a dense layer has no routed expert and must be refused.
+    int moe_idx = layer;
+    if (!cache.moe_index_of_layer.empty()) {
+        if (layer >= static_cast<int>(cache.moe_index_of_layer.size())) return false;
+        moe_idx = cache.moe_index_of_layer[static_cast<std::size_t>(layer)];
+        if (moe_idx < 0) return false;
+    }
+
+    const std::size_t store_flat = static_cast<std::size_t>(layer) *
+                                       static_cast<std::size_t>(cache.experts_per_layer) +
+                                   static_cast<std::size_t>(id);
+    if (store_flat >= cache.store.entries.size()) return false;
+    const GcExpertEntry &e = cache.store.entries[store_flat];
+    if (e.host_w1 == nullptr || e.host_w3 == nullptr || e.host_w2 == nullptr)
+        return false;   // not parsed / not resident in the host store
+
+    out->id = id;
+    // GigaChat's ExpertSchema mapping: gate = w1, up = w3, down = w2.
+    out->view.gate = {e.host_w1, e.host_w1_scales, e.w1_global_scale, rows, cols};
+    out->view.up = {e.host_w3, e.host_w3_scales, e.w3_global_scale, rows, cols};
+    out->view.down = {e.host_w2, e.host_w2_scales, e.w2_global_scale, down_rows,
+                      rows};
+    out->view.bytes = e.w1_bytes + e.w2_bytes + e.w3_bytes + e.w1_scales_bytes +
+                      e.w2_scales_bytes + e.w3_scales_bytes;
+
+    // Device residency from the cache's own map.
+    const std::size_t flat_moe = static_cast<std::size_t>(moe_idx) *
+                                     static_cast<std::size_t>(cache.experts_per_layer) +
+                                 static_cast<std::size_t>(id);
+    out->on_device = false;
+    out->device_slot = -1;
+    if (cache.device.h_slot_of != nullptr &&
+        flat_moe < static_cast<std::size_t>(cache.total_experts)) {
+        const std::int32_t slot = cache.device.h_slot_of[flat_moe];
+        if (slot >= 0) {
+            out->on_device = true;
+            out->device_slot = static_cast<int>(slot);
+            const GcExpertView dv = GcExpertSlotPointers(cache.device, slot, cache.layout);
+            out->device.gate_packed = dv.gate_packed;
+            out->device.gate_scales = dv.gate_scales;
+            out->device.up_packed = dv.up_packed;
+            out->device.up_scales = dv.up_scales;
+            out->device.down_packed = dv.down_packed;
+            out->device.down_scales = dv.down_scales;
+            out->device.gate_global_scale = e.w1_global_scale;
+            out->device.up_global_scale = e.w3_global_scale;
+            out->device.down_global_scale = e.w2_global_scale;
+        }
+    }
+    // The id resolved and the bytes are there: the placement is usable. The
+    // caller still owns the COEFFICIENT (the router's weight), which this
+    // adapter never sees.
+    out->valid = true;
+    return true;
+}
+
+
+GcWarmResult WarmGcExpertStore(const GcExpertStore &store, int64_t budget_bytes)
+{
+    GcWarmResult r;
+    const auto t0 = std::chrono::steady_clock::now();
+#if defined(__unix__) || defined(__APPLE__)
+    for (int layer = 0; layer < store.num_layers; ++layer)
+    {
+        if (layer < store.first_moe_layer) continue;
+        ++r.layers;
+        for (int e = 0; e < store.experts_per_layer; ++e)
+        {
+            const std::size_t idx = static_cast<std::size_t>(layer) *
+                                        static_cast<std::size_t>(store.experts_per_layer) +
+                                    static_cast<std::size_t>(e);
+            if (idx >= store.paths.size() || store.paths[idx].empty()) continue;
+            if (budget_bytes > 0 && r.advised_bytes >= budget_bytes) goto done;
+            const int fd = ::open(store.paths[idx].c_str(), O_RDONLY);
+            if (fd < 0) continue;
+            struct stat st {};
+            if (::fstat(fd, &st) == 0)
+            {
+                (void)::posix_fadvise(fd, 0, st.st_size, POSIX_FADV_WILLNEED);
+                r.advised_bytes += static_cast<int64_t>(st.st_size);
+            }
+            ::close(fd);
+        }
+    }
+done:;
+#endif
+    r.ms = std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - t0).count();
+    lsxcommon::log::info(absl::StrFormat(
+        "[gigachat_load] warm: advised %.1f GB over %d layers in %.0f ms%s",
+        static_cast<double>(r.advised_bytes) / 1e9, r.layers, r.ms,
+        budget_bytes > 0 && r.advised_bytes >= budget_bytes ? " (budget reached)"
+                                                            : ""));
+    return r;
 }
 
 } // namespace lsxcommon::gigachat

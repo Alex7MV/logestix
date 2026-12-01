@@ -1157,6 +1157,13 @@ set_tests_properties(test_cpu_moe_expert PROPERTIES
 lsx_add_test(NAME test_cpu_moe_hybrid_split LINK lsxcommon)
 set_tests_properties(test_cpu_moe_hybrid_split PROPERTIES LABELS fast)
 
+# ── GigaChat4-708B adapter for the hybrid backend (host-only) ──────────
+lsx_add_test(NAME test_cpu_moe_gigachat_adapter LINK lsxcommon)
+# lsxcommon/src for the family's expert-cache header (a src-side header).
+target_include_directories(test_cpu_moe_gigachat_adapter PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+set_tests_properties(test_cpu_moe_gigachat_adapter PROPERTIES LABELS fast)
+
 # ── Placement parity gate: all-GPU vs all-CPU vs auto ──────────────────
 # The reference is the PRE-HYBRID device path, so this compares two placements
 # of one expert definition rather than two implementations of it.
