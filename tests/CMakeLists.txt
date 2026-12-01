@@ -1152,6 +1152,13 @@ set_tests_properties(test_cpu_moe_expert PROPERTIES
 lsx_add_test(NAME test_cpu_moe_hybrid_split LINK lsxcommon)
 set_tests_properties(test_cpu_moe_hybrid_split PROPERTIES LABELS fast)
 
+# ── Hybrid seam: the host<->device handoff (uses a real device) ─────────
+lsx_add_test(NAME test_cpu_moe_hybrid_seam LINK lsxcommon)
+set_tests_properties(test_cpu_moe_hybrid_seam PROPERTIES
+                     LABELS inference
+                     RESOURCE_LOCK gpu
+                     ENVIRONMENT "LSX_CPU_MOE_THREADS=8")
+
 # ── Neutral elementwise cast kernels (dedup Ф3, one per direction) ──────
 lsx_add_cuda_test(NAME test_kernels_common LABEL inference)
 

@@ -13,20 +13,54 @@
 // REACHABLE FROM .cu/.cuh, so: POD, std::, no CUDA, no Arrow, no absl.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "lsxcommon/cpu_moe.h"
 
+// The seam's declarations name cudaStream_t / __half because its whole job is
+// the host<->device handoff. The POD half above does not depend on them.
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
 namespace lsxcommon {
 namespace cpu {
 namespace moe {
+
+// Where a device-resident expert's planes live. Field-for-field what the
+// families' own caches already produce (GigaChat's GcExpertView, DeepSeek's
+// ExpertEntry view), so an adapter is a struct copy rather than arithmetic.
+struct DeviceView {
+    const std::uint8_t *gate_packed = nullptr;
+    const std::uint8_t *gate_scales = nullptr;
+    const std::uint8_t *up_packed = nullptr;
+    const std::uint8_t *up_scales = nullptr;
+    const std::uint8_t *down_packed = nullptr;
+    const std::uint8_t *down_scales = nullptr;
+    float gate_global_scale = 1.0f;
+    float up_global_scale = 1.0f;
+    float down_global_scale = 1.0f;
+
+    bool Ok(Activation act) const
+    {
+        if (up_packed == nullptr || up_scales == nullptr || down_packed == nullptr ||
+            down_scales == nullptr)
+            return false;
+        // A gated expert needs its gate plane; an ungated one must not claim one.
+        if (act == Activation::kSiluGated)
+            return gate_packed != nullptr && gate_scales != nullptr;
+        return true;
+    }
+};
 
 // One expert of one layer's top-k, as the router produced it.
 struct Placement {
     int id = -1;              // router id; -1 and out-of-range are legal inputs
     float coeff = 0.0f;       // the router's weight for this expert
     ExpertView view;          // host-resident expert; only used when !on_device
+    DeviceView device;        // device-resident planes; only used when on_device
     bool on_device = false;   // the id is resident in a device slot
     int device_slot = -1;     // that slot, when on_device
     bool valid = false;       // false for -1 / out-of-range / unresolvable
@@ -74,6 +108,103 @@ struct SplitPlan {
 // log the cause without passing the out-parameter.
 SplitPlan PlanSplit(const Placement *p, int k, std::int64_t cpu_budget_bytes,
                     bool *budget_refused);
+
+// ── The seam (Task 6) ─────────────────────────────────────────────────────
+//
+// One call replaces "resolve + 3 expert GEMVs + activation + weighted sum" for a
+// layer. Everything upstream (router, the D2H of ids) and downstream (shared
+// expert) stays with the family.
+
+// The layer's geometry plus its activation. `topk` is the router's k.
+//
+// The two activation launchers are supplied by the FAMILY because every pipeline
+// already has its own device kernel for it (GigaChat's swiglu_f16_kernel is the
+// reference shape). Inventing a neutral one here would mean a new device TU for
+// arithmetic the families already run — and the seam must not become a second
+// place where an expert's activation is defined.
+using GatedActFn = cudaError_t (*)(cudaStream_t, const __half *gate,
+                                  const __half *up, int n, float limit,
+                                  __half *out);
+using UngatedActFn =
+    cudaError_t (*)(cudaStream_t, const __half *in, int n, __half *out);
+
+// The family's weighted sum over the per-expert rows: out[h] =
+// sum_e coeffs[e] * rows[e*n + h], f32 accumulate ascending. Every family
+// already has this kernel (moe_weighted_sum_kernel / RunUltraMoeWeightedSum), so
+// the seam applies the SAME arithmetic the pre-hybrid path did instead of
+// re-deriving it. `coeffs` is a device array of `count` floats.
+using WeightedSumFn = cudaError_t (*)(cudaStream_t, const __half *rows,
+                                      const float *coeffs, int count, int n,
+                                      float *out);
+
+struct RoutedMoeSpec {
+    MoeShape shape;
+    int topk = 0;
+    int experts_per_layer = 0;
+    GatedActFn gated_act = nullptr;      // required for Activation::kSiluGated
+    UngatedActFn ungated_act = nullptr;  // required for Activation::kRelu2Ungated
+    WeightedSumFn weighted_sum = nullptr;  // required whenever an expert is on the GPU
+};
+
+// What one Infer run moved, for the instruments. Reset by the model per run.
+struct MoeStats {
+    std::int64_t layers = 0;
+    std::int64_t experts_cpu = 0, experts_gpu = 0, experts_dropped = 0;
+    std::int64_t cpu_bytes = 0, gpu_bytes = 0;
+    std::int64_t budget_refusals = 0;
+    double cpu_ms = 0.0, gpu_wait_ms = 0.0, merge_ms = 0.0, handoff_ms = 0.0;
+
+    // Streamed bytes over the CPU's own wall time: the number that says whether
+    // the host side is running at memory speed or at decode speed.
+    double CpuGbps() const
+    {
+        return cpu_ms > 0.0 ? static_cast<double>(cpu_bytes) / 1e6 / cpu_ms : 0.0;
+    }
+    void Reset() { *this = MoeStats{}; }
+};
+
+struct HybridContext;
+// Creates the context: the pool (threads <= 0 => physical cores, capped by
+// LSX_CPU_MOE_THREADS), the pinned handoff and the device scratch.
+bool InitHybridContext(HybridContext **out, int threads, int max_topk,
+                       const RoutedMoeSpec &spec, std::string *error);
+void FreeHybridContext(HybridContext *ctx);
+
+// The pool and the configuration, so a caller can size or log without reaching
+// into the opaque struct.
+ThreadPool *HybridPool(HybridContext *ctx);
+MoeStats &HybridStats(HybridContext *ctx);
+// LSX_CPU_MOE: "off" forces the pre-hybrid all-GPU path, "all-cpu" forces every
+// resolvable expert onto the host. Unset/anything else = automatic placement.
+// These exist for the parity gate (both extremes must agree on top-1) and for
+// diagnosis; they are not operator speed knobs.
+void SetHybridMode(HybridContext *ctx, bool force_all_gpu, bool force_all_cpu);
+// The host byte budget for one layer (acquired from the governor by the family).
+void SetHybridCpuBudget(HybridContext *ctx, std::int64_t bytes);
+
+// Resolves one router id to a Placement. Returns false when the id cannot be
+// resolved at all (the caller then leaves the Placement invalid).
+using PlacementResolver =
+    bool (*)(void *user, int layer, int id, Placement *out);
+
+// Runs one layer's routed experts.
+//
+//   d_ids, d_coeffs  the router's device output, length spec.topk
+//   d_x              the layer's f16 activation, width spec.shape.in
+//   d_routed         [spec.shape.out] f32, OVERWRITTEN (the callee zeroes it)
+//
+// Returns cudaSuccess and publishes the complete routed sum, or an error with
+// d_routed untouched. An observed `abort` short-circuits before anything is
+// copied back.
+//
+// The GPU hit-subset and the CPU cold-subset run concurrently; the two partial
+// sums are merged on the host (H adds) and one row is copied back.
+cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int layer,
+                               const RoutedMoeSpec &spec, const int *d_ids,
+                               const float *d_coeffs, const __half *d_x,
+                               float *d_routed, PlacementResolver resolve,
+                               void *resolve_user,
+                               const std::atomic<bool> *abort);
 
 } // namespace moe
 } // namespace cpu
