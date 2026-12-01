@@ -1127,6 +1127,15 @@ lsx_add_test(NAME test_pread_pool LINK lsxcommon)
 # a registration to it.
 set_tests_properties(test_pread_pool PROPERTIES LABELS fast)
 
+# ── Host CPU worker pool (AVX-512 routed-expert backend, host-only) ─────
+# LSX_CPU_MOE_THREADS caps the pool: this target constructs size-1, size-8 and
+# clamped-to-max pools, and without the cap the last one would spawn 256 threads
+# inside a -j24 fast sweep.
+lsx_add_test(NAME test_cpu_thread_pool LINK lsxcommon)
+set_tests_properties(test_cpu_thread_pool PROPERTIES
+                     LABELS fast
+                     ENVIRONMENT "LSX_CPU_MOE_THREADS=8")
+
 # ── Neutral elementwise cast kernels (dedup Ф3, one per direction) ──────
 lsx_add_cuda_test(NAME test_kernels_common LABEL inference)
 

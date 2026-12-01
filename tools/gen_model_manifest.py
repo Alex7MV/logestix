@@ -948,7 +948,7 @@ _NON_MODEL_TESTS = frozenset({
     "test_model_factory", "test_model_independence_guard", "test_model_integrity", "test_model_runtime",
     "test_model_suite_guard", "test_mosaic_frontend_route", "test_mosaic_network", "test_nvfp4_pack",
     "test_nvfp4_scale", "test_parity_selfcheck_naming_guard", "test_path_registry", "test_perf_baseline",
-    "test_perf_baseline_logic", "test_perf_knobs_apply", "test_pread_pool", "test_prompt_bridge",
+    "test_perf_baseline_logic", "test_perf_knobs_apply", "test_pread_pool", "test_cpu_thread_pool", "test_prompt_bridge",
     "test_resource_governor", "test_runtime_tuner", "test_safetensors", "test_sampling",
     "test_schema_views", "test_stream_read_ceiling", "test_stream_scratch", "test_tokenizer",
     "test_tokenizer_arrows", "test_tokenizer_vocab_contract", "test_tool_format", "test_vram_estimate",
