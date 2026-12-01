@@ -357,6 +357,7 @@ target_link_libraries(lsxcommon_qwen_cu
     lsx_dep_includes
 )
 add_library(lsxcommon_moe_cu OBJECT
+    src/lsx_kernels_moe_act.cu
     src/lsx_moe_inference.cu
     src/qwen_moe_inference_pipeline.cu
     src/lsx_moe_inference_pipeline.cu

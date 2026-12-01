@@ -1157,6 +1157,15 @@ set_tests_properties(test_cpu_moe_expert PROPERTIES
 lsx_add_test(NAME test_cpu_moe_hybrid_split LINK lsxcommon)
 set_tests_properties(test_cpu_moe_hybrid_split PROPERTIES LABELS fast)
 
+# ── Placement parity gate: all-GPU vs all-CPU vs auto ──────────────────
+# The reference is the PRE-HYBRID device path, so this compares two placements
+# of one expert definition rather than two implementations of it.
+lsx_add_test(NAME test_host_moe_parity LINK lsxcommon)
+set_tests_properties(test_host_moe_parity PROPERTIES
+                     LABELS inference
+                     RESOURCE_LOCK gpu
+                     ENVIRONMENT "LSX_CPU_MOE_THREADS=8")
+
 # ── Hybrid seam: the host<->device handoff (uses a real device) ─────────
 lsx_add_test(NAME test_cpu_moe_hybrid_seam LINK lsxcommon)
 set_tests_properties(test_cpu_moe_hybrid_seam PROPERTIES
