@@ -1136,6 +1136,10 @@ set_tests_properties(test_cpu_thread_pool PROPERTIES
                      LABELS fast
                      ENVIRONMENT "LSX_CPU_MOE_THREADS=8")
 
+# ── Host NVFP4 row dot (AVX-512 + scalar fallback, host-only) ───────────
+lsx_add_test(NAME test_cpu_moe_gemv LINK lsxcommon)
+set_tests_properties(test_cpu_moe_gemv PROPERTIES LABELS fast)
+
 # ── Neutral elementwise cast kernels (dedup Ф3, one per direction) ──────
 lsx_add_cuda_test(NAME test_kernels_common LABEL inference)
 
