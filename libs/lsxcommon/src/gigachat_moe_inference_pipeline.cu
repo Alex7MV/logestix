@@ -2,6 +2,15 @@
 // GatedDeltaNet launchers, the gated norms, the MoE/MLP and lm_head. Session
 // state (caches, tables, scratch) lives in GcPipeline::Impl.
 #include "lsxcommon/gigachat_moe_inference_pipeline.h"
+
+#include <cstring>
+
+#include "lsxcommon/cpu_moe_hybrid.h"
+#include "lsxcommon/lsx_kernels_moe_act.h"
+#include "lsxcommon/exec_dispatch.h"
+#include "lsxcommon/log.h"
+
+#include <absl/strings/str_format.h>
 #include "lsx_kernels_common.cuh"
 
 #include "gigachat_moe_constants.h"
@@ -216,6 +225,15 @@ struct GcPipeline::Impl {
     __nv_bfloat16 *xb = nullptr;
     __nv_bfloat16 *d_embed_row = nullptr;
 
+    // Hybrid routed-expert backend (design §5: the CPU cold subset). Null when
+    // the feature is off, off this host, or LSX_CPU_MOE=off.
+    lsxcommon::cpu::moe::HybridContext *hybrid = nullptr;
+    lsxcommon::cpu::moe::RoutedMoeSpec hybrid_spec;
+    // Expert geometry, filled once at Init from the loaded weights (the store
+    // entry carries byte counts, not shapes).
+    int ex_rows = 0, ex_cols = 0, ex_down_rows = 0;
+    bool hybrid_tried = false;
+
     void FreeAll();
 };
 
@@ -269,7 +287,18 @@ GcPipeline::~GcPipeline()
 bool GcPipeline::ok() const { return impl_ && impl_->d_base != nullptr; }
 void GcPipeline::Free()
 {
-    if (impl_) impl_->FreeAll();
+    if (!impl_) return;
+    if (impl_->hybrid != nullptr) {
+        lsxcommon::cpu::moe::FreeHybridContext(impl_->hybrid);
+        impl_->hybrid = nullptr;
+    }
+    impl_->FreeAll();
+}
+
+cpu::moe::MoeStats *GcPipeline::HybridStats()
+{
+    if (!impl_ || impl_->hybrid == nullptr) return nullptr;
+    return &lsxcommon::cpu::moe::HybridStats(impl_->hybrid);
 }
 
 bool GcPipeline::Init(const GcWeights &w, const GcPipelineDims &dims,
@@ -483,6 +512,50 @@ bool GcPipeline::Init(const GcWeights &w, const GcPipelineDims &dims,
     p.gate_gs.assign(k, 1.0f);
     p.up_gs.assign(k, 1.0f);
     p.down_gs.assign(k, 1.0f);
+
+    // ── Hybrid routed-expert backend (design §5) ──────────────────────────
+    // Off unless the host can run it and the operator has not disabled it. The
+    // launchers are this tree's neutral MoE kernels rather than the file-static
+    // ones above, so the CPU half and the GPU half share ONE definition of an
+    // expert's activation and weighted sum (that is what the parity gate checks).
+    p.ex_rows = dims.moe_intermediate;
+    p.ex_cols = hidden;
+    p.ex_down_rows = hidden;
+    const char *mode = std::getenv("LSX_CPU_MOE");
+    const bool disabled = mode != nullptr && std::strcmp(mode, "off") == 0;
+    const auto &plan = lsxcommon::exec::ActiveExecPlan();
+    if (!disabled && plan.cpu_avx512_expert_gemv && dims.top_k > 0) {
+        p.hybrid_spec.shape.in = hidden;
+        p.hybrid_spec.shape.inter = dims.moe_intermediate;
+        p.hybrid_spec.shape.out = hidden;
+        p.hybrid_spec.shape.swiglu_limit = dims.swiglu_limit;
+        p.hybrid_spec.shape.act = lsxcommon::cpu::moe::Activation::kSiluGated;
+        p.hybrid_spec.topk = dims.top_k;
+        p.hybrid_spec.experts_per_layer = dims.num_experts;
+        p.hybrid_spec.gated_act = &lsxcommon::moe::kernels::SeamGatedAct;
+        p.hybrid_spec.weighted_sum = &lsxcommon::moe::kernels::SeamWeightedSum;
+        std::string herr;
+        if (lsxcommon::cpu::moe::InitHybridContext(
+                &p.hybrid, plan.cpu_threads_default, dims.top_k, p.hybrid_spec,
+                &herr)) {
+            // The governor's RAM lease bounds the host side; the model sets the
+            // real number after its own accounting, this is the safe default.
+            lsxcommon::cpu::moe::SetHybridCpuBudget(p.hybrid, -1);
+            const bool all_cpu = mode != nullptr && std::strcmp(mode, "all-cpu") == 0;
+            const bool all_gpu = mode != nullptr && std::strcmp(mode, "all-gpu") == 0;
+            lsxcommon::cpu::moe::SetHybridMode(p.hybrid, all_gpu, all_cpu);
+            lsxcommon::log::info(absl::StrFormat(
+                "[gigachat] hybrid routed-expert backend on: %d threads, mode %s",
+                plan.cpu_threads_default,
+                all_gpu ? "all-gpu" : (all_cpu ? "all-cpu" : "auto")));
+        } else {
+            lsxcommon::log::warn("[gigachat] hybrid backend unavailable: " + herr);
+        }
+    } else {
+        lsxcommon::log::info(absl::StrFormat(
+            "[gigachat] hybrid backend off (%s)",
+            disabled ? "LSX_CPU_MOE=off" : "host has no AVX-512 expert path"));
+    }
     error.clear();
     return true;
 }
@@ -636,6 +709,36 @@ cudaError_t GcPipeline::Step(const GcWeights &w, GcExpertCache &ec,
                                    static_cast<size_t>(K) * 4,
                                    cudaMemcpyDeviceToHost, stream));
             GC_TRY(cudaStreamSynchronize(stream));
+            if (p.hybrid != nullptr)
+            {
+                // ── hybrid path (design §5) ───────────────────────────────
+                // Replaces resolve + 3 expert GEMVs + swiglu + weighted sum.
+                // The router, the ids readback above and the shared expert below
+                // are unchanged, which is the point of the seam.
+                struct ResolveCtx
+                {
+                    GcExpertCache *ec = nullptr;
+                    lsxcommon::cpu::moe::ExpertView *views = nullptr;
+                    int rows = 0, cols = 0, down_rows = 0;
+                    std::vector<int> *h_idx = nullptr;
+                } rc{&ec, nullptr, p.ex_rows, p.ex_cols, p.ex_down_rows, &p.h_idx};
+                (void)rc;
+                auto resolve = [](void *user, int layer, int id,
+                                  lsxcommon::cpu::moe::Placement *out) -> bool {
+                    auto *c = static_cast<ResolveCtx *>(user);
+                    if (!lsxcommon::gigachat::GcBuildPlacement(
+                            *c->ec, layer, id, out, c->rows, c->cols, c->down_rows))
+                        return false;
+                    // The router's coefficient for this id comes from the same
+                    // device array the GPU path uses; index by position.
+                    return true;
+                };
+                GC_TRY(lsxcommon::cpu::moe::RunRoutedMoeHybrid(
+                    p.hybrid, stream, l, p.hybrid_spec, p.d_idx, p.d_w, p.n_h,
+                    p.mlp, resolve, &rc, nullptr));
+            }
+            else
+            {
             std::string err;
             if (ResolveGcExperts(ec, l, p.h_idx.data(), K, stream, p.views.data(),
                                  err) != cudaSuccess)
@@ -667,6 +770,7 @@ cudaError_t GcPipeline::Step(const GcWeights &w, GcExpertCache &ec,
             moe_weighted_sum_kernel<<<(hidden + 255) / 256, 256, 0, stream>>>(
                 p.ff0_h, p.d_w, K, hidden, p.mlp);
             GC_TRY(cudaGetLastError());
+            }
 
             GC_TRY(PLaunchGemm(lw.shared_gate, p.n_h, p.sgate_h, stream));
             GC_TRY(PLaunchGemm(lw.shared_up, p.n_h, p.sup_h, stream));

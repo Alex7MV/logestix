@@ -18,7 +18,29 @@
   "preferred_profile": "nvfp4",
   "profiles": {
     "nvfp4": {
-      "status": "not-built"
+      "status": "built",
+      "artifact": {
+        "sha256": "09db0cafa0f378273d502e580b7bca6e0974dda0fc02dc778b792ae6925be039",
+        "bytes": 3271536,
+        "tree_bytes": 312458883332,
+        "planes": 24795,
+        "store": "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16/nvfp4"
+      },
+      "codecs": [
+        "f32",
+        "bf16",
+        "nvfp4"
+      ],
+      "codec_mask": 35,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "date": "2026-12-01"
+        }
+      },
+      "notes": "hybrid-cpu-expert placement (numeric-contract §1.2, class R1): rel-L2 2.26e-03 vs the all-GPU reference, declared bound 5e-3, top-1 and top-5 MATCH; SelfCheck Paris with 3 bit-identical cycles. Canonical 2048-token perf 1.78 t/s (experts streamed into device slots) vs 1.74 t/s with the routed experts on the host (separate perf row, mode cpu-moe): the design's >=2.3 band is NOT met and the host placement is slightly slower here. Attribution in docs/open-tasks/live/models/nemotron-3-ultra-550b-a55b.md N7/N8: top-22 narrow latent-width experts x 48 layers means the seam's per-layer fixed cost dominates where the 708B's 7168-wide experts let the host's bandwidth advantage dominate."
     }
   },
   "lifecycle_tu": [
@@ -60,7 +82,8 @@
       "test_nemotron_ultra_mcp_selfcheck"
     ],
     "perf": [
-      "test_perf_baseline_nemotron_ultra"
+      "test_perf_baseline_nemotron_ultra",
+      "test_perf_baseline_nemotron_ultra_cpu_moe"
     ]
   },
   "perf": {
@@ -117,6 +140,9 @@
     "test_nemotron_ultra_mcp_selfcheck": {
       "form": "parity",
       "kind": "mcp"
+    },
+    "test_perf_baseline_nemotron_ultra_cpu_moe": {
+      "filter": "perf baseline: nemotron-ultra-550b-a55b-cpu-moe"
     }
   },
   "tool_roundtrip": true,

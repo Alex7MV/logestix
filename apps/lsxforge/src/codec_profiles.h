@@ -58,9 +58,17 @@ CodecProfile ResolveCodecProfile(CodecProfile p);
 // The planes this profile intends to write for `layers` layers. Empty when the
 // profile is not implemented for that pipeline yet, which is how an
 // unimplemented profile is refused before any work happens rather than after.
+//
+// `fp8_passthrough` says the pipeline preserves SOURCE F8_E4M3 dense planes
+// verbatim (a checkpoint already carrying FP8 MLA projections with their E8M0
+// tile scales, which the family reads on the fly). DeepSeek-V4-Pro ships 42
+// such tensors per six shards — its `attn.wq_a/wq_b/wkv/wo_a/wo_b` — and
+// without this the nvfp4 declaration is 35 while the tree legitimately holds
+// 51, so the promised-vs-actual cross-check fails a correct conversion.
 std::vector<lsx::storage::PlaneDecl> DeclaredPlanes(CodecProfile p,
                                                    PipelineKind kind,
-                                                   int layers);
+                                                   int layers,
+                                                   bool fp8_passthrough = false);
 
 // True when the selected pipeline's converter takes a codec profile at all.
 // Exactly four families do (`ConvertPhiModel`, `ConvertDoryModel`,
@@ -69,6 +77,14 @@ std::vector<lsx::storage::PlaneDecl> DeclaredPlanes(CodecProfile p,
 // has to be refused for those pipelines before the conversion runs: the
 // converter would not fail, it would write a tree that disagrees with its label.
 bool PipelineConsumesProfile(Pipeline p);
+
+// True when the pipeline preserves SOURCE F8_E4M3 dense planes verbatim instead
+// of quantizing them: DeepSeek-V4-Pro / V4.1 carry FP8 MLA projections with
+// their own E8M0 tile scales, and `Converter::Run` passes them through
+// (`converter.cpp`, the `F8_E4M3 && !src_scale.empty()` branch). A profile that
+// did not declare that would report fewer codecs than the tree holds and fail
+// its own promised-vs-actual cross-check on a correct conversion.
+bool PipelineKeepsFp8(Pipeline p);
 
 // Empty when `profile` may be produced by `pipeline`; otherwise the reason to
 // print before any work starts. `kDefault` resolves to nvfp4 first, so a

@@ -19,6 +19,12 @@
 #include "lsxcommon/gigachat_moe_inference_attn.h"
 #include "lsxcommon/gigachat_moe_load.h"
 
+// The hybrid backend's instruments. Declared, not included: this header is
+// reachable from .cu files, and a pointer return is all the model needs.
+namespace lsxcommon::cpu::moe {
+struct MoeStats;
+}
+
 namespace lsxcommon::gigachat {
 
 // RoPE / YaRN parameters of one variant. The defaults are GigaChat3.5's
@@ -101,6 +107,12 @@ public:
     // Runs one decode token at position `pos` and writes F32 logits [vocab].
     cudaError_t Step(const GcWeights &w, GcExpertCache &ec, int token_id,
                      int pos, float *logits, cudaStream_t stream);
+
+    // The routed-expert placement instruments of the hybrid backend, or nullptr
+    // when it did not start (no AVX-512 host path, or LSX_CPU_MOE=off). The
+    // counters accumulate across Step calls, so a caller resets them before a
+    // run and prints them once after: one line describes one Infer.
+    cpu::moe::MoeStats *HybridStats();
 
 private:
     struct Impl;

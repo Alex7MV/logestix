@@ -203,6 +203,11 @@ add_library(lsxcommon STATIC
     src/runtime_tuner.cpp
     src/schema.cpp
     src/pread_pool.cpp
+    src/cpu_thread_pool.cpp
+    src/cpu_moe_gemv.cpp
+    src/cpu_moe_expert.cpp
+    src/cpu_moe_hybrid.cpp
+    src/cpu_moe_hybrid_seam.cpp
     src/arrow_tree_verify.cpp
     src/tokenizer.cpp
     src/tokenizer_arrows.cpp
@@ -352,6 +357,7 @@ target_link_libraries(lsxcommon_qwen_cu
     lsx_dep_includes
 )
 add_library(lsxcommon_moe_cu OBJECT
+    src/lsx_kernels_moe_act.cu
     src/lsx_moe_inference.cu
     src/qwen_moe_inference_pipeline.cu
     src/lsx_moe_inference_pipeline.cu

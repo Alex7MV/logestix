@@ -1,5 +1,7 @@
 #include "lsxcommon/model_runtime.h"
 
+#include <cstdio>
+
 #include <absl/strings/ascii.h>
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_format.h>
@@ -172,6 +174,20 @@ gpu::InferenceResult RunParisSelfCheck(IModel &model, const ModelRequest &req,
             static_cast<unsigned long long>(h),
             static_cast<unsigned>(r.final_logits.size()),
             static_cast<int>(r.first_gen_tok_id)));
+        // LSX_SELFCHECK_DUMP=<path> writes the raw logits. The hash above is the
+        // right instrument for a bit-exactness gate and the wrong one for
+        // measuring how far apart two placements are: one bit in the last place
+        // changes it completely, so a parity bound on rel-L2 needs the vectors.
+        if (const char *dump = std::getenv("LSX_SELFCHECK_DUMP"); dump && *dump) {
+            if (FILE *f = std::fopen(dump, "wb")) {
+                std::fwrite(r.final_logits.data(), sizeof(float),
+                            r.final_logits.size(), f);
+                std::fclose(f);
+                lsxcommon::log::info(absl::StrFormat(
+                    "[selfcheck] logits dumped to %s (%u floats)", dump,
+                    static_cast<unsigned>(r.final_logits.size())));
+            }
+        }
         const char *expect = std::getenv("LSX_SELFCHECK_EXPECT_HASH");
         if (expect && *expect) {
             const uint64_t want = std::strtoull(expect, nullptr, 16);

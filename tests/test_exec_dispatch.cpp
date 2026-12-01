@@ -129,3 +129,41 @@ TEST_CASE("ActiveExecPlan follows the active target, override included")
     exec::ResetActiveExecPlanForTesting();
     hw::ResetActiveTargetForTesting();
 }
+
+// ── The host CPU MoE capability (design §5.7) ─────────────────────────────
+//
+// This is a property of the MACHINE, not of the card in it: the same 5090 pairs
+// with an EPYC that has AVX-512 and with a box that does not. So the flag must
+// agree across every GPU row on one host, and it must be false on an arch the
+// tree does not support (an empty row may not silently gain a capability).
+TEST_CASE("exec plan: the host CPU FFN capability does not depend on the GPU")
+{
+    const auto nv120 = lsxcommon::exec::ResolveExecPlan(
+        lsxcommon::hw::TargetFromId("nvidia:sm_120", nullptr));
+    const auto nv86 = lsxcommon::exec::ResolveExecPlan(
+        lsxcommon::hw::TargetFromId("nvidia:sm_86", nullptr));
+    const auto cpu = lsxcommon::exec::ResolveExecPlan(
+        lsxcommon::hw::TargetFromId("cpu:avx512+bf16+vnni", nullptr));
+    const auto neon = lsxcommon::exec::ResolveExecPlan(
+        lsxcommon::hw::TargetFromId("cpu:neon+dotprod", nullptr));
+    const auto unsupported = lsxcommon::exec::ResolveExecPlan(
+        lsxcommon::hw::TargetFromId("nvidia:sm_80", nullptr));
+
+    // Same answer on two different GPU rows.
+    CHECK(nv120.cpu_avx512_expert_gemv == nv86.cpu_avx512_expert_gemv);
+    CHECK(nv120.cpu_moe_hybrid == nv86.cpu_moe_hybrid);
+    CHECK(nv120.cpu_threads_default == nv86.cpu_threads_default);
+
+    // The hybrid needs a device to split with, so a cpu:* row never has it.
+    CHECK_FALSE(cpu.cpu_moe_hybrid);
+    CHECK_FALSE(neon.cpu_moe_hybrid);
+    // ... and a neon host has no AVX-512 FFN at all.
+    CHECK_FALSE(neon.cpu_avx512_expert_gemv);
+    CHECK(cpu.cpu_avx512_expert_gemv);
+
+    // An arch this tree does not support keeps an EMPTY row: no capability.
+    CHECK_FALSE(unsupported.cpu_avx512_expert_gemv);
+    CHECK_FALSE(unsupported.cpu_moe_hybrid);
+
+    CHECK(nv120.cpu_threads_default >= 1);
+}

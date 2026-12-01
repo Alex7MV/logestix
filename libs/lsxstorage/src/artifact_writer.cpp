@@ -168,6 +168,13 @@ uint64_t EmitArtifact(const ArtifactSpec &spec, const fs::path &artifact_dir,
             digests.emplace_back();          // not digested (meta planes)
             continue;
         }
+        // A caller that already hashed the plane (the scan must read every
+        // byte anyway) hands the digest over; re-reading 374 GB to compute it
+        // again is the difference between a 19-minute scan and a 70-minute one.
+        if (decl.sha256.size() == 32) {
+            digests.push_back(decl.sha256);
+            continue;
+        }
         std::string hash_error;
         const auto d = Sha256::OfFile((artifact_dir / decl.path).string(), &hash_error);
         if (!hash_error.empty()) return fail(hash_error);

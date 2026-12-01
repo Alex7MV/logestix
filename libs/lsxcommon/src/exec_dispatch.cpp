@@ -7,12 +7,24 @@
 
 #include "lsxcommon/exec_dispatch.h"
 
+#include "lsxcommon/cpu_moe.h"
+#include "lsxcommon/cpu_thread_pool.h"
+
 #include <mutex>
 
 namespace lsxcommon {
 namespace exec {
 
 namespace {
+
+// One cached CPUID probe for the whole process. Deliberately a cache and not a
+// device query: ResolveExecPlan stays pure for the GPU rows, so the whole table
+// is still testable on a box with no accelerator attached.
+bool HostAvx512Once()
+{
+    static const bool ok = cpu::moe::HostHasAvx512();
+    return ok;
+}
 
 // Shared geometry for every NVIDIA target: one W8A16 kernel, one tile, so the
 // bits do not depend on which card is installed. Sized for the 99 KB tier.
@@ -72,8 +84,16 @@ void FillBlackwell(ExecPlan *p)
 // CPU row: the neutral host kernels exist for F32 only. Every accelerator flag
 // stays false, so a `.fb` declaring I8/BF16 on a CPU target is refused by the
 // capability mask and never reaches a kernel that would emulate it.
-void FillCpu(ExecPlan *)
+void FillCpu(ExecPlan *p, const hw::HardwareTarget &t)
 {
+    // For a cpu:* row the TARGET is the CPU, so its own arch spelling is the
+    // authority — not this process's CPUID. A cpu:neon target describes a Jetson,
+    // and asking the host "do you have AVX-512?" would answer for the machine
+    // that happens to be running the table.
+    p->cpu_avx512_expert_gemv = t.arch.rfind("avx512", 0) == 0;
+    // No device to split a layer with, so the hybrid placement is off.
+    p->cpu_moe_hybrid = false;
+    p->cpu_threads_default = cpu::PhysicalCoreCount();
 }
 
 } // namespace
@@ -94,11 +114,20 @@ ExecPlan ResolveExecPlan(const hw::HardwareTarget &t)
         // before a kernel is asked for anything.
         break;
     case hw::Vendor::kCpu:
-        FillCpu(&p);
+        FillCpu(&p, t);
         break;
     case hw::Vendor::kAmd:
     case hw::Vendor::kUnknown:
         break;
+    }
+    // The host's ability to compute routed experts is INDEPENDENT of the device
+    // row: the same 5090 pairs with an EPYC that has AVX-512 and with a box that
+    // does not. Filled only for a row that actually exists (smem>0 marks a real
+    // nvidia row), so an unsupported arch still refuses at the codec gate.
+    if (t.vendor == hw::Vendor::kNvidia && p.smem_per_block_bytes > 0) {
+        p.cpu_avx512_expert_gemv = HostAvx512Once();
+        p.cpu_moe_hybrid = p.cpu_avx512_expert_gemv;
+        p.cpu_threads_default = cpu::PhysicalCoreCount();
     }
     return p;
 }

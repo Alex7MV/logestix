@@ -1127,6 +1127,59 @@ lsx_add_test(NAME test_pread_pool LINK lsxcommon)
 # a registration to it.
 set_tests_properties(test_pread_pool PROPERTIES LABELS fast)
 
+# ── Host CPU worker pool (AVX-512 routed-expert backend, host-only) ─────
+# LSX_CPU_MOE_THREADS caps the pool: this target constructs size-1, size-8 and
+# clamped-to-max pools, and without the cap the last one would spawn 256 threads
+# inside a -j24 fast sweep.
+lsx_add_test(NAME test_cpu_thread_pool LINK lsxcommon)
+set_tests_properties(test_cpu_thread_pool PROPERTIES
+                     LABELS fast
+                     ENVIRONMENT "LSX_CPU_MOE_THREADS=8")
+
+# ── Host NVFP4 row dot (AVX-512 + scalar fallback, host-only) ───────────
+lsx_add_test(NAME test_cpu_moe_gemv LINK lsxcommon)
+set_tests_properties(test_cpu_moe_gemv PROPERTIES LABELS fast)
+
+# ── Host routed-expert FFN, both activation variants (host-only) ────────
+# The expert test builds 7168x2048 projections, so it gets the pool cap for the
+# same reason the thread-pool test does.
+lsx_add_test(NAME test_cpu_moe_expert LINK lsxcommon)
+# lsxcommon/src for nvfp4_codec.h and nvfp4_scale.h: the fixture decodes through
+# the CANONICAL codecs, because a local copy of the E4M3 table is exactly what
+# test_nvfp4_scale's single-source guard forbids (it caught this file).
+target_include_directories(test_cpu_moe_expert PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+set_tests_properties(test_cpu_moe_expert PROPERTIES
+                     LABELS fast
+                     ENVIRONMENT "LSX_CPU_MOE_THREADS=8")
+
+# ── Host/GPU expert placement policy (host-only, no CUDA) ───────────────
+lsx_add_test(NAME test_cpu_moe_hybrid_split LINK lsxcommon)
+set_tests_properties(test_cpu_moe_hybrid_split PROPERTIES LABELS fast)
+
+# ── GigaChat4-708B adapter for the hybrid backend (host-only) ──────────
+lsx_add_test(NAME test_cpu_moe_gigachat_adapter LINK lsxcommon)
+# lsxcommon/src for the family's expert-cache header (a src-side header).
+target_include_directories(test_cpu_moe_gigachat_adapter PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+set_tests_properties(test_cpu_moe_gigachat_adapter PROPERTIES LABELS fast)
+
+# ── Placement parity gate: all-GPU vs all-CPU vs auto ──────────────────
+# The reference is the PRE-HYBRID device path, so this compares two placements
+# of one expert definition rather than two implementations of it.
+lsx_add_test(NAME test_host_moe_parity LINK lsxcommon)
+set_tests_properties(test_host_moe_parity PROPERTIES
+                     LABELS inference
+                     RESOURCE_LOCK gpu
+                     ENVIRONMENT "LSX_CPU_MOE_THREADS=8")
+
+# ── Hybrid seam: the host<->device handoff (uses a real device) ─────────
+lsx_add_test(NAME test_cpu_moe_hybrid_seam LINK lsxcommon)
+set_tests_properties(test_cpu_moe_hybrid_seam PROPERTIES
+                     LABELS inference
+                     RESOURCE_LOCK gpu
+                     ENVIRONMENT "LSX_CPU_MOE_THREADS=8")
+
 # ── Neutral elementwise cast kernels (dedup Ф3, one per direction) ──────
 lsx_add_cuda_test(NAME test_kernels_common LABEL inference)
 

@@ -22,6 +22,7 @@
 
 #include <cuda_runtime.h>
 
+#include "lsxcommon/cpu_moe_hybrid.h"
 #include "lsxcommon/expert_device_cache.h"
 #include "lsxcommon/expert_store.h"
 #include "lsxcommon/gpu_perf.h"
@@ -199,6 +200,38 @@ GcExpertView ResolveGcExpertView(GcExpertCache &cache, int layer, int eid,
 cudaError_t ResolveGcExperts(GcExpertCache &cache, int layer, const int *top_ids,
                              int k, cudaStream_t stream, GcExpertView *out,
                              std::string &error);
+
+// ── Hybrid backend adapter (design §5.7) ──────────────────────────────────
+//
+// Turns one (layer, expert) of this family's store into the neutral Placement the
+// CPU/GPU seam consumes. Host-only: no CUDA call, no staging — a device-resident
+// expert is reported through the cache's own h_slot_of, so "on_device" and "what
+// the GPU will actually read" cannot drift apart.
+//
+// `rows`/`cols` are the layer's gate/up geometry and `down_rows` the down
+// projection's output width, supplied by the caller because the store entry does
+// not carry shapes. Returns false (leaving `out` untouched) for an invalid id or
+// a non-MoE layer, which is how a hash-style -1 never reaches an index.
+bool GcBuildPlacement(const GcExpertCache &cache, int layer, int id,
+                      cpu::moe::Placement *out, int rows = 0, int cols = 0,
+                      int down_rows = 0);
+
+// Advisory warm of the routed-expert tree, for the hybrid path (design §5.4).
+//
+// The GPU path pins; the host path cannot (361 GB of locked memory would starve
+// the page cache it reads from). What it needs instead is the tree resident
+// BEFORE the first token, or a cold start pays an NVMe read of the whole set.
+// This walks the layer directories in order and issues
+// posix_fadvise(POSIX_FADV_WILLNEED) — advisory, non-blocking, never a pin.
+//
+// `budget_bytes` bounds the advice (<= 0: no bound). Returns the bytes advised
+// and the milliseconds spent, both for the load log; never fails.
+struct GcWarmResult {
+    int64_t advised_bytes = 0;
+    double ms = 0.0;
+    int layers = 0;
+};
+GcWarmResult WarmGcExpertStore(const GcExpertStore &store, int64_t budget_bytes);
 
 } // namespace lsxcommon::gigachat
 

@@ -71,3 +71,84 @@ wrong, all caught by the real-weight probe and not by the green synthetic suite:
   `integrity::VerifyAllTensorReads`**, which reads all 51 023 tensors into heap
   vectors — a second full 1.1 TB pass. If another family ever needs the same, the
   helper wants a scoped form rather than being skipped ad hoc.
+
+### N7. Host-CPU routed experts: correct and slower — 1.25x the target's wall time
+
+Design `docs/superpowers/specs/2026-11-30-host-cpu-moe-backend-design.md`
+(§8 item 3 asks for ≥ 2.3 t/s from 1.78). Numeric class:
+`docs/numeric-contract.md` §1.2 (`hybrid-cpu-expert`, R1, rel-L2 ≤ 5e-3 with
+mandatory top-1/top-5 parity).
+
+**Correctness: PASS, measured on the real 291 GB tree.**
+
+| property | measured |
+|---|---|
+| SelfCheck | `Paris`, top-1 6993, **3 bit-identical cycles** (`83bb4ef566445aa4`) |
+| rel-L2 vs the all-GPU reference (`bd82916c6550a2df`) | **2.26e-03** (bound 5e-3) |
+| top-1 / top-5 | **MATCH / MATCH** (idx 1046, margin 0.34) |
+| resolution | `cpu+gpu+dropped` = layers × top-22 on every MoE layer; dropped 0 |
+
+**Throughput: the band is NOT met, and the sign is the opposite of the 708B's.**
+
+| run | SelfCheck target wall |
+|---|---|
+| `LSX_CPU_MOE` unset (experts stream into 667 device slots) | 262.40 s |
+| `LSX_CPU_MOE=all-cpu` (experts computed host-side) | **328.40 s** |
+
+1.25× SLOWER. This is the "result to report, not a failure to hide" case the
+design's §8 anticipated, and the reason is in this model's geometry rather than
+in the kernel: 24 576 experts at 11.8 MB, top-22, so one token selects 1 056 of
+them — and each expert is a *narrow* 2048→5120→2048 MLP at the latent width.
+The host run pays for all 1 056 serially inside the seam while the GPU path
+streams the same bytes over PCIe with the copies overlapping compute. On the
+708B the same layer won because its expert is 24.8 MB at 7168→2048→7168 — five
+times the bytes per unit of arithmetic, so the host's bandwidth advantage
+dominated instead of being diluted by per-expert overhead.
+
+**What this does and does not say.** It says the host backend is not a win *for
+this model on this box* (32 GB card, 768 GB RAM, the whole expert set resident
+in the page cache). It does not say the layer is unsound: the same code is 1.73×
+faster on the 708B, and the correctness result here is the one that makes it a
+*layer* instead of one model's trick. The actionable lever, if this model is
+ever a target, is the per-expert fixed cost in the seam (one rendezvous plus one
+host->device publish per layer, amortised over 22 narrow experts here against 8
+wide ones there) — not the GEMV.
+
+The canonical 2 048-token row is being measured at its own protocol and lands in
+`tests/perf/perf_baselines.json` as the separate `cpu-moe` row — a band that is
+missed still has to be recorded at the protocol it was predicted at, and the
+SelfCheck wall above is not that measurement.
+
+### N8. Perf row: `cpu-moe` measured at the canonical 2 048 tokens — 1.74 t/s
+
+Release/AOCC tree, GPU otherwise idle, `LSX_CPU_MOE` unset (automatic placement;
+the resolver holds 667 of 55 296 experts, so the host computes nearly everything).
+
+| row | t/s | TTFT |
+|---|---|---|
+| `perf` (canonical: experts stream into device slots) | 1.78 | 13 220 ms |
+| `r3` (canonical, bit-exact) | 1.75 | 13 457 ms |
+| **`cpu-moe`** | **1.74** | 13 764 ms |
+
+**The band (≥ 2.3 t/s) is NOT met; the host placement is 0.98× the canonical
+row**, which agrees with N7's SelfCheck-wall result (328.40 s vs 262.40 s) in
+sign and not in magnitude — the two protocols weight the routed experts very
+differently, and the canonical row is the binding one.
+
+It is a separate row (`mode: "cpu-moe"`); the canonical `perf`/`r3` rows are
+untouched. It exists precisely because a missed band still has to be recorded at
+the protocol it was predicted at: N7's claim would otherwise rest on a SelfCheck
+wall time, which measures a handful of tokens per cycle and is not comparable.
+
+The row carries the `[cpu-moe]` instruments (one line per run, `hit`/`cpu`/`gpu`/
+`dropped`/`cpu_gbps`/`barrier_ms`/`wait_ms`/`submit_ms`/`cpu_ms`/`layers`), the
+same shape the 708B row carries, so a future attempt has the same evidence to
+attribute rather than a bare number.
+
+**Why this model loses where the 708B wins** — the geometry, not the kernel.
+Ultra routes top-22 of 512 per layer over 48 MoE layers, so one token selects
+1 056 experts of 11.8 MB each, and each is a narrow 2048→5120→2048 MLP at the
+latent width. The 708B selects 488 experts of 24.8 MB at 7168→2048→7168: five
+times the bytes per unit of host arithmetic. The seam's per-layer fixed cost (one
+rendezvous, one publish) is amortised over 8 wide experts there and 22 narrow ones
+here, so the host's bandwidth advantage is diluted instead of dominant.

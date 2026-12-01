@@ -66,3 +66,32 @@ NVFP4 tree, 16.1 GB pinned + 547 GB mmap-streamed experts; RTX 5090, CUDA 13.4):
 - L6. The expert device cache is 120 slots of 9216 on this card (16.1 GB pinned
   leaves ~13 GB); the working set per token is 284 expert touches, so the
   streaming is the throughput ceiling.
+
+### R15. > RAM decision table — this tree is the design's other >RAM case
+
+The host-CPU routed-expert backend (design
+`docs/superpowers/specs/2026-11-30-host-cpu-moe-backend-design.md`) covers trees
+of 400B–1T. This model is 555 GB against 750 GB of RAM: it FITS, but only with
+~195 GB of margin for the pinned 16.1 GB plus the rest of the process — so
+whether the whole expert set stays resident under load is a measurement, not an
+arithmetic fact. Its row in the shared table lives in
+`…/deepseek-v4-pro-0813.md` §D6, which is where the rule is argued; the row here
+is the model-specific consequence.
+
+**NOT MEASURED, and the reason is stated rather than papered over:**
+`/mnt/fast_storage/lsx_artifact/mistralai/` does not exist on this box, so the
+converted tree is absent and there is nothing to warm, time or place. The
+canonical row below is from the ingestion (2026-11-02) and still stands:
+
+| row | t/s | note |
+|---|---|---|
+| `perf` | 1.04 | 284 expert touches/token × 71 layers, ~17 GB streamed |
+| `r3` | 1.03 | |
+
+**What the backend would predict for it, if it were ever wired:** 4 routed
+experts per layer at 6144-wide experts (0.53 B/param, ~60 MB per expert) — that
+is 2.4× the 708B's bytes per expert and 4× fewer of them, i.e. the *good* end of
+the geometry axis the 708B sits on and far from Ultra's. The 708B gained 1.73×
+under a page-cache-resident set; this model has ~40 % of its tree likely resident
+and 1/2.4 the arithmetic per byte, so the honest prediction is "somewhere between
+the 708B's win and neutral", and it is a prediction, not a number.

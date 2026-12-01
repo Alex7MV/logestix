@@ -34,6 +34,16 @@ struct PlaneDecl {
     uint64_t codec_bit = 0;
     std::string path;      // relative to the artifact dir; "" for a meta plane
     uint64_t bytes = 0;
+    // Optional pre-computed SHA-256 of the plane. When set (32 bytes), the
+    // emitter uses it instead of re-reading the file.
+    //
+    // Why: the scan that produces this plane list has ALREADY read and hashed
+    // every byte (it must, to classify them), and on a 374 GB tree the
+    // emitter's own digest pass is another full read at ~130 MB/s single-
+    // threaded — 51 minutes of pure wall clock rediscovering a fact the caller
+    // held in hand. Empty means "digest it yourself", which stays the default
+    // for every caller that did not scan.
+    std::vector<uint8_t> sha256;
 };
 
 struct ArtifactSpec {

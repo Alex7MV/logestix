@@ -65,6 +65,21 @@ struct ExecPlan {
     int gemm_tile_m = 0;            // RunW8A16Gemm tile
     int gemm_tile_n = 0;
     int gemm_tile_k = 0;
+
+    // ── the HOST's capability to run routed experts (design §5.7) ─────────
+    //
+    // This is a property of the machine, not of the GPU in it: the same card
+    // pairs with an EPYC that has AVX-512 and with a box that does not. It is
+    // therefore filled from one cached CPUID probe rather than from the device
+    // row, and `cpu_moe_hybrid` is false on a cpu:* row because a CPU target has
+    // no device to split a layer with.
+    //
+    // Placement only. It selects WHICH executor computes an expert, never what
+    // arithmetic that executor performs, so it cannot make a model's bits depend
+    // on a device property (numeric-contract §1.1 item 4).
+    bool cpu_avx512_expert_gemv = false;  // may the host AVX-512 FFN run here?
+    bool cpu_moe_hybrid = false;          // may a layer be split CPU/GPU?
+    int cpu_threads_default = 0;          // physical cores the pool should start
 };
 
 // The table. Pure: no hardware call, so the whole matrix is testable on a host

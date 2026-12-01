@@ -109,6 +109,52 @@ TEST_CASE("emit records the OR of its planes and reads back identically",
     CHECK(r.info.planes[1].bytes == 10);
 }
 
+TEST_CASE("a supplied plane digest is used instead of re-reading the file",
+          "[storage_writer]") {
+    // The scan that builds a plane list has already read and hashed every byte.
+    // Re-deriving the digest in the emitter costs another full pass over the
+    // tree — 51 minutes on the 374 GB GigaChat4 tree — to rediscover a fact the
+    // caller holds. This pins that the supplied digest wins.
+    TempDir d;
+    auto spec = MinimalSpec(d.path());
+    // A digest that CANNOT be the file's real one: if the emitter recomputes,
+    // it overwrites this and the assertion below fails. That is the whole test.
+    const std::vector<uint8_t> supplied(32, 0xAB);
+    spec.planes[0].sha256 = supplied;
+    std::string err;
+    REQUIRE(EmitArtifact(spec, d.path(), &err) != 0);
+    INFO(err);
+
+    const auto r = ReadArtifact(d.path());
+    REQUIRE(r.status == ReadStatus::kOk);
+    REQUIRE(r.info.planes.size() == 2);
+    const std::vector<uint8_t> got(r.info.planes[0].sha256.begin(),
+                                   r.info.planes[0].sha256.end());
+    CHECK(got == supplied);          // supplied wins
+    // The plane with no supplied digest is still hashed normally.
+    CHECK(r.info.planes[1].has_digest);
+    const std::vector<uint8_t> real(r.info.planes[1].sha256.begin(),
+                                    r.info.planes[1].sha256.end());
+    CHECK(real != std::vector<uint8_t>(32, 0));
+}
+
+TEST_CASE("a supplied digest of the wrong length is ignored, not trusted",
+          "[storage_writer]") {
+    // 31 bytes is not a digest. Silently accepting it would write a truncated
+    // vector into artifact.fb and produce a plane that can never verify.
+    TempDir d;
+    auto spec = MinimalSpec(d.path());
+    spec.planes[0].sha256.assign(31, 0xCD);
+    std::string err;
+    REQUIRE(EmitArtifact(spec, d.path(), &err) != 0);
+    const auto r = ReadArtifact(d.path());
+    REQUIRE(r.status == ReadStatus::kOk);
+    const std::vector<uint8_t> got(r.info.planes[0].sha256.begin(),
+                                   r.info.planes[0].sha256.end());
+    CHECK(got != std::vector<uint8_t>(32, 0x00));
+    CHECK(got != std::vector<uint8_t>(31, 0xCD));
+}
+
 TEST_CASE("emit copies the chat template in and digests it", "[storage_writer]") {
     TempDir d, src;
     WriteFile(src.path() / "chat_template.jinja", "{{ messages }}");

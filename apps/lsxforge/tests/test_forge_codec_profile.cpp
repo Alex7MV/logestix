@@ -182,3 +182,38 @@ TEST_CASE("only the four converters that take a profile consume one",
                    Pipeline::kGranite, Pipeline::kMuse})
         CHECK_FALSE(PipelineConsumesProfile(p));
 }
+
+// The FP8-passthrough families. DeepSeek-V4-Pro ships its MLA projections as
+// F8_E4M3 with their own E8M0 tile scales and the converter preserves them
+// verbatim, so the nvfp4 profile must DECLARE that plane. Measured on the real
+// conversion: undeclared it promised 35 (f32,bf16,nvfp4) while the tree held 51
+// (+mxfp8) and the promised-vs-actual cross-check failed a correct 838 GB run.
+TEST_CASE("a family that keeps source FP8 declares the fp8 plane",
+          "[forge_profile]") {
+    uint64_t without = 0, with = 0;
+    for (const auto &p : DeclaredPlanes(CodecProfile::kNvFp4, PipelineKind::kMoe,
+                                       1, /*fp8_passthrough=*/false))
+        without |= p.codec_bit;
+    for (const auto &p : DeclaredPlanes(CodecProfile::kNvFp4, PipelineKind::kMoe,
+                                       1, /*fp8_passthrough=*/true))
+        with |= p.codec_bit;
+
+    constexpr uint64_t kMxFp8 = 1ull << 4;
+    CHECK((without & kMxFp8) == 0);
+    CHECK((with & kMxFp8) != 0);
+    // The extra bit is exactly the difference: nothing else moves.
+    CHECK(with == (without | kMxFp8));
+}
+
+TEST_CASE("only the deepseek families are declared as FP8-preserving",
+          "[forge_profile]") {
+    CHECK(PipelineKeepsFp8(Pipeline::kDeepseekPro));
+    CHECK(PipelineKeepsFp8(Pipeline::kDeepseekV41));
+    // Nemotron Ultra is a BF16 checkpoint and its experts are NVFP4 on disk;
+    // declaring FP8 for it would be the opposite lie (promising a codec the
+    // tree does not hold), so the default must stay false here.
+    for (auto p : {Pipeline::kNemotron, Pipeline::kNemotronUltra,
+                   Pipeline::kQwen35Moe, Pipeline::kPhi, Pipeline::kDory,
+                   Pipeline::kCosmos, Pipeline::kGeneric})
+        CHECK_FALSE(PipelineKeepsFp8(p));
+}

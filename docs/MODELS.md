@@ -72,7 +72,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - class `DeepSeekV4ProModel`, namespace `lsxcommon::deepseek_pro`
 - geometry: `libs/lsxcommon/src/deepseek_moe_pro_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--deepseek_pro`
-- store `deepseek-ai/DeepSeek-V4-Pro-0813` (env `LSX_TEST_DEEPSEEK_V4_PRO_0813_ROOT`); `nvfp4` (preferred) — not built
+- store `deepseek-ai/DeepSeek-V4-Pro-0813` (env `LSX_TEST_DEEPSEEK_V4_PRO_0813_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|fp8|nvfp4, sha256 `86daae5109e5…`, selfcheck pass
 - lifecycle TUs: `deepseek_moe_pro_model.cpp`, `deepseek_moe_pro_inference_pipeline.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
 - perf: 0.79 t/s (r3, 2026-10-26)
@@ -205,10 +205,10 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - geometry: `libs/lsxcommon/src/gigachat_moe_708b_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-gigachat4-708b-nvfp4`, forge `--gigachat4-708b`
 - tokenizer kind 3
-- store `ai-sage/GigaChat4-708B-A41B` (env `LSX_TEST_GIGACHAT4_708B_A41B_ROOT`); `nvfp4` (preferred) — not built
+- store `ai-sage/GigaChat4-708B-A41B` (env `LSX_TEST_GIGACHAT4_708B_A41B_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|nvfp4, sha256 `2f41a1bf88f1…`, selfcheck pass
 - lifecycle TUs: `gigachat_moe_708b_model.cpp`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
-- perf: 3.68 t/s (r3, 2026-11-27)
+- perf: 6.41 t/s (cpu-moe, 2026-12-01)
 - report: `docs/model-reports/2026-11-27-GigaChat4-708B-A41B.md`
 - notes: GigaChat4 708B-A41B: 64 layers, 61 MoE (256 experts, top-8), 16 full-attention DSA layers; the expert set streams from host RAM
 
@@ -557,10 +557,10 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - geometry: `libs/lsxcommon/src/nemotron_moe_ultra_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-nemotron-ultra-nvfp4`, forge `--nemotron_ultra`
 - tokenizer kind 9
-- store `nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16` (env `LSX_TEST_NEMOTRON_ULTRA_550B_A55B_ROOT`); `nvfp4` (preferred) — not built
+- store `nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16` (env `LSX_TEST_NEMOTRON_ULTRA_550B_A55B_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|nvfp4, sha256 `09db0cafa0f3…`, selfcheck pass
 - lifecycle TUs: `nemotron_moe_ultra_model.cpp`, `nemotron_moe_ultra_inference_pipeline.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
-- perf: 1.75 t/s (r3, 2026-11-11)
+- perf: 1.74 t/s (cpu-moe, 2026-12-01)
 - report: `docs/model-reports/2026-11-11-NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16.md`
 - notes: separate lineage; 1.78 t/s (r3 1.75)
 

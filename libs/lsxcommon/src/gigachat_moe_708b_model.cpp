@@ -9,6 +9,7 @@
 
 #include "gigachat_moe_708b_constants.h"
 
+#include "lsxcommon/cpu_moe_hybrid.h"
 #include "lsxcommon/gigachat_tool_format.h"
 #include "lsxcommon/log.h"
 #include "lsxcommon/lsx_inference_nvfp4.h"
@@ -23,6 +24,32 @@
 
 namespace lsxcommon {
 namespace {
+
+// The hybrid placement instruments, one line per Infer run. An operator reads it
+// to answer three questions at once: did any routed expert fall off (a non-zero
+// `dropped` is a silently wrong layer), is the host streaming at memory speed
+// (`cpu_gbps`), and how much of the MoE wall is the join with the GPU half
+// (`barrier_ms`, of which `wait_ms` is the part spent blocking on the stream).
+//
+// `hit` is the share of this run's routed placements that the device already
+// held: on a card that holds a fraction of the expert set it is the one number
+// that predicts throughput, because a miss is host work by construction.
+void LogHybridInstruments(const cpu::moe::MoeStats &st, int tokens)
+{
+    const std::int64_t placed = st.experts_cpu + st.experts_gpu;
+    const double hit = placed > 0 ? 100.0 * static_cast<double>(st.experts_gpu) /
+                                        static_cast<double>(placed)
+                                  : 0.0;
+    log::info(absl::StrFormat(
+        "[cpu-moe] tokens=%d hit=%.1f%% cpu=%lld gpu=%lld dropped=%lld "
+        "cpu_gbps=%.2f barrier_ms=%.2f wait_ms=%.2f submit_ms=%.2f "
+        "cpu_ms=%.1f layers=%lld",
+        tokens, hit, static_cast<long long>(st.experts_cpu),
+        static_cast<long long>(st.experts_gpu),
+        static_cast<long long>(st.experts_dropped), st.CpuGbps(), st.merge_ms,
+        st.gpu_wait_ms, st.gpu_submit_ms, st.cpu_ms,
+        static_cast<long long>(st.layers)));
+}
 
 // Owns the three timing events of one Infer run: every early error return below
 // would otherwise leak them.
@@ -319,6 +346,11 @@ gpu::InferenceResult GigaChat4Moe708BModel::Infer(const ModelRequest &req)
             return r;
         }
 
+        // The counters are cumulative across Step calls, so a run starts from
+        // zero: the line below must describe THIS run and nothing else.
+        if (auto *stats = pipeline_.HybridStats(); stats != nullptr)
+            stats->Reset();
+
         std::vector<float> logits(static_cast<size_t>(idx_.vocab_size));
         ScopedCudaEvents ev;
         cudaEventRecord(ev.start, stream());
@@ -413,6 +445,10 @@ gpu::InferenceResult GigaChat4Moe708BModel::Infer(const ModelRequest &req)
                                ? static_cast<double>(generated) * 1000.0 /
                                      static_cast<double>(total)
                                : 0.0;
+        // One line per run, after the timing events: the instruments and the
+        // wall time they explain land in the same place in the log.
+        if (const auto *stats = pipeline_.HybridStats(); stats != nullptr)
+            LogHybridInstruments(*stats, generated);
         r.ok = true;
         return r;
     });

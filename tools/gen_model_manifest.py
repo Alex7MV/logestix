@@ -266,6 +266,15 @@ class Manifest:
             # `<source root>/<Model>` and SKIPped with the weights on disk.
             perf_case = PERF_CASE_FMT.format(self.model_type)
         ov = self.target_overrides.get(name, {})
+        if stage == "perf" and ov.get("filter"):
+            # A SECOND perf row for the same model. Two rows of one model are
+            # keyed in perf_baselines.json by `mode` (the fast-math policy, or —
+            # as here — a placement variant), but a Catch2 case title cannot be
+            # reused inside one binary, and `PERF_CASE_FMT` is already taken by
+            # the canonical row. So the target names its own case through
+            # `filter`, which is the same field a second case over a shared
+            # binary uses; the emitter passes it as COMMAND's argument.
+            perf_case = ov["filter"]
         label = ov.get("label", label)
         if label == "fast" and "resource_lock" not in ov:
             lock = ""          # host-only: see the note above
@@ -948,7 +957,8 @@ _NON_MODEL_TESTS = frozenset({
     "test_model_factory", "test_model_independence_guard", "test_model_integrity", "test_model_runtime",
     "test_model_suite_guard", "test_mosaic_frontend_route", "test_mosaic_network", "test_nvfp4_pack",
     "test_nvfp4_scale", "test_parity_selfcheck_naming_guard", "test_path_registry", "test_perf_baseline",
-    "test_perf_baseline_logic", "test_perf_knobs_apply", "test_pread_pool", "test_prompt_bridge",
+    "test_perf_baseline_logic", "test_perf_knobs_apply", "test_pread_pool", "test_cpu_thread_pool", "test_cpu_moe_gemv", "test_cpu_moe_expert", "test_cpu_moe_hybrid_split", "test_cpu_moe_hybrid_seam", "test_host_moe_parity",
+    "test_cpu_moe_gigachat_adapter", "test_prompt_bridge",
     "test_resource_governor", "test_runtime_tuner", "test_safetensors", "test_sampling",
     "test_schema_views", "test_stream_read_ceiling", "test_stream_scratch", "test_tokenizer",
     "test_tokenizer_arrows", "test_tokenizer_vocab_contract", "test_tool_format", "test_vram_estimate",

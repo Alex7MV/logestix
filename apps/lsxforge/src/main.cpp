@@ -605,7 +605,7 @@ int main(int argc, char* argv[]) {
         for (const auto &plane :
              lsxforge::DeclaredPlanes(codec_profile,
                                       lsxforge::PipelineKindOf(resolution.pipeline),
-                                      1))
+                                      1, lsxforge::PipelineKeepsFp8(resolution.pipeline)))
             promised |= plane.codec_bit;
         if (promised != 0 &&
             (scan.mask & ~promised) != 0) {
@@ -646,7 +646,9 @@ int main(int argc, char* argv[]) {
         }
         spec.layer_count = layers;
         for (const auto &p : scan.planes)
-            spec.planes.push_back({p.role, p.codec_bit, p.path, p.bytes});
+            spec.planes.push_back({p.role, p.codec_bit, p.path, p.bytes,
+                                   std::vector<uint8_t>(p.sha256.begin(),
+                                                        p.sha256.end())});
         // The chat template and the raw tokenizer.json are Hugging-Face INPUTS:
         // no converter writes them into its output (it derives the two tokenizer
         // arrows instead), so looking only under the artifact path found nothing
