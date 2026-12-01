@@ -1140,6 +1140,14 @@ set_tests_properties(test_cpu_thread_pool PROPERTIES
 lsx_add_test(NAME test_cpu_moe_gemv LINK lsxcommon)
 set_tests_properties(test_cpu_moe_gemv PROPERTIES LABELS fast)
 
+# ── Host routed-expert FFN, both activation variants (host-only) ────────
+# The expert test builds 7168x2048 projections, so it gets the pool cap for the
+# same reason the thread-pool test does.
+lsx_add_test(NAME test_cpu_moe_expert LINK lsxcommon)
+set_tests_properties(test_cpu_moe_expert PROPERTIES
+                     LABELS fast
+                     ENVIRONMENT "LSX_CPU_MOE_THREADS=8")
+
 # ── Neutral elementwise cast kernels (dedup Ф3, one per direction) ──────
 lsx_add_cuda_test(NAME test_kernels_common LABEL inference)
 

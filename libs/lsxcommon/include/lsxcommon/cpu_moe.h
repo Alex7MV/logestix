@@ -35,6 +35,7 @@
 #pragma once
 
 #include <cstdint>
+#include <atomic>
 #include <vector>
 
 namespace lsxcommon {
@@ -140,6 +141,54 @@ float SwigluLimitElement(float g, float u, float limit);
 
 // relu(x)^2, the Nemotron activation.
 float Relu2(float v);
+
+// ── One expert's routed FFN ───────────────────────────────────────────────
+//
+// The geometry of a layer's experts. Every expert of a layer shares it, which is
+// why it lives here and not in ExpertView.
+//
+//   `in`    the expert input width: the hidden size for a plain MoE, or the
+//           latent width for a family with a latent bridge (Nemotron Ultra: 2048).
+//   `inter` the per-expert intermediate width (I).
+//   `out`   the expert output width: `in` for a plain MoE, the latent width for
+//           a bridged one.
+struct MoeShape {
+    int in = 0;
+    int inter = 0;
+    int out = 0;
+    float swiglu_limit = 0.0f;   // > 0 clamps gate/up; 0 = no clamp
+    Activation act = Activation::kSiluGated;
+};
+
+// Per-expert workspace, owned by the caller and reused across tokens: the
+// post-activation vector of each of the layer's top-k experts.
+//
+// There is deliberately no row buffer here. The plan reserved one, but RowDot
+// writes a single scalar per row, so the activation lands straight in `mid` and
+// a row buffer would be dead weight.
+struct ExpertScratch {
+    std::vector<float> mid;      // [max_k * inter]
+    // Sizes for `shape` and `max_k`. Idempotent, and shrinking never releases:
+    // the workspace is reused per token, and a free/alloc pair per expert would
+    // show up at 100+ experts per token.
+    bool Resize(const MoeShape &shape, int max_k);
+};
+
+// y[0..shape.out) += coeff * expert(x), for ONE expert.
+//
+// Applies the device's four f16 boundaries in the device's order (gate GEMV,
+// up GEMV, activation, down GEMV) and accumulates into `y` in f32 — the same
+// arithmetic moe_weighted_sum_kernel performs, so successive calls with k
+// ascending reproduce the router order.
+//
+// `k` selects this expert's slot in `scratch.mid` (0 .. max_k-1); two experts
+// must never share one. `abort` is optional: when it is observed set, the call
+// returns having written nothing.
+//
+// Thread-safety: exclusive `y` and `scratch`, shared `pool`.
+void ExpertFfn(ThreadPool &pool, const ExpertView &e, const MoeShape &shape,
+               const float *x, float coeff, int k, ExpertScratch &scratch,
+               float *y, const std::atomic<bool> *abort = nullptr);
 
 } // namespace moe
 } // namespace cpu
