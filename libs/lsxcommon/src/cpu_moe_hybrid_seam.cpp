@@ -415,6 +415,19 @@ cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int laye
                         cudaMemcpyHostToDevice, stream);
     if (e != cudaSuccess) return e;
     ctx->stats.merge_ms += MsSince(t_merge);
+
+    // Per-layer diagnostic (LSX_CPU_MOE_TRACE=1): the placement decision and the
+    // resolution outcome for THIS layer. A dropped expert contributes nothing and
+    // is therefore a silently wrong layer, so the counters have to be visible
+    // where the decision is made, not only at the end of a run.
+    if (const char *tr = std::getenv("LSX_CPU_MOE_TRACE"); tr && tr[0] == '1') {
+        log::info(absl::StrFormat(
+            "[cpu-moe] layer %d: cpu=%d gpu=%d dropped=%d refused=%d "
+            "cpu_ms=%.2f handoff_ms=%.2f",
+            layer, n_cpu, n_gpu, ctx->plan.dropped,
+            ctx->plan.budget_refused ? 1 : 0, ctx->stats.cpu_ms,
+            ctx->stats.handoff_ms));
+    }
     return cudaSuccess;
 }
 

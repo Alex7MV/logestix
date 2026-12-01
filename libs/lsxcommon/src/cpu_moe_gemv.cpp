@@ -83,71 +83,91 @@ bool Avx512Available()
 #endif
 }
 
-// ── the scalar expression tree ───────────────────────────────────────────
-float DotScalar(const std::uint8_t *packed, const std::uint8_t *scales,
-                float global_scale, const float *x, int cols)
+// ── the device's reduction, replicated ───────────────────────────────────
+//
+// This is NOT a textbook dot product and it must not be written as one. The
+// device kernel (lsx_inference_nvfp4.cu, LsxExpertRowGemv) reduces in a specific
+// shape, and any deviation is a rounding difference on every element of every
+// expert:
+//
+//   * the row is walked in 32-ELEMENT CHUNKS, assigned round-robin to 32 lanes:
+//     lane L accumulates chunks L, L+32, L+64 ... (`for c = lane; c < chunks;
+//     c += 32`), so the partial sums are interleaved, not contiguous;
+//   * inside a chunk each lane keeps two accumulators, acc0 for the even
+//     element of every nibble pair and acc1 for the odd one, and the final
+//     `acc = acc0 + acc1` happens ONCE per lane;
+//   * the per-16 E4M3 scale multiplies each element; the GLOBAL scale is applied
+//     once at the very end (`v = t * gs`);
+//   * the lanes are then combined by a shuffle-down tree with offsets
+//     16, 8, 4, 2, 1 — a balanced tree, not a running sum.
+//
+// Measured on real GigaChat4-708B weights: writing this as a plain sequential
+// dot put rel-L2 at 4.8e-3..2.8e-2 against a 1e-3 bound; replicating the shape
+// above is what makes the two placements agree at all.
+struct DeviceOrderDot {
+    float lane[32];
+
+    explicit DeviceOrderDot(float init)
+    {
+        for (float &v : lane) v = init;
+    }
+
+    // The shuffle-down tree: acc[l] += acc[l + off] for off = 16,8,4,2,1.
+    float Reduce() const
+    {
+        float a[32];
+        for (int i = 0; i < 32; ++i) a[i] = lane[i];
+        for (int off = 16; off > 0; off >>= 1)
+            for (int i = 0; i < off; ++i) a[i] += a[i + off];
+        return a[0];
+    }
+};
+
+// Scalar implementation of the shape above (works for any K % 32 == 0).
+float DotDeviceOrder(const std::uint8_t *packed, const std::uint8_t *scales,
+                     float global_scale, const float *x, int cols)
 {
     const float *e2 = T().e2m1;
     const float *e4 = T().e4m3;
-    float a0 = 0.0f, a1 = 0.0f;
-    for (int kb = 0; kb < cols / 16; ++kb) {
-        const float s = e4[scales[kb]] * global_scale;
-        for (int j = 0; j < 8; ++j) {
-            const std::uint8_t byte = packed[8 * kb + j];
-            const int k = 16 * kb + 2 * j;
-            // (w * s) * x, exactly the vector form's tree. Writing (w * x) * s
-            // here instead would be a DIFFERENT rounding, and the two paths
-            // would stop agreeing bit for bit — which the determinism claim
-            // depends on.
-            const float p0 = (e2[byte & 0xF] * s) * x[k];
-            const float p1 = (e2[byte >> 4] * s) * x[k + 1];
-            if (kb & 1) {
-                a1 += p0;
-                a1 += p1;
-            } else {
-                a0 += p0;
-                a0 += p1;
+    // The device's expert batch requires K % 32 == 0 (LsxExpertRowGemv walks
+    // 32-element chunks). A narrower K cannot occur in a real routed expert, so
+    // it gets a plain sequential sum and is flagged as outside the contract —
+    // better than silently summing zero chunks.
+    if (cols % 32 != 0) {
+        float acc = 0.0f;
+        for (int kb = 0; kb < (cols + 15) / 16; ++kb) {
+            const float s = e4[scales[kb]];
+            for (int j = 0; j < 8; ++j) {
+                const int k = 16 * kb + 2 * j;
+                if (k >= cols) break;
+                const std::uint8_t byte = packed[8 * kb + j];
+                acc += (x[k] * e2[byte & 0xF]) * s;
+                if (k + 1 < cols) acc += (x[k + 1] * e2[byte >> 4]) * s;
             }
         }
+        return acc * global_scale;
     }
-    return a0 + a1;
-}
-
-#if defined(LSX_CPU_MOE_X86)
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float DotAvx512(
-    const std::uint8_t *packed, const std::uint8_t *scales, float global_scale,
-    const float *x, int cols)
-{
-    const __m512 lut = _mm512_loadu_ps(T().e2m1);
-    const __m128i mask0f = _mm_set1_epi8(0x0F);
-    __m512 a0 = _mm512_setzero_ps();
-    __m512 a1 = _mm512_setzero_ps();
-
-    const int blocks = cols / 16;
-    for (int kb = 0; kb < blocks; ++kb) {
-        // 8 bytes hold 16 nibbles. Interleave the two nibble halves as BYTES
-        // (unpacklo_epi8 works on one 128-bit register, so byte order is
-        // elements 0,1,2,...; the epi16 form would interleave per 128-bit half
-        // and scramble the order).
-        const __m128i raw = _mm_loadl_epi64(
-            reinterpret_cast<const __m128i *>(packed + 8 * static_cast<size_t>(kb)));
-        const __m128i lo = _mm_and_si128(raw, mask0f);
-        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask0f);
-        const __m128i nibbles = _mm_unpacklo_epi8(lo, hi);
-
-        const __m512i idx = _mm512_cvtepu8_epi32(nibbles);
-        const __m512 w = _mm512_permutexvar_ps(idx, lut);
-
-        const __m512 s = _mm512_mul_ps(_mm512_set1_ps(T().e4m3[scales[kb]]),
-                                       _mm512_set1_ps(global_scale));
-        const __m512 xv = _mm512_loadu_ps(x + 16 * static_cast<size_t>(kb));
-        const __m512 p = _mm512_mul_ps(_mm512_mul_ps(w, s), xv);
-        if (kb & 1) a1 = _mm512_add_ps(a1, p);
-        else a0 = _mm512_add_ps(a0, p);
+    DeviceOrderDot acc(0.0f);
+    const int chunks = cols >> 5;          // 32 elements per chunk
+    for (int lane = 0; lane < 32; ++lane) {
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (int c = lane; c < chunks; c += 32) {
+            const int base = c * 32;
+            // Each chunk covers two 16-element scale blocks.
+            const float s0 = e4[scales[(base >> 4)]];
+            const float s1 = e4[scales[(base >> 4) + 1]];
+            for (int b = 0; b < 16; ++b) {
+                const float scl = (b < 8) ? s0 : s1;
+                const std::uint8_t byte = packed[(base >> 1) + b];
+                const int k = base + 2 * b;
+                acc0 += (x[k] * e2[byte & 0xF]) * scl;
+                acc1 += (x[k + 1] * e2[byte >> 4]) * scl;
+            }
+        }
+        acc.lane[lane] = acc0 + acc1;
     }
-    return _mm512_reduce_add_ps(_mm512_add_ps(a0, a1));
+    return acc.Reduce() * global_scale;
 }
-#endif
 
 bool Validate(const Proj &p, const float *x, int x_len, int row)
 {
@@ -237,6 +257,63 @@ float HalfBitsToFloat(std::uint16_t h)
     return sign ? -mag : mag;
 }
 
+
+#if defined(LSX_CPU_MOE_X86)
+// Same reduction as DotDeviceOrder — the 32-lane chunk walk, the acc0/acc1
+// element-parity split, the per-16 scale, the global scale at the end and the
+// shuffle-down tree. Only the MULTIPLY is vectorized: a chunk's 32 products are
+// formed with AVX-512, then added into the lane accumulators in the device's
+// order. Using the vector's own reduction would be faster and would stop
+// matching the device, which is the one thing this function must not do.
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float DotAvx512(
+    const std::uint8_t *packed, const std::uint8_t *scales, float global_scale,
+    const float *x, int cols)
+{
+    // K % 32 != 0 is outside the device's expert-batch contract; defer to the
+    // scalar path rather than summing zero chunks.
+    if (cols % 32 != 0)
+        return DotDeviceOrder(packed, scales, global_scale, x, cols);
+
+    const __m512 lut = _mm512_loadu_ps(T().e2m1);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const int chunks = cols >> 5;
+
+    float lane0[32] = {0};
+    float lane1[32] = {0};
+    alignas(64) float prod[32];
+
+    for (int c = 0; c < chunks; ++c) {
+        const int base = c * 32;
+        const __m128i raw = _mm_loadu_si128(
+            reinterpret_cast<const __m128i *>(packed + (base >> 1)));
+        const __m128i lo = _mm_and_si128(raw, mask0f);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask0f);
+        const __m128i nib_lo = _mm_unpacklo_epi8(lo, hi);
+        const __m128i nib_hi = _mm_unpackhi_epi8(lo, hi);
+
+        for (int half = 0; half < 2; ++half) {
+            const int b = half * 16;
+            const __m128i idx = (half == 0) ? nib_lo : nib_hi;
+            const __m512 w = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(idx), lut);
+            const __m512 xv = _mm512_loadu_ps(x + base + b);
+            const __m512 s = _mm512_set1_ps(T().e4m3[scales[(base >> 4) + half]]);
+            _mm512_store_ps(prod + b, _mm512_mul_ps(_mm512_mul_ps(w, xv), s));
+        }
+        const int lane = c & 31;
+        for (int e = 0; e < 32; e += 2) {
+            lane0[lane] += prod[e];
+            lane1[lane] += prod[e + 1];
+        }
+    }
+
+    float a[32];
+    for (int l = 0; l < 32; ++l) a[l] = lane0[l] + lane1[l];
+    for (int off = 16; off > 0; off >>= 1)
+        for (int i = 0; i < off; ++i) a[i] += a[i + off];
+    return a[0] * global_scale;
+}
+#endif
+
 } // namespace
 
 const float *E2M1Table() { return T().e2m1; }
@@ -263,7 +340,13 @@ float SwigluLimitElement(float g, float u, float limit)
         g = std::fmin(g, limit);
         u = std::fmax(std::fmin(u, limit), -limit);
     }
-    const float silu = g / (1.0f + std::exp(-g));
+    // silu EXACTLY as gigachat_moe_device_math.h::Silu computes it:
+    //   v * (1 / (1 + exp(-v)))
+    // A division by (1 + exp(-v)) is a DIFFERENT rounding from a multiply by its
+    // reciprocal, and this runs on every element of every expert. Using the
+    // algebraically equivalent form here cost 2.8e-2 rel-L2 on real GigaChat
+    // weights and swapped logits rank 2 and 3 — measured, not theorised.
+    const float silu = g * (1.0f / (1.0f + std::exp(-g)));
     return silu * u;
 }
 
@@ -281,13 +364,16 @@ bool RowDot(const Proj &p, const float *x, int x_len, int row, float *out)
         static_cast<std::size_t>(row) * static_cast<std::size_t>(p.cols) / 2;
     const std::size_t rs =
         static_cast<std::size_t>(row) * static_cast<std::size_t>(p.cols) / 16;
+    // One implementation, deliberately: the device's reduction shape is what the
+    // numeric parity depends on, so there is no "fast path" that may round
+    // differently. The AVX-512 form below computes the SAME per-lane partials.
 #if defined(LSX_CPU_MOE_X86)
     if (Avx512Available()) {
         *out = DotAvx512(p.packed + rb, p.scales + rs, p.global_scale, x, p.cols);
         return true;
     }
 #endif
-    *out = DotScalar(p.packed + rb, p.scales + rs, p.global_scale, x, p.cols);
+    *out = DotDeviceOrder(p.packed + rb, p.scales + rs, p.global_scale, x, p.cols);
     return true;
 }
 
@@ -300,7 +386,7 @@ bool RowDotScalarForTest(const Proj &p, const float *x, int x_len, int row,
         static_cast<std::size_t>(row) * static_cast<std::size_t>(p.cols) / 2;
     const std::size_t rs =
         static_cast<std::size_t>(row) * static_cast<std::size_t>(p.cols) / 16;
-    *out = DotScalar(p.packed + rb, p.scales + rs, p.global_scale, x, p.cols);
+    *out = DotDeviceOrder(p.packed + rb, p.scales + rs, p.global_scale, x, p.cols);
     return true;
 }
 

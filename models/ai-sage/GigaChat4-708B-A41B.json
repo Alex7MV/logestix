@@ -37,9 +37,11 @@
         "selfcheck": {
           "result": "pass",
           "cycles": 3,
-          "date": "2026-12-01"
+          "date": "2026-12-01",
+          "note": "two runs, one per placement mode: LSX_CPU_MOE=off (GPU experts) and all-cpu (host experts); both pass, so the hybrid is not fast at the cost of correctness. 764.69 s vs 348.73 s."
         }
-      }
+      },
+      "notes": "hybrid-cpu-expert placement (numeric-contract §1.2, class R1): rel-L2 4.70e-03 vs the nvfp4 reference, declared bound 5e-3, top-1 and top-5 MATCH; SelfCheck 764.69 s (GPU experts) -> 348.73 s (host experts), 2.19x. Resolution clean on every MoE layer (cpu=8, dropped=0, refused=0)."
     }
   },
   "lifecycle_tu": [

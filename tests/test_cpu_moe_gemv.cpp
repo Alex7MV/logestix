@@ -279,6 +279,39 @@ TEST_CASE("cpu moe: the activation matches the device form")
     REQUIRE(lsxcommon::cpu::moe::Relu2(0.0f) == 0.0f);
 }
 
+TEST_CASE("cpu moe: silu uses the device's exact expression, not an equivalent one")
+{
+    // gigachat_moe_device_math.h::Silu is `v * (1/(1+exp(-v)))` — a MULTIPLY by
+    // the reciprocal. Writing `v / (1+exp(-v))` is algebraically identical and
+    // numerically different in the last place, and this runs on every element of
+    // every routed expert: measured on real GigaChat4-708B weights it moved
+    // rel-L2 from ~1e-5 to 2.78e-02 and swapped logits ranks 2 and 3.
+    //
+    // So the test does not check "silu is close to silu" — it checks that the
+    // kernel reproduces the device's exact bits for the same input.
+    const float limit = 10.0f;
+    std::vector<float> probes;
+    for (int i = -400; i <= 400; ++i) probes.push_back(0.01f * static_cast<float>(i));
+    probes.push_back(0.0f);
+    probes.push_back(9.999f);
+    probes.push_back(10.0f);
+    probes.push_back(10.001f);
+    probes.push_back(-9.999f);
+    probes.push_back(12.5f);
+
+    for (float g : probes) {
+        for (float u : {1.0f, -1.0f, 0.5f, 9.5f, -9.5f, 11.0f}) {
+            // The device form, written out here independently.
+            float dg = (limit > 0.0f) ? std::fmin(g, limit) : g;
+            float du = (limit > 0.0f) ? std::fmax(std::fmin(u, limit), -limit) : u;
+            const float device = (dg * (1.0f / (1.0f + std::exp(-dg)))) * du;
+            const float host = lsxcommon::cpu::moe::SwigluLimitElement(g, u, limit);
+            INFO("g=" << g << " u=" << u);
+            REQUIRE(host == device);
+        }
+    }
+}
+
 TEST_CASE("cpu moe: one projection streams at a bandwidth-bound rate", "[.rate]")
 {
     // Not a gate: a measurement. 2048x7168 is a GigaChat4 expert projection.

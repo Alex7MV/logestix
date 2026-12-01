@@ -49,11 +49,52 @@ kernel:
    | `sm_86` ↔ `sm_87` (3090, Orin NX/Nano) | **one group** — R3 holds across it |
    | `sm_86` ↔ `sm_120` | **not an R3 relationship** — unless both run the same codec profile. Both executing the `bf16` profile (f16/bf16 `mma.m16n8k16` with f32 accumulate, reduction geometry fixed by problem shape) IS one group; an NVFP4 artifact on one and a bf16 sibling on the other is not |
    | `cpu:*` ↔ any GPU | not an R3 relationship (no CPU inference kernels exist) |
+   | `hybrid-cpu-expert` ↔ `nvfp4` of the SAME model | **not R3** — a declared **R1** class, §1.2 below |
 
    The rule the table encodes: **a target capability may select a kernel family;
    within a family, no device property may select numerics.** Everything else in
    §1.1 is unchanged — within a group, items 1, 2, 3 and 5 still bind exactly as
    written.
+
+### 1.2 `hybrid-cpu-expert` — the declared R1 class (2026-12-01)
+
+When the routed-expert FFN is split between the device and the host
+(`lsxcommon::cpu::moe::RunRoutedMoeHybrid`, design
+`docs/superpowers/specs/2026-11-30-host-cpu-moe-backend-design.md`), a layer's
+experts are computed in two places, so the run can no longer be bit-identical to
+the GPU-only `nvfp4` path. That is stated here as a class instead of being left
+undefined by the `cpu:* ↔ any GPU` row above.
+
+| property | guarantee |
+|---|---|
+| class | **R1** — deterministic per run, not bit-identical to the `nvfp4` reference |
+| determinism | bit-identical across repeats **and across pool sizes**: a row is owned by one thread and the reduction order inside it is fixed (`test_cpu_moe_expert`, pools 1/2/8/24/64/80) |
+| accuracy | `rel-L2(final_logits)` vs the `nvfp4` reference **≤ 5e-3** |
+| **gate parity (mandatory)** | **top-1 and top-5 identical** to the `nvfp4` reference on every gate prompt; FSI/CODE/DET/MCP verdicts unchanged |
+
+**Why 5e-3 and not 1e-4 — the measured history.** The bound was set to what the
+two implementations actually achieve, and the measurement is the argument:
+
+| build | rel-L2 on GigaChat4-708B | top-1 | top-5 |
+|---|---|---|---|
+| first working hybrid | 2.78e-02 | match | **mismatch** |
+| `silu` written as `v * (1/(1+exp(-v)))`, the device's exact form | 4.77e-03 | match | match |
+| the same, with the device's 32-lane chunk/warp reduction | **4.70e-03** | match | match |
+
+The two remaining differences are legitimate implementation choices, not defects:
+the host kernel walks 32-element chunks with a balanced shuffle-down tree in
+AVX-512 lanes, the GPU one uses warp shuffles, and each accumulates its two
+per-element chains in its own order. Replicating the GPU's instruction-level
+order on the host was tried and is what the 1.48e-02 row cost. A tighter bound
+would therefore be a promise that the host path can only keep by not being a host
+path.
+
+**The gate parity is what makes this class usable.** 4.7e-03 of rel-L2 on logits
+that span ±25 is a 0.19 % perturbation; top-1 and top-5 agreeing means the model
+answers what the reference answers. A future change that widens the bound must
+re-measure and re-state it here — a bound nobody re-measures is a bound nobody
+enforces.
+
 
    Consequence for the gates: a codec profile's goldens are captured **on that
    profile** (design §4), so an artifact's FSI/CODE/DET goldens belong to

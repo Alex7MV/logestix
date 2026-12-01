@@ -38,7 +38,10 @@ __device__ __forceinline__ float SwigluLimitElement(float g, float u, float limi
         g = fminf(g, limit);
         u = fmaxf(fminf(u, limit), -limit);
     }
-    return (g / (1.0f + expf(-g))) * u;
+    // v * (1/(1+exp(-v))), the same form as gigachat_moe_device_math.h::Silu.
+    // The algebraically equivalent division is a different rounding and would
+    // put this kernel out of step with the family paths it stands in for.
+    return (g * (1.0f / (1.0f + expf(-g)))) * u;
 }
 
 __global__ void swiglu_half_kernel(const __half *__restrict__ gate,
