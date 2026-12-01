@@ -22,6 +22,7 @@ namespace {
 constexpr uint64_t kF32 = 1ull << 0;
 constexpr uint64_t kBF16 = 1ull << 1;
 constexpr uint64_t kI8Sym = 1ull << 3;
+constexpr uint64_t kMxFp8 = 1ull << 4;
 constexpr uint64_t kNvFp4 = 1ull << 5;
 
 // The CLI spelling of the pipelines a refusal can name, so the operator's next
@@ -156,6 +157,17 @@ bool PipelineConsumesProfile(Pipeline p)
     }
 }
 
+bool PipelineKeepsFp8(Pipeline p)
+{
+    switch (p) {
+    case Pipeline::kDeepseekPro:
+    case Pipeline::kDeepseekV41:
+        return true;
+    default:
+        return false;
+    }
+}
+
 std::string ProfileRefusal(Pipeline pipeline, CodecProfile profile)
 {
     const CodecProfile resolved = ResolveCodecProfile(profile);
@@ -190,7 +202,8 @@ CodecProfile ResolveCodecProfile(CodecProfile p)
 
 std::vector<lsx::storage::PlaneDecl> DeclaredPlanes(CodecProfile p,
                                                    PipelineKind kind,
-                                                   int layers)
+                                                   int layers,
+                                                   bool fp8_passthrough)
 {
     using lsx::storage::PlaneDecl;
     if (layers <= 0) return {};
@@ -203,6 +216,8 @@ std::vector<lsx::storage::PlaneDecl> DeclaredPlanes(CodecProfile p,
         planes.push_back({"dense.mlp.nvfp4", kNvFp4, "pinned/nvfp4.planes", 0});
         planes.push_back({"dense.residual", kBF16, "pinned/bf16.planes", 0});
         planes.push_back({"norm", kF32, "pinned/f32.planes", 0});
+        if (fp8_passthrough)
+            planes.push_back({"dense.fp8", kMxFp8, "pinned/fp8.planes", 0});
         if (kind == PipelineKind::kMoe)
             planes.push_back({"expert.routed", kNvFp4, "experts", 0});
         return planes;

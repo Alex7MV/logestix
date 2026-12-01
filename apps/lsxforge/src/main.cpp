@@ -605,7 +605,7 @@ int main(int argc, char* argv[]) {
         for (const auto &plane :
              lsxforge::DeclaredPlanes(codec_profile,
                                       lsxforge::PipelineKindOf(resolution.pipeline),
-                                      1))
+                                      1, lsxforge::PipelineKeepsFp8(resolution.pipeline)))
             promised |= plane.codec_bit;
         if (promised != 0 &&
             (scan.mask & ~promised) != 0) {
