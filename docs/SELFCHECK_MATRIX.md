@@ -91,6 +91,12 @@ runs with `LSX_CPU_MOE=off` and passes the recorded value to the runtime as
 stale number in a table. It is not comparable to a run whose routed-expert FFN was
 split onto the host.
 
+The `framed` marker in the first column is **advisory and hand-written**, and it is
+not verified for every row: `tools/check_selfcheck_matrix.py` reports where it
+disagrees with the manifest's `selfcheck_frame_prompt` (which is what actually
+decides the probe). The manifest governs the gate; the marker describes provenance.
+Outstanding disagreements are declared debt — `docs/OPEN_TASKS.md` §K2.
+
 A model with a host-expert backend has a **second** hash, `logits_hash_hybrid` in
 its manifest, measured with `LSX_CPU_MOE=all-cpu` and checked by
 `test_<model>_selfcheck_hybrid`. The placement is pinned rather than left
