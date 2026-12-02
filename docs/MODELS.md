@@ -45,7 +45,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - geometry: `libs/lsxcommon/include/lsxcommon/cosmos_dense_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--cosmos`
 - tokenizer kind 9
-- store `nvidia/Cosmos3-Edge` (env `LSX_TEST_COSMOS_EDGE_ROOT`); `bf16` (preferred) — built for `nvidia:sm_87`, codecs bf16, sha256 `abbcdd397e67…`, selfcheck pass; `nvfp4` — built for `nvidia:sm_120`, codecs bf16|nvfp4, sha256 `214cabcccdb5…`, selfcheck fail
+- store `nvidia/Cosmos3-Edge` (env `LSX_TEST_COSMOS_EDGE_ROOT`); `bf16` (preferred) — built for `nvidia:sm_87`, codecs bf16, sha256 `abbcdd397e67…`, selfcheck pass; `nvfp4` — built for `nvidia:sm_120`, codecs bf16|nvfp4, sha256 `214cabcccdb5…`, selfcheck fail; `int8-w8a16` — built for `nvidia:sm_120`, codecs bf16|int8, sha256 `421e77aee418…`, selfcheck debt
 - lifecycle TUs: `cosmos_dense_model.cpp`, `cosmos_dense_inference.cu`
 - gates: selfcheck: yes; fsi: debt; code: debt; det: debt; mcp: yes
 - perf: 29.39 t/s (r3, 2026-11-29)
@@ -72,7 +72,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - class `DeepSeekV4ProModel`, namespace `lsxcommon::deepseek_pro`
 - geometry: `libs/lsxcommon/src/deepseek_moe_pro_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--deepseek_pro`
-- store `deepseek-ai/DeepSeek-V4-Pro-0813` (env `LSX_TEST_DEEPSEEK_V4_PRO_0813_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|fp8|nvfp4, sha256 `86daae5109e5…`, selfcheck pass
+- store `deepseek-ai/DeepSeek-V4-Pro-0813` (env `LSX_TEST_DEEPSEEK_V4_PRO_0813_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|fp8|nvfp4, sha256 `86daae5109e5…`, selfcheck debt
 - lifecycle TUs: `deepseek_moe_pro_model.cpp`, `deepseek_moe_pro_inference_pipeline.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
 - perf: 0.79 t/s (r3, 2026-10-26)
@@ -584,7 +584,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - geometry: `libs/lsxcommon/include/lsxcommon/phi_dense_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--phi`
 - tokenizer kind 8
-- store `microsoft/phi-4` (env `LSX_TEST_PHI_4_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs bf16|nvfp4, sha256 `52762163acb7…`, selfcheck pass, fsi pass, code pass, det pass, mcp pass; `bf16` — built for `nvidia:sm_120`, codecs bf16, sha256 `bfd5851f9ba3…`, selfcheck pass
+- store `microsoft/phi-4` (env `LSX_TEST_PHI_4_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs bf16|nvfp4, sha256 `52762163acb7…`, selfcheck pass, fsi pass, code pass, det pass, mcp pass; `bf16` — built for `nvidia:sm_120`, codecs bf16, sha256 `bfd5851f9ba3…`, selfcheck pass; `int8-w8a16` — built for `nvidia:sm_120`, codecs bf16|int8, sha256 `8d47d7a7f14a…`, selfcheck debt
 - lifecycle TUs: `phi_dense_model.cpp`, `phi_dense_inference.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
 - perf: 71.29 t/s (r3, 2026-10-24)
@@ -609,7 +609,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - class `Qwen3_5_9BModel`, namespace `Qwen3_5_9BModel`
 - geometry: `libs/lsxcommon/src/qwen_dense_model.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--qwen`
-- store `Qwen/Qwen3.5-9B` (env `LSX_TEST_QWEN3_5_9B_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|nvfp4, sha256 `da928c0e8dde…`, selfcheck pass, fsi pass, code pass, det pass, mcp pass; `bf16` — built for `nvidia:sm_120`, codecs f32|bf16, sha256 `8c9ea3064aa4…`, selfcheck pass
+- store `Qwen/Qwen3.5-9B` (env `LSX_TEST_QWEN3_5_9B_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|nvfp4, sha256 `da928c0e8dde…`, selfcheck pass, fsi pass, code pass, det pass, mcp pass; `bf16` — built for `nvidia:sm_120`, codecs f32|bf16, sha256 `8c9ea3064aa4…`, selfcheck pass; `int8-w8a16` — built for `nvidia:sm_120`, codecs bf16|int8, sha256 `3823ebf85de4…`, selfcheck debt
 - lifecycle TUs: `qwen_base_model.cpp`, `qwen_dense_inference_pipeline.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
 - perf: 170.0 t/s (r3, 2026-11-05)

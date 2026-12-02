@@ -45,6 +45,8 @@
 #include <string>
 #include <vector>
 
+#include <lsxcommon/exec_dispatch.h>
+
 #include <lsxcommon/model.h>
 #include <lsxcommon/model_factory.h>
 #include <lsxcommon/tokenizer.h>
@@ -152,8 +154,24 @@ TEST_CASE("selfcheck answers Paris with bit-exact cycles", "[selfcheck][inferenc
 {
     const lsxmanifest::ModelRow *row = manifest_query::FindModel(kModel);
     REQUIRE(row != nullptr);
+    // Which PLACEMENT this run is meant to grade. Both selfcheck targets of a
+    // hybrid model run THIS binary, so the case cannot be chosen at compile time;
+    // the target passes the placement in its environment. The reference target
+    // pins LSX_CPU_MOE=off, the host target pins all-cpu.
+    const char *placement_env = std::getenv("LSX_SELFCHECK_PLACEMENT");
+    const bool hybrid_case = placement_env != nullptr &&
+                             std::strcmp(placement_env, "hybrid") == 0;
+    INFO("placement: " << (hybrid_case ? "hybrid (host experts)" : "reference"));
+
     const std::filesystem::path root = manifest_query::ModelRoot(*row);
     RequireVault(*row, root);
+
+    // A host that cannot run the AVX-512 expert path must SKIP the host target,
+    // not fail it: the capability is the same one the pipelines consult, so this
+    // asks the question they ask instead of inferring it from a log line.
+    if (hybrid_case && !lsxcommon::exec::ActiveExecPlan().cpu_avx512_expert_gemv)
+        SKIP("this host has no AVX-512 expert path, so the host placement cannot "
+             "run; the reference selfcheck target still gates the device path");
 
     lsxcommon::EnsureModelRegistry();
     auto model = Load(*row, root, SelfCheckMathMode(*row));

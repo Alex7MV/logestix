@@ -17,10 +17,13 @@
 #include <string_view>
 #include <type_traits>
 
+#include <absl/strings/str_format.h>
+
 #include <lsxcommon/code_selfcheck.h>
 #include <lsxcommon/det_selfcheck.h>
 #include <lsxcommon/fsi_selfcheck.h>
 #include <lsxcommon/golden_profile.h>
+#include <lsxcommon/log.h>
 #include <lsxcommon/mcp_selfcheck.h>
 #include <lsxcommon/model.h>
 #include <lsxcommon/model_factory.h>
@@ -91,9 +94,18 @@ std::filesystem::path GoldenPath(const std::filesystem::path &root)
     // target end up grading two different files.
     const std::string profile =
         lsxcommon::GoldenProfileFor(std::string(kModel), ArtifactProfileOf(root));
-    return lsxcommon::ResolveGoldenPath(std::string(kModel), profile,
-                                        GoldenDir().string())
-        .path;
+    const lsxcommon::GoldenChoice choice =
+        lsxcommon::ResolveGoldenPath(std::string(kModel), profile,
+                                     GoldenDir().string());
+    // Say WHICH file graded this run. The CLI has always logged this; this driver
+    // discarded `profile_specific`, so a ctest log could not answer "did this
+    // profile run its own golden or another one's?" — the same fact, silently.
+    // Same sentence as the CLI, from the same function, so the two logs compare.
+    lsxcommon::log::info(absl::StrFormat("golden: %s (profile '%s'%s)",
+                                         choice.path.c_str(), profile.c_str(),
+                                         lsxcommon::GoldenFallbackNote(choice)
+                                             .c_str()));
+    return choice.path;
 }
 
 // Loads the model the manifest names and asserts it opens. Included in the

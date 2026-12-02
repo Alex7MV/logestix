@@ -9,6 +9,45 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Added
 
+- **A recorded `logits_hash` is now a gate, not a document.** It was read by the
+  runtime and set by no ctest target, so a change that re-baselined every model's
+  logits would have left every gate green and every hash stale. Each generated
+  selfcheck target now pins the placement (`LSX_CPU_MOE=off`, the **device-only
+  reference**) and passes the hash as `LSX_SELFCHECK_EXPECT_HASH`; a `built`
+  profile whose selfcheck says `pass` must carry that hash or declare that
+  profile's selfcheck as `result: debt` with a reason (per profile — the
+  model-level `golden_debt` is keyed by stage and would excuse a sibling). A
+  malformed expected hash is rejected as a manifest defect rather than parsed by
+  `std::strtoull` into an unreadable mismatch.
+
+  A model with the host-expert backend gets a second hash, `logits_hash_hybrid`,
+  and a second target on the same binary, pinned to `LSX_CPU_MOE=all-cpu`. The
+  placement is pinned rather than left automatic because the automatic policy is
+  residency-dependent: measured on Nemotron Ultra it silently produced the all-GPU
+  hash while the log still said "hybrid backend on". Measured, 3 bit-identical
+  cycles each, top-1 `Paris`: 708B `4c91393c68d0b3e8` / `a05fe8078c6e6603`, Ultra
+  `bd82916c6550a2df` / `83bb4ef566445aa4`.
+
+- **The artifact store has a reverse check.** `gen_model_manifest.py --check-store`
+  (with `--store-self-test` proving both directions) fails an artifact directory no
+  manifest row describes and ignores one without a readable `artifact.fb`, which is
+  the residue of an aborted conversion rather than a profile. It found three:
+  `Qwen/Qwen3.5-9B/int8-w8a16`, `microsoft/phi-4/int8-w8a16`,
+  `nvidia/Cosmos3-Edge/int8-w8a16` — converted, and until now unregistered,
+  ungated and unlisted. All three now have manifest rows declaring their selfcheck
+  as per-profile debt.
+
+- `tools/check_selfcheck_matrix.py` reports where the matrix's hand-written probe
+  annotation (`framed`) contradicts the registry, and states the 17 rows whose
+  provenance nobody wrote down. It reports; it does not rewrite — the truthful fix
+  is re-measuring which probe produced each hash.
+
+- `GigaChat4-708B-A41B`'s matrix row said `framed`; its recorded hash reproduces
+  through the raw-BPE probe, so the label was wrong about the probe that produced
+  it and now says `raw BPE`.
+
+### Changed
+
 - **Host CPU (AVX-512) routed-expert backend, stage 1 (decode).** A neutral
   `lsxcommon::cpu::moe` layer computes a MoE expert's FFN where its bytes already
   live — memory-mapped NVFP4 in the page cache — instead of streaming them to a

@@ -37,7 +37,11 @@
         "selfcheck": {
           "result": "pass",
           "cycles": 3,
-          "date": "2026-12-01"
+          "date": "2026-12-02",
+          "logits_hash": "bd82916c6550a2df",
+          "logits_hash_hybrid": "83bb4ef566445aa4",
+          "top1_token": 6993,
+          "text": "Paris"
         }
       },
       "notes": "hybrid-cpu-expert placement (numeric-contract §1.2, class R1): rel-L2 2.26e-03 vs the all-GPU reference, declared bound 5e-3, top-1 and top-5 MATCH; SelfCheck Paris with 3 bit-identical cycles. Canonical 2048-token perf 1.78 t/s (experts streamed into device slots) vs 1.74 t/s with the routed experts on the host (separate perf row, mode cpu-moe): the design's >=2.3 band is NOT met and the host placement is slightly slower here. Attribution in docs/open-tasks/live/models/nemotron-3-ultra-550b-a55b.md N7/N8: top-22 narrow latent-width experts x 48 layers means the seam's per-layer fixed cost dominates where the 708B's 7168-wide experts let the host's bandwidth advantage dominate."
@@ -67,7 +71,8 @@
       "test_nemotron_ultra_layers"
     ],
     "selfcheck": [
-      "test_nemotron_ultra_selfcheck"
+      "test_nemotron_ultra_selfcheck",
+      "test_nemotron_ultra_selfcheck_hybrid"
     ],
     "fsi": [
       "test_nemotron_ultra_fsi_selfcheck"
@@ -143,6 +148,10 @@
     },
     "test_perf_baseline_nemotron_ultra_cpu_moe": {
       "filter": "perf baseline: nemotron-ultra-550b-a55b-cpu-moe"
+    },
+    "test_nemotron_ultra_selfcheck_hybrid": {
+      "form": "selfcheck",
+      "command": "test_nemotron_ultra_selfcheck"
     }
   },
   "tool_roundtrip": true,

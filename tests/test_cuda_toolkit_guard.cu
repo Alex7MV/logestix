@@ -50,10 +50,11 @@ std::string StampToolkit(const std::string &stamp)
 // The DRIVER half. `cudaRuntimeGetVersion` reports the cudart the binary links
 // (i.e. CUDART_VERSION, always equal), so it says nothing about the driver in
 // the kernel. CUDA's minor-version compatibility lets a 13.y runtime run on a
-// 13.x driver with x <= y, which is the state this host is in (runtime 13.5,
-// driver 13.4) and is supported — but only for APIs that existed in 13.x, so it
-// has to be VISIBLE rather than assumed. A driver in another major cannot run
-// this runtime at all.
+// 13.x driver with x <= y and is supported — but only for APIs that existed in
+// 13.x, so it has to be VISIBLE rather than assumed. It was this host's state
+// between 2026-11-05 (driver 13.4 / runtime 13.5) and 2026-12-02, when the
+// driver moved to 13.5 and the pair matched. A driver in another major cannot
+// run this runtime at all.
 // Returns an empty string when the pair is usable.
 std::string DriverCompatibility(int driverVersion, int runtimeVersion)
 {
@@ -203,8 +204,8 @@ TEST_CASE("cuda_toolkit_guard: the build tree matches the headers I compiled wit
 
 TEST_CASE("cuda_toolkit_guard: driver-compatibility rule", "[cuda_toolkit_guard]") {
     // Same pair, newer driver, older driver in the same major: all usable.
-    CHECK(DriverCompatibility(13040, 13050).empty());   // this host
-    CHECK(DriverCompatibility(13050, 13050).empty());
+    CHECK(DriverCompatibility(13040, 13050).empty());   // the 13.4-driver era
+    CHECK(DriverCompatibility(13050, 13050).empty());   // this host since 2026-12-02
     CHECK(DriverCompatibility(13000, 13050).empty());
     // Another major cannot run this runtime.
     CHECK(!DriverCompatibility(12090, 13050).empty());
@@ -222,11 +223,10 @@ TEST_CASE("cuda_toolkit_guard: the driver can run this runtime",
 
     const int d_major = driver / 1000, d_minor = (driver % 1000) / 10;
     const int r_major = CUDART_VERSION / 1000, r_minor = (CUDART_VERSION % 1000) / 10;
-    INFO("driver 13.4-style version " << d_major << "." << d_minor
-                                      << " (raw " << driver << "), runtime "
-                                      << r_major << "." << r_minor);
+    INFO("driver " << d_major << "." << d_minor << " (raw " << driver
+                   << "), runtime " << r_major << "." << r_minor);
     if (d_minor < r_minor) {
-        // Not a failure — minor-version compatibility — but it means 13.
+        // Not a failure — minor-version compatibility — but it means 13.y
         // feature-specific APIs may be absent at runtime, so it must be said.
         WARN("running a " << r_major << "." << r_minor << " runtime on a "
                           << d_major << "." << d_minor

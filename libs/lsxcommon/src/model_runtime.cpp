@@ -36,11 +36,9 @@ std::string GoldenPathOrLog(const IModel &model, const char *dir)
     const std::string profile =
         GoldenProfileFor(model.Type(), model.ArtifactProfile());
     const GoldenChoice g = ResolveGoldenPath(model.Type(), profile, dir);
-    log::info(absl::StrFormat(
-        "golden: %s (profile '%s'%s)", g.path.c_str(), profile.c_str(),
-        g.profile_specific
-            ? ""
-            : ", no profile-specific file: using the historical golden"));
+    log::info(absl::StrFormat("golden: %s (profile '%s'%s)", g.path.c_str(),
+                              profile.c_str(),
+                              GoldenFallbackNote(g).c_str()));
     return g.path;
 }
 
@@ -190,8 +188,14 @@ gpu::InferenceResult RunParisSelfCheck(IModel &model, const ModelRequest &req,
         }
         const char *expect = std::getenv("LSX_SELFCHECK_EXPECT_HASH");
         if (expect && *expect) {
-            const uint64_t want = std::strtoull(expect, nullptr, 16);
-            if (want != h) {
+            uint64_t want = 0;
+            std::string why;
+            if (!lsxcommon::ParseExpectedLogitsHash(expect, &want, &why)) {
+                // Not "hash mismatch": the string is not a hash at all, and that
+                // is a manifest defect rather than a numeric one.
+                lsxcommon::log::error("[selfcheck] " + why);
+                r.selfcheck_passed = false;
+            } else if (want != h) {
                 lsxcommon::log::error(absl::StrFormat(
                     "[selfcheck] logits hash mismatch: got %016llx want %016llx",
                     static_cast<unsigned long long>(h),

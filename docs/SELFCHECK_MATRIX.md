@@ -69,8 +69,7 @@ that day; SelfCheck green, the parity sweep declared debt — §1 and
 `docs/OPEN_TASKS.md` §R17).
 
 This is a **measurement**, not a policy. The machine-checked registry is the
-source of truth for which target covers which model and stage:
-`tests/test_model_suite_guard.cpp::Suites()` (model passport -> stage ->
+source of truth for which target covers which model and stage:`tests/test_model_suite_guard.cpp::Suites()` (model passport -> stage ->
 ctest target). A row here can go stale; the registry cannot drift silently,
 because it fails when a registered target is missing.
 
@@ -83,6 +82,25 @@ because it fails when a registered target is missing.
 | **CODE** | same, compiler-syntactic strictness (`tools/code_capture.py`), exact match, no algebraic canonicalisation | 3 prompts |
 | **DET** | same, plus R>=3 byte-identical `gen_tokens` runs (`tools/det_capture.py`) | 3 prompts |
 | **MCP** | JSON-RPC 2.0 payloads the harness emits (`tools/mcp_prompts.json`), compared as **documents** (key order free), plus a recorded byte-exactness flag | 3 prompts |
+
+### What a recorded `logits_hash` means (2026-12-02)
+
+`logits_hash` is the **device-only reference placement** — the selfcheck target
+runs with `LSX_CPU_MOE=off` and passes the recorded value to the runtime as
+`LSX_SELFCHECK_EXPECT_HASH`, so a mismatch fails the gate instead of leaving a
+stale number in a table. It is not comparable to a run whose routed-expert FFN was
+split onto the host.
+
+A model with a host-expert backend has a **second** hash, `logits_hash_hybrid` in
+its manifest, measured with `LSX_CPU_MOE=all-cpu` and checked by
+`test_<model>_selfcheck_hybrid`. The placement is pinned rather than left
+automatic on purpose: the automatic policy is residency-dependent and, measured on
+Nemotron Ultra, silently produced the all-GPU hash (`bd82916c6550a2df`) because its
+expert set fits the device slots — a target that gated "auto" would grade whatever
+the machine has room for. Because the host placement is a declared **R1** class
+(`numeric-contract` §1.2) and not bit-identical to the device path, the two hashes
+differ by construction: 708B `4c91393c68d0b3e8` vs `a05fe8078c6e6603`, Ultra
+`bd82916c6550a2df` vs `83bb4ef566445aa4`, both with top-1 `Paris`.
 
 MCP is a **required lifecycle stage** (operator directive, 2026-11-28), so it is
 a per-model column like the other three parity gates. Every row declares the
@@ -125,7 +143,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | **granite-switch-4.1-30b** | PASS | 3/3 | 3/3 | **2/3** (DET-02) | — |
 | **gigachat3.5-432b-a28b-reasoning** | PASS | 3/3 | 3/3 | 3/3 | — |
 | **gigachat4-37b-a4b** | PASS (x3, `20148869d4404e55`, framed) | 3/3 (template) | 3/3 (template) | 3/3 (template) | — |
-| **gigachat4-708b-a41b** | PASS (x3, `4c91393c68d0b3e8`, framed) | **2/3** (FSI-02, template golden) | 3/3 (template) | **2/3** (DET-03, template) | — |
+| **gigachat4-708b-a41b** | PASS (x3, `4c91393c68d0b3e8`, raw BPE) | **2/3** (FSI-02, template golden) | 3/3 (template) | **2/3** (DET-03, template) | — |
 | **kimi-k3** | PASS (x3, `5c1e227265d6a27b`, framed) | not run (template golden) | not run (template golden) | not run (template golden) | **debt** (§2) |
 | **kimi-k3.1-pro** | PASS (x3, `98ec1bbb372c9181`, framed) | not run (debt: ~1.1 h/case) | not run (debt) | not run (debt) | — |
 | **inkling-2-small** | PASS (x3, `323d30463a3d2b72`, framed) | 3/3 (template) | 3/3 (template) | 3/3 | — |

@@ -8,13 +8,16 @@ CMake 3.25+ (CMakePresets). Target architecture: NVIDIA Blackwell
 **Forbidden architectures:** Hopper (90), Ada (89), Ampere (80). No backward
 compatibility — any code targeting pre-Blackwell is rejected.
 
-**Toolkit/driver skew.** CUDA Toolkit 13.5 (nvcc V13.5.37; minimum 13.2+). The
-Linux driver is 13.4 (`615.71.09`, driver API 13040), so the runtime runs in
-**minor-version compatibility** mode: APIs introduced after 13.4 are in the
-headers and absent from `libcuda.so` at runtime
-(`cuTensorMapSetAllocationClass`, `cuGraphAddMemcpyBatchNode`,
-`cuMemsetBatchAsync`, `cuFabricCpyBatchAsync`). `test_cuda_toolkit_guard` prints
-that skew and fails only on a major mismatch.
+**Toolkit/driver: matched since 2026-12-02.** CUDA Toolkit 13.5 (nvcc V13.5.37;
+minimum 13.2+) on driver **13.5** (`620.73.04`, driver API 13050), so the runtime
+is **no longer** in minor-version-compatibility mode — every `cu*` the 13.5
+headers declare is exported by `libcuda.so` (498/498 `CUresult CUDAAPI`
+declarations, measured 2026-12-02). Between 2026-11-05 and 2026-12-02 the pair
+was skewed (runtime 13.5 on the 13.4 driver `615.71.09`), which is why old notes
+and reports say "13.5 headers on a 13.4 driver"; the two APIs that closed with
+this update are `cuTensorMapSetAllocationClass` (TMA large class) and
+`cuFabricCpyBatchAsync`. `test_cuda_toolkit_guard` still WARNs if a future
+update skews them and fails only on a major mismatch.
 
 **NCCL is installed, not linked.** `libnccl2` / `libnccl-dev` 2.32.6 (Debian
 build for `+cuda13.5`) sit in `/usr/lib/x86_64-linux-gnu`

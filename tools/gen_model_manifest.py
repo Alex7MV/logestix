@@ -26,8 +26,11 @@ See docs/superpowers/specs/2026-11-06-model-manifest-design.md.
 import argparse
 import difflib
 import json
+import os
 import re
+import shutil
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -293,6 +296,34 @@ class Manifest:
         form = ov.get("form", "registration")
         command = ov.get("command", name)
         filter_ = ov.get("filter", "")
+        # ── A selfcheck target pins the placement and enforces the hash ──────
+        # `gates.selfcheck.logits_hash` is the DEVICE-ONLY reference (that is what
+        # every hash recorded before the hybrid backend existed means, and the
+        # manifest says so). Passing it to the runtime as LSX_SELFCHECK_EXPECT_HASH
+        # is what turns a recorded number into a gate. `LSX_CPU_MOE=off` is a
+        # PLACEMENT selector, not a speed flag: the per-GPU policy still picks
+        # every kernel, and it is a no-op for the 48 rows with one placement.
+        if form == "selfcheck" and "env" not in ov:
+            gate = ((self.profiles or {}).get(self.vault_profile, {})
+                    .get("gates", {}).get("selfcheck", {}) or {})
+            if name.endswith("_selfcheck_hybrid"):
+                # The host-placement target. `all-cpu` is pinned ON PURPOSE: the
+                # automatic policy is residency-dependent and silently became
+                # all-GPU on Nemotron Ultra (512 experts x 24 layers fit the
+                # device slots), so gating "auto" would grade whatever the box
+                # happens to have room for — measured 2026-12-02, Ultra auto and
+                # off produce the SAME hash. Only all-cpu guarantees the host
+                # path ran, which is what this target is named for.
+                env = ["LSX_CPU_MOE=all-cpu", "LSX_SELFCHECK_PLACEMENT=hybrid"]
+                if gate.get("logits_hash_hybrid"):
+                    env.append(
+                        f"LSX_SELFCHECK_EXPECT_HASH={gate['logits_hash_hybrid']}")
+            elif gate.get("logits_hash"):
+                # `LSX_CPU_MOE=off` is a PLACEMENT selector, not a speed flag: the
+                # per-GPU policy still picks every kernel, and it is a no-op for
+                # the 48 rows with one placement.
+                env = ["LSX_CPU_MOE=off",
+                       f"LSX_SELFCHECK_EXPECT_HASH={gate['logits_hash']}"]
         return Target(name=name, stage=stage, model_type=self.model_type,
                       source=source, label=label, timeout=timeout, skip=skip,
                       env=env, resource_lock=lock, defines=defines, cuda=cuda,
@@ -572,6 +603,34 @@ def parse_profiles(doc, where):
                     "a measurement records the date it was taken")
             clean_gates[gate] = dict(m)
         entry["gates"] = clean_gates
+
+        # ── a recorded selfcheck verdict must be checkable ──────────────────
+        # `built` + `selfcheck: pass` without a logits_hash is a verdict no
+        # target can reproduce: the hash is what the selfcheck target passes to
+        # the runtime as LSX_SELFCHECK_EXPECT_HASH. A profile that genuinely has
+        # no hash declares `result: debt` WITH a reason, per profile — never via
+        # the model-level `golden_debt`, which is keyed by stage and would also
+        # excuse this profile's siblings.
+        sc = clean_gates.get("selfcheck")
+        if sc is not None and sc.get("result") == "pass":
+            for field, what in (("logits_hash", "reference (device-only)"),
+                                ("logits_hash_hybrid", "host-placement")):
+                got = sc.get(field)
+                if got is None:
+                    if field == "logits_hash_hybrid":
+                        continue          # optional: most models have one placement
+                    raise ManifestError(
+                        where, f"profiles.{name}.gates.selfcheck.{field}",
+                        "built profile without a logits_hash — record the "
+                        "device-only reference hash the selfcheck target will "
+                        "enforce, or declare this profile's selfcheck as "
+                        "result 'debt' with the reason")
+                if not isinstance(got, str) or len(got) != 16 or \
+                        any(c not in "0123456789abcdef" for c in got):
+                    raise ManifestError(
+                        where, f"profiles.{name}.gates.selfcheck.{field}",
+                        f"{what} logits hash must be 16 lower-case hex "
+                        f"characters, got {got!r}")
         if body.get("notes"):
             entry["notes"] = body["notes"]
         out[name] = entry
@@ -632,6 +691,14 @@ def validate(manifests, root: Path, partial: bool = False,
     warnings = []
     src = root / "libs" / "lsxcommon" / "src"
 
+    # A host-placement hash must be reproducible by a target. The seam itself is
+    # not detectable cheaply from here (Ultra reaches cpu_moe_hybrid.h through
+    # nemotron_moe_ultra_inference.h, the 708B through its pipeline header, and a
+    # name-matching heuristic got both wrong), so the rule is the declaration that
+    # makes the hash checkable: a model with `logits_hash_hybrid` must declare a
+    # `_selfcheck_hybrid` target. If it has no host path, that target cannot
+    # reproduce the hash and goes red — which is a report, not silence.
+
     def add(m, where, msg):
         errors.append(f"{m.path}:{where}: {msg}")
 
@@ -644,6 +711,19 @@ def validate(manifests, root: Path, partial: bool = False,
         path_err = registry_path_error(m)
         if path_err:
             add(m, "vault", path_err)
+
+        # rule 1b: a host-placement hash needs a target that can check it
+        for pname, body in (m.profiles or {}).items():
+            sc = ((body.get("gates") or {}).get("selfcheck")) or {}
+            if not sc.get("logits_hash_hybrid"):
+                continue
+            declared = [t for t in m.stages.get("selfcheck", [])
+                        if t.endswith("_selfcheck_hybrid")]
+            if not declared:
+                add(m, f"profiles.{pname}.gates.selfcheck.logits_hash_hybrid",
+                    "a host-placement hash needs a _selfcheck_hybrid target to "
+                    "reproduce it; declare one in stages.selfcheck or drop the "
+                    "hash")
 
         # rule 2: every stage is covered or its absence is declared
         for stage in STAGES:
@@ -864,7 +944,16 @@ def claimed_targets(manifests):
 
 
 DOC_SECTION_BUDGET = 15      # lines
-DOC_SECTION_CHARS = 900      # and characters: 15 long lines are not a catalogue
+# and characters: 15 long lines are not a catalogue. Raised 900 -> 1100 on
+# 2026-12-02 when the three int8-w8a16 trees were registered: a model may now
+# carry THREE codec profiles (bf16 + nvfp4 + int8-w8a16), and each one's phrase
+# in the `store` line is auditable evidence (target, codecs, digest prefix, gate
+# tally), not narrative. The purpose of this budget - keep a per-model essay out
+# of the catalogue - is still enforced by the LINE budget and by the fact that
+# `notes`/debt reasons stay short; Cosmos3-Edge is the widest row at 990 and the
+# next profile added to it is what should trigger a review of the emit format
+# itself, not another raise.
+DOC_SECTION_CHARS = 1100
 
 
 def check_doc_budget(manifests):
@@ -1153,7 +1242,7 @@ def emit_cmake(manifests) -> str:
                 continue
 
             if t.form == "selfcheck":
-                out.append(f"add_test(NAME {t.name} COMMAND {t.name})")
+                out.append(f"add_test(NAME {t.name} COMMAND {t.command or t.name})")
                 props = []
                 if t.timeout:
                     props.append(f"TIMEOUT {t.timeout}")
@@ -1166,6 +1255,12 @@ def emit_cmake(manifests) -> str:
                                + " ".join(props) + ")")
                 out.append(f"set_tests_properties({t.name} PROPERTIES "
                            f"LABELS {t.label})")
+                # The placement pin and the expected hash. A recorded hash that no
+                # target passes to the runtime is a declaration nothing consults,
+                # which is the class of rot this generator exists to prevent.
+                if t.env:
+                    out.append(f"set_tests_properties({t.name} PROPERTIES "
+                               f'ENVIRONMENT "{_env_list(t.env)}")')
                 out.append("")
                 continue
 
@@ -1626,8 +1721,44 @@ def self_test(root: Path):
 
     add("built_bad_codec", built_bad_codec, "unknown codec", base="phi4")
 
-    def built_no_target(d):
-        d["profiles"]["nvfp4"].pop("target", None)
+    # ── the logits hash: recorded evidence, not a note ──────────────────
+    # `built_without_hash` above is about `artifact.sha256` (does the bytes
+    # digest exist). These are about the SELFCHECK hash, which is a different
+    # thing wearing a similar name: the first makes an artifact auditable, the
+    # second makes a VERDICT reproducible.
+    def selfcheck_hash_missing(d):
+        d["profiles"]["nvfp4"]["gates"]["selfcheck"].pop("logits_hash", None)
+
+    add("selfcheck_hash_missing", selfcheck_hash_missing,
+        "built profile without a logits_hash", base="phi4")
+
+    def selfcheck_hash_malformed(d):
+        d["profiles"]["nvfp4"]["gates"]["selfcheck"]["logits_hash"] = "DEADBEEF"
+
+    add("selfcheck_hash_malformed", selfcheck_hash_malformed,
+        "16 lower-case hex", base="phi4")
+
+    def selfcheck_hash_no_date(d):
+        # The new rule must not become the first that lets a dateless
+        # measurement through: the existing date rule fires first.
+        g = d["profiles"]["nvfp4"]["gates"]["selfcheck"]
+        g["logits_hash"] = "0123456789abcdef"
+        g.pop("date", None)
+
+    add("selfcheck_hash_no_date", selfcheck_hash_no_date,
+        "records the date it was taken", base="phi4")
+
+    def hybrid_hash_without_seam(d):
+        # A hybrid hash on a model that never wires the hybrid seam declares
+        # evidence no target can reproduce.
+        g = d["profiles"]["nvfp4"]["gates"]["selfcheck"]
+        g["logits_hash"] = "0123456789abcdef"
+        g["logits_hash_hybrid"] = "fedcba9876543210"
+
+    add("hybrid_hash_without_seam", hybrid_hash_without_seam,
+        "_selfcheck_hybrid target", base="phi4")
+
+    def built_no_target(d):        d["profiles"]["nvfp4"].pop("target", None)
 
     add("built_no_target", built_no_target, "hardware target", base="phi4")
 
@@ -1756,14 +1887,194 @@ def self_test(root: Path):
             print(f"{name}: expected {needle!r} in {got!r}", file=sys.stderr)
     total = len(cases) + len(path_checks)
 
+    # ── EMISSION: the recorded hash must reach the runtime ───────────────
+    # A schema that validates a logits_hash nobody passes to the target is the
+    # "declared and never consulted" failure this file was built to prevent, so
+    # the assertion is on the EMITTED text, not on the dict.
+    emit_base = load_one(phi4_path)
+    emit_checks = []
+
+    # 1. The reference target pins the placement and carries the hash.
+    hashed = dataclasses.replace(
+        emit_base,
+        profiles={"nvfp4": dict(
+            emit_base.profiles["nvfp4"],
+            gates={"selfcheck": {"result": "pass", "date": "2026-12-02",
+                                 "logits_hash": "0123456789abcdef"}})},
+        vault_profile="nvfp4")
+    emit_checks.append((
+        "hash_reaches_the_target", hashed,
+        'ENVIRONMENT "LSX_CPU_MOE=off;LSX_SELFCHECK_EXPECT_HASH=0123456789abcdef"'))
+
+    # 2. No hash recorded (a declared debt) => no expected-hash claim, and no
+    #    placement pin either: with nothing to compare, pinning the placement
+    #    constrains a run without grading it. An empty LSX_SELFCHECK_EXPECT_HASH
+    #    would parse as zero and fail every run, so the env must be absent.
+    unhashed = dataclasses.replace(
+        emit_base,
+        profiles={"nvfp4": dict(
+            emit_base.profiles["nvfp4"],
+            gates={"selfcheck": {"result": "debt", "date": "2026-12-02"}})},
+        vault_profile="nvfp4")
+    emit_checks.append(("debt_emits_no_env", unhashed, None))
+
+    for name, row, needle in emit_checks:
+        cmake = emit_cmake([row])
+        # Which line, if any, sets the environment on this row's selfcheck target.
+        selfcheck = [t.name for t in row.targets() if t.form == "selfcheck"]
+        assert len(selfcheck) == 1, f"{name}: expected one selfcheck target"
+        env_lines = [ln for ln in cmake.splitlines()
+                     if "ENVIRONMENT" in ln and selfcheck[0] in ln]
+        if needle is None:
+            if env_lines:
+                print(f"{name}: expected NO environment on {selfcheck[0]}, got:",
+                      file=sys.stderr)
+                for line in env_lines:
+                    print("  " + line, file=sys.stderr)
+            else:
+                ok += 1
+            continue
+        if any(needle in ln for ln in env_lines):
+            ok += 1
+        else:
+            print(f"{name}: expected {needle!r} on {selfcheck[0]}", file=sys.stderr)
+            for line in env_lines:
+                print("  got: " + line, file=sys.stderr)
+    total += len(emit_checks)
+
     print(f"{ok}/{total} schema violations reported (base: "
           f"{base_path.name}, live)")
     return 0 if ok == total else 1
 
 
+def declared_store_keys(manifests):
+    """Every (org, model_dir, profile) the registry describes.
+
+    The artifact store is keyed by the DIRECTORY triple, not by model_type: one
+    model has several profile directories, and `ModelRow.vault_profile` carries
+    only the preferred one. Asking the compiled table would therefore report every
+    second profile as undeclared, so this reads the manifests, which is where the
+    profiles actually are.
+    """
+    keys = set()
+    for m in manifests:
+        for profile in (m.profiles or {}):
+            keys.add((m.vault_org, m.vault_dir, profile))
+    return keys
+
+
+def store_drift(manifests, artifact_root: Path):
+    """Artifact directories that exist and no manifest row describes.
+
+    A directory without a readable `artifact.fb` is not a profile at all - it is
+    the residue of an aborted conversion - and is not reported here. The mirror of
+    docs/OPEN_TASKS.md §W, one direction only: the registry does not claim every
+    built row is still resident (a 900 GB tree can be reclaimed), but a tree on
+    disk that nothing describes is a gate nobody runs.
+    """
+    declared = declared_store_keys(manifests)
+    undeclared, seen = [], 0
+    for org in sorted(artifact_root.iterdir()) if artifact_root.is_dir() else []:
+        if not org.is_dir():
+            continue
+        for model in sorted(org.iterdir()):
+            if not model.is_dir():
+                continue
+            for prof in sorted(model.iterdir()):
+                if not prof.is_dir():
+                    continue
+                if not (prof / "artifact.fb").is_file():
+                    continue          # aborted conversion, not a profile
+                seen += 1
+                if (org.name, model.name, prof.name) not in declared:
+                    undeclared.append(list((org.name, model.name, prof.name)))
+    return undeclared, seen
+
+
+def check_store(manifests, artifact_root: Path) -> int:
+    undeclared, seen = store_drift(manifests, artifact_root)
+    print(f"artifact directories read: {seen}")
+    if not seen:
+        print("error: no artifact directory was read, so this check proves "
+              "nothing (is the store empty?)", file=sys.stderr)
+        return 1
+    if not undeclared:
+        print("every artifact directory is described by a manifest row")
+        return 0
+    print(f"error: {len(undeclared)} artifact director"
+          f"{'y' if len(undeclared) == 1 else 'ies'} not described by any "
+          f"manifest row:", file=sys.stderr)
+    for org, model, prof in undeclared:
+        print(f"  {org}/{model}/{prof}", file=sys.stderr)
+    return 1
+
+
+def store_check_selftest(root: Path, manifests):
+    """Both directions of check_store, against a synthetic store.
+
+    A check that only ever sees a clean store has not been shown to reject
+    anything; and the branch that ignores an aborted conversion is the difference
+    between "half-written trees are invisible" and "every crashed conversion fails
+    the suite".
+    """
+    base = json.loads((root / "models" / "RecursiveSI" / "flint.json").read_text())
+    base["vault"] = dict(base["vault"], org="SelftestOrg", dir="SelftestModel")
+    try:
+        m = load_one(root / "models" / "RecursiveSI" / "flint.json")
+    except ManifestError as e:
+        print(f"error: store self-test could not load its base row: {e}",
+              file=sys.stderr)
+        return 2
+    # The row only has to carry the vault triple and its profile names; the store
+    # check reads nothing else, so the real row is adapted rather than re-validated
+    # (a synthetic row would not survive load_one's schema, which is the point).
+    import dataclasses
+    m = dataclasses.replace(m, vault_org="SelftestOrg",
+                            vault_dir="SelftestModel",
+                            profiles={"nvfp4": m.profiles["nvfp4"]})
+    cases = []
+
+    with tempfile.TemporaryDirectory() as td:
+        store = Path(td)
+
+        def mk(org, model, prof, with_artifact=True):
+            d = store / org / model / prof
+            d.mkdir(parents=True, exist_ok=True)
+            if with_artifact:
+                shutil.copyfile(root / "models" / "RecursiveSI" / "flint.json",
+                                d / "artifact.fb")
+            return d
+
+        def observe():
+            undeclared, _seen = store_drift([m], store)
+            return bool(undeclared)
+
+        # Observe AT the mutation, not after all of them: a deferred sweep would
+        # grade the final store three times and prove one state, not three.
+        mk("SelftestOrg", "SelftestModel", "nvfp4")          # declared
+        cases.append(("declared_only", observe(), False))
+        mk("SelftestOrg", "SelftestModel", "int8-w8a16")     # not declared
+        cases.append(("undeclared_reported", observe(), True))
+        # A crashed conversion: a directory with no artifact.fb is not a profile.
+        (store / "SelftestOrg" / "SelftestModel" / "int8-w8a16").rename(
+            store / "SelftestOrg" / "SelftestModel" / "half")
+        (store / "SelftestOrg" / "SelftestModel" / "half" /
+         "artifact.fb").unlink()
+        cases.append(("aborted_ignored", observe(), False))
+
+        ok, total = 0, len(cases)
+        for name, got_problem, expect_problem in cases:
+            if got_problem == expect_problem:
+                ok += 1
+            else:
+                print(f"error: store self-test {name}: expected problem="
+                      f"{expect_problem}, got {got_problem}", file=sys.stderr)
+        print(f"{ok}/{total} store-check behaviours proven")
+        return 0 if ok == total else 1
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__,                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", default=".")
     ap.add_argument("--header")
     ap.add_argument("--cmake")
@@ -1777,6 +2088,16 @@ def main(argv=None):
     ap.add_argument("--self-test", action="store_true",
                     help="mutate a live manifest and assert every schema rule "
                          "is reported")
+    ap.add_argument("--check-store", action="store_true",
+                    help="fail an artifact directory that no manifest row "
+                         "describes (needs --artifact-root or "
+                         "LSX_ARTIFACT_ROOT)")
+    ap.add_argument("--store-self-test", action="store_true",
+                    help="prove --check-store reports an undeclared profile and "
+                         "ignores an aborted conversion")
+    ap.add_argument("--artifact-root",
+                    help="the converted-artifact store; defaults to "
+                         "LSX_ARTIFACT_ROOT")
     ap.add_argument("--diff-cmake", metavar="BASELINE_JSON")
     ap.add_argument("--print-model-rows", action="store_true")
     ap.add_argument("--print-non-model-tests", action="store_true")
@@ -1788,6 +2109,19 @@ def main(argv=None):
 
     if args.self_test:
         return self_test(root)
+
+    if args.store_self_test:
+        manifests = load_manifests(root)
+        return store_check_selftest(root, manifests)
+
+    if args.check_store:
+        store = args.artifact_root or os.environ.get("LSX_ARTIFACT_ROOT")
+        if not store:
+            print("skip: no artifact store (set LSX_ARTIFACT_ROOT or "
+                  "--artifact-root)", file=sys.stderr)
+            return 4
+        manifests = load_manifests(root)
+        return check_store(manifests, Path(store).resolve())
 
     if args.print_non_model_tests:
         for name in non_model_tests(root):

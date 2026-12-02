@@ -6,6 +6,7 @@
 // historical fallback rather than silently mistaken for a profile-specific pass.
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -96,4 +97,40 @@ TEST_CASE("the profile comes from the artifact, else from the manifest")
     CHECK_FALSE(from_manifest.empty());
     // An unknown model type has no manifest row either; empty, never "nvfp4".
     CHECK(lsxcommon::GoldenProfileFor("no-such-model", "").empty());
+}
+
+TEST_CASE("golden_profile: the fallback note names the file and the profile")
+{
+    // The CLI and the ctest gate must produce the SAME sentence, or a reader
+    // comparing two logs of the same gate cannot tell whether they graded the
+    // same file. One function, both readers.
+    const lsxcommon::GoldenChoice specific{
+        "/g/qwen3.5-9b@bf16.json", true, "bf16"};
+    CHECK(lsxcommon::GoldenFallbackNote(specific).empty());
+
+    const lsxcommon::GoldenChoice shared{"/g/qwen3.5-9b.json", false, "nvfp4"};
+    const std::string note = lsxcommon::GoldenFallbackNote(shared);
+    CHECK(note.find("historical golden") != std::string::npos);
+    CHECK(note.find("no profile-specific file") != std::string::npos);
+}
+
+TEST_CASE("golden_profile: an expected hash must be exactly 16 hex digits")
+{
+    // std::strtoull("deadbeefzz", 16) happily returns a number, so a typo in a
+    // manifest would surface as an unreadable "hash mismatch" instead of "this
+    // string is not a hash". The parser is the place to say which.
+    uint64_t h = 0;
+    std::string why;
+    CHECK(lsxcommon::ParseExpectedLogitsHash("4c91393c68d0b3e8", &h, &why));
+    CHECK(h == 0x4c91393c68d0b3e8ull);
+    CHECK(why.empty());
+
+    for (const char *bad : {"", "4c91393c68d0b3e", "4c91393c68d0b3e8f",
+                            "4c91393c68d0b3ez", "4C91393C68D0B3E8 ", "0x4c91"}) {
+        h = 0;
+        why.clear();
+        INFO("input: '" << bad << "'");
+        CHECK_FALSE(lsxcommon::ParseExpectedLogitsHash(bad, &h, &why));
+        CHECK_FALSE(why.empty());
+    }
 }

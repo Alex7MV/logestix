@@ -6655,6 +6655,30 @@ add_test(NAME test_manifest_generator_selftest
 set_tests_properties(test_manifest_generator_selftest PROPERTIES LABELS fast)
 set_tests_properties(test_manifest_generator_selftest PROPERTIES TIMEOUT 120)
 
+# ── The artifact store's reverse check (host-only, label fast) ────────────
+# docs/OPEN_TASKS.md §W recorded the drift where a checkpoint on disk had no
+# registry row. The artifact store had no such check, and on 2026-12-02 measured
+# 3 of 14 directories outside the registry (the three int8-w8a16 trees). The
+# per-model check reads the manifests, because the compiled table carries only the
+# PREFERRED profile and would call every second profile undeclared.
+add_test(NAME test_manifest_store_guard
+         COMMAND "${LSX_PYTHON3}" "${PROJECT_SOURCE_DIR}/tools/gen_model_manifest.py"
+                 --check-store --root "${PROJECT_SOURCE_DIR}")
+set_tests_properties(test_manifest_store_guard PROPERTIES LABELS fast)
+set_tests_properties(test_manifest_store_guard PROPERTIES TIMEOUT 300)
+# Exit 4 when LSX_ARTIFACT_ROOT is unset: without a store there is nothing to
+# compare, and a green run that read nothing is the failure mode this guard
+# exists to prevent. Same honesty rule as test_manifest_sync.
+set_tests_properties(test_manifest_store_guard PROPERTIES SKIP_RETURN_CODE 4)
+
+# Its own proof: two directions, so a check that reports nothing is not green by
+# accident and an aborted conversion is not reported as an unregistered profile.
+add_test(NAME test_manifest_store_guard_selftest
+         COMMAND "${LSX_PYTHON3}" "${PROJECT_SOURCE_DIR}/tools/gen_model_manifest.py"
+                 --store-self-test --root "${PROJECT_SOURCE_DIR}")
+set_tests_properties(test_manifest_store_guard_selftest PROPERTIES LABELS fast)
+set_tests_properties(test_manifest_store_guard_selftest PROPERTIES TIMEOUT 120)
+
 # ── Cosmos3-Edge source oracle self-test (host-only, label fast) ──────────
 # The oracle is the SOURCE of this family's FSI/CODE/DET goldens, so its
 # arithmetic and its capture framing are instruments the suite must pin: an

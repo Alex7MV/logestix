@@ -36,9 +36,9 @@
       "target": "nvidia:sm_120",
       "gates": {
         "selfcheck": {
-          "result": "pass",
-          "cycles": 3,
-          "date": "2026-12-01"
+          "result": "debt",
+          "date": "2026-12-02",
+          "reason": "measured pass 2026-12-01 (3 bit-exact cycles); the 899 GB nvfp4 tree is no longer present on this host, so no logits_hash can be re-measured or enforced. Declared debt by operator decision 2026-12-02; re-capture the hash when the tree is restored."
         }
       }
     }

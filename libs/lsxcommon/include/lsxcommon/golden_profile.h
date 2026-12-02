@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 namespace lsxcommon {
@@ -41,6 +42,20 @@ struct GoldenChoice {
 GoldenChoice ResolveGoldenPath(const std::string &model_type,
                                const std::string &profile,
                                const std::string &dir);
+
+// The sentence a reader of the log needs when the gate graded another profile's
+// golden: empty when `choice.profile_specific`, otherwise the note naming the
+// fallback. ONE spelling, because the CLI (`model_runtime.cpp`) and the ctest
+// driver (`tests/test_parity_gate.cpp`) log the same resolution, and two
+// paragraphs for one fact is how a log stops being evidence.
+std::string GoldenFallbackNote(const GoldenChoice &choice);
+
+// Parses a recorded `logits_hash` (`LSX_SELFCHECK_EXPECT_HASH`'s value). True only
+// for exactly 16 lowercase hex digits; on refusal `*why` names the offending
+// value. `std::strtoull` accepts trailing garbage and an empty string as 0, which
+// would turn a manifest typo into an unreadable "hash mismatch" — the one thing a
+// bit-exactness gate must never be ambiguous about.
+bool ParseExpectedLogitsHash(const char *value, uint64_t *out, std::string *why);
 
 // The profile a model's parity goldens should be read with: the loaded
 // artifact's own profile when it has one, else the manifest's `vault_profile`.
