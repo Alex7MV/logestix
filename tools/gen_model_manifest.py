@@ -26,8 +26,11 @@ See docs/superpowers/specs/2026-11-06-model-manifest-design.md.
 import argparse
 import difflib
 import json
+import os
 import re
+import shutil
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -864,7 +867,16 @@ def claimed_targets(manifests):
 
 
 DOC_SECTION_BUDGET = 15      # lines
-DOC_SECTION_CHARS = 900      # and characters: 15 long lines are not a catalogue
+# and characters: 15 long lines are not a catalogue. Raised 900 -> 1100 on
+# 2026-12-02 when the three int8-w8a16 trees were registered: a model may now
+# carry THREE codec profiles (bf16 + nvfp4 + int8-w8a16), and each one's phrase
+# in the `store` line is auditable evidence (target, codecs, digest prefix, gate
+# tally), not narrative. The purpose of this budget - keep a per-model essay out
+# of the catalogue - is still enforced by the LINE budget and by the fact that
+# `notes`/debt reasons stay short; Cosmos3-Edge is the widest row at 990 and the
+# next profile added to it is what should trigger a review of the emit format
+# itself, not another raise.
+DOC_SECTION_CHARS = 1100
 
 
 def check_doc_budget(manifests):
@@ -1761,9 +1773,134 @@ def self_test(root: Path):
     return 0 if ok == total else 1
 
 
+def declared_store_keys(manifests):
+    """Every (org, model_dir, profile) the registry describes.
+
+    The artifact store is keyed by the DIRECTORY triple, not by model_type: one
+    model has several profile directories, and `ModelRow.vault_profile` carries
+    only the preferred one. Asking the compiled table would therefore report every
+    second profile as undeclared, so this reads the manifests, which is where the
+    profiles actually are.
+    """
+    keys = set()
+    for m in manifests:
+        for profile in (m.profiles or {}):
+            keys.add((m.vault_org, m.vault_dir, profile))
+    return keys
+
+
+def store_drift(manifests, artifact_root: Path):
+    """Artifact directories that exist and no manifest row describes.
+
+    A directory without a readable `artifact.fb` is not a profile at all - it is
+    the residue of an aborted conversion - and is not reported here. The mirror of
+    docs/OPEN_TASKS.md §W, one direction only: the registry does not claim every
+    built row is still resident (a 900 GB tree can be reclaimed), but a tree on
+    disk that nothing describes is a gate nobody runs.
+    """
+    declared = declared_store_keys(manifests)
+    undeclared, seen = [], 0
+    for org in sorted(artifact_root.iterdir()) if artifact_root.is_dir() else []:
+        if not org.is_dir():
+            continue
+        for model in sorted(org.iterdir()):
+            if not model.is_dir():
+                continue
+            for prof in sorted(model.iterdir()):
+                if not prof.is_dir():
+                    continue
+                if not (prof / "artifact.fb").is_file():
+                    continue          # aborted conversion, not a profile
+                seen += 1
+                if (org.name, model.name, prof.name) not in declared:
+                    undeclared.append(list((org.name, model.name, prof.name)))
+    return undeclared, seen
+
+
+def check_store(manifests, artifact_root: Path) -> int:
+    undeclared, seen = store_drift(manifests, artifact_root)
+    print(f"artifact directories read: {seen}")
+    if not seen:
+        print("error: no artifact directory was read, so this check proves "
+              "nothing (is the store empty?)", file=sys.stderr)
+        return 1
+    if not undeclared:
+        print("every artifact directory is described by a manifest row")
+        return 0
+    print(f"error: {len(undeclared)} artifact director"
+          f"{'y' if len(undeclared) == 1 else 'ies'} not described by any "
+          f"manifest row:", file=sys.stderr)
+    for org, model, prof in undeclared:
+        print(f"  {org}/{model}/{prof}", file=sys.stderr)
+    return 1
+
+
+def store_check_selftest(root: Path, manifests):
+    """Both directions of check_store, against a synthetic store.
+
+    A check that only ever sees a clean store has not been shown to reject
+    anything; and the branch that ignores an aborted conversion is the difference
+    between "half-written trees are invisible" and "every crashed conversion fails
+    the suite".
+    """
+    base = json.loads((root / "models" / "RecursiveSI" / "flint.json").read_text())
+    base["vault"] = dict(base["vault"], org="SelftestOrg", dir="SelftestModel")
+    try:
+        m = load_one(root / "models" / "RecursiveSI" / "flint.json")
+    except ManifestError as e:
+        print(f"error: store self-test could not load its base row: {e}",
+              file=sys.stderr)
+        return 2
+    # The row only has to carry the vault triple and its profile names; the store
+    # check reads nothing else, so the real row is adapted rather than re-validated
+    # (a synthetic row would not survive load_one's schema, which is the point).
+    import dataclasses
+    m = dataclasses.replace(m, vault_org="SelftestOrg",
+                            vault_dir="SelftestModel",
+                            profiles={"nvfp4": m.profiles["nvfp4"]})
+    cases = []
+
+    with tempfile.TemporaryDirectory() as td:
+        store = Path(td)
+
+        def mk(org, model, prof, with_artifact=True):
+            d = store / org / model / prof
+            d.mkdir(parents=True, exist_ok=True)
+            if with_artifact:
+                shutil.copyfile(root / "models" / "RecursiveSI" / "flint.json",
+                                d / "artifact.fb")
+            return d
+
+        def observe():
+            undeclared, _seen = store_drift([m], store)
+            return bool(undeclared)
+
+        # Observe AT the mutation, not after all of them: a deferred sweep would
+        # grade the final store three times and prove one state, not three.
+        mk("SelftestOrg", "SelftestModel", "nvfp4")          # declared
+        cases.append(("declared_only", observe(), False))
+        mk("SelftestOrg", "SelftestModel", "int8-w8a16")     # not declared
+        cases.append(("undeclared_reported", observe(), True))
+        # A crashed conversion: a directory with no artifact.fb is not a profile.
+        (store / "SelftestOrg" / "SelftestModel" / "int8-w8a16").rename(
+            store / "SelftestOrg" / "SelftestModel" / "half")
+        (store / "SelftestOrg" / "SelftestModel" / "half" /
+         "artifact.fb").unlink()
+        cases.append(("aborted_ignored", observe(), False))
+
+        ok, total = 0, len(cases)
+        for name, got_problem, expect_problem in cases:
+            if got_problem == expect_problem:
+                ok += 1
+            else:
+                print(f"error: store self-test {name}: expected problem="
+                      f"{expect_problem}, got {got_problem}", file=sys.stderr)
+        print(f"{ok}/{total} store-check behaviours proven")
+        return 0 if ok == total else 1
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__,                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", default=".")
     ap.add_argument("--header")
     ap.add_argument("--cmake")
@@ -1777,6 +1914,16 @@ def main(argv=None):
     ap.add_argument("--self-test", action="store_true",
                     help="mutate a live manifest and assert every schema rule "
                          "is reported")
+    ap.add_argument("--check-store", action="store_true",
+                    help="fail an artifact directory that no manifest row "
+                         "describes (needs --artifact-root or "
+                         "LSX_ARTIFACT_ROOT)")
+    ap.add_argument("--store-self-test", action="store_true",
+                    help="prove --check-store reports an undeclared profile and "
+                         "ignores an aborted conversion")
+    ap.add_argument("--artifact-root",
+                    help="the converted-artifact store; defaults to "
+                         "LSX_ARTIFACT_ROOT")
     ap.add_argument("--diff-cmake", metavar="BASELINE_JSON")
     ap.add_argument("--print-model-rows", action="store_true")
     ap.add_argument("--print-non-model-tests", action="store_true")
@@ -1788,6 +1935,19 @@ def main(argv=None):
 
     if args.self_test:
         return self_test(root)
+
+    if args.store_self_test:
+        manifests = load_manifests(root)
+        return store_check_selftest(root, manifests)
+
+    if args.check_store:
+        store = args.artifact_root or os.environ.get("LSX_ARTIFACT_ROOT")
+        if not store:
+            print("skip: no artifact store (set LSX_ARTIFACT_ROOT or "
+                  "--artifact-root)", file=sys.stderr)
+            return 4
+        manifests = load_manifests(root)
+        return check_store(manifests, Path(store).resolve())
 
     if args.print_non_model_tests:
         for name in non_model_tests(root):

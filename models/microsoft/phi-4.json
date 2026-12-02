@@ -89,6 +89,28 @@
           "date": "2026-11-28"
         }
       }
+    },
+    "int8-w8a16": {
+      "status": "built",
+      "artifact": {
+        "sha256": "8d47d7a7f14adef0e151077831815b67ecccd54a6b76fbbd5a8ed0c8f16e7649",
+        "bytes": 5872,
+        "tree_bytes": 15704018252,
+        "planes": 47,
+        "store": "microsoft/phi-4/int8-w8a16"
+      },
+      "codecs": [
+        "bf16",
+        "int8"
+      ],
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "debt",
+          "date": "2026-12-02",
+          "reason": "no golden captured for int8-w8a16; this tree was converted but no gate was ever run on the profile, so the historical nvfp4 golden does not grade it"
+        }
+      }
     }
   },
   "lifecycle_tu": [

@@ -71,6 +71,28 @@
         }
       },
       "notes": "sm_120, 4-bit + 1 residual, SelfCheck red (R26)"
+    },
+    "int8-w8a16": {
+      "status": "built",
+      "artifact": {
+        "sha256": "421e77aee418f16c76f8aa90bff15ab3418bb3f0f6f9c81bc3dee284ebb437ae",
+        "bytes": 4424,
+        "tree_bytes": 2509266621,
+        "planes": 35,
+        "store": "nvidia/Cosmos3-Edge/int8-w8a16"
+      },
+      "codecs": [
+        "bf16",
+        "int8"
+      ],
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "debt",
+          "date": "2026-12-02",
+          "reason": "no golden captured for int8-w8a16; this tree was converted but no gate was ever run on the profile, so the historical nvfp4 golden does not grade it"
+        }
+      }
     }
   },
   "lifecycle_tu": [
