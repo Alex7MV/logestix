@@ -8,6 +8,7 @@
 
 #include "lsxcommon/golden_profile.h"
 
+#include <cstdint>
 #include <filesystem>
 
 #include "model_manifest.h"
@@ -65,6 +66,31 @@ std::string GoldenFallbackNote(const GoldenChoice &choice)
 {
     if (choice.profile_specific) return {};
     return ", no profile-specific file: using the historical golden";
+}
+
+bool ParseExpectedLogitsHash(const char *value, uint64_t *out, std::string *why)
+{
+    const std::string v = value != nullptr ? value : "";
+    auto refuse = [&](const char *what) {
+        if (why != nullptr)
+            *why = "expected logits hash '" + v + "' is not " + what +
+                   " (want exactly 16 lowercase hex digits, e.g. "
+                   "4c91393c68d0b3e8)";
+        return false;
+    };
+    if (v.size() != 16) return refuse("16 digits long");
+    uint64_t h = 0;
+    for (const char c : v)
+    {
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else return refuse("hexadecimal");
+        h = (h << 4) | static_cast<uint64_t>(d);
+    }
+    if (why != nullptr) why->clear();
+    if (out != nullptr) *out = h;
+    return true;
 }
 
 } // namespace lsxcommon

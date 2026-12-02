@@ -37,8 +37,12 @@
         "selfcheck": {
           "result": "pass",
           "cycles": 3,
-          "date": "2026-12-01",
-          "note": "two runs, one per placement mode: LSX_CPU_MOE=off (GPU experts) and all-cpu (host experts); both pass, so the hybrid is not fast at the cost of correctness. 764.69 s vs 348.73 s."
+          "date": "2026-12-02",
+          "note": "two runs, one per placement mode: LSX_CPU_MOE=off (GPU experts) and all-cpu (host experts); both pass, so the hybrid is not fast at the cost of correctness. 764.69 s vs 348.73 s.",
+          "logits_hash": "4c91393c68d0b3e8",
+          "logits_hash_hybrid": "a05fe8078c6e6603",
+          "top1_token": 19904,
+          "text": "Paris"
         }
       },
       "notes": "hybrid-cpu-expert placement (numeric-contract §1.2, class R1): rel-L2 4.70e-03 vs the nvfp4 reference, declared bound 5e-3, top-1 and top-5 MATCH. Canonical 2048-token perf 3.71 t/s (experts streamed over PCIe) -> 6.41 t/s with the routed experts computed on the host (separate perf row, mode cpu-moe, 1.73x, TTFT 11.12 s -> 8.30 s); the design's >=6.0 band is met. Host FFN is 71% of the wall at 108.35 GB/s effective against 210 GB/s achievable on this machine (open-tasks §G6). SelfCheck wall 764.69 s -> 348.73 s (2.19x). Resolution clean on every MoE layer (cpu plus gpu = top-k, dropped=0, refused=0)."
@@ -63,7 +67,8 @@
       "test_gigachat_moe_708b_kernels"
     ],
     "selfcheck": [
-      "test_gigachat_moe_708b_selfcheck"
+      "test_gigachat_moe_708b_selfcheck",
+      "test_gigachat_moe_708b_selfcheck_hybrid"
     ],
     "fsi": [
       "test_gigachat_moe_708b_fsi_selfcheck"
@@ -116,6 +121,10 @@
     },
     "test_perf_baseline_gigachat4_708b_cpu_moe": {
       "filter": "perf baseline: gigachat4-708b-a41b-cpu-moe"
+    },
+    "test_gigachat_moe_708b_selfcheck_hybrid": {
+      "form": "selfcheck",
+      "command": "test_gigachat_moe_708b_selfcheck"
     }
   },
   "perf": {

@@ -188,8 +188,14 @@ gpu::InferenceResult RunParisSelfCheck(IModel &model, const ModelRequest &req,
         }
         const char *expect = std::getenv("LSX_SELFCHECK_EXPECT_HASH");
         if (expect && *expect) {
-            const uint64_t want = std::strtoull(expect, nullptr, 16);
-            if (want != h) {
+            uint64_t want = 0;
+            std::string why;
+            if (!lsxcommon::ParseExpectedLogitsHash(expect, &want, &why)) {
+                // Not "hash mismatch": the string is not a hash at all, and that
+                // is a manifest defect rather than a numeric one.
+                lsxcommon::log::error("[selfcheck] " + why);
+                r.selfcheck_passed = false;
+            } else if (want != h) {
                 lsxcommon::log::error(absl::StrFormat(
                     "[selfcheck] logits hash mismatch: got %016llx want %016llx",
                     static_cast<unsigned long long>(h),

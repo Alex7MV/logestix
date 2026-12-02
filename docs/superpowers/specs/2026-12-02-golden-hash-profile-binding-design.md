@@ -173,6 +173,25 @@ For the 48 models with no hybrid path it is a no-op.
 
 ### 5.4 A hybrid target exists exactly when a hybrid hash does
 
+**Amended 2026-12-02 by measurement — the original rule was wrong.** The plan said
+the hybrid target would leave the placement unpinned and thereby "assert that the
+default really is hybrid". Measured on the Release tree, that predicate does not
+hold for one of the two models:
+
+| Ultra, `LSX_CPU_MOE` | `logits_hash` |
+|---|---|
+| `off` | `bd82916c6550a2df` |
+| unset (automatic) | `bd82916c6550a2df` — **identical to device** |
+| `all-cpu` | `83bb4ef566445aa4` |
+
+The automatic policy put every expert on the GPU because Ultra's expert set fits
+the device slots, so "hybrid backend on: mode auto" was true while the placement
+was all-GPU. Gating the automatic policy would therefore grade whatever the box
+happens to have room for — the "passed without engaging" failure `open-tasks §N7`
+already records once. The hybrid target pins **`LSX_CPU_MOE=all-cpu`**: "hybrid"
+in the record means "the host-expert path definitely ran", and only all-cpu
+guarantees that regardless of residency.
+
 When `logits_hash_hybrid` is present the generator emits a second target beside the
 first, on the same binary (precedent: `test_perf_baseline_gigachat4_708b_cpu_moe`
 against `test_perf_baseline_gigachat4_708b`):
@@ -180,13 +199,12 @@ against `test_perf_baseline_gigachat4_708b`):
 ```cmake
 add_test(NAME test_gigachat_moe_708b_selfcheck_hybrid COMMAND test_gigachat_moe_708b_selfcheck)
 set_tests_properties(test_gigachat_moe_708b_selfcheck_hybrid PROPERTIES
-    ENVIRONMENT "LSX_SELFCHECK_EXPECT_HASH=aeeb7257e8016256")
+    ENVIRONMENT "LSX_CPU_MOE=all-cpu;LSX_SELFCHECK_PLACEMENT=hybrid;LSX_SELFCHECK_EXPECT_HASH=…")
 ```
 
-No `LSX_CPU_MOE` pin: hybrid is the automatic policy, so the target asserts that
-the default really is hybrid *and* reproduces its hash. If the split policy ever
-silently degrades to all-GPU, this target goes red — which is the "passed without
-engaging" failure recorded in `open-tasks §N7`.
+`LSX_SELFCHECK_PLACEMENT=hybrid` lets the shared binary pick the hybrid case at
+runtime (both targets run one executable, so a compile definition could not
+differ).
 
 ### 5.5 The ctest gate reports a golden fallback
 

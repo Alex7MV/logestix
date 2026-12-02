@@ -72,7 +72,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - class `DeepSeekV4ProModel`, namespace `lsxcommon::deepseek_pro`
 - geometry: `libs/lsxcommon/src/deepseek_moe_pro_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--deepseek_pro`
-- store `deepseek-ai/DeepSeek-V4-Pro-0813` (env `LSX_TEST_DEEPSEEK_V4_PRO_0813_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|fp8|nvfp4, sha256 `86daae5109e5…`, selfcheck pass
+- store `deepseek-ai/DeepSeek-V4-Pro-0813` (env `LSX_TEST_DEEPSEEK_V4_PRO_0813_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|fp8|nvfp4, sha256 `86daae5109e5…`, selfcheck debt
 - lifecycle TUs: `deepseek_moe_pro_model.cpp`, `deepseek_moe_pro_inference_pipeline.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
 - perf: 0.79 t/s (r3, 2026-10-26)
