@@ -602,11 +602,18 @@ void RunPerfModel(const PerfModel &m,
     // what keeps a Debug sweep from moving the committed oracle.
     SKIP("perf baseline requires a Release build (NDEBUG)");
 #endif
-    // Cool before the perf->r3 pair, but only when the model is present (an
-    // absent vault SKIPs immediately — no point holding the GPU cool first).
+    // Cool before the perf->r3 pair, but only when the model is present.
+    //
+    // An absent model must SKIP (exit 4, which ctest reports as "Skipped"), not
+    // `return`: returning exits the case as SUCCEED, so `ctest -R <perf target>`
+    // printed "Passed 0.02 sec" for a target that measured nothing. Measured
+    // 2026-12-03 on the Orin NX while the artifact store still had no tree for
+    // this model — the gate looked green precisely when it had no evidence.
+    // MeasureModel() below already SKIPs for the same condition; this early one
+    // exists only to avoid cooling a card for a model that is not there.
     std::error_code ec;
     if (!fs::exists(ModelDir(m) / "model.index.json", ec))
-        return;
+        SKIP(("vault model missing: " + ModelDir(m).string()).c_str());
     CooldownBetweenTargets();
     // Environment oracle, measured once per target on the same cool card the
     // model is about to run on.

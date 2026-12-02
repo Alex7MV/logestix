@@ -133,6 +133,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | phi-4 | PASS (x3, `cf51b9bbd5c913dd`) | 3/3 | 3/3 | 3/3 | 3/3 |
 | **dory-1.0-4b** | PASS (x3, `f100088895adb12d`) | 3/3 | 3/3 | 3/3 (reasoning mode) | — |
 | qwen3.5-9b | PASS (x3, `a2af669548e59c73`) | 3/3 | 3/3 | 3/3 | 3/3 |
+| **qwen3.5-9b** (`int8-w8a16`, sm_87) | PASS (x3, `603b7243eb891675`) | 3/3 | 3/3 | **2/3** (DET-02) | 3/3 (exact) |
 | **qwen3.5-35b-a3b** | PASS (x3, `f4c91be5f2206d56`) | 3/3 | 3/3 | 3/3 | — |
 | qwen3.6-35b-a3b | PASS | 3/3 | 3/3 | 3/3 | — |
 | qwen3.8-27b | PASS | 3/3 | 3/3 | 3/3 | — |

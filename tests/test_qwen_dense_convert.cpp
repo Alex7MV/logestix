@@ -6,8 +6,10 @@
 #include "test_qwen_dense_fixture.h"
 
 #include <arrow/io/file.h>
+#include <algorithm>
 #include <filesystem>
 #include <cstdint>
+#include <map>
 
 using namespace lsxcommon::qwen;
 
@@ -101,6 +103,121 @@ TEST_CASE("Qwen converter builds logestix-qwen index and filters MTP/Visual")
     // per-layer
     CHECK(exists(tmp / "pinned" / "layer_0.arrow"));
     CHECK(exists(tmp / "pinned" / "layer_0_nvfp4.arrow"));
+
+    remove_all(tmp);
+}
+
+// ── The converter must not need host RAM proportional to the model ─────────
+//
+// Measured 2026-12-02 on a Jetson Orin NX 16 GB: converting Qwen3.5-9B to
+// `int8-w8a16` was SIGKILLed (exit 137) while building `global.arrow`, with the
+// Arrow pool at 4.07 GiB. The cause is structural, not a size accident — the
+// converter accumulated EVERY layer's records in `raw_by_layer` /
+// `nvfp4_by_layer`, held `global_raw` (embed_tokens + lm_head = 4.07 GiB for this
+// model) live, and only started writing once the whole checkpoint had been read,
+// so the peak was "whole model + one Arrow copy of it". On the 750 GiB host
+// every earlier conversion ran on, that was invisible.
+//
+// The property, stated so that it can fail: the peak number of bytes the
+// converter holds between reading a tensor and writing it must be bounded by the
+// globals plus a CONSTANT number of layers, never by the layer count. Four
+// layers is enough to tell the two shapes apart (whole model = globals + 4
+// layers).
+TEST_CASE("Qwen int8 conversion stages one layer at a time, not the whole model")
+{
+    using namespace std::filesystem;
+    auto tmp = temp_directory_path() / "qwen_conv_mem_int8";
+    remove_all(tmp);
+    create_directories(tmp);
+
+    auto tensors = qwentest::BuildSyntheticQwenModel();
+    qwentest::WriteSafetensors(tmp, "model.safetensors", tensors);
+    qwentest::WriteConfig(tmp);
+    std::filesystem::copy_file(
+        TOKENIZER_TEST_DATA_DIR "/synthetic_tok.json",
+        tmp / "tokenizer.json");
+
+    // What the source holds, split the way the converter sees it.
+    int64_t global_bytes = 0;
+    std::map<int, int64_t> per_layer;
+    for (const auto &t : tensors) {
+        const auto p = lsxcommon::qwen::classify_qwen_tensor(t.name);
+        if (p.kind == lsxcommon::qwen::TensorKind::Unknown ||
+            p.kind == lsxcommon::qwen::TensorKind::MTP ||
+            p.kind == lsxcommon::qwen::TensorKind::Visual)
+            continue;
+        const int64_t b = static_cast<int64_t>(t.data.size());
+        if (p.layer < 0) global_bytes += b;
+        else per_layer[p.layer] += b;
+    }
+    REQUIRE(per_layer.size() == 4);
+    int64_t largest_layer = 0;
+    for (const auto &kv : per_layer)
+        largest_layer = std::max(largest_layer, kv.second);
+
+    lsxcommon::qwen::QwenConversionStats stats;
+    auto st = ConvertQwenModel(tmp.string(), tmp.string(),
+                               lsxcommon::CodecProfile::kInt8W8A16, &stats);
+    REQUIRE(st.ok());
+
+    INFO("peak staged: " << stats.peak_staged_host_bytes
+                         << " B; globals: " << global_bytes
+                         << " B; largest layer: " << largest_layer << " B");
+    // Not "less than the model" but "at most globals + 2 layers": int8 staging is
+    // at most a layer's bf16 bytes plus its scale companions, so two layers is a
+    // generous ceiling that still excludes a whole-model accumulation.
+    CHECK(stats.peak_staged_host_bytes <= global_bytes + 2 * largest_layer);
+    // The globals are unavoidable (embed + lm_head share one batch) and they are
+    // what proves the counter is measuring something real rather than zero.
+    CHECK(stats.peak_staged_host_bytes >= global_bytes);
+    CHECK(stats.layers_flushed == 4);
+    for (int l = 0; l < 4; ++l)
+        CHECK(exists(tmp / "pinned" / ("layer_" + std::to_string(l) + ".arrow")));
+
+    remove_all(tmp);
+}
+
+TEST_CASE("Qwen nvfp4 conversion stages one layer at a time, not the whole model")
+{
+    using namespace std::filesystem;
+    auto tmp = temp_directory_path() / "qwen_conv_mem_nvfp4";
+    remove_all(tmp);
+    create_directories(tmp);
+
+    auto tensors = qwentest::BuildSyntheticQwenModel();
+    qwentest::WriteSafetensors(tmp, "model.safetensors", tensors);
+    qwentest::WriteConfig(tmp);
+    std::filesystem::copy_file(
+        TOKENIZER_TEST_DATA_DIR "/synthetic_tok.json",
+        tmp / "tokenizer.json");
+
+    int64_t global_bytes = 0;
+    std::map<int, int64_t> per_layer;
+    for (const auto &t : tensors) {
+        const auto p = lsxcommon::qwen::classify_qwen_tensor(t.name);
+        if (p.kind == lsxcommon::qwen::TensorKind::Unknown ||
+            p.kind == lsxcommon::qwen::TensorKind::MTP ||
+            p.kind == lsxcommon::qwen::TensorKind::Visual)
+            continue;
+        const int64_t b = static_cast<int64_t>(t.data.size());
+        if (p.layer < 0) global_bytes += b;
+        else per_layer[p.layer] += b;
+    }
+    int64_t largest_layer = 0;
+    for (const auto &kv : per_layer)
+        largest_layer = std::max(largest_layer, kv.second);
+
+    lsxcommon::qwen::QwenConversionStats stats;
+    auto st = ConvertQwenModel(tmp.string(), tmp.string(),
+                               lsxcommon::CodecProfile::kNvFp4, &stats);
+    REQUIRE(st.ok());
+    INFO("peak staged: " << stats.peak_staged_host_bytes
+                         << " B; globals: " << global_bytes
+                         << " B; largest layer: " << largest_layer << " B");
+    // NVFP4 packing is ~1/2 of bf16 plus a scale plane, so the same ceiling
+    // holds; what must be excluded is the whole-model accumulation.
+    CHECK(stats.peak_staged_host_bytes <= global_bytes + 2 * largest_layer);
+    CHECK(stats.layers_flushed == 4);
 
     remove_all(tmp);
 }

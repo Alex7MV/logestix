@@ -14,8 +14,15 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -296,3 +303,161 @@ TEST_CASE("Pinned view loader rejects a binary view outside its buffer",
           std::string::npos);
     fs::remove_all(tmp);
 }
+
+// ── Page-cache release: the unified-memory budget ─────────────────────────
+//
+// On a Jetson the device pool and the file cache are the SAME physical memory,
+// so a loader that mmaps a 10 GiB artifact and then cudaMallocs the same weights
+// is asking for 20 GiB. Measured 2026-12-02 on an Orin NX 16 GB: the allocatable
+// device pool is 10.55 GiB with nothing resident and 9.96 GiB with a single
+// 3.79 GiB artifact file resident — ~0.16 GiB of ceiling lost per GiB of resident
+// pages. Loading Qwen3.5-9B `int8-w8a16` (10.24 GiB of weights) died at layer 23
+// of 32 with `cudaMalloc: out of memory` while the SAME process reported 7.43 GiB
+// "free", because `cudaMemGetInfo` does not account for what the page cache is
+// holding back.
+//
+// `ReleaseFilePages` is the lever: after a tensor file's bytes have been uploaded
+// to the device, the pages behind it are clean and re-readable, so dropping them
+// costs nothing but a re-fault if they are read again.
+#if !defined(_WIN32)
+TEST_CASE("ReleaseFilePages drops the resident pages of a tensor file",
+          "[schema][views][memory]")
+{
+    auto tmp = fs::temp_directory_path() /
+               ("lsx_schema_release_" + std::to_string(::getpid()));
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+
+    const auto path = tmp / "resident.bin";
+    constexpr size_t kBytes = size_t{64} << 20;   // 64 MiB
+    {
+        std::ofstream f(path, std::ios::binary);
+        std::string chunk(1 << 20, 'x');
+        for (int i = 0; i < 64; ++i) f.write(chunk.data(), (std::streamsize)chunk.size());
+    }
+
+    // Map it and touch every page, which is what an Arrow read does to the file.
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    REQUIRE(fd >= 0);
+    void *base = ::mmap(nullptr, kBytes, PROT_READ, MAP_PRIVATE, fd, 0);
+    REQUIRE(base != MAP_FAILED);
+    {
+        const volatile char *p = static_cast<const volatile char *>(base);
+        long long sum = 0;
+        for (size_t off = 0; off < kBytes; off += 4096) sum += p[off];
+        REQUIRE(sum > 0);
+    }
+
+    const long page = ::sysconf(_SC_PAGESIZE);
+    const size_t pages = kBytes / static_cast<size_t>(page);
+    auto resident_of = [&](void *m) {
+        std::vector<unsigned char> v(pages, 0);
+        REQUIRE(::mincore(m, kBytes, v.data()) == 0);
+        size_t n = 0;
+        for (auto b : v) n += (b & 1) ? 1 : 0;
+        return n;
+    };
+    const size_t resident_before = resident_of(base);
+    CHECK(resident_before > pages / 2);       // the pages ARE resident
+
+    // Order matters and this is the contract the loaders implement: the mapping
+    // is released FIRST (`munmap`), and only then can the pages be handed back.
+    // Asking while the mapping is alive drops nothing useful — a still-mapped page
+    // cannot leave, which the ordering test below pins separately.
+    ::munmap(base, kBytes);
+    ::close(fd);
+    CHECK(lsxcommon::ReleaseFilePages(path));
+
+    // Observe through a FRESH mapping: untouched, it must not be resident, which
+    // means the pages really left the cache rather than being forgotten by the
+    // old mapping.
+    const int fd2 = ::open(path.c_str(), O_RDONLY);
+    REQUIRE(fd2 >= 0);
+    void *fresh = ::mmap(nullptr, kBytes, PROT_READ, MAP_PRIVATE, fd2, 0);
+    REQUIRE(fresh != MAP_FAILED);
+    const size_t resident_after = resident_of(fresh);
+    INFO("resident pages before=" << resident_before << " after release="
+                                  << resident_after << " (of " << pages << ")");
+    CHECK(resident_after < resident_before / 4);   // they were handed back
+
+    // The file still reads correctly: the release is a cache drop, not data loss.
+    {
+        const volatile char *p = static_cast<const volatile char *>(fresh);
+        long long sum = 0;
+        for (size_t off = 0; off < kBytes; off += 4096) sum += p[off];
+        CHECK(sum > 0);
+    }
+    ::munmap(fresh, kBytes);
+    ::close(fd2);
+    fs::remove_all(tmp);
+}
+// A page cannot be handed back while it is still MAPPED, and POSIX_FADV_DONTNEED
+// alone does not change that: the advise drops CLEAN PAGE-CACHE entries that no
+// mapping references. The loaders therefore have to let their views die BEFORE
+// asking for the pages back — the first version of this fix called
+// ReleaseFilePages with the Arrow views still alive, and the release silently did
+// nothing (measured: the load still died at layer 26 of 32).
+//
+// This test pins the ordering rule so a future caller cannot get it wrong
+// quietly.
+TEST_CASE("ReleaseFilePages cannot drop pages that are still mapped",
+          "[schema][views][memory]")
+{
+    auto tmp = fs::temp_directory_path() /
+               ("lsx_schema_release_order_" + std::to_string(::getpid()));
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+    const auto path = tmp / "mapped.bin";
+    constexpr size_t kBytes = size_t{32} << 20;
+    {
+        std::ofstream f(path, std::ios::binary);
+        std::string chunk(1 << 20, 'y');
+        for (int i = 0; i < 32; ++i)
+            f.write(chunk.data(), (std::streamsize)chunk.size());
+    }
+
+    const long page = ::sysconf(_SC_PAGESIZE);
+    const size_t pages = kBytes / static_cast<size_t>(page);
+    auto resident = [&](void *base) {
+        std::vector<unsigned char> v(pages, 0);
+        REQUIRE(::mincore(base, kBytes, v.data()) == 0);
+        size_t n = 0;
+        for (auto b : v) n += (b & 1) ? 1 : 0;
+        return n;
+    };
+
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    REQUIRE(fd >= 0);
+    void *base = ::mmap(nullptr, kBytes, PROT_READ, MAP_PRIVATE, fd, 0);
+    REQUIRE(base != MAP_FAILED);
+    {
+        const volatile char *p = static_cast<const volatile char *>(base);
+        for (size_t off = 0; off < kBytes; off += 4096) (void)p[off];
+    }
+    REQUIRE(resident(base) > pages / 2);
+
+    // While the mapping is alive the advisory call is a no-op for these pages.
+    lsxcommon::ReleaseFilePages(path);
+    const size_t still_mapped = resident(base);
+    INFO("resident while mapped: " << still_mapped << " of " << pages);
+    CHECK(still_mapped > pages / 2);
+
+    // Unmap, then ask again: now they can go.
+    ::munmap(base, kBytes);
+    ::close(fd);
+    CHECK(lsxcommon::ReleaseFilePages(path));
+    // Re-map to observe: the pages must be gone from the cache, so touching them
+    // again faults them back in from the file.
+    const int fd2 = ::open(path.c_str(), O_RDONLY);
+    REQUIRE(fd2 >= 0);
+    void *base2 = ::mmap(nullptr, kBytes, PROT_READ, MAP_PRIVATE, fd2, 0);
+    REQUIRE(base2 != MAP_FAILED);
+    const size_t after = resident(base2);
+    INFO("resident after unmap+release: " << after << " of " << pages);
+    CHECK(after < still_mapped / 4);
+    ::munmap(base2, kBytes);
+    ::close(fd2);
+    fs::remove_all(tmp);
+}
+
+#endif  // !_WIN32: mincore/madvise have no Windows counterpart

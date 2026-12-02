@@ -73,6 +73,7 @@ bool AllowedCommon(const std::string& stem)
         "qwen_inference_load",
         "qwen_device_math",
         "qwen_reduce",
+        "qwen_dense_arena",   // decode-arena budget shared by every qwen dense sibling
         "gemma_base_model",
         "deepseek_moe_tool_format", "kimi_moe_tool_format",  // V4/V4.1 DSML codec shared by both
         "nemotron_moe_shared_kernels",  // lightning/ultra shared kernels (dedup Ф7)

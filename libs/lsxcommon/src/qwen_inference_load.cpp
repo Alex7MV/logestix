@@ -129,9 +129,22 @@ cudaError_t LoadLayer(const TensorBatchViews &raw,
                       const DenseNvfp4BatchViews &nv,
                       attn::LayerWeights &lw, cudaStream_t stream,
                       fastload::PinnedStagingRing &ring,
-                      std::uint64_t &bytes_acc, bool is_linear)
+                      std::uint64_t &bytes_acc, bool is_linear, int layer)
 {
     lw.is_linear = is_linear;
+
+    // Every failure below names the layer, the stage and the CUDA error. The
+    // previous shape returned the bare cudaError_t and the caller discarded it,
+    // so a load that died on layer 5 of 32 printed nothing at all — measured
+    // 2026-12-02 debugging this model on an Orin NX, where the only evidence was
+    // a kernel-level `NvMapMemAllocInternalTagged: error 12` from someone else's
+    // driver. A silent failure is not a diagnostic.
+    auto fail = [layer](const char *stage, cudaError_t e) -> cudaError_t {
+        lsxcommon::log::error(absl::StrCat("[qwen_load] layer ", layer, " ", stage,
+                                          " failed: ", cudaGetErrorString(e),
+                                          " (", static_cast<int>(e), ")"));
+        return e;
+    };
 
     auto *in_norm = fastload::FindTensorSuffix(raw, "input_layernorm.weight");
     if (in_norm && in_norm->rank > 0)
@@ -187,7 +200,7 @@ cudaError_t LoadLayer(const TensorBatchViews &raw,
 
     cudaError_t e = fastload::RunUploadJobs(std::move(jobs), &lw.d_arena,
                                   &lw.arena_bytes, stream, ring, bytes_acc, nullptr);
-    if (e != cudaSuccess) return e;
+    if (e != cudaSuccess) return fail("norms", e);
 
     // ── The stored (non-quantized) encoding ────────────────────────────────
     //
@@ -231,7 +244,7 @@ cudaError_t LoadLayer(const TensorBatchViews &raw,
             e = fastload::RunUploadJobs(std::move(djobs), &lw.d_arena_bf16,
                                         &lw.arena_bytes_bf16, stream, ring,
                                         bytes_acc, nullptr);
-            if (e != cudaSuccess) return e;
+            if (e != cudaSuccess) return fail("stored planes", e);
             lsxcommon::log::info(
                 absl::StrCat("[qwen_load] stored encoding: ", stored,
                              " projection(s), ",
@@ -257,7 +270,7 @@ cudaError_t LoadLayer(const TensorBatchViews &raw,
     // Optional fused gate+up (converter-joint quantization): absent in models
     // converted before 2026-08-24 — UploadNvfp4Weight(nullptr) is a no-op.
     if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(nv, "mlp.gate_up_proj.weight"), lw.mlp_gate_up, stream, ring, bytes_acc, nullptr);
-    if (e != cudaSuccess) return e;
+    if (e != cudaSuccess) return fail("nvfp4 planes", e);
     if (lw.mlp_gate_up.d_packed) {
         // Derive mlp_gate/mlp_up as non-owning row-slices of the fused
         // buffer: [N,K] nibble packing is per-row contiguous, so the byte
@@ -282,7 +295,7 @@ cudaError_t LoadLayer(const TensorBatchViews &raw,
                   lw.mlp_gate_up.d_packed + gate_packed,
                   lw.mlp_gate_up.d_scales + gate_scales);
     }
-    if (e != cudaSuccess) return e;
+    if (e != cudaSuccess) return fail("fused gate/up view", e);
 
     // Mark the layer usable only when its essential weights actually uploaded;
     // missing records previously left loaded=true and failed later as cryptic
@@ -401,6 +414,7 @@ bool LoadQwenPinnedWeights(const std::string &output_root,
     // table to gather from and no matrix to project the logits with.
     if (pw.embed.d_packed == nullptr && pw.head.d_packed == nullptr &&
         fs::exists(pinned_dir / "global.arrow")) {
+      {   // scoped: the views must die before the pages can be released
         auto raw_res = LoadTensorBatchViews(pinned_dir / "global.arrow");
         if (!raw_res.ok()) {
             log::error("[qwen_load] global.arrow read failed: " +
@@ -441,6 +455,13 @@ bool LoadQwenPinnedWeights(const std::string &output_root,
                                    pw.embed_bf16.cols, ", head ",
                                    pw.head_bf16.rows, "x", pw.head_bf16.cols));
         }
+      }   // <- views unmapped here
+        // embed + lm_head are the single largest file in the tree (3.79 GiB here,
+        // more than a third of the profile) and they are fully uploaded by now, so
+        // their pages go back before the per-layer loop starts allocating. This is
+        // the difference between a 10.24 GiB weight set fitting and not: those
+        // pages come out of the same physical pool the device allocations do.
+        ReleaseFilePages(pinned_dir / "global.arrow");
     }
 
     // Per-layer.
@@ -464,28 +485,44 @@ bool LoadQwenPinnedWeights(const std::string &output_root,
         std::string nv_name  = absl::StrCat("layer_", l, "_nvfp4.arrow");
         if (!fs::exists(pinned_dir / raw_name)) continue;
 
-        auto raw = LoadTensorBatchViews(pinned_dir / raw_name);
-        if (!raw.ok()) {
-            log::error("[qwen_load] " + raw_name + " read failed: " +
-                       raw.status().ToString());
-            continue;
-        }
-        DenseNvfp4BatchViews nv;
-        if (fs::exists(pinned_dir / nv_name)) {
-            auto nv_res = LoadDenseNvfp4BatchViews(pinned_dir / nv_name);
-            if (nv_res.ok()) nv = std::move(*nv_res);
-        }
+        // The views are scoped so they DIE before the pages are released: a page
+        // that is still mapped cannot be handed back, and POSIX_FADV_DONTNEED
+        // does not touch mapped pages at all. The first version of this fix asked
+        // for the pages with the views alive and the release did nothing
+        // (measured: still `out of memory` at layer 26 of 32).
+        {
+            auto raw = LoadTensorBatchViews(pinned_dir / raw_name);
+            if (!raw.ok()) {
+                log::error("[qwen_load] " + raw_name + " read failed: " +
+                           raw.status().ToString());
+                continue;
+            }
+            DenseNvfp4BatchViews nv;
+            if (fs::exists(pinned_dir / nv_name)) {
+                auto nv_res = LoadDenseNvfp4BatchViews(pinned_dir / nv_name);
+                if (nv_res.ok()) nv = std::move(*nv_res);
+            }
 
-        bool is_linear = true;
-        if (l < static_cast<int>(pw.top.layer_types.size()))
-            is_linear = pw.top.layer_types[static_cast<size_t>(l)] == "linear_attention";
+            bool is_linear = true;
+            if (l < static_cast<int>(pw.top.layer_types.size()))
+                is_linear = pw.top.layer_types[static_cast<size_t>(l)] == "linear_attention";
 
-        cudaError_t lerr = LoadLayer(*raw, nv, pw.layers[static_cast<size_t>(l)],
-                                     stream, ring, bytes_acc, is_linear);
-        if (lerr != cudaSuccess) {
-            pw.Free();
-            return false;
-        }
+            cudaError_t lerr = LoadLayer(*raw, nv, pw.layers[static_cast<size_t>(l)],
+                                         stream, ring, bytes_acc, is_linear, l);
+            if (lerr != cudaSuccess) {
+                pw.Free();
+                return false;
+            }
+        }   // <- views unmapped here, so the release below can actually work
+
+        // The layer's bytes now live on the device, so the file pages behind them
+        // are dead weight — and on a Jetson they compete for the SAME pool the
+        // device allocations come from. Dropping them per layer bounds the page
+        // cache at "one layer" instead of "the artifact", which is what lets a
+        // 10.24 GiB weight set fit a 10.55 GiB allocatable pool.
+        ReleaseFilePages(pinned_dir / raw_name);
+        if (fs::exists(pinned_dir / nv_name))
+            ReleaseFilePages(pinned_dir / nv_name);
     }
 
     // Resident footprint = every byte uploaded through the ring / host paths

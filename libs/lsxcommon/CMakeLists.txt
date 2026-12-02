@@ -195,6 +195,7 @@ add_library(lsxcommon STATIC
     src/lsx_moe_load.cpp
     src/qwen_inference_load.cpp
     src/qwen_dense_model.cpp
+    src/qwen_dense_arena.cpp
     src/qwen_base_model.cpp
     src/gpu_perf.cpp
     src/gpu_power.cpp

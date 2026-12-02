@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -122,6 +123,14 @@ cudaError_t RunAttnPartialRope(
 cudaError_t RunAttnEmbed(cudaStream_t stream, const __half *d_embed,
                          const int32_t *d_ids, __half *d_out,
                          int seq, int hidden);
+
+// The same gather when the table is stored BF16 (a `bf16` / `int8-w8a16` tree
+// keeps the checkpoint's own planes). Reading it directly avoids materialising a
+// `V*H` FP16 copy of the table — 2.03 GiB for Qwen3.5-9B's 248320 x 4096
+// vocabulary, which does not exist to spare on a 16 GiB Jetson.
+cudaError_t RunAttnEmbedBf16(cudaStream_t stream, const __nv_bfloat16 *d_embed,
+                             const int32_t *d_ids, __half *d_out,
+                             int seq, int hidden);
 
 // NVFP4 dense GEMM: y[t][n] = sum_k x[t*K+k] * dequant(packed[n*K+k], scales, gs).
 // x: [seq, K] FP16; packed: [N*K/2] nibble-packed E2M1 (row-major [N, K]);

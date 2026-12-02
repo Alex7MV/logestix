@@ -1840,6 +1840,15 @@ target_link_libraries(test_qwen_dense_model PRIVATE lsxcommon Catch2::Catch2With
 
 lsx_copy_arrow_dlls(test_qwen_dense_model)
 
+# ── Qwen dense decode-arena plan (host-only: the memory budget) ──────────
+# The arena size decides whether a profile fits the board. The failure it guards
+# against (two V*H FP16 shadows of already-resident weights) is invisible on a
+# large host and fatal on a 16 GiB Jetson, so it is asserted here rather than
+# discovered by a load that dies halfway.
+add_executable(test_qwen_dense_arena test_qwen_dense_arena.cpp)
+target_link_libraries(test_qwen_dense_arena PRIVATE lsxcommon Catch2::Catch2WithMain)
+lsx_copy_arrow_dlls(test_qwen_dense_arena)
+
 # Synthetic tiny-geometry fixture: opt out of the frozen-geometry hard gate.
 
 # ── GLM expert device-cache: host-side LRU bookkeeping (no CUDA) ────────

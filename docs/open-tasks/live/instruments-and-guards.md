@@ -479,3 +479,31 @@ fail with both digests. It is not landed as fatal yet because it would go red on
 the gemma row above — a row whose verdicts nobody has re-measured — and a guard
 that is red on arrival gets disabled rather than obeyed. Sequence: re-verify
 gemma's gates, refresh its digest, then land the check.
+
+### G10. A perf target reported `Passed` for a model that was not on disk (2026-12-03)
+
+`RunPerfModel` opened with
+```cpp
+if (!fs::exists(ModelDir(m) / "model.index.json", ec))
+    return;                       // <- the case exits as SUCCEED
+CooldownBetweenTargets();
+```
+whose own comment said "an absent vault SKIPs immediately". It did not skip:
+`return` leaves the Catch2 case as a success, so `ctest -R
+test_perf_baseline_qwen3_5_9b` printed
+
+```
+1/1 Test #586: test_perf_baseline_qwen3_5_9b ....   Passed    0.02 sec
+```
+
+for a target that measured nothing. The later `MeasureModel()` does SKIP
+(`SKIP_RETURN_CODE 4` + `vault model missing: …`), so the early path was the only
+one that could lie — and it is precisely the path taken while an artifact is
+being built, i.e. exactly when a reader has no other evidence.
+
+Measured on a Jetson Orin NX (sm_87) on 2026-12-03 while this model's artifact
+store was still empty. **Fixed** in the same commit: the early exit SKIPs with
+the resolved directory, so the two paths agree and ctest reports "Skipped".
+Related class: `G7` (a target SKIPping on a path it never had) and the
+`AGENTS.md` rule "a gate that SKIPs is not a pass" — this was worse than a SKIP,
+because it reported a PASS.

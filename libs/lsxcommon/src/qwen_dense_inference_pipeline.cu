@@ -11,6 +11,7 @@
 #include "lsx_kernels_quant.cuh"
 #include "nvfp4_scale.h"
 #include "qwen_reduce.cuh"
+#include "lsxcommon/qwen_dense_arena.h"
 #include "lsx_kernels_common.cuh"
 
 #include <cuda_runtime.h>
@@ -90,35 +91,66 @@ cudaError_t RunQwenGeneration(cudaStream_t stream,
     }
 
     // ── arena (all halves unless noted; single cudaMalloc) ──
+    //
+    // ROWS, not context length. The incremental path feeds ONE token per step
+    // (see the `seq = 1` loop below), so an arena sized by `max_seq` reserved
+    // `max_seq * V` halves of logits — a gigabyte for a 2048-token session that
+    // only ever reads the last row. The full-recompute path re-runs the whole
+    // sequence and does need `max_seq` rows, so the two shapes differ and the
+    // plan is computed for whichever one this call is.
+    const int arena_rows = is_incr ? 1 : max_seq;
+
+    // The two `V*H` shadows are only reserved when the gather / logits kernel
+    // cannot read the resident weight directly. Both CAN here: the embed gather
+    // reads a BF16 plane, and the logits projection consumes `pw.head_bf16`
+    // through RunWeightGemm. Reserving them anyway cost 4.07 GiB of duplicates —
+    // the difference between loading and `out of memory` on a 16 GiB Jetson.
+    qwen::DenseArenaGeometry ag;
+    ag.rows = arena_rows;
+    ag.hidden = H;
+    ag.intermediate = I;
+    ag.num_heads = NH;
+    ag.head_dim = HD;
+    ag.num_kv_heads = NKV;
+    ag.nv_heads = nv;
+    ag.vocab = V;
+    ag.value_dim = VD;
+    ag.conv_dim = S;
+    ag.rotary_dim = rotary_dim;
+    const bool embed_resident = pw.embed_bf16.valid();
+    const bool head_resident = pw.head_bf16.valid() || pw.head.d_packed != nullptr;
+    const qwen::DenseArenaPlan plan =
+        qwen::PlanDenseArena(ag, embed_resident, head_resident);
+
     size_t half_sz[] = {
-        (size_t)max_seq * H,             // d_act
-        (size_t)max_seq * H,             // d_normed (input)
-        (size_t)max_seq * H,             // d_attn_out
-        (size_t)max_seq * H,             // d_post_in
-        2 * (size_t)max_seq * I,         // d_gate (fused-MLP scratch [2*seq,I])
-        (size_t)max_seq * NH * HD * 2,   // d_qc
-        (size_t)max_seq * NH * HD,       // d_q
-        (size_t)max_seq * NH * HD,       // d_qgate
-        (size_t)max_seq * NKV * HD,      // d_k
-        (size_t)max_seq * NKV * HD,      // d_v
-        (size_t)max_seq * NH * HD,       // d_attn
-        (size_t)max_seq * rotary_dim,    // d_cos
-        (size_t)max_seq * rotary_dim,    // d_sin
-        (size_t)max_seq * S,             // d_qkv
-        (size_t)max_seq * VD,            // d_z
-        (size_t)max_seq * nv * 2,        // d_ab
-        (size_t)max_seq * S,             // d_conv
-        (size_t)max_seq * VD,            // d_core
-        (size_t)max_seq * VD,            // d_gated
-        (size_t)V * H,                   // d_embed_half
-        (size_t)V * H,                   // d_head_half
-        (size_t)max_seq * V,             // d_logits
-        (size_t)max_seq * 2,             // d_ids (int32: 2 halves each)
-        (size_t)max_seq * 2,             // d_pos (int32: 2 halves each)
+        (size_t)arena_rows * H,          // d_act
+        (size_t)arena_rows * H,          // d_normed (input)
+        (size_t)arena_rows * H,          // d_attn_out
+        (size_t)arena_rows * H,          // d_post_in
+        2 * (size_t)arena_rows * I,      // d_gate (fused-MLP scratch [2*seq,I])
+        (size_t)arena_rows * NH * HD * 2,// d_qc
+        (size_t)arena_rows * NH * HD,    // d_q
+        (size_t)arena_rows * NH * HD,    // d_qgate
+        (size_t)arena_rows * NKV * HD,   // d_k
+        (size_t)arena_rows * NKV * HD,   // d_v
+        (size_t)arena_rows * NH * HD,    // d_attn
+        (size_t)arena_rows * rotary_dim, // d_cos
+        (size_t)arena_rows * rotary_dim, // d_sin
+        (size_t)arena_rows * S,          // d_qkv
+        (size_t)arena_rows * VD,         // d_z
+        (size_t)arena_rows * nv * 2,     // d_ab
+        (size_t)arena_rows * S,          // d_conv
+        (size_t)arena_rows * VD,         // d_core
+        (size_t)arena_rows * VD,         // d_gated
+        plan.embed_scratch_bytes / sizeof(__half),  // d_embed_half (0 when resident)
+        plan.head_scratch_bytes / sizeof(__half),   // d_head_half  (0 when resident)
+        (size_t)arena_rows * V,          // d_logits
+        (size_t)arena_rows * 2,          // d_ids (int32: 2 halves each)
+        (size_t)arena_rows * 2,          // d_pos (int32: 2 halves each)
     };
     size_t float_sz[] = {
-        (size_t)max_seq * nv,            // d_gf
-        (size_t)max_seq * nv,            // d_betaf
+        (size_t)arena_rows * nv,         // d_gf
+        (size_t)arena_rows * nv,         // d_betaf
         (size_t)1,                       // d_maxv_scratch (sampler max-value out)
     };
     size_t half_bytes = 0;
@@ -171,38 +203,33 @@ cudaError_t RunQwenGeneration(cudaStream_t stream,
     // NVFP4 tree dequantizes once per call; a `bf16` tree stores the planes
     // verbatim and only needs the widening cast (BF16 -> FP16 is exact for every
     // value in FP16's range, which the checkpoint's weights are).
-    if (pw.embed_bf16.valid()) {
-        const int64_t n = static_cast<int64_t>(V) * H;
-        lsxcommon::kernels::Bf16ToF16Kernel<__nv_bfloat16, __half>
-            <<<(int)((n + 255) / 256), 256, 0, stream>>>(
-                static_cast<const __nv_bfloat16 *>(pw.embed_bf16.d_data),
-                d_embed_h, n);
-        if ((e = cudaGetLastError()) != cudaSuccess) {
-            result.error_msg = "cast embed"; cudaFree(base); return e;
-        }
-    } else {
+    // A BF16 tree gathers straight from the resident plane (see RunEmbed below),
+    // so nothing is staged here. Only a PACKED (NVFP4) table needs the widened
+    // copy, and then the arena reserved one.
+    if (!pw.embed_bf16.valid()) {
         e = lsxcommon::gpu::dequant_shared_nvfp4(stream, pw.embed.d_packed, pw.embed.packed_bytes,
                                  pw.embed.d_scales, pw.embed.scale_bytes,
                                  pw.embed.global_scale, d_embed_h,
                                  (int64_t)V * H);
         if (e != cudaSuccess) { result.error_msg = "dequant embed"; cudaFree(base); return e; }
     }
-    if (pw.head_bf16.valid()) {
-        const int64_t n = static_cast<int64_t>(V) * H;
-        lsxcommon::kernels::Bf16ToF16Kernel<__nv_bfloat16, __half>
-            <<<(int)((n + 255) / 256), 256, 0, stream>>>(
-                static_cast<const __nv_bfloat16 *>(pw.head_bf16.d_data),
-                d_head_h, n);
-        if ((e = cudaGetLastError()) != cudaSuccess) {
-            result.error_msg = "cast head"; cudaFree(base); return e;
-        }
-    } else {
-        e = lsxcommon::gpu::dequant_shared_nvfp4(stream, pw.head.d_packed, pw.head.packed_bytes,
-                                 pw.head.d_scales, pw.head.scale_bytes,
-                                 pw.head.global_scale, d_head_h,
-                                 (int64_t)V * H);
-        if (e != cudaSuccess) { result.error_msg = "dequant head"; cudaFree(base); return e; }
-    }
+    // ... and NOT the head. `pw.head_bf16` / `pw.head` are consumed by
+    // RunWeightGemm directly, so a widened copy here was written once and never
+    // read — 2.03 GiB of dead device memory for this model.
+    (void)d_head_h;
+
+    // The gather reads whichever table the loader made resident: a BF16 plane
+    // directly (no FP16 shadow), or the FP16 shadow an NVFP4 tree dequantizes
+    // into. In the BF16 case the arena reserved ZERO bytes for `d_embed_h`, so
+    // the pointer advances by nothing and is never dereferenced.
+    auto RunEmbed = [&](cudaStream_t st, __half *shadow, const int32_t *ids,
+                        __half *out, int seq_rows, int hidden) -> cudaError_t {
+        if (pw.embed_bf16.valid())
+            return RunAttnEmbedBf16(
+                st, static_cast<const __nv_bfloat16 *>(pw.embed_bf16.d_data),
+                ids, out, seq_rows, hidden);
+        return RunAttnEmbed(st, shadow, ids, out, seq_rows, hidden);
+    };
 
     int32_t *d_argmax = nullptr;
     e = cudaMalloc(&d_argmax, sizeof(int32_t));
@@ -258,7 +285,7 @@ cudaError_t RunQwenGeneration(cudaStream_t stream,
             cudaMemcpyAsync(d_pos, posb.data(), posb.size() * sizeof(int32_t),
                             cudaMemcpyHostToDevice, stream);
 
-            e = RunAttnEmbed(stream, d_embed_h, d_ids, d_act, seq, H);
+            e = RunEmbed(stream, d_embed_h, d_ids, d_act, seq, H);
             if (e != cudaSuccess) return fail(e, "embed");
 
             for (int l = 0; l < (int)pw.layers.size(); ++l) {
@@ -390,7 +417,7 @@ cudaError_t RunQwenGeneration(cudaStream_t stream,
                 cudaMemcpy(d_pos, &kv_base, sizeof(int32_t), cudaMemcpyHostToDevice);
             }
 
-            e = RunAttnEmbed(stream, d_embed_h, d_ids, d_act, seq, H);
+            e = RunEmbed(stream, d_embed_h, d_ids, d_act, seq, H);
             if (e != cudaSuccess) return fail(e, "embed");
 
             int full_idx = 0, lin_idx = 0;

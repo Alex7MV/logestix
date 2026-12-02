@@ -91,6 +91,32 @@ LoadDenseNvfp4BatchViews(const std::filesystem::path &path);
 arrow::Result<SharedExpertBatchViews>
 LoadSharedExpertBatchViews(const std::filesystem::path &path);
 
+// ── Page-cache release (unified-memory budget) ─────────────────────────────
+//
+// Drops the resident pages backing `path` so the memory they hold returns to the
+// OS. `base`/`bytes` identify a live mapping of that same file (the loader's
+// Arrow views hold one); pass nullptr to let the function make its own temporary
+// mapping.
+//
+// WHY THIS EXISTS. On a Jetson the device pool and the page cache are the same
+// physical memory, so a loader that mmaps an artifact and then cudaMallocs the
+// same weights asks for the artifact twice. Measured 2026-12-02 on an Orin NX
+// 16 GB: 10.55 GiB allocatable with nothing resident, 9.96 GiB with one 3.79 GiB
+// file resident — the ceiling shrinks by ~0.16 GiB per GiB of resident pages. A
+// 10.24 GiB weight set therefore could not load while its own pages were cached.
+//
+// The pages are CLEAN (the file is opened read-only, the mapping is MAP_PRIVATE),
+// so dropping them never loses data: a later read simply faults them back. That is
+// what makes this safe to call while views into the file are still alive, and why
+// it must NOT be used to "free" a mapping the caller is still reading from
+// without expecting a re-fault.
+//
+// Returns false when the platform refused (or the file could not be opened); a
+// false is not an error the caller must handle — the load is still correct, it
+// just keeps the pages.
+bool ReleaseFilePages(const std::filesystem::path &path, void *base = nullptr,
+                      size_t bytes = 0);
+
 
 struct ExpertData {
     std::vector<uint8_t> w1_raw;
@@ -229,6 +255,20 @@ public:
     static arrow::Result<std::shared_ptr<arrow::RecordBatch>>
     MakeBatch(const std::vector<TensorRecord> &tensors,
               arrow::MemoryPool *pool = nullptr);
+
+    // Memory-bounded variant for large multi-record batches: reserves the payload
+    // column ONCE, appends each record and RELEASES it as it goes, so the peak is
+    // "the column + the one record being appended" instead of "the column + every
+    // record". The records arrive with `data` emptied and their metadata intact.
+    //
+    // This is not an optimisation — it is what makes a conversion fit in the host
+    // memory of the target board. A 9B bf16 checkpoint stages embed_tokens +
+    // lm_head = 4.07 GiB of payload; building that column beside the records (the
+    // MakeBatch path) needs 8.1 GiB at the peak and was SIGKILLed on a 16 GiB
+    // Jetson Orin NX (2026-12-02).
+    static arrow::Result<std::shared_ptr<arrow::RecordBatch>>
+    MakeBatchDraining(std::vector<TensorRecord> *tensors,
+                      arrow::MemoryPool *pool = nullptr);
 
     static arrow::Result<std::vector<TensorRecord>>
     UnpackBatch(const std::shared_ptr<arrow::RecordBatch> &batch);

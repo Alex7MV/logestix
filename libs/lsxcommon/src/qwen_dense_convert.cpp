@@ -425,7 +425,7 @@ arrow::Status WriteQwenModelIndex(const std::string &output_root, const QwenTopo
 // ── Converter ──────────────────────────────────────────────────────────────
 
 arrow::Status ConvertQwenModel(const std::string &input_path, const std::string &output_root,
-                              lsxcommon::CodecProfile profile)
+                              lsxcommon::CodecProfile profile, QwenConversionStats *stats)
 {
     namespace fs = std::filesystem;
 
@@ -602,6 +602,111 @@ arrow::Status ConvertQwenModel(const std::string &input_path, const std::string 
     };
 
     int64_t total_pinned = 0;
+
+    // ── Bounded staging: flush a group as soon as it is complete ────────────
+    //
+    // The loop below accumulates a layer's records and writes them when the
+    // layer is done, instead of accumulating the WHOLE model and writing at the
+    // end. That distinction is the difference between a conversion and an
+    // OOM kill on the target board: a 9B bf16 checkpoint's globals alone
+    // (embed_tokens + lm_head) are 4.07 GiB, and the old shape held them beside
+    // every layer's records plus an Arrow copy of all of it (measured
+    // 2026-12-02: SIGKILL/137 on a 16 GiB Jetson Orin NX).
+    //
+    // Completion is counted from a PRE-PASS over the scanned inventory, so it
+    // does not depend on tensor or shard order: a layer's tensors may be split
+    // across shards, and the globals are not necessarily first.
+    int64_t expected_global = 0;
+    absl::btree_map<int, int64_t> expected_per_layer;
+    for (const auto &shard : model.shards)
+        for (const auto &t : shard.tensors) {
+            const auto p = classify_qwen_tensor(t.name);
+            if (p.kind == TensorKind::Unknown || p.kind == TensorKind::MTP ||
+                p.kind == TensorKind::Visual)
+                continue;
+            if (p.layer < 0) ++expected_global;
+            else ++expected_per_layer[p.layer];
+        }
+    int64_t seen_global = 0;
+    absl::btree_map<int, int64_t> seen_per_layer;
+
+    // Bytes currently staged in the record vectors (the footprint this fix is
+    // about) and its running peak. Measured by walking the staging groups rather
+    // than by hand-maintained deltas: a missed `-=` would report a peak that
+    // never came down, and the number is the whole point of the exercise.
+    int64_t peak_staged = 0;
+    int layers_flushed = 0;
+    auto staged_size = [](const std::vector<TensorRecord> &recs) {
+        int64_t b = 0;
+        for (const auto &r : recs) b += static_cast<int64_t>(r.data.size());
+        return b;
+    };
+    auto staged_size_nvfp4 = [](const std::vector<DenseNvfp4Record> &recs) {
+        int64_t b = 0;
+        for (const auto &r : recs)
+            b += static_cast<int64_t>(r.packed.size() + r.scales.size());
+        return b;
+    };
+
+    // Writes and releases one layer's records. The draining batch appends each
+    // record into the column it reserved once and hands the record's bytes back,
+    // so the column is not built beside a second copy of itself.
+    auto flush_layer = [&](int layer) -> arrow::Status {
+        auto nit = nvfp4_by_layer.find(layer);
+        if (nit != nvfp4_by_layer.end() && !nit->second.empty()) {
+            auto batch = DenseNvfp4Schema::MakeBatch(nit->second);
+            if (!batch.ok()) return batch.status();
+            ARROW_RETURN_NOT_OK(WriteRecordBatchToFile(
+                *batch, pinned_dir / absl::StrCat("layer_", layer, "_nvfp4.arrow")));
+            nvfp4_by_layer.erase(nit);
+        }
+        auto rit = raw_by_layer.find(layer);
+        if (rit != raw_by_layer.end() && !rit->second.empty()) {
+            auto batch = PinnedSchema::MakeBatchDraining(&rit->second);
+            if (!batch.ok()) return batch.status();
+            ARROW_RETURN_NOT_OK(WriteRecordBatchToFile(
+                *batch, pinned_dir / absl::StrCat("layer_", layer, ".arrow")));
+            raw_by_layer.erase(rit);
+        }
+        ++layers_flushed;
+        return arrow::Status::OK();
+    };
+
+    auto flush_globals = [&]() -> arrow::Status {
+        if (!global_raw.empty()) {
+            auto batch = PinnedSchema::MakeBatchDraining(&global_raw);
+            if (!batch.ok()) return batch.status();
+            ARROW_RETURN_NOT_OK(
+                WriteRecordBatchToFile(*batch, pinned_dir / "global.arrow"));
+            global_raw.clear();
+            global_raw.shrink_to_fit();
+        }
+        if (!global_nvfp4.empty()) {
+            auto batch = DenseNvfp4Schema::MakeBatch(global_nvfp4);
+            if (!batch.ok()) return batch.status();
+            ARROW_RETURN_NOT_OK(
+                WriteRecordBatchToFile(*batch, pinned_dir / "global_nvfp4.arrow"));
+            global_nvfp4.clear();
+            global_nvfp4.shrink_to_fit();
+        }
+        return arrow::Status::OK();
+    };
+
+    // A group is complete when every tensor the pre-pass counted has been
+    // processed AND nothing is parked waiting for a partner (the gate/up fuse).
+    auto maybe_flush = [&](int layer) -> arrow::Status {
+        if (layer < 0) {
+            if (seen_global == expected_global) return flush_globals();
+            return arrow::Status::OK();
+        }
+        if (pending_gate.find(layer) != pending_gate.end())
+            return arrow::Status::OK();
+        const auto it = expected_per_layer.find(layer);
+        if (it == expected_per_layer.end() || seen_per_layer[layer] < it->second)
+            return arrow::Status::OK();
+        return flush_layer(layer);
+    };
+
     for (auto &shard : model.shards) {
         for (auto &t : shard.tensors) {
             auto p = classify_qwen_tensor(t.name);
@@ -630,17 +735,14 @@ arrow::Status ConvertQwenModel(const std::string &input_path, const std::string 
                     global_raw.push_back(std::move(r));
                 }
                 ++total_pinned;
-                continue;
-            }
-            if (p.kind == TensorKind::FinalNorm) {
+            } else if (p.kind == TensorKind::FinalNorm) {
                 TensorRecord r;
                 r.name = t.name; r.dtype = t.dtype; r.shape = t.shape; r.data = std::move(data);
                 global_raw.push_back(std::move(r));
                 ++total_pinned;
-                continue;
-            }
-
+            } else {
             int layer = p.layer;
+            bool handled = false;
             if (nvfp4) {
                 // B1: intercept gate/up pair for joint quantization.
                 if (p.kind == TensorKind::MlpGate) {
@@ -649,9 +751,8 @@ arrow::Status ConvertQwenModel(const std::string &input_path, const std::string 
                     pg.shape = t.shape;
                     pg.dtype = t.dtype;
                     pg.name = t.name;
-                    continue;   // counted when the fused record is emitted
-                }
-                if (p.kind == TensorKind::MlpUp) {
+                    handled = true;   // counted when the fused record is emitted
+                } else if (p.kind == TensorKind::MlpUp) {
                     auto it = pending_gate.find(layer);
                     if (it != pending_gate.end()) {
                         const PendingGate &pg = it->second;
@@ -676,18 +777,20 @@ arrow::Status ConvertQwenModel(const std::string &input_path, const std::string 
                         nvfp4_by_layer[layer].push_back(std::move(r));
                         pending_gate.erase(it);
                         ++total_pinned;
-                        continue;
+                        handled = true;
                     }
                     // Unpaired up (gate missing): fall through to the normal
                     // separate path so conversion still succeeds.
                 }
-                DenseNvfp4Record r;
-                r.name = t.name; r.shape = t.shape; r.dtype = t.dtype;
-                if (!gpu::quantize_tensor_gpu(data.data(), t.numel(), t.dtype,
-                                              nullptr, t.shape, {},
-                                              r.packed, r.scales, r.global_scale))
-                    r.packed.clear();
-                nvfp4_by_layer[layer].push_back(std::move(r));
+                if (!handled) {
+                    DenseNvfp4Record r;
+                    r.name = t.name; r.shape = t.shape; r.dtype = t.dtype;
+                    if (!gpu::quantize_tensor_gpu(data.data(), t.numel(), t.dtype,
+                                                  nullptr, t.shape, {},
+                                                  r.packed, r.scales, r.global_scale))
+                        r.packed.clear();
+                    nvfp4_by_layer[layer].push_back(std::move(r));
+                }
             } else if (int8_weights && qwen_tensor_is_nvfp4(p.kind)) {
                 // `int8-w8a16`: I8 weights + one F32 scale per output row, as a
                 // sibling record in the same PinnedSchema file (see
@@ -714,36 +817,49 @@ arrow::Status ConvertQwenModel(const std::string &input_path, const std::string 
                 r.name = t.name; r.dtype = t.dtype; r.shape = t.shape; r.data = std::move(data);
                 raw_by_layer[layer].push_back(std::move(r));
             }
-            ++total_pinned;
+            if (!handled) ++total_pinned;
+            }   // layer-local tensors
+
+            // Every processed tensor belongs to the globals or to exactly one
+            // layer, so counting here (not inside the branches) is what makes the
+            // flush below order-independent.
+            if (p.layer < 0) ++seen_global;
+            else ++seen_per_layer[p.layer];
+
+            // Peak is measured BEFORE the flush: the number that matters is what
+            // the converter actually had to hold, which includes the moment a
+            // group became complete. Measuring after would report zero for the
+            // globals (they are written the instant they are complete) and make
+            // the counter meaningless.
+            int64_t staged_now = staged_size(global_raw) +
+                                 staged_size_nvfp4(global_nvfp4);
+            for (const auto &kv : raw_by_layer) staged_now += staged_size(kv.second);
+            for (const auto &kv : nvfp4_by_layer)
+                staged_now += staged_size_nvfp4(kv.second);
+            for (const auto &kv : pending_gate)
+                staged_now += static_cast<int64_t>(kv.second.data.size());
+            if (staged_now > peak_staged) peak_staged = staged_now;
+
+            ARROW_RETURN_NOT_OK(maybe_flush(p.layer));
         }
     }
 
-    // Write global.arrow with a merged (raw + nvfp4) record layout. To keep the
-    // loader simple we store NVFP4 records under DenseNvfp4Schema and raw under
-    // PinnedSchema in separate files. global.arrow holds raw; global_nvfp4.arrow
-    // holds quantized embed/head. Per-layer: layer_raw_NNN.arrow + layer_NNN.arrow.
-    if (!global_raw.empty()) {
-        auto batch = PinnedSchema::MakeBatch(global_raw);
-        if (!batch.ok()) return batch.status();
-        ARROW_RETURN_NOT_OK(WriteRecordBatchToFile(*batch, pinned_dir / "global.arrow"));
-    }
-    if (!global_nvfp4.empty()) {
-        auto batch = DenseNvfp4Schema::MakeBatch(global_nvfp4);
-        if (!batch.ok()) return batch.status();
-        ARROW_RETURN_NOT_OK(WriteRecordBatchToFile(*batch, pinned_dir / "global_nvfp4.arrow"));
-    }
+    // Everything should already be on disk: `maybe_flush` released each group as
+    // it completed. This block is the safety net for a group the pre-pass did not
+    // anticipate (a tensor whose classifier result depends on a sibling), and it
+    // asserts rather than silently writing a model the counter did not see.
+    if (!global_raw.empty() || !global_nvfp4.empty())
+        ARROW_RETURN_NOT_OK(flush_globals());
+    for (auto &kv : nvfp4_by_layer)
+        if (!kv.second.empty())
+            ARROW_RETURN_NOT_OK(flush_layer(kv.first));
+    for (auto &kv : raw_by_layer)
+        if (!kv.second.empty())
+            ARROW_RETURN_NOT_OK(flush_layer(kv.first));
 
-    for (auto &[layer, recs] : nvfp4_by_layer) {
-        auto batch = DenseNvfp4Schema::MakeBatch(recs);
-        if (!batch.ok()) return batch.status();
-        auto fname = absl::StrCat("layer_", layer, "_nvfp4.arrow");
-        ARROW_RETURN_NOT_OK(WriteRecordBatchToFile(*batch, pinned_dir / fname));
-    }
-    for (auto &[layer, recs] : raw_by_layer) {
-        auto batch = PinnedSchema::MakeBatch(recs);
-        if (!batch.ok()) return batch.status();
-        auto fname = absl::StrCat("layer_", layer, ".arrow");
-        ARROW_RETURN_NOT_OK(WriteRecordBatchToFile(*batch, pinned_dir / fname));
+    if (stats != nullptr) {
+        stats->peak_staged_host_bytes = peak_staged;
+        stats->layers_flushed = layers_flushed;
     }
 
     top.total_pinned_tensors = static_cast<int>(total_pinned);

@@ -224,3 +224,37 @@ target set.
   needed, it is the generated `model_targets.cmake` plus `test_manifest_sync`,
   not this JSON. The fixture answers "did the migration lose a target or change
   a label/timeout/env?", a question that has one date.
+
+#### A partial source store makes `test_manifest_sync`'s store check red (2026-12-03)
+
+`manifest sync: the source path a row names holds its checkpoint` walks **every**
+registry row and `REQUIRE`s that `<LSX_SOURCE_ROOT>/<org>/<vault_dir>` exists. The
+intent is sound — "a manifest that names an org the store does not have points the
+operator at a path no `ls` shows" — but the shape makes the case a property of the
+machine rather than of the registry: a box holding a *slice* of the store fails it
+for every absent row.
+
+Measured on a Jetson Orin NX 16 GB (sm_87), 2026-12-03: the board holds **3
+checkpoints** (`Qwen/Qwen3.5-9B`, `nvidia/Cosmos3-Edge`,
+`nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16`) against **50 registry rows**, so the
+case reports
+
+```
+REQUIRE( exists )
+with expansion: false
+with message: model alice-foundation-80b-a3b -> …/models/yandex/AliceAI-Foundation-80B-A3B-Base
+```
+
+and stops on the first absent row (alphabetical by row order). Nothing in an
+ingestion diff can change this: the failing rows' `vault` blocks are untouched,
+and the check fails identically on `main` with the same store. It is recorded here
+rather than "fixed" because the fix is a decision, not a patch:
+
+- **treat an absent row as SKIP-per-row and require a minimum checked count**
+  (the case already computes `checked`; it would need a floor and a report), or
+- **keep the hard requirement and declare the slice unsupported**, in which case
+  every partial-store box (which is what an edge deployment is) cannot run the
+  fast guard suite green.
+
+The second option is what the tree does today, and it means the `fast` label is
+not runnable on a 16 GB edge board as shipped. Reported, not worked around.

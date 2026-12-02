@@ -609,11 +609,12 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - class `Qwen3_5_9BModel`, namespace `Qwen3_5_9BModel`
 - geometry: `libs/lsxcommon/src/qwen_dense_model.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--qwen`
-- store `Qwen/Qwen3.5-9B` (env `LSX_TEST_QWEN3_5_9B_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|nvfp4, sha256 `da928c0e8dde…`, selfcheck pass, fsi pass, code pass, det pass, mcp pass; `bf16` — built for `nvidia:sm_120`, codecs f32|bf16, sha256 `8c9ea3064aa4…`, selfcheck pass; `int8-w8a16` — built for `nvidia:sm_120`, codecs bf16|int8, sha256 `3823ebf85de4…`, selfcheck debt
+- store `Qwen/Qwen3.5-9B` (env `LSX_TEST_QWEN3_5_9B_ROOT`); `nvfp4` — built for `nvidia:sm_120`, codecs f32|bf16|nvfp4, sha256 `da928c0e8dde…`, selfcheck pass, fsi pass, code pass, det pass, mcp pass; `bf16` — built for `nvidia:sm_120`, codecs f32|bf16, sha256 `8c9ea3064aa4…`, selfcheck pass; `int8-w8a16` (preferred) — built for `nvidia:sm_87`, codecs f32|bf16|int8, sha256 `9c4da0b55162…`, selfcheck pass, fsi pass, code pass, det fail, mcp pass
 - lifecycle TUs: `qwen_base_model.cpp`, `qwen_dense_inference_pipeline.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
-- perf: 170.0 t/s (r3, 2026-11-05)
-- report: **not written** (stage-9 debt)
+- perf: 2.91 t/s (r3, 2026-12-03)
+- report: `docs/model-reports/2026-12-03-Qwen3.5-9B-orin-int8-w8a16.md`
+- notes: int8-w8a16 re-converted on a Jetson Orin NX 16 GB (sm_87) and gated there; nvfp4/bf16 rows are the sm_120 measurements.
 
 ## qwen3.6-35b-a3b
 

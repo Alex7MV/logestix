@@ -21,6 +21,13 @@
 #include <cstring>
 #include <system_error>
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace lsxcommon {
 
 // E4M3 scale buffers are allocated by Arrow's default memory pool (64-byte aligned).
@@ -672,6 +679,69 @@ std::shared_ptr<arrow::Schema> PinnedSchema::Make()
         arrow::field("dtype", arrow::utf8()),
         arrow::field("data",  arrow::large_binary()),
     });
+}
+
+arrow::Result<std::shared_ptr<arrow::RecordBatch>>
+PinnedSchema::MakeBatchDraining(std::vector<TensorRecord> *tensors,
+                                arrow::MemoryPool *pool)
+{
+    if (tensors == nullptr)
+        return arrow::Status::Invalid("MakeBatchDraining: null record vector");
+    auto schema = Make();
+    auto &records = *tensors;
+    const int64_t n = static_cast<int64_t>(records.size());
+    arrow::MemoryPool *mp = pool ? pool : arrow::default_memory_pool();
+
+    int64_t bytes_data = 0, shape_rank = 0;
+    int64_t name_bytes = 0, dtype_bytes = 0;
+    for (const auto &t : records) {
+        bytes_data += static_cast<int64_t>(t.data.size());
+        shape_rank += static_cast<int64_t>(t.shape.size());
+        name_bytes += static_cast<int64_t>(t.name.size());
+        dtype_bytes += static_cast<int64_t>(t.dtype.size());
+    }
+
+    arrow::StringBuilder name_builder(mp);
+    arrow::StringBuilder dtype_builder(mp);
+    arrow::LargeBinaryBuilder data_builder(mp);
+    auto shape_val_builder = std::make_shared<arrow::Int64Builder>(mp);
+    arrow::ListBuilder shape_builder(mp, shape_val_builder);
+
+    ARROW_RETURN_NOT_OK(name_builder.Reserve(n));
+    ARROW_RETURN_NOT_OK(dtype_builder.Reserve(n));
+    ARROW_RETURN_NOT_OK(shape_builder.Reserve(n + 1));
+    ARROW_RETURN_NOT_OK(name_builder.ReserveData(name_bytes));
+    ARROW_RETURN_NOT_OK(dtype_builder.ReserveData(dtype_bytes));
+    ARROW_RETURN_NOT_OK(shape_val_builder->Reserve(shape_rank));
+    // ONE reservation for the whole payload column: from here on the column's
+    // memory is committed and each record is appended and released.
+    ARROW_RETURN_NOT_OK(data_builder.Reserve(n));
+    ARROW_RETURN_NOT_OK(data_builder.ReserveData(bytes_data));
+
+    for (auto &t : records) {
+        ARROW_RETURN_NOT_OK(name_builder.Append(t.name));
+        ARROW_RETURN_NOT_OK(dtype_builder.Append(t.dtype));
+        ARROW_RETURN_NOT_OK(shape_builder.Append());
+        for (int64_t d : t.shape)
+            ARROW_RETURN_NOT_OK(shape_val_builder->Append(d));
+        if (!t.data.empty())
+            ARROW_RETURN_NOT_OK(data_builder.Append(t.data.data(), t.data.size()));
+        else
+            ARROW_RETURN_NOT_OK(data_builder.AppendEmptyValue());
+        // Hand the bytes back: `clear()` alone keeps the capacity, which is the
+        // same footprint. swap() is what actually releases it.
+        std::vector<uint8_t>().swap(t.data);
+    }
+
+    ARROW_ASSIGN_OR_RAISE(auto name_arr, name_builder.Finish());
+    ARROW_ASSIGN_OR_RAISE(auto shape_arr, shape_builder.Finish());
+    ARROW_ASSIGN_OR_RAISE(auto dtype_arr, dtype_builder.Finish());
+    ARROW_ASSIGN_OR_RAISE(auto data_arr, data_builder.Finish());
+
+    auto batch = arrow::RecordBatch::Make(schema, n,
+        {name_arr, shape_arr, dtype_arr, data_arr});
+    diag::ValidateBatchBuffers(*batch, "PinnedSchema::MakeBatchDraining result");
+    return batch;
 }
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
@@ -1379,6 +1449,48 @@ LoadSharedExpertBatchViews(const std::filesystem::path &path)
         v.w3_global_scale = gs3->Value(i);
     }
     return out;
+}
+
+// ── Page-cache release (unified-memory budget) ─────────────────────────────
+//
+// POSIX_FADV_DONTNEED is the only portable lever that reaches pages we do not
+// own a mapping for (the file may be mapped by an Arrow reader inside this
+// process, by another one, or not mapped at all). It drops CLEAN pages only,
+// which is exactly what a read-only MAP_PRIVATE file mapping consists of, so it
+// is safe while views into the file are alive: a later read re-faults.
+//
+// madvise(MADV_DONTNEED) on our own mapping is issued first when the caller
+// handed us one, because on Linux dropping the PTE mapping is what actually lets
+// the pages leave the process's RSS; POSIX_FADV_DONTNEED alone can leave the
+// mapping counting against the process. Both are advisory, so a refusal is
+// reported rather than treated as fatal.
+//
+// Windows has neither call. There the file cache is bounded by the OS and is not
+// the same pool the device allocates from, so the whole function is a no-op that
+// reports false — the small-board problem it solves does not exist on that
+// platform. Keeping it compiled there is what lets the loaders call it
+// unconditionally.
+bool ReleaseFilePages(const std::filesystem::path &path, void *base, size_t bytes)
+{
+#if defined(_WIN32)
+    (void)path; (void)base; (void)bytes;
+    return false;
+#else
+    bool released = false;
+    if (base != nullptr && bytes > 0) {
+        if (::madvise(base, bytes, MADV_DONTNEED) == 0) released = true;
+    }
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd >= 0) {
+        struct stat st {};
+        if (::fstat(fd, &st) == 0 && st.st_size > 0) {
+            if (::posix_fadvise(fd, 0, st.st_size, POSIX_FADV_DONTNEED) == 0)
+                released = true;
+        }
+        ::close(fd);
+    }
+    return released;
+#endif
 }
 
 } // namespace lsxcommon

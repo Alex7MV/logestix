@@ -469,15 +469,28 @@ TEST_CASE("manifest sync: the compiled row carries the preferred profile",
         CHECK(profile.find('/') == std::string::npos);
     }
 
-    // And the two bootstrap artifacts must agree with their manifests: the
-    // profile directory on disk IS the row's preferred profile.
+    // And the bootstrap artifacts must agree with their manifests: the profile
+    // directory on disk IS the row's preferred profile.
     const auto *phi = manifest_query::FindModel("phi-4");
     REQUIRE(phi != nullptr);
     CHECK(std::string(phi->vault_profile) == "nvfp4");
     CHECK(std::string(phi->vault_org) == "microsoft");
 
+    // qwen3.5-9b is asserted by PROPERTY, not by a literal: its preferred
+    // profile became `int8-w8a16` when that profile was re-converted and gated on
+    // a Jetson Orin NX (sm_87) — the board it actually ships for — while phi-4's
+    // stayed `nvfp4` on the 5090. A literal here would make "which profile does
+    // this model prefer" a fact about the test instead of about the registry.
     const auto *qwen = manifest_query::FindModel("qwen3.5-9b");
     REQUIRE(qwen != nullptr);
-    CHECK(std::string(qwen->vault_profile) == "nvfp4");
+    const std::string qwen_profile = qwen->vault_profile;
+    CHECK(qwen_profile.find('/') == std::string::npos);
+    CHECK(qwen_profile != "");
     CHECK(std::string(qwen->vault_org) == "Qwen");
+    // ... and it must be one the manifest declares, i.e. a profile the store can
+    // hold. `manifest_query` is the generated table; the profile string is the
+    // one the gates will look for.
+    const auto qwen_targets =
+        manifest_query::TargetsOf("qwen3.5-9b", "selfcheck");
+    REQUIRE_FALSE(qwen_targets.empty());
 }

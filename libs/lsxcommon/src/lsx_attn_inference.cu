@@ -615,6 +615,17 @@ cudaError_t RunAttnEmbed(cudaStream_t stream, const __half *embed,
     return cudaGetLastError();
 }
 
+cudaError_t RunAttnEmbedBf16(cudaStream_t stream,
+                             const __nv_bfloat16 *embed, const int32_t *ids,
+                             __half *out, int seq, int hidden)
+{
+    const int threads = 256;
+    const int blocks = (int)(((int64_t)seq * hidden + threads - 1) / threads);
+    lsxcommon::kernels::EmbedGatherMixedKernel<__half, __nv_bfloat16>
+        <<<blocks, threads, 0, stream>>>(embed, ids, out, seq, hidden);
+    return cudaGetLastError();
+}
+
 // ── Inference kernels (NVFP4 decode + dense pipeline) ───────────────────────
 
 namespace {

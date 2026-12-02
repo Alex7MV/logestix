@@ -15,7 +15,7 @@
     "dir": "Qwen3.5-9B",
     "env": "LSX_TEST_QWEN3_5_9B_ROOT"
   },
-  "preferred_profile": "nvfp4",
+  "preferred_profile": "int8-w8a16",
   "profiles": {
     "nvfp4": {
       "status": "built",
@@ -95,24 +95,57 @@
     "int8-w8a16": {
       "status": "built",
       "artifact": {
-        "sha256": "3823ebf85de4ff4e2577b69f640cb3cd254c40ee09355949810e1bc0aec6eabc",
+        "sha256": "9c4da0b5516207fdfe55ec864dded2d414e2a088ec55e9d8ef0c6812102c7d59",
         "bytes": 4904,
-        "tree_bytes": 11016771929,
-        "planes": 39,
-        "store": "Qwen/Qwen3.5-9B/int8-w8a16"
+        "tree_bytes": 11016780121,
+        "planes": 35,
+        "store": "Qwen/Qwen3.5-9B/int8-w8a16",
+        "target": "nvidia:sm_87"
       },
       "codecs": [
+        "f32",
         "bf16",
         "int8"
       ],
-      "target": "nvidia:sm_120",
+      "target": "nvidia:sm_87",
       "gates": {
         "selfcheck": {
-          "result": "debt",
-          "date": "2026-12-02",
-          "reason": "no golden captured for int8-w8a16; this tree was converted but no gate was ever run on the profile, so the historical nvfp4 golden does not grade it"
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 11751,
+          "text": "Paris",
+          "logits_hash": "603b7243eb891675",
+          "date": "2026-12-03",
+          "device": "Jetson Orin NX 16 GB (sm_87), JetPack 6.2.1 / CUDA 12.6, 15 W",
+          "note": "re-converted and gated on the target board; the nvfp4 hash a2af669548e59c73 belongs to a different profile and a different device"
+        },
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-03"
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-03"
+        },
+        "det": {
+          "result": "fail",
+          "cases": "2/3",
+          "deterministic": true,
+          "date": "2026-12-03",
+          "failing_case": "DET-TEST-02",
+          "reason": "expected CATASTROPHIC, answered CRITICAL, deterministic across 3 runs. Profile-sensitive near-tie, NOT a small-board defect: the same checkpoint answers CRITICAL on bf16 and int8-w8a16 and CATASTROPHIC on nvfp4 (measured on sm_120, docs/model-reports/2026-11-30-ampere-int8-w8a16.md), and this sm_87 run reproduces it independently. The golden was captured on nvfp4 and is read here through the historical un-suffixed file."
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-03"
         }
-      }
+      },
+      "codec_mask": 11,
+      "notes": "Jetson Orin NX 16 GB (sm_87), re-converted and gated ON the target board 2026-12-03: the profile this board executes natively, therefore the model's preferred profile here. SelfCheck/FSI/CODE/MCP green, DET 2/3 (profile-sensitive near-tie, see gates.det). Perf rows are in tests/perf/perf_baselines.json (gpu_key 'orin'): 2.86 t/s perf / 2.91 t/s r3 at 2048 tokens. The nvfp4 profile keeps its own sm_120 measurements; the profile RANK for a given GPU is the hardware policy in hardware_target.h, not this field."
     }
   },
   "lifecycle_tu": [
@@ -129,7 +162,8 @@
     ],
     "model": [
       "test_qwen_dense_model",
-      "test_qwen_tool_framing"
+      "test_qwen_tool_framing",
+      "test_qwen_dense_arena"
     ],
     "kernels": [
       "test_qwen_dense_mlp",
@@ -234,13 +268,17 @@
     "test_qwen_dense_mcp_selfcheck": {
       "form": "parity",
       "kind": "mcp"
+    },
+    "test_qwen_dense_arena": {
+      "label": "fast",
+      "env": []
     }
   },
   "tool_roundtrip": false,
   "auto_path_determinism": false,
   "golden_debt": {},
-  "report": "",
-  "notes": "",
+  "report": "docs/model-reports/2026-12-03-Qwen3.5-9B-orin-int8-w8a16.md",
+  "notes": "int8-w8a16 re-converted on a Jetson Orin NX 16 GB (sm_87) and gated there; nvfp4/bf16 rows are the sm_120 measurements.",
   "selfcheck_max_gen": 2,
   "selfcheck_bit_exact": false,
   "selfcheck_frame_prompt": false

@@ -72,6 +72,25 @@ __global__ void EmbedGatherKernel(const T* __restrict__ table,
     out[i] = table[static_cast<int64_t>(ids[t]) * hidden + h];
 }
 
+// out[t, h] = table[ids[t], h] with the table and the destination in DIFFERENT
+// dtypes: a `bf16`/`int8` tree keeps its embedding table as stored planes, and
+// widening it into an FP16 shadow before gathering cost 2.03 GiB for a 248k x
+// 4096 vocabulary — more than the headroom a 16 GiB Jetson has. The gather is a
+// row copy, so the conversion is free here and the shadow is unnecessary.
+template <typename TOut, typename TIn>
+__global__ void EmbedGatherMixedKernel(const TIn* __restrict__ table,
+                                       const int32_t* __restrict__ ids,
+                                       TOut* __restrict__ out, int seq,
+                                       int hidden)
+{
+    const int64_t total = static_cast<int64_t>(seq) * hidden;
+    const int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
+    if (i >= total) return;
+    const int t = static_cast<int>(i / hidden);
+    const int h = static_cast<int>(i - static_cast<int64_t>(t) * hidden);
+    out[i] = static_cast<TOut>(table[static_cast<int64_t>(ids[t]) * hidden + h]);
+}
+
 // dst[i] = clamp(src[i], +-clamp_abs) cast to T
 // (former f2h converts with clamp_abs = INFINITY; deepseek clamps use 65504)
 template <typename T>

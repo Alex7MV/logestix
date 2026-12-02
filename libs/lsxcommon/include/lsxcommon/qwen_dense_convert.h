@@ -86,10 +86,26 @@ arrow::Status WriteQwenModelIndex(
 // Qwen3.5-9B source is BF16, so the bf16 profile is a pass-through — and a real
 // branch, because an nvfp4 plane in the artifact would make it unloadable on the
 // Ampere targets this profile exists for.
+// Conversion-time peak staging, reported so a memory regression is measurable
+// rather than inferred from somebody's RSS graph.
+//
+// `peak_staged_host_bytes` is the largest number of tensor payload bytes the
+// converter held between reading them and writing them, i.e. the part of the
+// footprint that scales with how much the converter stages at once. It exists
+// because a converter that accumulates every layer peaks at "whole model + one
+// Arrow copy of it" — 8.1 GiB for a 9B bf16 checkpoint — which SIGKILLed a
+// conversion on a 16 GiB Jetson Orin NX (measured 2026-12-02) while being
+// invisible on any large host.
+struct QwenConversionStats {
+    int64_t peak_staged_host_bytes = 0;
+    int layers_flushed = 0;
+};
+
 arrow::Status ConvertQwenModel(
     const std::string &input_path,
     const std::string &output_root,
-    lsxcommon::CodecProfile profile = lsxcommon::CodecProfile::kDefault);
+    lsxcommon::CodecProfile profile = lsxcommon::CodecProfile::kDefault,
+    QwenConversionStats *stats = nullptr);
 
 // Recomputes the conversion-time VRAM profile from the SOURCE safetensors
 // inventory and rewrites the "vram" block of the model.index.json under
