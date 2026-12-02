@@ -61,4 +61,10 @@ std::string GoldenProfileFor(const std::string &model_type,
     return ManifestVaultProfile(model_type);
 }
 
+std::string GoldenFallbackNote(const GoldenChoice &choice)
+{
+    if (choice.profile_specific) return {};
+    return ", no profile-specific file: using the historical golden";
+}
+
 } // namespace lsxcommon

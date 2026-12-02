@@ -97,3 +97,18 @@ TEST_CASE("the profile comes from the artifact, else from the manifest")
     // An unknown model type has no manifest row either; empty, never "nvfp4".
     CHECK(lsxcommon::GoldenProfileFor("no-such-model", "").empty());
 }
+
+TEST_CASE("golden_profile: the fallback note names the file and the profile")
+{
+    // The CLI and the ctest gate must produce the SAME sentence, or a reader
+    // comparing two logs of the same gate cannot tell whether they graded the
+    // same file. One function, both readers.
+    const lsxcommon::GoldenChoice specific{
+        "/g/qwen3.5-9b@bf16.json", true, "bf16"};
+    CHECK(lsxcommon::GoldenFallbackNote(specific).empty());
+
+    const lsxcommon::GoldenChoice shared{"/g/qwen3.5-9b.json", false, "nvfp4"};
+    const std::string note = lsxcommon::GoldenFallbackNote(shared);
+    CHECK(note.find("historical golden") != std::string::npos);
+    CHECK(note.find("no profile-specific file") != std::string::npos);
+}

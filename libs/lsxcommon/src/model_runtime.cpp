@@ -36,11 +36,9 @@ std::string GoldenPathOrLog(const IModel &model, const char *dir)
     const std::string profile =
         GoldenProfileFor(model.Type(), model.ArtifactProfile());
     const GoldenChoice g = ResolveGoldenPath(model.Type(), profile, dir);
-    log::info(absl::StrFormat(
-        "golden: %s (profile '%s'%s)", g.path.c_str(), profile.c_str(),
-        g.profile_specific
-            ? ""
-            : ", no profile-specific file: using the historical golden"));
+    log::info(absl::StrFormat("golden: %s (profile '%s'%s)", g.path.c_str(),
+                              profile.c_str(),
+                              GoldenFallbackNote(g).c_str()));
     return g.path;
 }
 

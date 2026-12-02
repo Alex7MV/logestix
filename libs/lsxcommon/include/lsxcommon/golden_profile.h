@@ -42,6 +42,13 @@ GoldenChoice ResolveGoldenPath(const std::string &model_type,
                                const std::string &profile,
                                const std::string &dir);
 
+// The sentence a reader of the log needs when the gate graded another profile's
+// golden: empty when `choice.profile_specific`, otherwise the note naming the
+// fallback. ONE spelling, because the CLI (`model_runtime.cpp`) and the ctest
+// driver (`tests/test_parity_gate.cpp`) log the same resolution, and two
+// paragraphs for one fact is how a log stops being evidence.
+std::string GoldenFallbackNote(const GoldenChoice &choice);
+
 // The profile a model's parity goldens should be read with: the loaded
 // artifact's own profile when it has one, else the manifest's `vault_profile`.
 // `artifact_profile` is what the caller already has (IModel::ArtifactProfile());
