@@ -1,0 +1,119 @@
+# Ergo (Amazon-FMR, 1.1T-A55B)
+
+`model_type` `ergo-1.0` · family `ergo` · artifact profile `nvfp4` · register
+2026-12-02.
+
+## `R27` — first ingestion of a 1.1 T checkpoint; three parity gates are
+## declared debt because no local source run exists
+
+**BLOCKER (2026-12-02): the port is verified to the layer and the model still
+answers `,,,,,,`.** SelfCheck is red (`top1_tok 251336 = ','`,
+`logits_hash bb13feab0625efc4`), FSI/CODE/DET cannot be captured, and the perf
+row is not seeded, because the artifact produces a prompt-INVARIANT output:
+
+| measurement (real weights) | value |
+|---|---|
+| logits of "The capital of France is" vs "def main(): pass" | cos **0.9987**, same top-10 |
+| distinct top-1 tokens across the 54 positions of ONE prompt (logit lens, layer 56) | **1** (layers 0-24: 28-46) |
+| output, framed prompt / raw prompt / `--bit-exact` | `,` in all three |
+
+What that is NOT, each ruled out by measurement rather than by argument: chat
+framing (all variants identical), fast-math policy (`--bit-exact` identical),
+4-bit fidelity (9.5% rel L2, the same envelope this repo's converter produces for
+Qwen3.5-9B), the MXFP4→NVFP4 expert requantize (swapping the SOURCE planes back
+in moves the layer-1 MoE output by 4.5e-3), the KV cache and causal masking
+(43-token shared prefix → bit-identical rows through all 64 layers; hand-computed
+attention over the cached K/V matches to 2.0e-4), the tokenizer (re-encoding the
+decoded prompt reproduces the ids), and FP16 vs FP32 residual storage (the
+informative per-element signal is ~150 FP16 ulps at depth; per-layer FP16 error
+measures 5e-4).
+
+A fourth candidate — that the engine stores six projection planes per layer at
+4 bits while vLLM's own recipe keeps everything except the routed experts in
+native precision — was measured and **refuted**: a reference layer rebuilt from
+the SOURCE BF16 planes differs from the artifact-plane one by 3.4% at the layer
+output (30x the engine's 1e-3), but that perturbation is a function of the input
+activations, so it cannot yield a prompt-INDEPENDENT output (inter-prompt logit
+variation is 0.13%, 26x below the noise); its projection on the collapse
+direction is +0.24 at most, against +0.98 for the layer output itself.
+
+What IS verified, so the search space is genuinely small: 8 layers spanning both
+attention kinds and both MLP kinds reproduce `transformers`' own
+`ErgoDecoderLayer` over **all 54 prompt positions** to 5e-4…1.6e-3
+(`tools/ergo_reference_layer.py --prefill`); the artifact equals the source on
+**764 bit-exact planes and all 256 NVFP4 planes** (`tools/ergo_artifact_audit.py`);
+and every sampled routed expert is nearer to its own source slice than to either
+neighbour, by a 24x margin (`tools/ergo_expert_audit.py`).
+
+**Live hypothesis: the published semantics may not be the trained ones.** Every
+instrument in this tree implements the same reading of the architecture, so a
+wrong reading makes them all agree and all be wrong together. Three facts point
+here: (1) `transformers` has no rename table for Ergo and the released
+checkpoints use non-HF names (`layers.N.attention.wqkv.weight`,
+`post_attention_residual.scale`), so HF's integration **cannot load the
+checkpoint it ships with** and was written against the config rather than
+validated against these tensors — the four norm roles and the two residual-gate
+roles are an inference, not a witnessed mapping; (2) the residual-gate formula is
+likewise inferred; (3) neither vLLM nor SGLang has published its Ergo
+implementation (vLLM's recipe points at the unreleased nightly image, and `ergo`
+appears in neither source tree), so there is no independent witness anywhere.
+
+**What closes it:** one reference forward from a working deployment — the logits
+for a known `input_ids` from Bedrock or from the vLLM/SGLang image — compared
+against the engine's `final_logits`. That is the same evidence the three debt
+goldens need.
+
+**What is measured.** The converter, the loader, the kernels, the tokenizer
+bridge and the tool codec are verified against the real 584 GiB checkpoint on
+this host (`test_ergo_moe_convert`, `test_ergo_tokenizer_parity`,
+`test_ergo_tool_framing`), and the whole lifecycle runs on the converted
+artifact. `docs/SELFCHECK_MATRIX.md` carries the row.
+
+**Why FSI / CODE / DET are debt.** The source is 1.1 T parameters stored as
+MXFP4 (584 GiB, 65 shards). A reference implementation exists only in
+`huggingface/transformers` **main** — the installed 5.15.1 predates `ergo` and
+the released repository ships no modeling code — and one decoded token streams
+17.9 GB of routed experts (8 of 256 experts × 63 layers × 35.7 MB). There is
+therefore no local run of the source, so its own answer cannot be recorded. The
+three goldens are declared `golden_debt` in the manifest rather than derived from
+a prompt template, which would have produced a golden that no model ever said.
+**MCP is a real gate**: its payload is protocol-defined (JSON-RPC 2.0), so it is
+captured tokenizer-only, and
+`test_ergo_tokenizer_parity` pins that the engine's framing reproduces the
+golden's `input_ids` exactly — the gate cannot silently grade a prompt the served
+model never sees.
+
+**MXFP4 → NVFP4 is two paths, and the real checkpoint takes the second.** An
+NVFP4 block scale is an E4M3 value per 16 elements times a per-tensor float; the
+source is a pure power of two per 32. Where a tensor's exponents span ≤ 13 steps
+the repack is exact (nibbles verbatim, exponents remapped, the shift folded into
+`global_scale`). **Ergo's routed experts span 20 steps (E8M0 bytes 102…122)**: an
+exact repack is arithmetically impossible, and a window shift would move whole
+32-element blocks by a factor of two while still producing plausible weights.
+Those tensors are decoded on the GPU with their true exponent and re-quantized to
+per-16 E4M3 + a per-tensor global scale. Measured on a wide-spread fixture:
+relative L2 **0.09** and a median magnitude ratio of **1.00** (a shift shows up
+as 0.5 or 2.0) — `test_ergo_moe_convert`, "A wide E8M0 spread falls back to
+requantize instead of shifting".
+
+**Throughput is PCIe-bound by construction.** The routed set is 575 GB and fits
+no single card, so decode stages experts every step: 8 slots × 63 layers ×
+35.7 MB = 17.9 GB per token against a measured ~57 GB/s PCIe ceiling. The number
+in the perf row is therefore a function of slot residency, not of arithmetic, and
+the same class of model reports 1.04 t/s (Mistral-Large-4) to 5.1 t/s
+(Kimi-K2.7-Code) on this card at much smaller expert sets.
+
+**Numerical deviation, recorded.** The reference keeps the residual stream in
+FP32; this engine keeps its FP16-stream / F32-accumulate contract. The two
+residual gates, both norms per sublayer, the router and the per-expert
+output-norm scale stay high precision (a 4-bit router swaps the expert set; the
+gate is a nonlinear mix of the whole stream), and the embed table and head stay
+FP16.
+
+**Open due-diligence items.** (1) The slot count is sized from free VRAM at load
+(2 GiB reserve); a decode-step trace would say whether LRU misses or the dense
+side dominates, which the perf row alone cannot. (2) The 512-position sliding
+window is exercised at short context only — a >512-token run would confirm the
+window arithmetic end to end (`kv_base` shifts the row base the neutral attention
+kernel reads). (3) `LSX_ERGO_DEBUG` prints a per-step `act_absmax` trace; a
+nsys attribution pass is the next lever if the number is worth improving.

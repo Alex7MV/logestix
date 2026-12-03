@@ -5439,6 +5439,10 @@ lsx_add_parity_gate(NAME test_ornith_moe_mcp_selfcheck MODEL ornith-1.5-35b-a3b 
 lsx_add_parity_gate(NAME test_beam_moe_mcp_selfcheck MODEL beam KIND mcp)
 lsx_add_parity_gate(NAME test_step_moe_mcp_selfcheck MODEL step-5-preview KIND mcp)
 lsx_add_parity_gate(NAME test_hy_moe_mcp_selfcheck MODEL hy-memory-30b-a3b KIND mcp)
+lsx_add_parity_gate(NAME test_ergo_moe_fsi_selfcheck MODEL ergo-1.0 KIND fsi)
+lsx_add_parity_gate(NAME test_ergo_moe_code_selfcheck MODEL ergo-1.0 KIND code)
+lsx_add_parity_gate(NAME test_ergo_moe_det_selfcheck MODEL ergo-1.0 KIND det)
+lsx_add_parity_gate(NAME test_ergo_moe_mcp_selfcheck MODEL ergo-1.0 KIND mcp)
 lsx_add_parity_gate(NAME test_hy_moe_simulmt_mcp_selfcheck MODEL hy-simulmt-30b-a3b KIND mcp)
 lsx_add_parity_gate(NAME test_hy_moe_flash_mcp_selfcheck MODEL hy4-flash KIND mcp)
 lsx_add_parity_gate(NAME test_inkling_moe_loop_mcp_selfcheck MODEL inkling-2-mini KIND mcp)
@@ -5607,6 +5611,17 @@ foreach(_bt IN LISTS LSX_KERNEL_BUDGET_TESTS)
 endforeach()
 
 
+# ── Amazon Ergo converter test (hybrid NoPE/interleaved-RoPE attention, two
+#    norms per sublayer + a learned residual gate, sigmoid top-8 router, MXFP4
+#    -> NVFP4 repack of the routed experts, non-gated relu^2 experts) ──
+add_executable(test_ergo_moe_convert test_ergo_moe_convert.cpp)
+target_include_directories(test_ergo_moe_convert PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_ergo_moe_convert PRIVATE
+    LSX_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(test_ergo_moe_convert PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
 # ── Hy-Memory-30B-A3B converter test (plain-RMSNorm GQA + sigmoid-router MoE) ──
 add_executable(test_hy_moe_convert test_hy_moe_convert.cpp)
 target_include_directories(test_hy_moe_convert PRIVATE
@@ -5661,6 +5676,78 @@ target_compile_definitions(test_hy_moe_simulmt_model PRIVATE
     LSX_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(test_hy_moe_simulmt_model PRIVATE lsxcommon
     Catch2::Catch2WithMain)
+
+# ── Amazon Ergo loader stage (topology/dispatch gate + pinned upload + the
+#    neutral routed-expert store and its device slot cache) ──
+add_executable(test_ergo_moe_loader test_ergo_moe_loader.cpp)
+target_include_directories(test_ergo_moe_loader PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_ergo_moe_loader PRIVATE
+    LSX_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(test_ergo_moe_loader PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Amazon Ergo model stage (registry + synthetic end-to-end generation,
+#    streaming and cooperative cancel) ──
+add_executable(test_ergo_moe_model test_ergo_moe_model.cpp)
+target_include_directories(test_ergo_moe_model PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_ergo_moe_model PRIVATE
+    LSX_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_link_libraries(test_ergo_moe_model PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Amazon Ergo numeric kernels (interleaved RoPE / per-head norm / residual
+#    gate / router / per-route expert norm) ──
+add_library(test_ergo_cu OBJECT
+    test_ergo_moe_kernels.cu
+)
+set_target_properties(test_ergo_cu PROPERTIES
+    CUDA_SEPARABLE_COMPILATION OFF
+    CUDA_ARCHITECTURES OFF
+)
+target_compile_options(test_ergo_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:${LSX_CUDA_GENCODE_FLAGS}>)
+target_compile_options(test_ergo_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>)
+target_include_directories(test_ergo_cu PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/include"
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src"
+    )
+target_link_libraries(test_ergo_cu PRIVATE Catch2::Catch2WithMain
+        lsx_dep_includes
+    arrow_shared)
+
+add_executable(test_ergo_moe_kernels)
+set_target_properties(test_ergo_moe_kernels PROPERTIES LINKER_LANGUAGE CXX)
+target_link_libraries(test_ergo_moe_kernels PRIVATE test_ergo_cu lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Amazon Ergo native chat/tool codec (synthetic tokenizer fixture) ──
+add_executable(test_ergo_tool_framing test_ergo_tool_framing.cpp)
+target_compile_definitions(test_ergo_tool_framing PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_link_libraries(test_ergo_tool_framing PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Amazon Ergo tokenizer parity (synthetic fixture + the real vault tree when
+#    it is present) ──
+add_executable(test_ergo_tokenizer_parity test_ergo_tokenizer_parity.cpp)
+target_include_directories(test_ergo_tokenizer_parity PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_ergo_tokenizer_parity PRIVATE
+    LSX_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_link_libraries(test_ergo_tokenizer_parity PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Amazon Ergo selfcheck (shared driver; SKIPs without the converted tree) ──
+add_executable(test_ergo_moe_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_ergo_moe_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_ergo_moe_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_ergo_moe_selfcheck PRIVATE "LSX_SELFCHECK_MODEL=\"ergo-1.0\"")
 
 # ── Hy-Memory-30B-A3B numeric kernels (rope/router/accumulate/norm) ──
 add_library(test_hy_cu OBJECT

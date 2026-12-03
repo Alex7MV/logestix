@@ -1,5 +1,6 @@
 #include "lsxcommon/safetensors_gpu.h"
 #include "lsx_kernels_quant.cuh"
+#include "nvfp4_codec.h"
 #include "lsxcommon/diagnostics.h"
 #include "lsxcommon/schema.h"
 
@@ -89,6 +90,18 @@ __global__ void convert_kernel(const uint8_t *__restrict__ input,
         case 2: v = kernels::E8m0ToFloat(input[i]);    break;
         case 3: memcpy(&v, input + i * 4, sizeof(v)); break;
         case 4: v = dev_i8_to_float(input[i]);         break;
+        // 5: MXFP4 — E2M1 nibbles packed two per byte (low nibble first) with a
+        // per-32 F8_E8M0 exponent, which the E8M0 branch below multiplies in.
+        // The nibbles are the TRUE weight values, so re-quantizing them is the
+        // same 4-bit grid every family's NVFP4 plane uses; it is the only
+        // correct path when the source's own E8M0 exponents span more than the
+        // 13-step pow2-E4M3 window (Ergo: bytes 102..122), where an exact
+        // repack is arithmetically impossible.
+        case 5:
+            v = gpu::nvfp4::E2M1Value(
+                (i & 1) ? static_cast<int>(input[i >> 1] >> 4)
+                        : static_cast<int>(input[i >> 1] & 0x0F));
+            break;
         default: v = 0.0f;
         }
         if (e8m0_scales) {
@@ -169,6 +182,7 @@ int dtype_code(const std::string &dtype)
     if (dtype == "F8_E8M0") return 2;
     if (dtype == "F32") return 3;
     if (dtype == "I8" || dtype == "U8") return 4;
+    if (dtype == "MXFP4") return 5;
     return -1;
 }
 
@@ -180,6 +194,7 @@ int64_t dtype_byte_size(int dc)
     case 2: return 1;
     case 3: return 4;
     case 4: return 1;
+    case 5: return 1;  // placeholder: MXFP4 stores TWO elements per byte
     default: return 0;
     }
 }
@@ -216,7 +231,10 @@ bool quantize_tensor_gpu(const uint8_t *raw_data, int64_t numel,
     // device manager to initialize before we touch the device directly.
     (void)(*maybe_ctx);
 
-    int64_t raw_size = numel * dtype_byte_size(dc);
+    // MXFP4 packs two elements per byte, so the byte count is numel/2 (odd
+    // element counts round up, matching the packer).
+    int64_t raw_size = (dc == 5) ? (numel + 1) / 2
+                                 : numel * dtype_byte_size(dc);
     int64_t npacked = (numel + 1) / 2;
     int64_t nblocks = (numel + kBlockSize - 1) / kBlockSize;
 
@@ -515,6 +533,10 @@ bool quantize_residual_tensor_gpu(const uint8_t *raw_data, int64_t numel,
 {
     if (numel <= 0 || base_packed.empty() || base_scales.empty()) return false;
     const int dc = dtype_code(dtype);
+    // MXFP4 has no residual path: dtype_byte_size() cannot express 2 elements
+    // per byte, so a caller passing it would under-allocate d_raw by 2x. Fail
+    // loudly instead of reading half a tensor as floats.
+    if (dc == 5) return false;
     const int64_t raw_size = numel * dtype_byte_size(dc);
     if (raw_size <= 0) return false;
 

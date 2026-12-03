@@ -486,6 +486,11 @@ const std::vector<AllowedFile> &Allowlist()
              {"fprintf(stderr, \"[hy-debug] prompt_ids=%s\\n\", pids.c_str());", 1},
              {"fprintf(stderr, \"[hy-debug] top5=%s\\n\", t5.c_str());", 1},
          }},
+        {"libs/lsxcommon/src/ergo_moe_inference_pipeline.cu",
+         "env-gated-diagnostic", "LSX_ERGO_DEBUG step/token trace",
+         {
+             {"std::fprintf(stderr, \"[ergo-debug] step %d pos %lld tok %d act_absmax %g\\n\",", 1},
+         }},
         {"libs/lsxcommon/include/lsxcommon/lsx_inference_nvfp4.h", "header-only",
          "E1 sequential-dispatch invariant; header must not link lsxcommon",
          {

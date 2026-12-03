@@ -728,6 +728,57 @@ OVERRIDES["hy4-flash"] = {
 OVERRIDES["dory-1.0-4b"] = {"loader": "dory", "tokenizer": "fast",
                             "enable_thinking": False}
 
+# Amazon-FMR/Ergo (1.1 T-A55B, 584 GiB MXFP4 source): the architecture has a
+# reference implementation only in transformers main, and a single decoded token
+# pulls 17.9 GB of routed experts, so no source run exists on this host. The
+# golden is the canonical payload with the ids taken from the checkpoint's own
+# chat_template.jinja through `tokenizer.json` (the template injects its default
+# System turn, which the engine's RenderErgoConversation reproduces byte for
+# byte). add_special_tokens is False because tokenizer_config.json pins
+# `add_bos_token: false` and the template spells every marker out as text.
+OVERRIDES["ergo-1.0"] = {
+    "tokenizer": "json",
+    "add_special_tokens": False,
+    # None = do NOT pass enable_thinking, so the template's DEFAULT framing is
+    # captured: the generation prompt ends at `<ctrl1>` (reasoning block OPEN).
+    # That is what the checkpoint is served with ("Ergo always reasons", model
+    # card) and what the engine's RenderErgoConversation emits. Capturing with
+    # the generic enable_thinking=False would instead record the no-think frame
+    # `Assistant<ctrl0><ctrl1><ctrl2>`, i.e. a prompt the engine never sends.
+    "enable_thinking": None,
+    "unrunnable": "1.1 T-A55B MXFP4 source (584 GiB): reference implementation "
+                  "is transformers main only, and one decoded token streams "
+                  "17.9 GB of routed experts, so no local source run exists",
+}
+def _load_json_tokenizer(model):
+    """PreTrainedTokenizerFast from tokenizer.json for a checkpoint whose
+    architecture transformers cannot instantiate (Ergo: `model_type: "ergo"`
+    exists only in transformers main). The special tokens are read from
+    tokenizer_config.json rather than hardcoded, because a wrong bos/eos name
+    silently changes both the framing and the stop set."""
+    from transformers import PreTrainedTokenizerFast
+    import json as _json
+
+    with open(os.path.join(model, "tokenizer_config.json"), encoding="utf-8") as fh:
+        cfg = _json.load(fh)
+
+    def _name(key):
+        v = cfg.get(key)
+        if isinstance(v, dict):
+            return v.get("content")
+        return v
+
+    tok = PreTrainedTokenizerFast(
+        tokenizer_file=os.path.join(model, "tokenizer.json"),
+        bos_token=_name("bos_token"), eos_token=_name("eos_token"),
+        pad_token=_name("pad_token"), unk_token=_name("unk_token"))
+    jinja = os.path.join(model, "chat_template.jinja")
+    if os.path.exists(jinja):
+        with open(jinja, encoding="utf-8") as fh:
+            tok.chat_template = fh.read()
+    return tok
+
+
 def _load_dory_tokenizer(model):
     """PreTrainedTokenizerFast from tokenizer.json (no AutoTokenizer: the
     checkpoint's config has no transformers class)."""
@@ -759,6 +810,10 @@ def capture(model, model_type, out, max_new_tokens, device_map=None,
 
     if opts.get("tokenizer") == "fast":
         tok = _load_dory_tokenizer(model)
+    elif opts.get("tokenizer") == "json":
+        # The checkpoint's grammar is `tokenizer.json`, not a SentencePiece
+        # model or an AutoTokenizer-compatible class name.
+        tok = _load_json_tokenizer(model)
     elif opts.get("tokenizer_subdir"):
         # A checkpoint whose grammar lives in a subdirectory (Qwen4-35B-A3B:
         # tokenizer-compat/) while the root carries a reference encoder that

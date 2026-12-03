@@ -909,6 +909,13 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         // markers <|start|>/<|message|>/<|eot|> + <atem:function_calls> XML,
         // proven byte-identical to the checkpoint's chat_template.jinja render.
         {"muse-glimmer-30b", {"test_muse_dense_tool_framing"}},
+        // Ergo has a native codec (ergo_tool_format.cpp): the
+        // `Label<ctrl0>body<ctrl100>` turn format with
+        // `<ctrl3>{"name":...}<ctrl4>` call bodies, rendered from the
+        // checkpoint's own chat_template.jinja. Every `<ctrlN>` marker is
+        // `special: true`, so it never survives decode — the parser scans token
+        // IDS and decodes only the JSON span.
+        {"ergo-1.0", {"test_ergo_tool_framing"}},
     };
     // Every ingested model must be in the table (a new family must state its
     // verdict), and every named target must be a registered ctest target.

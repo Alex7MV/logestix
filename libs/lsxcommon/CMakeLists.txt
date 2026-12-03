@@ -151,6 +151,10 @@ add_library(lsxcommon STATIC
     src/minimax_moe_model.cpp
     src/minimax_moe_tool_format.cpp
     src/hy_moe_convert.cpp
+    src/ergo_moe_convert.cpp
+    src/ergo_moe_load.cpp
+    src/ergo_moe_model.cpp
+    src/ergo_tool_format.cpp
     src/hy_moe_simulmt_convert.cpp
     src/hy_moe_load.cpp
     src/step_moe_convert.cpp
@@ -475,6 +479,34 @@ target_compile_options(lsxcommon_hy_cu PRIVATE
 target_include_directories(lsxcommon_hy_cu PRIVATE ${LSXCOMMON_CU_INCLUDES})
 target_compile_definitions(lsxcommon_hy_cu PRIVATE ${LSXCOMMON_CU_DEFS})
 target_link_libraries(lsxcommon_hy_cu
+    "${CUDA_CUDART_LIBRARY}"
+    lsx_dep_includes
+)
+
+# Amazon-FMR/Ergo kernels + generation pipeline (hybrid interleaved-RoPE
+# sliding / NoPE full attention, two norms per sublayer with a learned per-channel
+# residual gate, sigmoid top-8 router with an expert bias, non-gated relu^2
+# experts with a per-expert output RMSNorm, shared expert).
+# -fmad=false: the router decides the expert SET and the residual gate multiplies
+# the whole stream, so neither may be reassociated.
+add_library(lsxcommon_ergo_cu OBJECT
+    src/ergo_moe_kernels.cu
+    src/ergo_moe_inference_pipeline.cu
+)
+set_target_properties(lsxcommon_ergo_cu PROPERTIES
+    CUDA_ARCHITECTURES OFF
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON
+)
+target_compile_options(lsxcommon_ergo_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:${LSX_CUDA_GENCODE_FLAGS}>)
+target_compile_options(lsxcommon_ergo_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda;-fmad=false>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<PLATFORM_ID:Windows>>:-Xcompiler=/utf-8>
+)
+target_include_directories(lsxcommon_ergo_cu PRIVATE ${LSXCOMMON_CU_INCLUDES})
+target_compile_definitions(lsxcommon_ergo_cu PRIVATE ${LSXCOMMON_CU_DEFS})
+target_link_libraries(lsxcommon_ergo_cu
     "${CUDA_CUDART_LIBRARY}"
     lsx_dep_includes
 )
@@ -1051,6 +1083,7 @@ target_link_libraries(lsxcommon PUBLIC lsxcommon_cu lsxcommon_glm_cu
     lsxcommon_mistral_cu
     lsxcommon_minimax_cu
     lsxcommon_hy_cu
+    lsxcommon_ergo_cu
     lsxcommon_flint_cu
     lsxcommon_inkling_cu
     lsxcommon_inkling_loop_cu

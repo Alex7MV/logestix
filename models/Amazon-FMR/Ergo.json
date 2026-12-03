@@ -1,0 +1,128 @@
+{
+  "model_type": "ergo-1.0",
+  "display_name": "Ergo",
+  "family": "ergo",
+  "variant": null,
+  "model_class": "ErgoModel",
+  "model_header": "ergo_moe_model.h",
+  "passport": "libs/lsxcommon/src/ergo_moe_constants.h",
+  "namespace": "lsxcommon::ergo::frozen",
+  "format_tag": "",
+  "forge_flag": "--ergo",
+  "tokenizer_kind": 11,
+  "vault": {
+    "org": "Amazon-FMR",
+    "dir": "Ergo",
+    "env": "LSX_TEST_ERGO_1_0_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "not-built"
+    }
+  },
+  "lifecycle_tu": [
+    "ergo_moe_model.cpp",
+    "ergo_moe_inference_pipeline.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_ergo_moe_convert"
+    ],
+    "load": [
+      "test_ergo_moe_loader"
+    ],
+    "model": [
+      "test_ergo_moe_model",
+      "test_ergo_tool_framing",
+      "test_ergo_tokenizer_parity"
+    ],
+    "kernels": [
+      "test_ergo_moe_kernels"
+    ],
+    "selfcheck": [
+      "test_ergo_moe_selfcheck"
+    ],
+    "fsi": [
+      "test_ergo_moe_fsi_selfcheck"
+    ],
+    "code": [
+      "test_ergo_moe_code_selfcheck"
+    ],
+    "det": [
+      "test_ergo_moe_det_selfcheck"
+    ],
+    "mcp": [
+      "test_ergo_moe_mcp_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_ergo"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_ergo",
+    "timeout": 7200
+  },
+  "target_overrides": {
+    "test_ergo_moe_convert": {
+      "timeout": 300
+    },
+    "test_ergo_moe_loader": {
+      "timeout": 300
+    },
+    "test_ergo_tool_framing": {
+      "label": "fast",
+      "env": []
+    },
+    "test_ergo_tokenizer_parity": {
+      "label": "fast",
+      "timeout": 300
+    },
+    "test_ergo_moe_kernels": {
+      "timeout": 600
+    },
+    "test_ergo_moe_model": {
+      "timeout": 600
+    },
+    "test_ergo_moe_selfcheck": {
+      "timeout": 7200,
+      "form": "selfcheck"
+    },
+    "test_ergo_moe_fsi_selfcheck": {
+      "timeout": 7200,
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_ergo_moe_code_selfcheck": {
+      "timeout": 7200,
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_ergo_moe_det_selfcheck": {
+      "timeout": 7200,
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_ergo_moe_mcp_selfcheck": {
+      "timeout": 7200,
+      "form": "parity",
+      "kind": "mcp"
+    }
+  },
+  "tool_roundtrip": true,
+  "auto_path_determinism": false,
+  "cooperative_cancel": true,
+  "selfcheck_frame_prompt": true,
+  "selfcheck_max_gen": 2,
+  "selfcheck_bit_exact": true,
+  "golden_debt": {
+    "fsi": "no reference run of a 1.1T mxfp4 source exists on this host (see the report)",
+    "code": "no reference run of a 1.1T mxfp4 source exists on this host (see the report)",
+    "det": "no reference run of a 1.1T mxfp4 source exists on this host (see the report)"
+  },
+  "report": "docs/model-reports/2026-12-02-Ergo.md",
+  "notes": "1.1T-A55B hybrid sliding/full relu2 MoE, MXFP4 source",
+  "aliases": [
+    "ergo"
+  ]
+}

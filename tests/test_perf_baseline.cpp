@@ -266,6 +266,13 @@ const PerfModel kBeam = {
     "beam", "The capital of France is", 2048};
 const PerfModel kStep = {
     "step-5-preview", "The capital of France is", 2048};
+// Amazon Ergo (1.1 T-A55B): the canonical 2048-token protocol, like every
+// streamed-expert family. Decode cost is DOMINATED by the routed-expert H2D
+// traffic (8 slots x 63 layers x 35.7 MB per token = 17.9 GB, against a ~57 GB/s
+// PCIe ceiling), so the number is a function of slot residency, not of the
+// dense side — which is why the row is seeded at 2048 and not at a short run.
+const PerfModel kErgo = {
+    "ergo-1.0", "The capital of France is", 2048};
 const PerfModel kMuse = {
     "muse-glimmer-30b",
     "Write a detailed long essay about the history of computing, from "
@@ -995,6 +1002,11 @@ TEST_CASE("perf baseline: mellum2-12b-a2.5b-thinking", "[perf]")
 TEST_CASE("perf baseline: beam", "[perf]")
 {
     RunPerfModel(kBeam);
+}
+
+TEST_CASE("perf baseline: ergo-1.0", "[perf]")
+{
+    RunPerfModel(kErgo);
 }
 
 TEST_CASE("perf baseline: step-5-preview", "[perf]")

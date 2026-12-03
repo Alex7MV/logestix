@@ -551,6 +551,100 @@ std::vector<uint8_t> ReadTensorData(const std::filesystem::path &input_dir,
     return std::move(result.bytes);
 }
 
+TensorReadResult ReadTensorRangeChecked(
+    const SafetensorsModel::Shard &shard, const TensorInfo &info,
+    int64_t offset, int64_t length, const std::filesystem::path &input_dir)
+{
+    TensorReadResult result;
+    const TensorInfoError descriptor = ValidateTensorInfo(info);
+    if (descriptor != TensorInfoError::kOk) {
+        result.error = TensorReadError::kInvalidDescriptor;
+        result.detail = absl::StrCat("tensor '", info.name, "': ",
+                                     TensorInfoErrorMessage(descriptor));
+        return result;
+    }
+    if (offset < 0 || length < 0 || offset > info.byte_size() ||
+        length > info.byte_size() - offset) {
+        result.error = TensorReadError::kOutOfBounds;
+        result.detail = absl::StrFormat(
+            "tensor '%s': range [%d,%d) outside its %d-byte payload", info.name,
+            offset, offset + length, info.byte_size());
+        return result;
+    }
+
+    const std::filesystem::path path = input_dir / shard.filename;
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        result.error = TensorReadError::kOpenFailed;
+        result.detail = absl::StrCat(path.string(), ": cannot open");
+        return result;
+    }
+    file.seekg(0, std::ios::end);
+    const std::streamoff end = file.tellg();
+    file.seekg(0, std::ios::beg);
+    if (!file || end < 8) {
+        result.error = TensorReadError::kShortHeader;
+        result.detail = absl::StrCat(path.string(), ": shorter than 8 bytes");
+        return result;
+    }
+    const int64_t file_size = static_cast<int64_t>(end);
+    uint64_t header_len = 0;
+    file.read(reinterpret_cast<char *>(&header_len), 8);
+    if (!file || file.gcount() != 8) {
+        result.error = TensorReadError::kShortHeader;
+        result.detail = absl::StrCat(path.string(), ": cannot read header length");
+        return result;
+    }
+    if (header_len > static_cast<uint64_t>(file_size) - 8) {
+        result.error = TensorReadError::kHeaderTooLarge;
+        result.detail = absl::StrFormat("%s: header length %d exceeds file size %d",
+                                        path.string(),
+                                        static_cast<int64_t>(header_len),
+                                        file_size);
+        return result;
+    }
+    const int64_t data_off = 8 + static_cast<int64_t>(header_len);
+    const int64_t payload_size = file_size - data_off;
+    if (info.data_begin + offset + length > payload_size) {
+        result.error = TensorReadError::kOutOfBounds;
+        result.detail = absl::StrFormat(
+            "%s: tensor '%s' range ends at %d, past the %d-byte payload",
+            path.string(), info.name, info.data_begin + offset + length,
+            payload_size);
+        return result;
+    }
+    std::vector<uint8_t> bytes(static_cast<size_t>(length));
+    if (!bytes.empty()) {
+        file.seekg(data_off + info.data_begin + offset, std::ios::beg);
+        file.read(reinterpret_cast<char *>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        if (file.gcount() != static_cast<std::streamsize>(bytes.size())) {
+            result.error = TensorReadError::kShortRead;
+            result.detail = absl::StrFormat(
+                "%s: tensor '%s': expected %d bytes at %d, got %d",
+                path.string(), info.name, length, offset,
+                static_cast<int64_t>(file.gcount()));
+            return result;
+        }
+    }
+    result.bytes = std::move(bytes);
+    return result;
+}
+
+std::vector<uint8_t> ReadTensorRange(const SafetensorsModel::Shard &shard,
+                                    const TensorInfo &info, int64_t offset,
+                                    int64_t length,
+                                    const std::filesystem::path &input_dir)
+{
+    TensorReadResult result =
+        ReadTensorRangeChecked(shard, info, offset, length, input_dir);
+    if (!result.ok()) {
+        lsxcommon::log::error(absl::StrCat("ReadTensorRange: ", result.detail));
+        return {};
+    }
+    return std::move(result.bytes);
+}
+
 // ── Safetensors scanning ─────────────────────────────────────────────────────
 
 SafetensorsModel scan_directory(const std::string &path)
@@ -623,6 +717,48 @@ SafetensorsModel scan_directory(const std::string &path)
 }
 
 // ── NVFP4 Packing (GPU) ─────────────────────────────────────────────────────
+
+arrow::Result<bool> RepackMxfp4ToNvfp4(const uint8_t *packed,
+                                       int64_t packed_bytes, const uint8_t *e8m0,
+                                       int64_t e8m0_bytes,
+                                       std::vector<uint8_t> &out_scales,
+                                       float &global_scale)
+{
+    if (packed_bytes <= 0 || packed == nullptr || e8m0 == nullptr)
+        return arrow::Status::Invalid("mxfp4 repack: empty payload");
+    if (e8m0_bytes * 16 != packed_bytes)
+        return arrow::Status::Invalid(
+            "mxfp4 repack: ", e8m0_bytes, " E8M0 bytes for ", packed_bytes,
+            " packed bytes (one byte per 32 elements is required)");
+
+    // One global exponent for the tensor: the smallest block exponent maps onto
+    // the bottom of the pow2-E4M3 grid, so every real byte stays exact while
+    // the byte spread fits the 13-step window.
+    uint8_t b_min = 0xFF, b_max = 0x00;
+    bool any_nonzero = false;
+    for (int64_t i = 0; i < e8m0_bytes; ++i) {
+        const uint8_t b = e8m0[i];
+        if (b == 0) continue;
+        any_nonzero = true;
+        b_min = std::min(b_min, b);
+        b_max = std::max(b_max, b);
+    }
+    int shift = 0;
+    if (any_nonzero) {
+        // Not representable: the caller must requantize rather than take a
+        // factor-of-two error on the blocks outside the window.
+        if (!nvfp4::ChooseE8m0ScaleShift(b_min, b_max, shift)) return false;
+    }
+    out_scales.resize(static_cast<size_t>(e8m0_bytes) * 2);
+    for (int64_t i = 0; i < e8m0_bytes; ++i) {
+        uint8_t pair[2];
+        nvfp4::E8m0ToE4m3Pow2Pair(e8m0[i], shift, pair);
+        out_scales[static_cast<size_t>(2 * i)] = pair[0];
+        out_scales[static_cast<size_t>(2 * i) + 1] = pair[1];
+    }
+    global_scale = std::ldexp(1.0f, shift);
+    return true;
+}
 
 arrow::Result<PackedExpert> PackExpertNVFP4(const ExpertData &raw)
 {
