@@ -28,12 +28,17 @@ constexpr RatioRow kRatios[] = {
     {CodecProfile::kInt8W8A16, false, 0.570, "qwen3.5-9b"},
 };
 
-// No measurement for a profile is a real state (a new profile, a new host), and
-// returning 0 would silently disable the gate. Fall back to the largest ratio
-// any profile has produced, and name the fallback so the plan can print it.
+// No measurement for a (profile, keeps_fp8) pair is a real state: a new profile,
+// a new host, or a pipeline that keeps FP8 where the profile's other pipelines do
+// not. Returning 0 would silently disable the gate, so the fallback is the largest
+// ratio any pair has produced, and it SAYS which case it is — a plan that printed
+// "unmeasured profile" for a measured profile's unknown variant would send an
+// operator looking for a profile that exists.
 constexpr double kUnmeasuredRatio = 1.007;
-constexpr const char *kUnmeasuredBasis =
+constexpr const char *kUnmeasuredProfileBasis =
     "unmeasured profile: worst observed (deepseek-v4-pro-0813)";
+constexpr const char *kUnmeasuredVariantBasis =
+    "unmeasured profile+fp8 variant: worst observed (deepseek-v4-pro-0813)";
 
 // 5% on top of the worst measurement: these ratios come from a dozen rows, and
 // the next model may sit slightly above the current maximum.
@@ -49,17 +54,25 @@ ArtifactEstimate EstimateArtifactBytes(uint64_t source_bytes,
     const CodecProfile resolved = ResolveCodecProfile(profile);
 
     const RatioRow *row = nullptr;
+    const RatioRow *any_profile = nullptr;
     for (const auto &candidate : kRatios) {
-        if (candidate.profile == resolved &&
-            candidate.keeps_fp8 == keeps_fp8) {
+        if (candidate.profile != resolved) continue;
+        if (any_profile == nullptr) any_profile = &candidate;
+        if (candidate.keeps_fp8 == keeps_fp8) {
             row = &candidate;
             break;
         }
     }
 
     ArtifactEstimate estimate;
-    estimate.ratio = row != nullptr ? row->ratio : kUnmeasuredRatio;
-    estimate.basis = row != nullptr ? row->basis : kUnmeasuredBasis;
+    if (row != nullptr) {
+        estimate.ratio = row->ratio;
+        estimate.basis = row->basis;
+    } else {
+        estimate.ratio = kUnmeasuredRatio;
+        estimate.basis = any_profile != nullptr ? kUnmeasuredVariantBasis
+                                               : kUnmeasuredProfileBasis;
+    }
 
     const double bytes = static_cast<double>(source_bytes) * estimate.ratio *
                          kHeadroom;

@@ -61,6 +61,35 @@ std::filesystem::path CheckpointOf(std::string_view model_type)
 
 } // namespace
 
+TEST_CASE("a bare model_type resolves to its manifest identity",
+          "[model_identity]") {
+    // Every document in this tree scopes work by the row's model_type, so that is
+    // the spelling an operator already has. Refusing it produced "not a model in
+    // the manifest" for a model that IS in the manifest — measured 2026-12-03:
+    // `--input qwen3.5-9b --qwen --plan` failed while `--input <path>` worked.
+    const auto by_id = lsxforge::ModelIdentityFor("qwen3.5-9b");
+    REQUIRE(by_id.has_value());
+    CHECK(by_id->model_type == "qwen3.5-9b");
+    CHECK(by_id->org == "Qwen");
+    CHECK(by_id->model_dir == "Qwen3.5-9B");
+    // The flag travels with the identity so a refusal can name the operator's own
+    // command instead of pointing at a document.
+    CHECK(by_id->forge_flag == "--qwen");
+
+    // The two spellings agree on everything: one row, one identity.
+    const auto by_path =
+        lsxforge::ModelIdentityFor("/some/store/Qwen/Qwen3.5-9B");
+    REQUIRE(by_path.has_value());
+    CHECK(by_id->model_type == by_path->model_type);
+    CHECK(by_id->org == by_path->org);
+    CHECK(by_id->model_dir == by_path->model_dir);
+    CHECK(by_id->forge_flag == by_path->forge_flag);
+
+    // A name that is neither a path leaf nor a model_type is still refused: an
+    // invented identity would put an artifact where nothing looks for it.
+    CHECK_FALSE(lsxforge::ModelIdentityFor("qwen3.5").has_value());
+}
+
 TEST_CASE("a store path resolves to its manifest identity", "[model_identity]") {
     // The two Task 9a models, by the shape the store uses. The prefix is
     // illustrative: identity comes from the leaf + the registry, never from the

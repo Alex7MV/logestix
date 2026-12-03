@@ -18,6 +18,8 @@
 // answers "is this the right size?" from its own passport.
 
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -28,7 +30,12 @@ namespace lsxforge {
 enum class PreflightVerdict { kOk, kRefused };
 
 struct PreflightIssue {
-    enum class Severity { kRefusal, kWarning } severity;
+    // kRefusal stops the run, kWarning says something is wrong but legal, and
+    // kNote reports a fact that changes no verdict. The third exists because a
+    // warning that fires on legitimate rows every single time (a checkpoint that
+    // ships an `mtp.safetensors` the index deliberately does not name) trains
+    // operators to ignore warnings — the opposite of what the gate is for.
+    enum class Severity { kRefusal, kWarning, kNote } severity;
     // Stable, for tests. Every refusal code below has a check that emits it:
     // a code nothing can produce is a promise this file cannot keep.
     //
@@ -60,22 +67,29 @@ struct PreflightIssue {
     //   target-holds-artifact     -- the target already holds artifact.fb and
     //                                --force was not passed
     //   not-enough-space          -- the conservative estimate does not fit in
-    //                                the free space and the profile's own last
-    //                                tree does not either
+    //                                the free space and the profile's own
+    //                                recorded tree does not either
     //
     // Warnings:
     //   source-class-undeclared   -- the row does not declare the class, so the
     //                                check could not run. A gap in the registry
     //                                must not look like a verified pass.
-    //   shard-stray               -- a *.safetensors file the index does not
-    //                                name (residue of an interrupted download)
+    //   shard-stray               -- (NOTE) a *.safetensors file the index does
+    //                                not name. A note, not a warning: inkling's
+    //                                three rows ship `mtp.safetensors` on
+    //                                purpose, so this fires legitimately on every
+    //                                plan for them.
     //   shard-index-unparseable   -- the index is broken, so the inventory fell
     //                                back to listing files (what scan_directory
     //                                does in the same situation)
     //   target-not-empty          -- a tree from a killed run; re-running over
     //                                it is the normal repair
     //   space-conservative        -- the conservative estimate does not fit, but
-    //                                the profile's own published tree does
+    //                                this profile's recorded tree does
+    //   space-forced              -- the same shortfall, admitted because
+    //                                --force was passed. Never silent: the
+    //                                operator asked for it and the estimate is
+    //                                still printed.
     //   space-unknown             -- the free-space probe failed, so the gate
     //                                could not run; a silent pass would be the
     //                                failure mode the step exists to prevent
@@ -94,10 +108,15 @@ struct PreflightPlan {
     std::string profile;
     uint64_t source_bytes = 0;       // sum of shard file sizes
     uint64_t artifact_estimate = 0;  // source_bytes x measured-ratio x headroom
-    // What this profile's tree already weighs at the target, 0 when there is
-    // none. The appeal a conservative estimate gets: the plan prints it, and it
-    // is the difference between a shortfall that blocks a run and one this
-    // model's own history disproves.
+    // What this profile's last artifact weighed, 0 when it was never built. The
+    // appeal a conservative estimate gets: the plan prints it, and it is the
+    // difference between a shortfall that blocks a run and one this model's own
+    // history disproves. Read from the tree that is THERE at the target when one
+    // is (fresher, and it is what a re-conversion will overwrite), else from the
+    // row's recorded `artifact.tree_bytes` — the number the design names. Without
+    // the second source a FIRST conversion of a model whose own artifact already
+    // disproves the estimate (nemotron-ultra: 291 GiB recorded against a 650 GiB
+    // estimate) would be refused for lack of a directory it does not have yet.
     uint64_t measured_tree = 0;
     uint64_t free_bytes = 0;
     bool target_exists = false;
@@ -115,18 +134,24 @@ struct PreflightRequest {
     Pipeline pipeline = Pipeline::kGeneric;
     CodecProfile codec = CodecProfile::kDefault;
     bool allow_unregistered = false;
+    // Waives the target's state (an existing artifact.fb) AND a space shortfall.
+    // Both are "this target is not pristine" facts, and the operator asked for
+    // the run anyway; the plan still prints the estimate either way.
     bool force = false;
     // There is deliberately no `plan_only`: the CHECKS are identical in both
     // modes, and the only difference is what the caller does with the verdict
     // (print and exit, or run the converter). A flag here that no check reads
     // would be the "declaration that is silently ignored" this tree refuses.
-    // True when the operator passed --generic. The dispatch already refuses a
-    // flagless run, so this only sharpens the refusal text; it is not a second
-    // gate.
-    bool generic = false;
     // The class to compare against when there is no manifest row to read it
     // from (a `--plan` on an unregistered checkpoint).
     std::string declared_type, declared_arch;
+};
+
+// The two facts that live outside the model tree: the free space under a
+// directory. Injected rather than called directly so the space gate — which is
+// otherwise only reachable on a nearly-full disk — can be driven by a test.
+struct PreflightEnv {
+    std::function<std::optional<uint64_t>(const std::string &)> free_bytes_at;
 };
 
 // True when the pipeline converts a checkpoint, and therefore gets the gate.
@@ -136,8 +161,17 @@ struct PreflightRequest {
 // checkpoint.
 bool PreflightApplies(Pipeline pipeline);
 
+// The row's recorded `artifact.tree_bytes` for one profile, 0 when the profile was
+// never built (or the row does not exist). Public because it is the number the
+// space gate's appeal rests on, and a test must be able to prove it reads the
+// registry table rather than a second copy of the same figure.
+uint64_t RecordedTreeBytes(const std::string &model_type,
+                           const std::string &profile);
+
 // Runs the checks in cost order and returns the plan. Never throws; every
-// problem is an issue.
-PreflightPlan RunPreflight(const PreflightRequest &req);
+// problem is an issue. `env` replaces the only environment-dependent probe (the
+// free space); production passes nothing and gets the real `fs::space`.
+PreflightPlan RunPreflight(const PreflightRequest &req,
+                           const PreflightEnv &env = {});
 
 } // namespace lsxforge

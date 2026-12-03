@@ -11,7 +11,10 @@
 #include "artifact_estimate.h"
 
 #include "lsxcommon/safetensors.h"
+#include "lsxstorage/artifact_writer.h"
+
 #include "model_identity.h"
+#include "model_manifest.h"
 
 #include <absl/strings/str_cat.h>
 
@@ -46,23 +49,26 @@ void Warn(PreflightPlan &plan, const std::string &code,
         {PreflightIssue::Severity::kWarning, code, detail});
 }
 
+void Note(PreflightPlan &plan, const std::string &code,
+          const std::string &detail)
+{
+    plan.issues.push_back(
+        {PreflightIssue::Severity::kNote, code, detail});
+}
+
 // Free bytes on the filesystem that would receive `dir`, walking up to the
 // nearest existing ancestor because the artifact directory usually does not
 // exist yet. nullopt when even that cannot be asked (the space step then has no
 // number to compare, which Task 5 turns into a refusal rather than a pass).
-std::optional<uint64_t> FreeBytesAt(const std::string &dir)
+std::optional<uint64_t> FreeBytesAt(const std::string &dir,
+                                   const PreflightEnv &env)
 {
-    std::error_code ec;
-    fs::path probe = fs::absolute(fs::path(dir), ec);
-    if (ec) probe = fs::path(dir);
-    while (!probe.empty() && !fs::exists(probe, ec)) {
-        const auto parent = probe.parent_path();
-        if (parent == probe) break;
-        probe = parent;
-    }
-    const auto info = fs::space(probe, ec);
-    if (ec) return std::nullopt;
-    return static_cast<uint64_t>(info.available);
+    // An injected probe wins: that is how the space gate is tested without a
+    // full disk. Production passes no env and asks the storage layer, which is
+    // the SAME implementation the writer consults — one answer to "how much room
+    // is there", so the two can never disagree.
+    if (env.free_bytes_at) return env.free_bytes_at(dir);
+    return lsx::storage::FreeBytesNear(dir);
 }
 
 // ── Step 4: config.json ─────────────────────────────────────────────────────
@@ -298,6 +304,23 @@ std::vector<std::string> ShardsOnDisk(const fs::path &dir)
 
 } // namespace
 
+// The row's own recorded `artifact.tree_bytes` for one profile, 0 when the
+// profile was never built. The registry emits it precisely so a first conversion
+// can appeal to what the model already weighed instead of being refused for the
+// want of a directory that does not exist yet.
+uint64_t RecordedTreeBytes(const std::string &model_type,
+                           const std::string &profile)
+{
+    if (model_type.empty() || profile.empty()) return 0;
+    for (std::size_t i = 0; i < lsxmanifest::kProfileTreeCount; ++i) {
+        const auto &row = lsxmanifest::kProfileTrees[i];
+        if (row.model_type == nullptr || row.profile == nullptr) continue;
+        if (model_type == row.model_type && profile == row.profile)
+            return row.tree_bytes;
+    }
+    return 0;
+}
+
 bool PreflightApplies(Pipeline pipeline)
 {
     // The side paths do not convert a checkpoint. `--tokenizer` builds one file
@@ -320,7 +343,8 @@ bool PreflightApplies(Pipeline pipeline)
     }
 }
 
-PreflightPlan RunPreflight(const PreflightRequest &req)
+PreflightPlan RunPreflight(const PreflightRequest &req,
+                           const PreflightEnv &env)
 {
     PreflightPlan plan;
     plan.profile = CodecProfileName(ResolveCodecProfile(req.codec));
@@ -334,11 +358,17 @@ PreflightPlan RunPreflight(const PreflightRequest &req)
     // check because kError has no CLI spelling (PipelineLabel returns a
     // placeholder for it).
     if (req.pipeline == Pipeline::kError) {
+        // The registry knows this model's own flag, so the refusal names the
+        // command the operator can retype instead of sending them to a document
+        // they are already reading.
+        const auto row = ModelIdentityFor(req.input);
+        const std::string flag =
+            row.has_value() && !row->forge_flag.empty()
+                ? absl::StrCat("pass ", row->forge_flag, " (this row's flag)")
+                : std::string("pass the model's forge flag (see docs/MODELS.md)");
         Refuse(plan, "no-family-flag",
-               absl::StrCat("no conversion pipeline selected for '",
-                            req.input,
-                            "': pass the model's forge flag (see "
-                            "docs/MODELS.md) or --generic"));
+               absl::StrCat("no conversion pipeline selected for '", req.input,
+                            "': ", flag, " or --generic"));
         return plan;
     }
 
@@ -499,14 +529,29 @@ PreflightPlan RunPreflight(const PreflightRequest &req)
         }
         if (plan.verdict == PreflightVerdict::kRefused) return plan;
 
+        // A stray shard is a NOTE, not a warning: the index is what the
+        // converter reads (`scan_directory` honours it), so the file is ignored
+        // either way, and three rows in this tree ship `mtp.safetensors` on
+        // purpose (inkling's MTP head). A warning that fires on every plan for a
+        // legitimate checkpoint is how operators learn to ignore warnings.
         std::vector<std::string> on_disk = ShardsOnDisk(src);
+        std::vector<std::string> strays;
         for (const auto &name : on_disk) {
             if (std::find(declared.begin(), declared.end(), name) ==
                 declared.end())
-                Warn(plan, "shard-stray",
-                     absl::StrCat("'", name,
-                                  "' is on disk but not named by the index; "
-                                  "the converter will ignore it"));
+                strays.push_back(name);
+        }
+        if (!strays.empty()) {
+            std::string joined;
+            for (const auto &name : strays) {
+                if (!joined.empty()) joined += ", ";
+                joined += name;
+            }
+            Note(plan, "shard-stray",
+                 absl::StrCat(strays.size(), " shard file(s) on disk are not "
+                              "named by the index (", joined,
+                              "); the converter reads the index, so they are "
+                              "ignored"));
         }
     }
 
@@ -564,7 +609,7 @@ PreflightPlan RunPreflight(const PreflightRequest &req)
     const ArtifactEstimate estimate = EstimateArtifactBytes(
         plan.source_bytes, req.codec, PipelineKeepsFp8(req.pipeline));
     plan.artifact_estimate = estimate.bytes;
-    const auto free_bytes = FreeBytesAt(req.output);
+    const auto free_bytes = FreeBytesAt(req.output, env);
     if (free_bytes.has_value()) {
         plan.free_bytes = *free_bytes;
     } else {
@@ -575,17 +620,26 @@ PreflightPlan RunPreflight(const PreflightRequest &req)
                           "': the size estimate was NOT checked against disk"));
     }
 
-    // The row's own measured tree is the appeal a conservative estimate needs:
-    // a shortfall that this model's last artifact already disproved is a
-    // warning. The number is the tree already sitting at the target — for a
-    // store conversion that is this profile's published artifact, which is the
-    // same evidence the manifest records as artifact.tree_bytes and is fresher
-    // than a recorded figure that nothing re-checks (docs/OPEN_TASKS.md I3).
-    // Measured only when the target holds an artifact: a half-written tree from
-    // a killed run is not evidence of what a complete one weighs.
-    if (plan.target_holds_artifact) plan.measured_tree = TreeBytes(target);
+    // The appeal a conservative estimate gets is the model's OWN measured tree,
+    // from two sources in this order:
+    //   1. the tree sitting at the target — for a store conversion that is this
+    //      profile's published artifact, and it is fresher than a recorded figure
+    //      that nothing re-checks (docs/OPEN_TASKS.md I3). Only when the target
+    //      holds an ARTIFACT: a half-written tree from a killed run is not
+    //      evidence of what a complete one weighs.
+    //   2. the row's recorded `artifact.tree_bytes` for this profile. This is the
+    //      source the design names, and it is the one that matters on a FIRST
+    //      conversion: measured 2026-12-03, nemotron-ultra-550b-a55b records
+    //      291 GiB while the conservative estimate is 650 GiB against ~580 free.
+    //      Reading only the target refused a conversion the registry itself says
+    //      fits, and `--force` — the flag an operator would reach for — did not
+    //      waive the space step at all.
+    if (plan.target_holds_artifact)
+        plan.measured_tree = TreeBytes(target);
+    else
+        plan.measured_tree = RecordedTreeBytes(plan.model_type, plan.profile);
 
-    if (plan.free_bytes > 0) {
+    if (free_bytes.has_value()) {
         switch (DecideSpace(plan.free_bytes, estimate, plan.measured_tree)) {
         case SpaceVerdict::kOk:
             break;
@@ -595,17 +649,32 @@ PreflightPlan RunPreflight(const PreflightRequest &req)
                               plan.artifact_estimate, " bytes (",
                               estimate.basis, " ratio ", estimate.ratio,
                               ") does not fit in the ", plan.free_bytes,
-                              " free, but this profile's last published tree "
-                              "weighed ",
+                              " free, but this profile's own tree weighed ",
                               plan.measured_tree, " and did"));
             break;
         case SpaceVerdict::kRefuse:
+            if (req.force) {
+                // --force waives the target's state; a shortfall is the same
+                // kind of fact ("this target is not pristine") and the operator
+                // asked for the run anyway. It is still printed: a waiver that
+                // left no trace would be the silent pass this step prevents.
+                Warn(plan, "space-forced",
+                     absl::StrCat("this artifact is estimated at ",
+                                  plan.artifact_estimate, " bytes (",
+                                  estimate.basis, " ratio ", estimate.ratio,
+                                  ") but only ", plan.free_bytes,
+                                  " are free; continuing because --force was "
+                                  "given. The conversion can still run out of "
+                                  "space part-way."));
+                break;
+            }
             Refuse(plan, "not-enough-space",
                    absl::StrCat("this artifact is estimated at ",
                                 plan.artifact_estimate, " bytes (", estimate.basis,
                                 " ratio ", estimate.ratio,
                                 ", +5% headroom) but only ", plan.free_bytes,
-                                " are free under the target's filesystem"));
+                                " are free under the target's filesystem; pass "
+                                "--force to run anyway"));
             break;
         }
     }

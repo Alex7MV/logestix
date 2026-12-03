@@ -142,17 +142,32 @@ arrow::Status PrepareTokenizerBeforeWrite(
 
     std::error_code probe;
     arrow::Status st;
+    // Exclusive sources: the family says which bridge it needs, and a file of the
+    // other shape beside it is not evidence. (The json-then-model fallback was
+    // removed on 2026-12-03: unreachable at all 31 call sites, and capable of
+    // accepting the wrong vocabulary.)
     const bool want_spm = source == TokenizerSource::kSentencePiece;
-    if (!want_spm && std::filesystem::is_regular_file(json_path, probe))
-        st = BuildAndVerifyTokenizer(json_path.string(), pinned_dir,
-                                     required_specials, policy);
-    else if (std::filesystem::is_regular_file(spm_path, probe))
-        st = BuildAndVerifyTokenizerSentencePiece(
-            spm_path.string(), pinned_dir, required_specials, spm_specials);
-    else
+    const auto &want = want_spm ? spm_path : json_path;
+    if (std::filesystem::is_regular_file(want, probe)) {
+        st = want_spm
+                 ? BuildAndVerifyTokenizerSentencePiece(
+                       spm_path.string(), pinned_dir, required_specials,
+                       spm_specials)
+                 : BuildAndVerifyTokenizer(json_path.string(), pinned_dir,
+                                           required_specials, policy);
+    } else {
+        // Both names, always: an operator whose tree holds the OTHER format has
+        // to be told that the file they can see is not the one this family reads,
+        // or they will conclude the converter is simply blind.
         st = arrow::Status::Invalid(
-            "tokenizer: neither tokenizer.json nor tokenizer.model found in ",
-            input_dir);
+            "tokenizer: ", want.filename().string(), " not found in ", input_dir,
+            " (this family reads ",
+            want_spm ? "a SentencePiece tokenizer.model"
+                     : "a byte-level-BPE tokenizer.json",
+            "; ", want_spm ? "tokenizer.json" : "tokenizer.model",
+            " beside it is not a substitute for a ",
+            want_spm ? "SentencePiece" : "byte-level BPE", " family)");
+    }
 
     if (!st.ok()) {
         // A failed build leaves partial Arrow files at best and an empty

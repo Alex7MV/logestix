@@ -468,6 +468,38 @@ int main(int argc, char* argv[]) {
     lsxcommon::version();
     lsxcommon::log_gpu_info();
 
+    // ── `--input <model_type>` is resolved, not refused ────────────────────
+    // Every document in this tree scopes work by the row's `model_type`
+    // ("qwen3.5-9b"), so that is the spelling an operator already has on hand.
+    // It is not a path, though: the checkpoint lives at
+    // <source root>/<org>/<vault dir> and only the registry knows the org. So a
+    // name that is not an existing path is resolved through the manifest and the
+    // store before anything else looks at it — otherwise the run reads a
+    // directory called "qwen3.5-9b" that has never existed.
+    if (!input_path.empty() && !std::filesystem::exists(input_path)) {
+        const auto identity = lsxforge::ModelIdentityFor(input_path);
+        if (identity.has_value()) {
+            std::string why;
+            const auto dir =
+                lsx::storage::FindSourceModel(identity->model_dir, &why);
+            if (!dir.has_value()) {
+                // `why` already separates the two cases that matter: a name
+                // nothing knows ("no checkpoint named X") and a placeholder
+                // directory that records where the checkpoint belongs but holds
+                // no weights. Restating it here would only add words.
+                lsxcommon::log::error(absl::StrCat(
+                    "--input ", input_path, " is the manifest row '",
+                    identity->model_type,
+                    "', but its checkpoint is not under the source root: ", why));
+                lsxcommon::Core::Shutdown();
+                return 2;
+            }
+            lsxcommon::log::info(absl::StrCat("--input ", input_path,
+                                              " resolved to ", dir->string()));
+            input_path = dir->string();
+        }
+    }
+
     // ── Codec profile ──────────────────────────────────────────────────────
     // Resolved and validated BEFORE any conversion work: an unknown profile, or
     // one this build cannot yet produce (int8-w8a16 has no quantizer), must
@@ -583,7 +615,8 @@ int main(int argc, char* argv[]) {
     // Generation path execution option. Resolved prompt (or the default
     // blueprint prompt) is encoded through the model tokenizer and handed to
     // the single end-to-end cudaStream_t Prefill->Decode autogeneration loop.
-    if (resolution.pipeline == lsxforge::Pipeline::kGenerate) {        lsxcommon::runtime::GenerationCliArgs args;
+    if (resolution.pipeline == lsxforge::Pipeline::kGenerate) {
+        lsxcommon::runtime::GenerationCliArgs args;
         args.model_path = input_path;
         args.prompt = run_prompt;
         args.max_gen_tokens = 64;
@@ -601,11 +634,36 @@ int main(int argc, char* argv[]) {
     // ordering that can refuse a wrong checkpoint before a byte is read.
     if (absl::GetFlag(FLAGS_plan) &&
         !lsxforge::PreflightApplies(resolution.pipeline)) {
-        lsxcommon::log::error(
-            absl::StrFormat("--plan checks a checkpoint conversion; the %s path "
-                            "does not convert one (`--plan` on it would answer "
-                            "a question nobody asked)",
-                            lsxforge::PipelineLabel(resolution.pipeline)));
+        // Name what the path actually does and what to run instead. The old text
+        // ("does not convert one") was true and useless for the deepseek rows,
+        // whose documented flag IS one of these paths: an operator following
+        // docs/MODELS.md got told their own command was meaningless.
+        const auto pipeline = resolution.pipeline;
+        std::string what;
+        switch (pipeline) {
+        case lsxforge::Pipeline::kDeepseekNvfp4:
+            what = "repacks the expert planes of an ALREADY-CONVERTED tree "
+                   "(logestix-v1 -> v1-nvfp4)";
+            break;
+        case lsxforge::Pipeline::kDeepseekV41:
+        case lsxforge::Pipeline::kDeepseekPro:
+            what = "converts one checkpoint class with its own passport; its "
+                   "geometry gate is part of the converter";
+            break;
+        case lsxforge::Pipeline::kRepackShared:
+        case lsxforge::Pipeline::kRepackRouted:
+            what = "re-packs planes inside an already-converted tree";
+            break;
+        default:
+            what = "is a side path, not a checkpoint conversion";
+            break;
+        }
+        lsxcommon::log::error(absl::StrFormat(
+            "--plan validates a checkpoint conversion; the %s path %s. Point "
+            "--plan at the stage that reads the checkpoint (for a row whose "
+            "forge flag is a repack, that is the family converter or --generic), "
+            "or drop --plan to run this path.",
+            lsxforge::PipelineLabel(pipeline), what));
         lsxcommon::Core::Shutdown();
         return 2;
     }
@@ -621,15 +679,21 @@ int main(int argc, char* argv[]) {
         // reaches this call.
         pf.allow_unregistered = absl::GetFlag(FLAGS_allow_unregistered);
         pf.force = absl::GetFlag(FLAGS_force);
-        pf.generic = absl::GetFlag(FLAGS_generic);
         const lsxforge::PreflightPlan plan = lsxforge::RunPreflight(pf);
         for (const auto &issue : plan.issues) {
             const std::string msg =
                 absl::StrCat("preflight [", issue.code, "]: ", issue.detail);
-            if (issue.severity == lsxforge::PreflightIssue::Severity::kRefusal)
+            switch (issue.severity) {
+            case lsxforge::PreflightIssue::Severity::kRefusal:
                 lsxcommon::log::error(msg);
-            else
+                break;
+            case lsxforge::PreflightIssue::Severity::kWarning:
                 lsxcommon::log::warn(msg);
+                break;
+            case lsxforge::PreflightIssue::Severity::kNote:
+                lsxcommon::log::info(msg);
+                break;
+            }
         }
         if (plan.verdict != lsxforge::PreflightVerdict::kOk ||
             absl::GetFlag(FLAGS_plan)) {

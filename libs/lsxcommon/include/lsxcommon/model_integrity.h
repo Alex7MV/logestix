@@ -55,12 +55,14 @@ arrow::Status BuildAndVerifyTokenizerSentencePiece(
 // creates `pinned_dir`, builds into it, and on failure REMOVES it again rather
 // than leaving an empty tree that looks started.
 //
-// Which source it reads. kAuto is "tokenizer.json, else tokenizer.model", which
-// is right for the 29 byte-level-BPE families. A family whose checkpoint carries
-// a SentencePiece model must say kSentencePiece: "a tokenizer.json exists" is not
-// the same question as "this family's tokenizer is the byte-level BPE bridge",
-// and silently taking the wrong one builds an artifact whose tokenizer disagrees
-// with every golden in its suite (alice, xing).
+// Which source it reads. The two are EXCLUSIVE, not a preference order: kAuto
+// reads tokenizer.json (the 29 byte-level-BPE families) and kSentencePiece reads
+// tokenizer.model (alice, xing). Falling back from one to the other was removed
+// on 2026-12-03 — the fallback was unreachable at all 31 call sites (each one
+// already proves its own file exists, so it either always took the first branch
+// or always took the second), and what it COULD do is silently accept a
+// different vocabulary for a family whose golden suite was captured with the
+// other one.
 //
 // Neither file present is an error that names BOTH, because
 // "IOError: cannot open <path>" on a path nobody typed is what this replaces.

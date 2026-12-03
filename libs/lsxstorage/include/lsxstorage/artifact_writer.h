@@ -19,6 +19,7 @@
 // stored-vs-executed distinction anywhere in the gate.
 
 #include <cstdint>
+#include <optional>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -95,6 +96,17 @@ struct ArtifactSpec {
 // *error set.
 uint64_t EmitArtifact(const ArtifactSpec &spec, const fs::path &artifact_dir,
                       std::string *error);
+
+// Free bytes on the filesystem that would receive `dir`, walking up to the
+// nearest EXISTING ancestor because the artifact directory usually does not exist
+// yet. nullopt when even that cannot be asked — the caller decides whether that is
+// a refusal or a warning, and the preflight makes it a warning that says the gate
+// did not run.
+//
+// This lives here, not in the app, because it is the same question the writer
+// asks before it starts: one implementation of "how much is there", so the
+// preflight's answer and the writer's answer can never disagree.
+std::optional<uint64_t> FreeBytesNear(const fs::path &dir);
 
 // True iff `dir` (or its nearest existing ancestor) has at least
 // `bytes_needed` free. A guard against a half-written tree — a partial artifact

@@ -169,7 +169,11 @@ ROW_FIELDS = ("model_type", "family", "variant", "model_class", "model_header",
               "convert_residual_plane",
               # The declared checkpoint class, emitted for the preflight's
               # "right class?" check. `nullptr` = undeclared.
-              "source_class_type", "source_class_arch")
+              "source_class_type", "source_class_arch",
+              # The flag that selects this row's converter. Emitted so a
+              # refusal names the operator's own command, and so a guard can
+              # prove the flag is wired (see validate_forge_flags).
+              "forge_flag")
 
 
 class ManifestError(Exception):
@@ -385,6 +389,7 @@ def row_values(m) -> dict:
         "convert_residual_plane": int(m.convert_residual_plane),
         "source_class_type": m.source_class_type,
         "source_class_arch": m.source_class_arch,
+        "forge_flag": m.forge_flag,
     }
 
 
@@ -1043,6 +1048,38 @@ def declared_binary_flags(apps_dir: Path) -> set[str]:
     return declared
 
 
+def selected_family_flags(apps_dir: Path) -> set[str]:
+    """Every flag the CLI's family table turns into a converter selection.
+
+    `declared_binary_flags` answers "does this flag exist?". That is not enough:
+    a flag can be declared and never reach the selector, in which case the run
+    exits "no family flag" and the row's documented command is broken while every
+    text check passes. `kFamilies` in `cli.cpp` is the single statement of which
+    flags select a converter (`any_action` is derived from it), so membership
+    there is the property that actually matters.
+    """
+    source = (apps_dir / "lsxforge" / "src" / "cli.cpp").read_text()
+    wired: set[str] = set()
+    # Route 1: the kFamilies table, which the family loop and `any_action` both
+    # read. Every field there is `flags.<name>` and every flag is `--<name>`.
+    start = source.find("kFamilies = {")
+    end = source.find("};", start) if start >= 0 else -1
+    if end >= 0:
+        wired |= {"--" + name for name in
+                  re.findall(r'\{"--([A-Za-z0-9_]+)"', source[start:end])}
+    # Route 2: the explicit `if (flags.<name>) return {Pipeline::k...}` chain
+    # above the table. The deepseek flags are selected there (they are repack and
+    # family-conversion entry points, not entries in the family table), and
+    # leaving them out reported four correctly wired rows as broken. The pattern
+    # demands the SELECTION, not a bare mention: `flags.x` also appears in the
+    # `any_action` expression and in `main.cpp`'s flag plumbing, either of which
+    # would pass a flag that selects nothing.
+    for m in re.finditer(r"if\s*\(\s*flags\.(\w+)\s*\)\s*return\s*\{\s*"
+                         r"Pipeline::", source):
+        wired.add("--" + m.group(1))
+    return wired
+
+
 def validate_forge_flags(manifests, apps_dir: Path) -> list[str]:
     """Every forge_flag must name a flag the binary declares.
 
@@ -1052,6 +1089,7 @@ def validate_forge_flags(manifests, apps_dir: Path) -> list[str]:
     this function's.
     """
     declared = declared_binary_flags(apps_dir)
+    selected = selected_family_flags(apps_dir)
     problems = []
     for m in manifests:
         if not m.forge_flag:
@@ -1063,6 +1101,11 @@ def validate_forge_flags(manifests, apps_dir: Path) -> list[str]:
             problems.append(
                 f"{m.model_type}: forge_flag {m.forge_flag} is not an "
                 f"ABSL_FLAG(bool) in apps/lsxforge/src")
+        elif m.forge_flag not in selected:
+            problems.append(
+                f"{m.model_type}: forge_flag {m.forge_flag} is declared but "
+                f"absent from the kFamilies table in apps/lsxforge/src/cli.cpp, "
+                f"so it selects no converter")
     return problems
 
 
@@ -1213,10 +1256,26 @@ def cstr(value):
 
 def emit_header(manifests) -> str:
     models = sorted(manifests, key=lambda m: m.model_type)
+    # One row per (model_type, profile) that has a MEASURED tree on disk. The
+    # preflight needs it as the appeal a conservative size estimate gets: the
+    # estimate is deliberately over-booked (one worst-case ratio per profile), so
+    # a shortfall that this model's own artifact already disproved must not block
+    # a conversion. Emitted only where `artifact.tree_bytes` is recorded, so an
+    # unbuilt profile contributes nothing and the preflight reads 0 = "no
+    # history" rather than inventing one.
+    trees = []
+    for m in models:
+        for prof in sorted(m.profiles or {}):
+            body = (m.profiles[prof] or {})
+            tree = (body.get("artifact") or {}).get("tree_bytes")
+            if not tree:
+                continue
+            trees.append('    {%s, %s, %dull},'
+                         % (cstr(m.model_type), cstr(prof), int(tree)))
     rows = []
     for m in models:
         rows.append(
-            "    {%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s, %s, %d, %s, %s, %s, %s},"
+            "    {%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s, %s, %d, %s, %s, %s, %s, %s},"
             % (cstr(m.model_type), cstr(m.family), cstr(m.variant),
                cstr(m.model_class), cstr(m.model_header), cstr(m.passport),
                cstr(m.ns), cstr(m.format_tag), cstr(m.vault_org),
@@ -1230,7 +1289,8 @@ def emit_header(manifests) -> str:
                "true" if m.selfcheck_bit_exact else "false",
                "true" if m.convert_residual_plane else "false",
                cstr(m.source_class_type),
-               cstr(m.source_class_arch)))
+               cstr(m.source_class_arch),
+               cstr(m.forge_flag)))
     targets = []
     for m in models:
         for t in sorted(m.targets(), key=lambda x: (x.stage, x.name)):
@@ -1276,6 +1336,18 @@ struct ModelRow {{
     // architectures[0]); nullptr when the row does not declare it, in which case
     // the preflight reports "undeclared" rather than passing.
     const char *source_class_type; const char *source_class_arch;
+    // The flag that gets this row to its artifact (`--qwen`, `--deepseek_v41`).
+    // Emitted so a refusal can name the operator's OWN command instead of
+    // pointing at a document, and so a guard can prove every row's flag selects
+    // a converter (a declared-but-unwired flag is the --gigachat4-708b class).
+    const char *forge_flag;
+}};
+// One MEASURED artifact tree: `artifact.tree_bytes` from the row's profile. The
+// preflight compares the free space against the conservative estimate first and
+// against this second: a shortfall the model's own history disproves is a
+// warning, not a refusal.
+struct ProfileTreeRow {{
+    const char *model_type; const char *profile; unsigned long long tree_bytes;
 }};
 struct TargetRow {{
     const char *model_type; const char *stage; const char *target;
@@ -1296,10 +1368,14 @@ inline constexpr LifecycleRow kLifecycle[] = {{
 inline constexpr DebtRow kDebt[] = {{
 {chr(10).join(debt)}
 }};
+inline constexpr ProfileTreeRow kProfileTrees[] = {{
+{chr(10).join(trees)}
+}};
 inline constexpr std::size_t kModelCount = {len(models)};
 inline constexpr std::size_t kLifecycleCount = {len(lifecycle)};
 inline constexpr std::size_t kDebtCount = {len(debt)};
 inline constexpr std::size_t kTargetCount = {len(targets)};
+inline constexpr std::size_t kProfileTreeCount = {len(trees)};
 }}  // namespace lsxmanifest
 """
 
@@ -2441,6 +2517,9 @@ def main(argv=None):
     ap.add_argument("--check-store-source", action="store_true",
                     help="run only the SOURCE half of the store check (a CI job "
                          "with downloads but no artifact store)")
+    ap.add_argument("--validate-forge-flags", action="store_true",
+                    help="assert every row's forge_flag is declared by the "
+                         "binary AND wired to a converter (exit 2 on a gap)")
     ap.add_argument("--print-model-targets", metavar="MODEL_TYPE",
                     help="print the targets one manifest row claims, one per "
                          "line, in stage then name order (exit 1 if unknown)")
@@ -2536,6 +2615,14 @@ def main(argv=None):
 
     if args.list_forge_flags:
         return print_forge_flags(manifests)
+
+    if args.validate_forge_flags:
+        # The same check the block above just passed, stated as a result instead
+        # of an exit code: a test that only ever sees a green configure step
+        # cannot tell a live check from a removed one.
+        print(f"forge_flag: {len(manifests)} rows, every flag is declared by the "
+              f"binary and reaches its selector")
+        return 0
 
     if args.verify_source_classes:
         # Exit 4 when the store is not mounted: "nothing to verify" must not read

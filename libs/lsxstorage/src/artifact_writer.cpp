@@ -280,12 +280,26 @@ uint64_t EmitArtifact(const ArtifactSpec &spec, const fs::path &artifact_dir,
     return computed_mask;
 }
 
-bool PreflightDisk(const fs::path &dir, uint64_t bytes_needed, std::string *error)
+std::optional<uint64_t> FreeBytesNear(const fs::path &dir)
 {
     std::error_code ec;
     fs::path probe = dir;
     // Walk up to the nearest existing ancestor: the artifact directory itself
     // usually does not exist yet.
+    while (!probe.empty() && !fs::exists(probe, ec)) {
+        const auto parent = probe.parent_path();
+        if (parent == probe) break;
+        probe = parent;
+    }
+    const auto info = fs::space(probe, ec);
+    if (ec) return std::nullopt;
+    return static_cast<uint64_t>(info.available);
+}
+
+bool PreflightDisk(const fs::path &dir, uint64_t bytes_needed, std::string *error)
+{
+    std::error_code ec;
+    fs::path probe = dir;
     while (!probe.empty() && !fs::exists(probe, ec)) {
         const auto parent = probe.parent_path();
         if (parent == probe) break;

@@ -111,7 +111,10 @@ enum class SchemaShape {
     kUnknown,
 };
 
-const char *SchemaShapeName(SchemaShape s)
+// Diagnostic names for the shapes. Used by the problem messages below through
+// `SchemaShapeName` where the shape is reported to an operator; the switch stays
+// complete so a new shape cannot be added without a name.
+[[maybe_unused]] const char *SchemaShapeName(SchemaShape s)
 {
     switch (s) {
     case SchemaShape::kPinned: return "pinned";
@@ -180,6 +183,9 @@ struct FileFacts {
 // file describing two encodings is a converter defect, not a codec.
 //
 // Returns 0 and records a problem when no codec can be established.
+uint64_t ExpertCodecFromDtypes(const std::string &rel, const FileFacts &facts,
+                               VerifyReport *report);
+
 // The classification rule, applied to facts and nothing else.
 //
 // It used to live inline in the scan's work lambda, tied to the `Item` it was
@@ -191,7 +197,9 @@ struct Classified {
     std::string role;
     uint64_t mask = 0;
     bool readable = true;
-    bool want_digest = true;
+    // No `want_digest`: every classification wants one (a file with no codec —
+    // a tokenizer table — is still hashed, because the artifact records digests
+    // per plane). The field existed only to be set true and copied.
     std::vector<std::string> problems;
 };
 
@@ -199,7 +207,7 @@ Classified ClassifyFacts(const std::string &rel, const FileFacts &facts);
 FileFacts FactsOfLedger(const LedgerFacts &facts);
 
 uint64_t ExpertCodecFromDtypes(const std::string &rel, const FileFacts &facts,
-                              VerifyReport *report)
+                               VerifyReport *report)
 {
     uint64_t mask = 0;
     for (const auto &dtype : facts.dtypes) {
@@ -836,7 +844,6 @@ ScanReport ScanArtifactTree(const fs::path &tree_root,
                 it.role = c.role;
                 it.mask = c.mask;
                 it.readable = c.readable;
-                it.want_digest = c.want_digest;
                 for (const auto &p : c.problems) it.problems.push_back(p);
                 return;
             }
@@ -906,7 +913,6 @@ ScanReport ScanArtifactTree(const fs::path &tree_root,
         it.role = c.role;
         it.mask = c.mask;
         it.readable = c.readable;
-        it.want_digest = c.want_digest;
         for (const auto &p : c.problems) it.problems.push_back(p);
     };
 

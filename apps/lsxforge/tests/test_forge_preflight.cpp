@@ -15,9 +15,11 @@
 #include <string>
 
 #include "artifact_estimate.h"
+#include "model_manifest.h"
 #include "preflight.h"
 
 namespace fs = std::filesystem;
+using lsxforge::PreflightEnv;
 using lsxforge::PreflightIssue;
 using lsxforge::PreflightPlan;
 using lsxforge::PreflightRequest;
@@ -55,6 +57,13 @@ bool HasWarning(const PreflightPlan &p, const std::string &code) {
     return false;
 }
 
+bool HasNote(const PreflightPlan &p, const std::string &code) {
+    for (const auto &i : p.issues)
+        if (i.severity == PreflightIssue::Severity::kNote && i.code == code)
+            return true;
+    return false;
+}
+
 // A minimal, VALID safetensors shard: 8-byte length prefix, 8-byte-aligned JSON
 // header, raw payload. The padding matters — read_safetensors_file rejects a
 // header whose length prefix disagrees with the file, and the suite's shared
@@ -73,6 +82,27 @@ void write_min_shard(const fs::path &path, const std::string &name)
     f.write(header.data(), static_cast<std::streamsize>(header.size()));
     const float one = 1.0f;
     f.write(reinterpret_cast<const char *>(&one), sizeof(one));
+}
+
+// The same shard with a chosen payload size. The space gate compares a
+// source-derived estimate against free bytes, so a case that wants the estimate
+// to be meaningful needs more than the 4 bytes write_min_shard emits.
+void write_sized_shard(const fs::path &path, const std::string &name,
+                       std::size_t payload)
+{
+    std::string header = absl::StrCat(
+        R"({"__metadata__":{},")", name,
+        R"(":{"dtype":"U8","shape":[)", payload, R"(],"data_offsets":[0,)", payload,
+        R"(]}})");
+    header.resize((header.size() + 7) / 8 * 8, ' ');
+    const uint64_t hlen = header.size();
+    std::ofstream f(path, std::ios::binary);
+    REQUIRE(f.is_open());
+    for (int i = 0; i < 8; ++i)
+        f.put(static_cast<char>((hlen >> (8 * i)) & 0xff));
+    f.write(header.data(), static_cast<std::streamsize>(header.size()));
+    const std::string body(payload, '\0');
+    f.write(body.data(), static_cast<std::streamsize>(body.size()));
 }
 
 // The tokenizer the preflight parses (structure only, no build). A real
@@ -141,7 +171,6 @@ TEST_CASE("preflight: a config that does not parse is named as a config problem"
     PreflightRequest req;
     req.input = t.src().string();
     req.output = t.out().string();
-    req.generic = true;
     req.allow_unregistered = true;
 
     const auto plan = RunPreflight(req);
@@ -173,7 +202,6 @@ TEST_CASE("preflight: a shard the index names but the disk lacks is refused "
     req.input = t.src().string();
     req.output = t.out().string();
     req.pipeline = lsxforge::Pipeline::kGeneric;
-    req.generic = true;
     req.allow_unregistered = true;
 
     const auto plan = RunPreflight(req);
@@ -188,12 +216,14 @@ TEST_CASE("preflight: a shard the index names but the disk lacks is refused "
     CHECK(names_b);
 }
 
-TEST_CASE("preflight: a shard the index does not name is a warning",
+TEST_CASE("preflight: a shard the index does not name is a note",
           "[lsxforge][preflight]")
 {
-    // A stray shard is the residue of an interrupted download. It is worth
-    // saying out loud, but it is not a reason to refuse a tree whose declared
-    // shards are all present and readable.
+    // A stray shard is worth saying out loud, but it is a NOTE: the converter
+    // reads the index, so the file is ignored either way, and three rows in this
+    // tree ship `mtp.safetensors` on purpose (inkling's MTP head). A warning that
+    // fires on every plan for a legitimate checkpoint teaches operators to
+    // ignore warnings — which is what makes a real one invisible.
     Tree t("shard_stray");
     write_good_source(t.src());
     std::ofstream(t.src() / "model.safetensors.index.json")
@@ -203,12 +233,20 @@ TEST_CASE("preflight: a shard the index does not name is a warning",
     PreflightRequest req;
     req.input = t.src().string();
     req.output = t.out().string();
-    req.generic = true;
     req.allow_unregistered = true;
 
     const auto plan = RunPreflight(req);
     CHECK(plan.verdict == PreflightVerdict::kOk);
-    CHECK(HasWarning(plan, "shard-stray"));
+    CHECK(HasNote(plan, "shard-stray"));
+    CHECK_FALSE(HasWarning(plan, "shard-stray"));
+    // The note names every stray in ONE line, so a directory with a dozen
+    // leftovers does not produce a dozen lines of output.
+    bool names_file = false;
+    for (const auto &i : plan.issues)
+        if (i.code == "shard-stray" &&
+            i.detail.find("extra.safetensors") != std::string::npos)
+            names_file = true;
+    CHECK(names_file);
 }
 
 TEST_CASE("preflight: a source with no tokenizer is refused before the shards",
@@ -225,7 +263,6 @@ TEST_CASE("preflight: a source with no tokenizer is refused before the shards",
     PreflightRequest req;
     req.input = t.src().string();
     req.output = t.out().string();
-    req.generic = true;
     req.allow_unregistered = true;
 
     const auto plan = RunPreflight(req);
@@ -244,7 +281,6 @@ TEST_CASE("preflight: an existing published artifact needs --force",
     PreflightRequest req;
     req.input = t.src().string();
     req.output = t.out().string();
-    req.generic = true;
     req.allow_unregistered = true;
 
     CHECK(HasCode(RunPreflight(req), "target-holds-artifact"));
@@ -269,7 +305,6 @@ TEST_CASE("preflight: a half-written target is reported but admitted",
     PreflightRequest req;
     req.input = t.src().string();
     req.output = t.out().string();
-    req.generic = true;
     req.allow_unregistered = true;
 
     const auto plan = RunPreflight(req);
@@ -288,7 +323,6 @@ TEST_CASE("preflight: a plan reports the estimate and the free space",
     PreflightRequest req;
     req.input = t.src().string();
     req.output = t.out().string();
-    req.generic = true;
     req.allow_unregistered = true;
 
     const auto plan = RunPreflight(req);
@@ -320,7 +354,6 @@ TEST_CASE("preflight: a refused plan never reports a success estimate",
     PreflightRequest req;
     req.input = t.src().string();
     req.output = t.out().string();
-    req.generic = true;
     req.allow_unregistered = true;
     req.declared_type = "qwen3_5";
 
@@ -340,7 +373,6 @@ TEST_CASE("preflight: a checkpoint with no manifest row needs "
     PreflightRequest req;
     req.input = t.src().string();
     req.output = t.out().string();
-    req.generic = true;
 
     const auto plan = RunPreflight(req);
     CHECK(plan.verdict == PreflightVerdict::kRefused);
@@ -361,7 +393,6 @@ TEST_CASE("preflight: an undeclared source class is a warning, not a pass",
     PreflightRequest req;
     req.input = t.src().string();
     req.output = t.out().string();
-    req.generic = true;
     req.allow_unregistered = true;
 
     const auto plan = RunPreflight(req);
@@ -387,7 +418,6 @@ TEST_CASE("preflight: the family flag is required when no pipeline resolved",
     // --generic is the explicit opt-in; the same request with the pipeline
     // selected is admitted.
     req.pipeline = lsxforge::Pipeline::kGeneric;
-    req.generic = true;
     req.allow_unregistered = true;
     CHECK(RunPreflight(req).verdict == PreflightVerdict::kOk);
 }
@@ -458,6 +488,18 @@ TEST_CASE("preflight: the estimate is the measured max, not 8 GiB",
                                                   CodecProfile::kDefault, false);
     CHECK(unmeasured.bytes > 0);
     CHECK(unmeasured.basis != nullptr);
+    // A measured profile with an unmeasured keeps_fp8 VARIANT is a third state,
+    // and it must not be labelled "unmeasured profile": the profile exists, so
+    // that text sends an operator looking for a row that is already there.
+    const auto variant = EstimateArtifactBytes(10 * gib, CodecProfile::kBf16,
+                                               /*keeps_fp8=*/true);
+    CHECK(std::string(variant.basis).find("variant") != std::string::npos);
+    CHECK(std::string(variant.basis).find("unmeasured profile:") ==
+          std::string::npos);
+    // ...and the same profile without the flag IS measured, so the two differ.
+    CHECK(EstimateArtifactBytes(10 * gib, CodecProfile::kBf16, false).ratio ==
+          1.001);
+
     // kDefault is "the flag was absent", which every consumer resolves to nvfp4
     // first; an unmeasured profile is a different state (no row in the table).
     CHECK(unmeasured.bytes ==
@@ -510,7 +552,6 @@ TEST_CASE("preflight: an artifact that cannot fit is refused, and a measured "
     PreflightRequest req;
     req.input = t.src().string();
     req.output = t.out().string();
-    req.generic = true;
     req.allow_unregistered = true;
 
     const auto plan = RunPreflight(req);
@@ -518,6 +559,212 @@ TEST_CASE("preflight: an artifact that cannot fit is refused, and a measured "
     // This host has more free space than a 4-byte shard implies, so the gate
     // must not fire. Non-vacuity for the refusal path is DecideSpace's case.
     CHECK_FALSE(HasCode(plan, "not-enough-space"));
+}
+
+TEST_CASE("preflight: a tokenizer that is present but garbage is refused",
+          "[lsxforge][preflight]")
+{
+    // Present-but-broken is a distinct state from absent: the operator does not
+    // have to go looking for a file, they have to replace the one they have.
+    Tree t("tok_garbage");
+    fs::create_directories(t.src());
+    write_min_config(t.src(), "llama", "LlamaForCausalLM");
+    std::ofstream(t.src() / "tokenizer.json") << "{ this is not json";
+    write_min_shard(t.src() / "model.safetensors", "t.a");
+
+    PreflightRequest req;
+    req.input = t.src().string();
+    req.output = t.out().string();
+    req.allow_unregistered = true;
+
+    const auto plan = RunPreflight(req);
+    CHECK(plan.verdict == PreflightVerdict::kRefused);
+    CHECK(HasCode(plan, "tokenizer-unparseable"));
+}
+
+TEST_CASE("preflight: a source with no shards at all is named as such",
+          "[lsxforge][preflight]")
+{
+    // Neither an index nor a single *.safetensors: an abortive download, or the
+    // wrong directory. Reporting it as "shard-declared-absent" would be a lie
+    // (nothing was declared) and reporting it as OK would send a converter into
+    // an empty tree.
+    Tree t("no_shards");
+    fs::create_directories(t.src());
+    write_min_config(t.src(), "llama", "LlamaForCausalLM");
+    write_min_tokenizer(t.src());
+
+    PreflightRequest req;
+    req.input = t.src().string();
+    req.output = t.out().string();
+    req.allow_unregistered = true;
+
+    const auto plan = RunPreflight(req);
+    CHECK(plan.verdict == PreflightVerdict::kRefused);
+    CHECK(HasCode(plan, "source-has-no-shards"));
+}
+
+TEST_CASE("preflight: a shard whose header is unreadable is not reported absent",
+          "[lsxforge][preflight]")
+{
+    // The file exists, so "absent" is wrong and "readable" is wrong. This is the
+    // shape a half-finished rsync leaves: the size is right, the content is not.
+    Tree t("shard_corrupt");
+    fs::create_directories(t.src());
+    write_min_config(t.src(), "llama", "LlamaForCausalLM");
+    write_min_tokenizer(t.src());
+    std::ofstream(t.src() / "model.safetensors.index.json")
+        << R"({"weight_map":{"t.a":"a.safetensors"}})";
+    std::ofstream(t.src() / "a.safetensors") << "not a safetensors file";
+
+    PreflightRequest req;
+    req.input = t.src().string();
+    req.output = t.out().string();
+    req.allow_unregistered = true;
+
+    const auto plan = RunPreflight(req);
+    CHECK(plan.verdict == PreflightVerdict::kRefused);
+    CHECK(HasCode(plan, "shard-header-unreadable"));
+    CHECK_FALSE(HasCode(plan, "shard-declared-absent"));
+}
+
+TEST_CASE("preflight: a broken index is a warning and the files are used",
+          "[lsxforge][preflight]")
+{
+    // `scan_directory` falls back to listing *.safetensors when the index will
+    // not parse, so refusing here would refuse a conversion that works. The
+    // fallback is announced because the operator's index is still broken.
+    Tree t("index_broken");
+    fs::create_directories(t.src());
+    write_min_config(t.src(), "llama", "LlamaForCausalLM");
+    write_min_tokenizer(t.src());
+    std::ofstream(t.src() / "model.safetensors.index.json") << "{ not json";
+    write_min_shard(t.src() / "model.safetensors", "t.a");
+
+    PreflightRequest req;
+    req.input = t.src().string();
+    req.output = t.out().string();
+    req.allow_unregistered = true;
+
+    const auto plan = RunPreflight(req);
+    CHECK(plan.verdict == PreflightVerdict::kOk);
+    CHECK(HasWarning(plan, "shard-index-unparseable"));
+}
+
+TEST_CASE("preflight: the space gate refuses, warns, yields to --force, and "
+          "says when it cannot tell",
+          "[lsxforge][preflight]")
+{
+    // The space step is the only check whose input is the environment, so it is
+    // driven through PreflightEnv rather than by finding a full disk. All four
+    // outcomes are exercised: the gate must be able to refuse, to distinguish
+    // "the estimate is conservative" from "this will not fit", to leave a trace
+    // when --force overrides it, and to say so when the probe fails.
+    Tree t("space");
+    write_good_source(t.src());
+    // 120 KiB of payload, so the estimate (~75 KiB at the nvfp4 ratio) is large
+    // enough that a few hundred free bytes is a real shortfall.
+    write_sized_shard(t.src() / "model.safetensors", "t.a", 120 * 1024);
+
+    PreflightRequest req;
+    req.input = t.src().string();
+    req.output = t.out().string();
+    req.allow_unregistered = true;
+
+    PreflightEnv full;
+    full.free_bytes_at = [](const std::string &) { return std::optional<uint64_t>(1); };
+
+    SECTION("a shortfall with no history is a refusal")
+    {
+        const auto plan = RunPreflight(req, full);
+        CHECK(plan.verdict == PreflightVerdict::kRefused);
+        CHECK(HasCode(plan, "not-enough-space"));
+        // The refusal names the way out, so an operator does not go hunting.
+        bool mentions_force = false;
+        for (const auto &i : plan.issues)
+            if (i.code == "not-enough-space" &&
+                i.detail.find("--force") != std::string::npos)
+                mentions_force = true;
+        CHECK(mentions_force);
+    }
+
+    SECTION("--force admits it and leaves a trace")
+    {
+        req.force = true;
+        const auto plan = RunPreflight(req, full);
+        CHECK(plan.verdict == PreflightVerdict::kOk);
+        CHECK(HasWarning(plan, "space-forced"));
+        CHECK_FALSE(HasCode(plan, "not-enough-space"));
+    }
+
+    SECTION("a shortfall this profile's own tree disproves is only a warning")
+    {
+        // A published artifact at the target is the model's own evidence: the
+        // conservative estimate over-books a sparse quantizer, so a shortfall it
+        // cannot explain is what refuses — not a shortfall the artifact already
+        // survived.
+        fs::create_directories(t.out());
+        std::ofstream(t.out() / "artifact.fb") << "{}";
+        req.force = true;   // the target is not pristine; admit the overwrite
+        PreflightEnv mid;
+        mid.free_bytes_at = [](const std::string &) {
+            return std::optional<uint64_t>(4096);   // > tree, < estimate
+        };
+        const auto plan = RunPreflight(req, mid);
+        CHECK(plan.verdict == PreflightVerdict::kOk);
+        CHECK(HasWarning(plan, "space-conservative"));
+        CHECK(plan.measured_tree > 0);
+    }
+
+    SECTION("a failed probe is reported, not silently passed")
+    {
+        PreflightEnv blind;
+        blind.free_bytes_at = [](const std::string &) {
+            return std::optional<uint64_t>{};
+        };
+        const auto plan = RunPreflight(req, blind);
+        CHECK(plan.verdict == PreflightVerdict::kOk);
+        CHECK(HasWarning(plan, "space-unknown"));
+        CHECK(plan.free_bytes == 0);
+    }
+}
+
+TEST_CASE("preflight: the appeal number comes from the registry when the target "
+          "holds nothing",
+          "[lsxforge][preflight]")
+{
+    // The registry emits `artifact.tree_bytes` per profile for exactly this: a
+    // FIRST conversion has no artifact directory to measure, and reading only the
+    // target refused work the model's own history says fits (measured
+    // 2026-12-03: nemotron-ultra records 291 GiB against a 650 GiB estimate).
+    using lsxforge::RecordedTreeBytes;
+    REQUIRE(lsxmanifest::kProfileTreeCount > 0);
+    CHECK(RecordedTreeBytes("phi-4", "nvfp4") > (1ull << 30));  // a real tree
+    CHECK(RecordedTreeBytes("phi-4", "no-such-profile") == 0);
+    CHECK(RecordedTreeBytes("no-such-model", "nvfp4") == 0);
+    // Unbuilt profiles contribute nothing, so 0 keeps meaning "no history"
+    // rather than "zero bytes tall".
+    CHECK(RecordedTreeBytes("kimi-k3", "nvfp4") == 0);
+}
+
+TEST_CASE("preflight: the flagless refusal names the row's own flag",
+          "[lsxforge][preflight]")
+{
+    // "see docs/MODELS.md" sends the operator to a document to find a command the
+    // registry already knows. The refusal names it instead.
+    PreflightRequest req;
+    req.input = "qwen3.5-9b";       // the documented model_type form
+    req.pipeline = lsxforge::Pipeline::kError;
+
+    const auto plan = RunPreflight(req);
+    CHECK(plan.verdict == PreflightVerdict::kRefused);
+    CHECK(HasCode(plan, "no-family-flag"));
+    bool names_flag = false;
+    for (const auto &i : plan.issues)
+        if (i.code == "no-family-flag" &&
+            i.detail.find("--qwen") != std::string::npos)
+            names_flag = true;
+    CHECK(names_flag);
 }
 
 TEST_CASE("preflight: the side paths are not checkpoint conversions",

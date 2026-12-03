@@ -65,6 +65,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - perf: 8.37 t/s (r3, 2026-09-15)
 - debt: code — declared debt (see docs/OPEN_TASKS.md); det — declared debt (see docs/OPEN_TASKS.md); fsi — declared debt (see docs/OPEN_TASKS.md)
 - report: **not written** (stage-9 debt)
+- notes: two stages: the checkpoint is converted with the generic converter (`--generic`; test_deepseek_moe_convert drives it), and `--deepseek_nvfp4` then repacks the expert planes offline (logestix-v1 -> v1-nvfp4). `--plan` validates the first stage.
 
 ## deepseek-v4-pro-0813
 

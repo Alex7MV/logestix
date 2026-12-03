@@ -100,7 +100,8 @@ std::string RowKey(const lsxmanifest::ModelRow &r)
                         r.selfcheck_bit_exact ? 1 : 0, "\t",
                         r.convert_residual_plane ? 1 : 0, "\t",
                         r.source_class_type ? r.source_class_type : "", "\t",
-                        r.source_class_arch ? r.source_class_arch : "");
+                        r.source_class_arch ? r.source_class_arch : "", "\t",
+                        r.forge_flag ? r.forge_flag : "");
 }
 
 std::string Escaped(const std::string &s)
@@ -237,7 +238,7 @@ TEST_CASE("manifest sync: no unclaimed model test file", "[manifest][fast]")
     REQUIRE(offenders.empty());
 }
 
-TEST_CASE("manifest sync: every forge_flag is a flag the binary declares",
+TEST_CASE("manifest sync: every forge_flag is a flag the binary SENDS work to",
           "[manifest][fast]")
 {
     // Measured 2026-12-03: models/ai-sage/GigaChat4-708B-A41B.json declared
@@ -273,6 +274,35 @@ TEST_CASE("manifest sync: every forge_flag is a flag the binary declares",
         ++checked;
     }
     CHECK(checked >= 50);
+
+    // The SAME fact through the compiled table, because the text scan above
+    // cannot see wiring: a flag can be a real ABSL_FLAG and still never reach the
+    // selector (the row's documented command then exits "no family flag" while
+    // every text check passes). The generator refuses that at configure time; this
+    // asserts the emitted column carries the flag so a refusal can name it.
+    for (std::size_t i = 0; i < lsxmanifest::kModelCount; ++i)
+    {
+        const auto &row = lsxmanifest::kModels[i];
+        INFO("model " << row.model_type);
+        REQUIRE(row.forge_flag != nullptr);
+        CHECK(std::string(row.forge_flag).rfind("--", 0) == 0);
+        // And the binary really declares it: the name after `--` appears as an
+        // ABSL_FLAG(bool, <name>, ...) in the source the generator scanned.
+        CHECK(declared.find(std::string("ABSL_FLAG(bool, ") +
+                            (row.forge_flag + 2) + ",") != std::string::npos);
+    }
+
+    // Declaring a flag is not wiring it. A flag can be a real ABSL_FLAG and never
+    // reach the selector, in which case the row's documented command exits "no
+    // family flag" while every text check passes — the --gigachat4-708b defect in
+    // its second form. The generator refuses that at configure time (it reads the
+    // same cli.cpp the compiler compiles, and requires the flag to be in the
+    // kFamilies table or in an `if (flags.<name>) return {Pipeline::...}` line);
+    // this asserts the check is live rather than describing itself.
+    const auto [vrc, vout] = RunGenerator("--validate-forge-flags");
+    INFO(vout);
+    CHECK(vrc == 0);
+    CHECK(vout.find("nothing was converted") == std::string::npos);
 }
 
 // ── Store layout: a row must name a place that exists ─────────────────────
