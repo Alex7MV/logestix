@@ -245,19 +245,27 @@ Checked and clean by inspection:
   (it currently returns a bare failure status), then decide whether the fixture
   or the converter is wrong.
 
-### A3.11. `test_qwen_dense_converter_integrity` red on `main` (pre-existing)
-- `Qwen: tokenizer without bos special still converts` fails with
-  `ConvertQwenModel error: Invalid: tokenizer: no model object` — the test
-  deletes a property from a copy of `tokenizer.json` and the qwen converter's
-  parser then rejects the whole document instead of treating the missing `model`
-  object as "no bos special". Reproduced 2026-11-22 in the untouched
-  `/mnt/fast_storage/projects/cuda/logestix` checkout at `3bdff5f6`, so it is not
-  caused by any branch under review.
-- Filed for the same reason as `A3.7`/`A3.8`: a red `convert` label on `main`
-  makes any later "the converter sweep is green" claim false unless it is named.
-- **Next step:** decide which side is wrong — the fixture's edit (it removes more
-  than the bos entry) or the converter's failure mode (a tokenizer without a
-  `model` object should convert, since `bos` is optional by construction).
+### A3.11. `test_qwen_dense_converter_integrity` red on `main` (pre-existing) — **CLOSED 2026-12-03**
+- **Symptom:** `Qwen: tokenizer without bos special still converts` failed with
+  `ConvertQwenModel error: Invalid: tokenizer: no model object`. Reproduced
+  2026-11-22 in the untouched checkout at `3bdff5f6`, and again on 2026-12-03 with
+  the branch's tree stashed, so it was never caused by a branch under review.
+- **Which side was wrong: the FIXTURE.** The case meant to delete one
+  `added_tokens` entry, but it cut from the object's `{` to the next comma — and
+  that comma sits *inside* the object (after `"content":"<|bos|>"`). The edit
+  therefore produced `"added_tokens":["content":"<|bos|>",...`: invalid JSON, so
+  the parser rejected the document and reported the first thing it looked for,
+  `model`. Measured directly: `json.loads` of the edited text fails at char 75
+  with `Expecting ',' delimiter`, while the converter's own message named a
+  missing field.
+- **Fix:** brace-count to the matching `}`, consume a trailing comma, erase the
+  whole object — the edit now produces a document that is merely bos-less, which
+  is what the case is about. The test's other nine cases (including "broken
+  tokenizer json aborts" and "truncated safetensors aborts") were already biting,
+  so the fix does not blunt the file: 10 cases, 129 assertions, green.
+- **Consequence:** the `convert` label sweep is **49/49** for the first time
+  (measured 2026-12-03, `-j 1`, synthetic trees only). Every later claim that the
+  converter sweep is green no longer has to name a red.
 
 ### A3.13. A `bf16`-profile artifact passes the codec gate and then loads empty
 - **Status: closed 2026-11-28** on the phi, qwen and dory loaders + pipelines
