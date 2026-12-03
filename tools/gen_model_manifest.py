@@ -2196,6 +2196,26 @@ def declared_store_keys(manifests):
     return keys
 
 
+@dataclass(frozen=True)
+class StoreProblem:
+    """One contradiction between the registry and the store.
+
+    Structured, not a formatted string: a declared waiver has to match an
+    IDENTITY (`kind` + `org/model[/profile]`), and a waiver that matched on text
+    would silently stop matching the day a message grew a suffix.
+    """
+    kind: str          # "artifact" | "source" | "built_with_nothing"
+    path: str          # "org/model" or "org/model/profile"
+    detail: str = ""   # only for built_with_nothing, which names the model_type
+
+    def render(self) -> str:
+        if self.kind == "source":
+            return f"{self.path} (source)"
+        if self.kind == "built_with_nothing":
+            return f"built_with_nothing: {self.detail}"
+        return self.path
+
+
 @dataclass
 class StoreReport:
     """The three-way answer of a store check.
@@ -2206,7 +2226,7 @@ class StoreReport:
     be honest about the direction it cannot decide - a row whose artifact was
     reclaimed is a WARN, not a pass and not a failure.
     """
-    fails: list[str] = field(default_factory=list)    # contradictions: exit 1
+    fails: list[StoreProblem] = field(default_factory=list)  # contradictions
     warns: list[str] = field(default_factory=list)    # legal absences: exit 0
     empties: list[str] = field(default_factory=list)  # source dirs with no weights
     seen: int = 0                                     # artifact dirs actually read
@@ -2229,30 +2249,40 @@ def _source_has_weights(dir_path: Path) -> bool:
 
 
 def check_store_rows(manifests, artifact_root: Path,
-                     source_root: Path | None) -> StoreReport:
+                     source_root: Path | None,
+                     include_artifacts: bool = True) -> StoreReport:
     """The three-way report. Pure: takes roots, returns buckets, prints nothing.
 
     A directory without a readable `artifact.fb` is not a profile at all - it is
     the residue of an aborted conversion - and is not reported. Everything else is
     one of the six conditions in the design's §6.5 table.
+
+    `include_artifacts=False` is the source-only half of the check (a CI job with
+    downloads but no artifact store). It must skip BOTH artifact-side verdicts -
+    the undeclared-artifact scan and the `built_with_nothing`/reclaimed pair -
+    because without an artifact root every `built` row looks like a lie: measured
+    2026-12-03, running the source half against `_none_` produced 15 bogus
+    `built_with_nothing` failures for models whose trees are plainly there.
     """
     report = StoreReport()
     declared = declared_store_keys(manifests)
     seen = 0
-    for org in sorted(artifact_root.iterdir()) if artifact_root.is_dir() else []:
-        if not org.is_dir():
-            continue
-        for model in sorted(org.iterdir()):
-            if not model.is_dir():
+    if include_artifacts:
+        for org in sorted(artifact_root.iterdir()) if artifact_root.is_dir() else []:
+            if not org.is_dir():
                 continue
-            for prof in sorted(model.iterdir()):
-                if not prof.is_dir():
+            for model in sorted(org.iterdir()):
+                if not model.is_dir():
                     continue
-                if not (prof / "artifact.fb").is_file():
-                    continue          # aborted conversion, not a profile
-                seen += 1
-                if (org.name, model.name, prof.name) not in declared:
-                    report.fails.append(f"{org.name}/{model.name}/{prof.name}")
+                for prof in sorted(model.iterdir()):
+                    if not prof.is_dir():
+                        continue
+                    if not (prof / "artifact.fb").is_file():
+                        continue          # aborted conversion, not a profile
+                    seen += 1
+                    if (org.name, model.name, prof.name) not in declared:
+                        report.fails.append(StoreProblem(
+                            "artifact", f"{org.name}/{model.name}/{prof.name}"))
     report.seen = seen
 
     # The source half, when a source store is mounted. Without one the two
@@ -2269,7 +2299,8 @@ def check_store_rows(manifests, artifact_root: Path,
                 if not _source_has_weights(model):
                     continue          # counted as EMPTY below, not as undeclared
                 if (org.name, model.name) not in declared_src:
-                    report.fails.append(f"{org.name}/{model.name} (source)")
+                    report.fails.append(StoreProblem(
+                        "source", f"{org.name}/{model.name}"))
         for m in manifests:
             src = source_root / m.vault_org / m.vault_dir
             if src.is_dir() and not _source_has_weights(src):
@@ -2279,8 +2310,9 @@ def check_store_rows(manifests, artifact_root: Path,
         # source dir with weights is the material to rebuild it. Neither = an
         # unfalsifiable claim, which is a FAIL. Artifact absent but the source is
         # present = reclaimed, which is a WARN: a 900 GB tree may be deleted on
-        # purpose.
-        for m in manifests:
+        # purpose. Skipped in the source-only half, which cannot see an artifact
+        # and would call every built row a lie.
+        for m in (manifests if include_artifacts else ()):
             for prof, body in (m.profiles or {}).items():
                 if body.get("status") != "built":
                     continue
@@ -2293,10 +2325,10 @@ def check_store_rows(manifests, artifact_root: Path,
                         f"{m.vault_org}/{m.vault_dir}/{prof} (reclaimed: "
                         f"artifact absent, source present)")
                 else:
-                    report.fails.append(
-                        f"built_with_nothing: {m.model_type}/{prof} claims "
-                        f"built, but neither an artifact nor a source tree "
-                        f"exists")
+                    report.fails.append(StoreProblem(
+                        "built_with_nothing", f"{m.model_type}/{prof}",
+                        detail=(f"{m.model_type}/{prof} claims built, but "
+                                f"neither an artifact nor a source tree exists")))
     else:
         report.warns.append(
             "source store not mounted: the source half of this check (undeclared "
@@ -2308,6 +2340,138 @@ def check_store_rows(manifests, artifact_root: Path,
     # declared profiles are `not-built` and have no tree), so warning about each
     # would bury the one line that matters under 43 expected states.
     return report
+
+
+STORE_DRIFT_FILE = "store_drift.json"
+
+
+@dataclass(frozen=True)
+class DriftWaiver:
+    kind: str
+    path: str
+    reason: str
+    owner: str = ""     # who is expected to close it
+
+
+class DriftWaiverError(Exception):
+    pass
+
+
+def load_drift_waivers(root: Path) -> list[DriftWaiver]:
+    """Declared, accepted store drift: `tools/store_drift.json`.
+
+    A contradiction on disk that nobody has decided about is a FAIL, and it must
+    stay one - that is the whole point of the check. But a host accumulates
+    downloads nobody catalogued yet, and a `fast` guard that is red for them
+    fails every unrelated ingestion in the meantime, which is how a real
+    contradiction learns to look normal. So a KNOWN contradiction may be
+    DECLARED here with a reason and an owner, the same way a model row declares
+    `golden_debt`; the check reads the declaration and prints it as WAIVED.
+
+    Both directions are enforced: an entry that no longer matches anything on
+    disk is a FAIL ("stale waiver"). Landing the row that fixes it therefore
+    forces the waiver's removal instead of leaving a claim that silently outlives
+    its subject.
+
+    A missing file is not an error: a tree with a clean store has nothing to
+    declare.
+    """
+    path = root / "tools" / STORE_DRIFT_FILE
+    if not path.is_file():
+        return []
+    try:
+        doc = json.loads(path.read_text())
+    except json.JSONDecodeError as e:
+        raise DriftWaiverError(f"{path}: {e}") from e
+    if not isinstance(doc, dict) or not isinstance(doc.get("entries"), list):
+        raise DriftWaiverError(
+            f"{path}: expected an object with an 'entries' list")
+    out = []
+    for i, raw in enumerate(doc["entries"]):
+        where = f"{path}: entries[{i}]"
+        if not isinstance(raw, dict):
+            raise DriftWaiverError(f"{where}: expected an object")
+        unknown = sorted(set(raw) - {"kind", "path", "reason", "owner"})
+        if unknown:
+            raise DriftWaiverError(f"{where}: unknown field(s) {unknown}")
+        kind = raw.get("kind")
+        if kind not in ("artifact", "source"):
+            # `built_with_nothing` is NOT waivable on purpose: it says a row
+            # claims a tree that does not exist, which is a lie in the registry,
+            # not an undecided download. A waiver there would hide the one
+            # contradiction the registry itself is responsible for.
+            raise DriftWaiverError(
+                f"{where}: kind must be 'artifact' or 'source' (a "
+                f"'built_with_nothing' claim is a registry defect and cannot be "
+                f"waived)")
+        p = raw.get("path")
+        if not isinstance(p, str) or len(p.split("/")) != (2 if kind == "source" else 3):
+            raise DriftWaiverError(
+                f"{where}: path must be 'org/model' for kind 'source' and "
+                f"'org/model/profile' for kind 'artifact'")
+        reason = raw.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise DriftWaiverError(
+                f"{where}: a waiver without a reason is a silenced failure")
+        out.append(DriftWaiver(kind, p, reason.strip(), raw.get("owner", "")))
+    return out
+
+
+@dataclass
+class StoreVerdict:
+    """The report after the declared waivers are applied."""
+    unwaived: list[StoreProblem] = field(default_factory=list)
+    waived: list[tuple[StoreProblem, DriftWaiver]] = field(default_factory=list)
+    # A waiver whose subject is now DESCRIBED by a row: the fix landed, so the
+    # declaration must go. This is the "both directions" half of the mechanism.
+    stale: list[DriftWaiver] = field(default_factory=list)
+    # A waiver whose subject is simply not on THIS host. Not a failure: the store
+    # is a per-machine mirror, so a clean CI checkout legitimately lacks the drift
+    # a developer's box has. Absence is not a fix, and treating it as one would
+    # make the guard red on the very hosts that have nothing wrong.
+    absent: list[DriftWaiver] = field(default_factory=list)
+    warns: list[str] = field(default_factory=list)
+    empties: list[str] = field(default_factory=list)
+    seen: int = 0
+
+    @property
+    def ok(self) -> bool:
+        return not self.unwaived and not self.stale
+
+
+def apply_waivers(report: StoreReport, waivers: list[DriftWaiver],
+                  declared_artifacts: set[tuple[str, str, str]] | None = None,
+                  declared_sources: set[tuple[str, str]] | None = None
+                  ) -> StoreVerdict:
+    """Split the report's contradictions into decided and undeclared ones.
+
+    Pure, so the self-test can drive it without a store on disk. `declared_*` are
+    what the REGISTRY says exists; they are how a waiver is told apart from one
+    whose subject this host simply does not hold.
+    """
+    by_key = {(w.kind, w.path): w for w in waivers}
+    verdict = StoreVerdict(warns=list(report.warns), empties=list(report.empties),
+                           seen=report.seen)
+    used = set()
+    for problem in report.fails:
+        key = (problem.kind, problem.path)
+        waiver = by_key.get(key)
+        if waiver is None:
+            verdict.unwaived.append(problem)
+        else:
+            used.add(key)
+            verdict.waived.append((problem, waiver))
+
+    for waiver in waivers:
+        if (waiver.kind, waiver.path) in used:
+            continue
+        covered = False
+        if waiver.kind == "artifact" and declared_artifacts is not None:
+            covered = tuple(waiver.path.split("/")) in declared_artifacts
+        elif waiver.kind == "source" and declared_sources is not None:
+            covered = tuple(waiver.path.split("/")) in declared_sources
+        (verdict.stale if covered else verdict.absent).append(waiver)
+    return verdict
 
 
 def store_drift(manifests, artifact_root: Path, source_root: Path | None = None):
@@ -2322,45 +2486,76 @@ def store_drift(manifests, artifact_root: Path, source_root: Path | None = None)
 
 def check_store(manifests, artifact_root: Path,
                 source_root: Path | None = None,
-                source_only: bool = False) -> int:
-    """Print the three-way report; exit 1 on any contradiction.
+                source_only: bool = False,
+                waivers: list[DriftWaiver] | None = None) -> int:
+    """Print the verdict; exit 1 on any UNDECLARED contradiction.
 
-    Printed in a fixed order - FAIL, WARN, EMPTY - so an operator reading the tail
-    of a CI log sees the contradictions first and the informational lines last.
+    Printed in a fixed order - FAIL, WARN, WAIVED, EMPTY - so an operator reading
+    the tail of a CI log sees what stops the build first and the informational
+    lines last. A waived contradiction is printed on every run: a declaration
+    that stopped being visible would be indistinguishable from a fix.
     """
-    report = check_store_rows(manifests, artifact_root, source_root)
+    report = check_store_rows(manifests, artifact_root, source_root,
+                              include_artifacts=not source_only)
+    # A waiver belongs to the half that produced it: an `artifact` waiver is
+    # meaningless (and would read as stale) when only the source store was
+    # scanned.
+    applicable = [w for w in (waivers or [])
+                  if not source_only or w.kind == "source"]
+    verdict = apply_waivers(
+        report, applicable,
+        declared_artifacts=declared_store_keys(manifests),
+        declared_sources={(m.vault_org, m.vault_dir) for m in manifests})
     if not source_only:
-        print(f"artifact directories read: {report.seen}")
-        if not report.seen:
+        print(f"artifact directories read: {verdict.seen}")
+        if not verdict.seen:
             print("error: no artifact directory was read, so this check proves "
                   "nothing (is the store empty?)", file=sys.stderr)
             return 1
 
-    for line in report.fails:
-        print(f"FAIL {line}", file=sys.stderr)
-    for line in report.warns:
+    for problem in verdict.unwaived:
+        print(f"FAIL {problem.render()}", file=sys.stderr)
+    for waiver in verdict.stale:
+        print(f"FAIL stale waiver {waiver.kind} {waiver.path} in tools/"
+              f"{STORE_DRIFT_FILE}: nothing on disk matches it any more, so the "
+              f"declaration outlived its subject - remove it", file=sys.stderr)
+    for line in verdict.warns:
         print(f"WARN {line}", file=sys.stderr)
-    for name in report.empties:
+    for problem, waiver in verdict.waived:
+        owner = f" [{waiver.owner}]" if waiver.owner else ""
+        print(f"WAIVED {problem.render()}: {waiver.reason}{owner}")
+    for waiver in verdict.absent:
+        print(f"NOTE waiver {waiver.kind} {waiver.path} is not present on this "
+              f"host (nothing to waive here)")
+    for name in verdict.empties:
         print(f"EMPTY {name} (source dir present, no *.safetensors)")
-    if report.empties:
-        print(f"{len(report.empties)} row(s) have no weights on this host; they "
+    if verdict.empties:
+        print(f"{len(verdict.empties)} row(s) have no weights on this host; they "
               f"are named above rather than counted as passing")
-    if not report.fails:
-        print("every artifact directory and downloaded source is described by a "
-              "manifest row")
+    if verdict.ok:
+        if verdict.waived:
+            print(f"every contradiction is either fixed or declared in tools/"
+                  f"{STORE_DRIFT_FILE} ({len(verdict.waived)} declared)")
+        else:
+            print("every artifact directory and downloaded source is described "
+                  "by a manifest row")
         return 0
-    print(f"error: {len(report.fails)} contradiction(s) between the registry and "
-          f"the store", file=sys.stderr)
+    print(f"error: {len(verdict.unwaived)} undeclared contradiction(s) and "
+          f"{len(verdict.stale)} stale waiver(s) (a stale one is a waiver whose "
+          f"path the registry now describes: the fix landed, remove the entry)",
+          file=sys.stderr)
     return 1
 
 
 def store_check_selftest(root: Path, manifests):
-    """Both directions of the three-way store report, against a synthetic store.
+    """Every verdict of the store check, against synthetic stores.
 
     A check that only ever sees a clean store has not been shown to reject
-    anything, and a check that only rejects one direction has not been shown to
-    be honest about the other: a contradiction must FAIL, a legal absence must
-    WARN, and a source dir with no weights must be NAMED.
+    anything, and a check that only rejects one direction has not been shown to be
+    honest about the other: a contradiction must FAIL, a legal absence must WARN,
+    a source dir with no weights must be NAMED, a DECLARED contradiction must be
+    waived and still printed, and a declaration that outlived its subject must
+    FAIL.
     """
     import dataclasses
     try:
@@ -2379,13 +2574,10 @@ def store_check_selftest(root: Path, manifests):
     built_row_without_tree = dataclasses.replace(
         m, model_type="built_with_nothing", vault_org="NoOrg",
         vault_dir="NoSuchModel")
-    # `profiles` is what `built` is read from; give it one built entry.
     # A profile entry is a plain dict (parse_profiles builds them), not a
-    # dataclass: the plan's snippet used dataclasses.replace and cannot work.
+    # dataclass: `profiles` is what `built` is read from.
     built_row_without_tree.profiles = {
         "nvfp4": dict(m.profiles["nvfp4"], status="built")}
-    # The reclaimed row's profile must be one with NO directory on disk, or the
-    # case would prove the opposite of what it claims.
     built_row_reclaimed = dataclasses.replace(
         built_row_without_tree, model_type="reclaimed",
         vault_org="SelftestOrg", vault_dir="SelftestModel")
@@ -2393,13 +2585,17 @@ def store_check_selftest(root: Path, manifests):
         "bf16": dict(m.profiles["nvfp4"], status="built")}
 
     cases = []
+
+    def check(name, got, want):
+        cases.append((name, got, want))
+
     with tempfile.TemporaryDirectory() as td, \
             tempfile.TemporaryDirectory() as sd, \
             tempfile.TemporaryDirectory() as id_:
         store = Path(td)
         source_store = Path(sd)
-        # The two `built` cases must be judged on their OWN store and source: the
-        # shared fixtures above deliberately contain undeclared trees, which are
+        # The two `built` cases are judged on their OWN store and source: the
+        # shared fixtures below deliberately contain undeclared trees, which are
         # failures, and a case that inherited them would grade the wrong state.
         isolated_store = Path(id_) / "artifacts"
         isolated_source = Path(id_) / "source"
@@ -2424,66 +2620,170 @@ def store_check_selftest(root: Path, manifests):
         def observe(rows=None):
             return check_store_rows(rows or [m], store, source_store)
 
-        # Contradictions fail; absences warn.
+        def rendered(report):
+            return [p.render() for p in report.fails]
+
+        def verdict(rows=None, waivers=()):
+            return apply_waivers(observe(rows), list(waivers))
+
+        # --- The three buckets ---------------------------------------------
         mk("SelftestOrg", "SelftestModel", "nvfp4")             # declared
         mk_source("SelftestOrg", "SelftestModel")               # source present
-        cases.append(("declared", observe().fails, []))
+        check("declared", rendered(observe()), [])
         mk("OtherOrg", "OtherModel", "nvfp4")                   # undeclared tree
-        cases.append(("undeclared_tree_fails", observe().fails,
-                      ["OtherOrg/OtherModel/nvfp4"]))
-        # A row whose artifact was reclaimed is only a warning (the same row
-        # also warns that its declared profile is not on disk — two legal
-        # absences, no failure).
+        check("undeclared_tree_fails", rendered(observe()),
+              ["OtherOrg/OtherModel/nvfp4"])
+
         def observe_isolated(rows):
             return check_store_rows(rows, isolated_store, isolated_source)
 
-        cases.append(("built_with_nothing_fails",
-                      [r for r in observe_isolated([built_row_without_tree])
-                       .fails if r.startswith("built_with_nothing:")],
-                      ["..."]))
+        check("built_with_nothing_fails",
+              [p.render() for p in observe_isolated([built_row_without_tree])
+               .fails],
+              ["built_with_nothing: built_with_nothing/nvfp4 claims built, but "
+               "neither an artifact nor a source tree exists"])
         (isolated_source / "SelftestOrg" / "SelftestModel").mkdir(parents=True)
         (isolated_source / "SelftestOrg" / "SelftestModel" /
          "model.safetensors").write_bytes(b"x")
         reported = observe_isolated([built_row_reclaimed])
-        cases.append(("reclaimed_warns", reported.fails, []))
-        cases.append(("reclaimed_is_named",
-                      [w for w in reported.warns if "reclaimed" in w],
-                      ["reclaimed_is_named:present"]))
+        check("reclaimed_warns", rendered(reported), [])
+        check("reclaimed_is_named",
+              len([w for w in reported.warns if "reclaimed" in w]), 1)
         # A source dir with no *.safetensors is named, not silently accepted.
         mk_source("SelftestOrg", "SelftestEmpty", with_weights=False)
         empty_row = dataclasses.replace(m, model_type="SelftestEmpty",
                                         vault_dir="SelftestEmpty")
-        cases.append(("empty_source_is_named",
-                      observe(rows=[m, empty_row]).empties, ["SelftestEmpty"]))
+        check("empty_source_is_named",
+              observe(rows=[m, empty_row]).empties, ["SelftestEmpty"])
         # An undeclared DOWNLOAD fails, exactly like an undeclared artifact.
         mk_source("OtherOrg", "OtherDownload")
-        cases.append(("undeclared_source_fails",
-                      [f for f in observe().fails if "(source)" in f],
-                      ["OtherOrg/OtherDownload (source)"]))
+        check("undeclared_source_fails",
+              [x for x in rendered(observe()) if x.endswith("(source)")],
+              ["OtherOrg/OtherDownload (source)"])
+        # Removed again so the waiver cases below have exactly ONE
+        # contradiction to reason about; a case that inherits an extra one grades
+        # arithmetic, not behaviour.
+        shutil.rmtree(source_store / "OtherOrg" / "OtherDownload")
         # A crashed conversion (a directory with no artifact.fb) is not a profile.
         (store / "SelftestOrg" / "SelftestModel" / "nvfp4").rename(
             store / "SelftestOrg" / "SelftestModel" / "half")
         (store / "SelftestOrg" / "SelftestModel" / "half" /
          "artifact.fb").unlink()
-        cases.append(("aborted_ignored", observe().fails, []) if False else
-                     ("aborted_ignored",
-                      [f for f in observe().fails if "half" in f], []))
+        check("aborted_ignored",
+              [x for x in rendered(observe()) if "half" in x], [])
 
-        ok, total = 0, len(cases)
+        # --- Declared waivers, both directions ------------------------------
+        # A waiver turns a known contradiction into a printed, non-fatal line.
+        w = DriftWaiver("artifact", "OtherOrg/OtherModel/nvfp4", "known", "op")
+        v = verdict(waivers=[w])
+        check("waiver_admits_declared",
+              (len(v.unwaived), len(v.waived), len(v.stale), v.ok),
+              (0, 1, 0, True))
+        check("waiver_keeps_it_visible", v.waived[0][0].render(),
+              "OtherOrg/OtherModel/nvfp4")
+
+        # A waiver that names something else neither silences this one nor makes
+        # itself stale - its subject simply is not here (a clean CI checkout is
+        # exactly this: no drift, so nothing to waive and nothing to fix).
+        v = verdict(waivers=[DriftWaiver("artifact", "OtherOrg/Elsewhere/nvfp4",
+                                         "known")])
+        check("waiver_for_another_path_does_not_apply",
+              (len(v.unwaived), len(v.stale), len(v.absent), v.ok),
+              (1, 0, 1, False))
+
+        # THE BOTH-DIRECTIONS HALF. A waiver whose path the registry now DESCRIBES
+        # means the fix landed, so the declaration must go. Modelled by making the
+        # covered row a real manifest row and dropping the on-disk drift.
+        (store / "OtherOrg" / "OtherModel" / "nvfp4" / "artifact.fb").unlink()
+        (store / "OtherOrg" / "OtherModel" / "nvfp4").rmdir()
+        covered_row = dataclasses.replace(m, model_type="OtherModel",
+                                          vault_org="OtherOrg",
+                                          vault_dir="OtherModel")
+        covered = check_store_rows([m, covered_row], store, source_store)
+        v = apply_waivers(covered, [w],
+                          declared_artifacts=declared_store_keys(
+                              [m, covered_row]),
+                          declared_sources={("SelftestOrg", "SelftestModel"),
+                                            ("OtherOrg", "OtherModel")})
+        check("waiver_for_a_fixed_path_is_stale",
+              (len(v.unwaived), len(v.stale), len(v.absent), v.ok),
+              (0, 1, 0, False))
+        # ... while a waiver whose path this host does not hold at all is only a
+        # note, because absence from one store is not evidence of a fix.
+        v = apply_waivers(covered, [w],
+                          declared_artifacts=declared_store_keys([m]),
+                          declared_sources={("SelftestOrg", "SelftestModel")})
+        check("waiver_absent_from_this_host_is_not_a_failure",
+              (len(v.unwaived), len(v.stale), len(v.absent), v.ok),
+              (0, 0, 1, True))
+
+        # Kind matters: a SOURCE waiver does not cover the ARTIFACT of the same
+        # path (different contradictions, different fixes).
+        mk_source("OtherOrg", "OtherDownload")
+        v = verdict(waivers=[DriftWaiver("source", "OtherOrg/OtherDownload",
+                                         "known")])
+        check("waiver_matches_its_kind",
+              (len(v.unwaived), len(v.waived), v.ok), (0, 1, True))
+        v = verdict(waivers=[DriftWaiver("artifact", "OtherOrg/OtherDownload",
+                                         "known")])
+        check("wrong_kind_does_not_apply",
+              (len(v.unwaived), len(v.waived), v.ok), (1, 0, False))
+        shutil.rmtree(source_store / "OtherOrg" / "OtherDownload")
+
+        # --- The source-only half does not judge the artifact half -----------
+        # Measured 2026-12-03: run against a source store alone, every `built` row
+        # looked like `built_with_nothing` (15 bogus failures) and every artifact
+        # waiver looked stale. Neither half may report on the other.
+        src_only = check_store_rows([built_row_without_tree], Path(id_),
+                                    isolated_source, include_artifacts=False)
+        check("source_only_skips_built_with_nothing",
+              [p.render() for p in src_only.fails
+               if p.kind == "built_with_nothing"], [])
+
+        # --- The declaration file itself ------------------------------------
+        def waiver_file(body, name="waiverroot"):
+            d = Path(id_) / name
+            (d / "tools").mkdir(parents=True, exist_ok=True)
+            (d / "tools" / STORE_DRIFT_FILE).write_text(json.dumps(body))
+            return d
+
+        check("no_file_means_no_waivers",
+              load_drift_waivers(Path(id_) / "absent"), [])
+        ok_root = waiver_file({"entries": [
+            {"kind": "source", "path": "a/b", "reason": "r", "owner": "o"}]})
+        check("file_loads",
+              [(x.kind, x.path) for x in load_drift_waivers(ok_root)],
+              [("source", "a/b")])
+
+        def rejects(body, name):
+            try:
+                load_drift_waivers(waiver_file(body, name))
+            except DriftWaiverError:
+                return True
+            return False
+
+        check("built_with_nothing_not_waivable", rejects({"entries": [
+            {"kind": "built_with_nothing", "path": "a/b", "reason": "r"}]},
+            "r1"), True)
+        check("waiver_without_reason_rejected", rejects({"entries": [
+            {"kind": "source", "path": "a/b"}]}, "r2"), True)
+        check("source_waiver_needs_two_segments", rejects({"entries": [
+            {"kind": "source", "path": "a/b/c", "reason": "r"}]}, "r3"), True)
+        check("artifact_waiver_needs_three_segments", rejects({"entries": [
+            {"kind": "artifact", "path": "a/b", "reason": "r"}]}, "r4"), True)
+        check("unknown_field_rejected", rejects({"entries": [
+            {"kind": "source", "path": "a/b", "reason": "r", "why": "x"}]},
+            "r5"), True)
+
+        ok = 0
         for name, got, want in cases:
-            if name == "built_with_nothing_fails":
-                match = len(got) == 1 and got[0].startswith("built_with_nothing:")
-            elif name == "reclaimed_is_named":
-                match = len(got) == 1
-            else:
-                match = got == want
-            if match:
+            if got == want:
                 ok += 1
             else:
                 print(f"error: store self-test {name}: expected {want!r}, "
                       f"got {got!r}", file=sys.stderr)
-        print(f"{ok}/{total} store-check behaviours proven")
-        return 0 if ok == total else 1
+        print(f"{ok}/{len(cases)} store-check behaviours proven")
+        return 0 if ok == len(cases) else 1
 
 
 def main(argv=None):
@@ -2556,10 +2856,18 @@ def main(argv=None):
                   "--source-root)", file=sys.stderr)
             return 4
         manifests = load_manifests(root)
+        try:
+            waivers = load_drift_waivers(root)
+        except DriftWaiverError as e:
+            # A malformed declaration is a configure-style error, not a store
+            # verdict: it must fail the same way on every host, store or not.
+            print(f"error: {e}", file=sys.stderr)
+            return 2
         return check_store(manifests,
                            Path(store).resolve() if store else root / "_none_",
                            Path(source).resolve() if source else None,
-                           source_only=args.check_store_source)
+                           source_only=args.check_store_source,
+                           waivers=waivers)
 
     if args.print_non_model_tests:
         for name in non_model_tests(root):
@@ -2662,6 +2970,15 @@ def main(argv=None):
 
     if args.check:
         rc = 0
+        # The declaration file is a repository artifact, so its SYNTAX is checked
+        # without any store mounted: a typo in tools/store_drift.json must fail on
+        # every host, not only on one that happens to have the drift. Whether each
+        # entry still matches disk is --check-store's job (it needs the store).
+        try:
+            load_drift_waivers(root)
+        except DriftWaiverError as e:
+            print(f"error: {e}", file=sys.stderr)
+            rc = 1
         docs = root / "docs" / "MODELS.md"
         want = emit_docs(manifests, perf_baseline(root))
         got = docs.read_text() if docs.is_file() else ""

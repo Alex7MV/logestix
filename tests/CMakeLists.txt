@@ -6709,6 +6709,15 @@ set_tests_properties(test_manifest_generator_selftest PROPERTIES TIMEOUT 120)
 # 3 of 14 directories outside the registry (the three int8-w8a16 trees). The
 # per-model check reads the manifests, because the compiled table carries only the
 # PREFERRED profile and would call every second profile undeclared.
+#
+# A contradiction nobody has decided about FAILS, and that stays true. But a host
+# accumulates downloads nobody catalogued yet, and a red `fast` guard for them
+# fails every unrelated ingestion until someone decides - which is how a real
+# contradiction learns to look normal. So a KNOWN contradiction may be DECLARED in
+# tools/store_drift.json with a reason and an owner (the same "declared debt"
+# pattern a model row's golden_debt uses); the check prints it as WAIVED on every
+# run, and a declaration whose path the registry now describes FAILS as stale, so
+# landing the fix forces its removal.
 add_test(NAME test_manifest_store_guard
          COMMAND "${LSX_PYTHON3}" "${PROJECT_SOURCE_DIR}/tools/gen_model_manifest.py"
                  --check-store --root "${PROJECT_SOURCE_DIR}")

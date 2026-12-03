@@ -2784,6 +2784,18 @@ commits name what was not measured.
    not built), and the "empty source" probe is recursive (cosmos-edge keeps its
    shards under `transformer/` and `vision_encoder/`).
 
+**Store guard, third pass (2026-12-03).** `test_manifest_store_guard` was red on
+any host holding drift nobody had decided about, so an unrelated ingestion
+inherited four failures. The check keeps failing an UNDECLARED contradiction and
+gains a declaration file, `tools/store_drift.json`: a known contradiction is listed
+with a reason and an owner, printed as `WAIVED` on every run. Both directions are
+enforced - a waiver whose path the registry now describes is a FAIL (`stale`), so
+landing the fix forces the entry out, and `built_with_nothing` cannot be waived at
+all because it is a registry defect rather than an undecided download. A waiver
+absent from the current host is a `NOTE`, not a pass and not a failure: a clean CI
+checkout has no drift to waive. `--check-store-source` no longer judges the
+artifact half (measured: it produced 15 bogus `built_with_nothing` failures).
+
 **Review follow-ups (2026-12-03, second pass).** A read-only code review found six
 Important issues; all six are closed in the same branch: the space appeal above;
 `--plan` refusing the deepseek rows' own `forge_flag` (the message now says what

@@ -524,10 +524,17 @@ EMPTY 9 rows (minimax-m3, flint, mimo-v2.6-flash-rl, ling, mistral-large-4-1t,
       kimi-k3, beam, step-5-preview, glm-5.2)
 ```
 
-The check is therefore **red by design** until those three downloads are either
-manifested or deleted (an operator decision, not a bug in the check), and the
-Ergo row lands from `feat/ergo-1-0-ingest`. Four further gaps have no gate at
-all and are recorded here so they cannot rot silently:
+Those four are now **declared** in `tools/store_drift.json`, so the guard is green
+while printing them as `WAIVED` on every run; fixing one (landing the Ergo row,
+manifesting or deleting a download) makes its declaration **stale**, which is a
+FAIL, so the entry is forced out rather than left behind. `built_with_nothing` is
+deliberately NOT waivable: that verdict says a row claims a tree that does not
+exist, which is a defect in the registry, not an undecided download. A waiver for
+a path this host does not hold at all is only a `NOTE` (absence from one store is
+not evidence of a fix), which is what keeps a clean CI checkout green.
+
+Four further gaps have no gate at all and are recorded here so they cannot rot
+silently:
 
 1. **10 rows declare no `source_class`** (`minimax-m3`, `flint`,
    `mimo-v2.6-flash-rl`, `ling`, `mistral-large-4-1t`, `mistral-small-4-119b`,

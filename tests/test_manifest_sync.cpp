@@ -411,8 +411,24 @@ TEST_CASE("manifest sync: a `built` row with no tree is a WARN, not a pass "
 
     // And it must be the THREE-WAY report: the self-test names all of them, so a
     // regression that collapses the buckets again shows up here as a missing
-    // case rather than as a silently shorter list.
-    CHECK(out.find("8/8") != std::string::npos);
+    // case rather than as a silently shorter list. The expectation is
+    // "every case the self-test lists passed", not a hard-coded denominator: a
+    // pinned count only tests that nobody added a case.
+    CHECK(out.find("error: store self-test") == std::string::npos);
+    {
+        // "<passed>/<total> store-check behaviours proven": a green run must
+        // have proven every case it lists, and a real number of them.
+        const auto slash = out.find('/');
+        REQUIRE(slash != std::string::npos);
+        const auto space = out.find(' ', slash);
+        REQUIRE(space != std::string::npos);
+        const int passed =
+            std::stoi(out.substr(out.find_last_of(' ', slash) + 1,
+                                 slash - out.find_last_of(' ', slash) - 1));
+        const int total = std::stoi(out.substr(slash + 1, space - slash - 1));
+        CHECK(passed == total);
+        CHECK(passed >= 20);
+    }
 }
 
 TEST_CASE("manifest sync: ModelRoot resolves the ARTIFACT, not the checkpoint",
