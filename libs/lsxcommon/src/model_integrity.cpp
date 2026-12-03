@@ -121,6 +121,49 @@ arrow::Status BuildAndVerifyTokenizerSentencePiece(
     return VerifyTokenizerArtifacts(pinned_dir, required_specials);
 }
 
+arrow::Status PrepareTokenizerBeforeWrite(
+    const std::string &input_dir, const std::filesystem::path &pinned_dir,
+    const TokenizerSpecialIds &required_specials,
+    const TokenizerSpecialPolicy &policy, const SpSpecialTokens &spm_specials,
+    TokenizerSource source)
+{
+    // Called BEFORE the first write, so a tokenizer problem costs nothing.
+    // Creating `pinned_dir` here is the only side effect, and a failed call
+    // removes it again rather than leaving an empty tree that looks started.
+    std::error_code ec;
+    std::filesystem::create_directories(pinned_dir, ec);
+    if (ec)
+        return arrow::Status::IOError(pinned_dir.string(), ": ", ec.message());
+
+    const std::filesystem::path json_path =
+        std::filesystem::path(input_dir) / "tokenizer.json";
+    const std::filesystem::path spm_path =
+        std::filesystem::path(input_dir) / "tokenizer.model";
+
+    std::error_code probe;
+    arrow::Status st;
+    const bool want_spm = source == TokenizerSource::kSentencePiece;
+    if (!want_spm && std::filesystem::is_regular_file(json_path, probe))
+        st = BuildAndVerifyTokenizer(json_path.string(), pinned_dir,
+                                     required_specials, policy);
+    else if (std::filesystem::is_regular_file(spm_path, probe))
+        st = BuildAndVerifyTokenizerSentencePiece(
+            spm_path.string(), pinned_dir, required_specials, spm_specials);
+    else
+        st = arrow::Status::Invalid(
+            "tokenizer: neither tokenizer.json nor tokenizer.model found in ",
+            input_dir);
+
+    if (!st.ok()) {
+        // A failed build leaves partial Arrow files at best and an empty
+        // directory at worst. Remove the whole scratch dir: the caller retries
+        // from scratch, and "started" must not look like "finished" on disk.
+        std::error_code rm;
+        std::filesystem::remove_all(pinned_dir, rm);
+    }
+    return st;
+}
+
 arrow::Status VerifyAllTensorReads(
     const std::filesystem::path &input_path,
     const SafetensorsModel &model)

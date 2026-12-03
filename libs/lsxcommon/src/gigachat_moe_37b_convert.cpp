@@ -595,6 +595,40 @@ arrow::Status ConvertGigaChat4ModelWithSpec(const std::string &input_dir,
 
     const fs::path base = fs::path(output_root);
     const fs::path pinned_dir = base / "pinned";
+    // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
+    // This ran after the last write until 2026-12-03, so a missing or
+    // malformed tokenizer left a complete weight tree on disk that nothing
+    // could load. The helper creates the pinned dir, builds into it, and
+    // removes it again on failure, so a refusal here costs nothing.
+    // Model Ingestion Protocol stage 4 (tokenizer bridge). The checkpoint is a
+    // byte-level BPE with the Llama-3 case-run pre-tokenizer, i.e. engine
+    // tokenizer_kind 3. The builder resolves `<s>`/`</s>` from
+    // tokenizer_config.json; the config's bos/eos/pad are the authoritative
+    // override.
+    bool tokenizer_ok = false;
+    {
+        const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
+        if (fs::exists(tok_path))
+        {
+            TokenizerSpecialPolicy tok_policy;
+            tok_policy.pretokenizer = 1;  // Llama3WordStream -> kind 3
+            if (top.eos_id >= 0) tok_policy.eos_id = top.eos_id;
+            if (top.pad_id >= 0) tok_policy.pad_id = top.pad_id;
+            ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
+                input_dir, pinned_dir,
+                integrity::TokenizerSpecialIds{.bos_required = true,
+                                               .eos_required = true,
+                                               .pad_required = true},
+                tok_policy));
+            tokenizer_ok = true;
+        }
+        else if (!SyntheticGeometryAllowed())
+        {
+            return arrow::Status::Invalid("tokenizer.json not found in ",
+                                          input_dir);
+        }
+    }
+
     // No mtp/: v1 ships no ballast (design §1.4) — the MTP layer is counted and
     // dropped, so the tree holds only planes the load path can reach.
     for (const fs::path &d : {base, pinned_dir})
@@ -773,34 +807,6 @@ arrow::Status ConvertGigaChat4ModelWithSpec(const std::string &input_dir,
         ARROW_RETURN_NOT_OK(WriteBatchOr(PinnedSchema::MakeBatch(recs),
                                          pinned_dir / LayerFile(layer, ".arrow")));
 
-    // Model Ingestion Protocol stage 4 (tokenizer bridge). The checkpoint is a
-    // byte-level BPE with the Llama-3 case-run pre-tokenizer, i.e. engine
-    // tokenizer_kind 3. The builder resolves `<s>`/`</s>` from
-    // tokenizer_config.json; the config's bos/eos/pad are the authoritative
-    // override.
-    bool tokenizer_ok = false;
-    {
-        const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
-        if (fs::exists(tok_path))
-        {
-            TokenizerSpecialPolicy tok_policy;
-            tok_policy.pretokenizer = 1;  // Llama3WordStream -> kind 3
-            if (top.eos_id >= 0) tok_policy.eos_id = top.eos_id;
-            if (top.pad_id >= 0) tok_policy.pad_id = top.pad_id;
-            ARROW_RETURN_NOT_OK(integrity::BuildAndVerifyTokenizer(
-                tok_path.string(), pinned_dir,
-                integrity::TokenizerSpecialIds{.bos_required = true,
-                                               .eos_required = true,
-                                               .pad_required = true},
-                tok_policy));
-            tokenizer_ok = true;
-        }
-        else if (!SyntheticGeometryAllowed())
-        {
-            return arrow::Status::Invalid("tokenizer.json not found in ",
-                                          input_dir);
-        }
-    }
 
     // Conversion-time VRAM profile.
     VramGeometry vg;

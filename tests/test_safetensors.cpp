@@ -625,3 +625,125 @@ TEST_CASE("VerifyTensorDescriptors: validates ranges without reading payload",
     CHECK(hst.ToString().find("model.safetensors") != std::string::npos);
     CHECK(hst.ToString().find("t.a") != std::string::npos);
 }
+
+TEST_CASE("tokenizer: a malformed tokenizer refuses before the output exists",
+          "[integrity][tokenizer]")
+{
+    // Measured 2026-12-03: 31 converters build the tokenizer AFTER their last
+    // write, so a checkpoint with a good config and a broken tokenizer.json
+    // leaves a complete weight tree on disk and then fails — a directory that
+    // looks like a product and is not. This test pins the new contract at the
+    // shared helper: a bad tokenizer fails, and nothing was left behind.
+    namespace fs = std::filesystem;
+    const fs::path base =
+        fs::temp_directory_path() / "logestix_tokenizer_before_write";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    const fs::path in = base / "model";
+    const fs::path out = base / "converted";
+    fs::create_directories(in);
+
+    // A tokenizer.json that exists and does not parse.
+    std::ofstream(in / "tokenizer.json") << "{ this is not json";
+
+    // The helper is called by the converter BEFORE it creates `out`; here it is
+    // called directly, so the assertion is about the helper, not the order.
+    const auto st = lsxcommon::integrity::PrepareTokenizerBeforeWrite(
+        in.string(), out / "pinned",
+        lsxcommon::integrity::TokenizerSpecialIds{.bos_required = true,
+                                                 .eos_required = true});
+    REQUIRE_FALSE(st.ok());
+    CHECK(st.ToString().find("tokenizer") != std::string::npos);
+    // It created the pinned dir to build into; a failure removes it again rather
+    // than leaving an empty tree that looks started.
+    CHECK_FALSE(fs::exists(out / "pinned"));
+
+    fs::remove_all(base, ec);
+}
+
+TEST_CASE("tokenizer: a checkpoint with neither source names what it looked for",
+          "[integrity][tokenizer]")
+{
+    // Two families (alice, xing) build from tokenizer.model and 40 from
+    // tokenizer.json; a checkpoint with neither must say so, naming both, rather
+    // than fail inside a builder with an IOError on a path nobody typed.
+    namespace fs = std::filesystem;
+    const fs::path base =
+        fs::temp_directory_path() / "logestix_tokenizer_neither";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    const fs::path in = base / "model";
+    fs::create_directories(in);
+
+    const auto st = lsxcommon::integrity::PrepareTokenizerBeforeWrite(
+        in.string(), base / "converted" / "pinned",
+        lsxcommon::integrity::TokenizerSpecialIds{});
+    REQUIRE_FALSE(st.ok());
+    const std::string msg = st.ToString();
+    CHECK(msg.find("tokenizer.json") != std::string::npos);
+    CHECK(msg.find("tokenizer.model") != std::string::npos);
+
+    fs::remove_all(base, ec);
+}
+
+TEST_CASE("tokenizer: a SentencePiece family does not silently take a "
+          "tokenizer.json that happens to sit beside its model",
+          "[integrity][tokenizer]")
+{
+    // alice and xing build from tokenizer.model. The auto order prefers
+    // tokenizer.json, so a family that says kSentencePiece must NOT fall back to
+    // it: a JSON next to the SP model is a different vocabulary, and silently
+    // using it would produce an artifact whose tokenizer disagrees with every
+    // golden in its suite.
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() / "logestix_tokenizer_forced_sp";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    const fs::path in = base / "model";
+    fs::create_directories(in);
+    fs::copy_file(TOKENIZER_TEST_DATA_DIR "/synthetic_tok.json",
+                  in / "tokenizer.json");
+    // A tokenizer.model that is not a SentencePiece model.
+    std::ofstream(in / "tokenizer.model") << "not a protobuf";
+
+    const auto forced = lsxcommon::integrity::PrepareTokenizerBeforeWrite(
+        in.string(), base / "converted" / "pinned",
+        lsxcommon::integrity::TokenizerSpecialIds{}, {},
+        lsxcommon::SpSpecialTokens{},
+        lsxcommon::integrity::TokenizerSource::kSentencePiece);
+    CHECK_FALSE(forced.ok());
+
+    // And the auto order does take the JSON, so the two modes differ.
+    const auto automatic = lsxcommon::integrity::PrepareTokenizerBeforeWrite(
+        in.string(), base / "converted2" / "pinned",
+        lsxcommon::integrity::TokenizerSpecialIds{});
+    INFO("status: " << automatic.ToString());
+    CHECK(automatic.ok());
+
+    fs::remove_all(base, ec);
+}
+
+TEST_CASE("tokenizer: the good path still builds the two arrow files",
+          "[integrity][tokenizer]")
+{
+    // Non-vacuity: a refusal-only helper that never succeeds would pass both
+    // cases above and break every conversion in the tree.
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() / "logestix_tokenizer_good";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    const fs::path in = base / "model";
+    fs::create_directories(in);
+    fs::copy_file(TOKENIZER_TEST_DATA_DIR "/synthetic_tok.json",
+                  in / "tokenizer.json");
+    const fs::path pinned = base / "converted" / "pinned";
+
+    const auto st = lsxcommon::integrity::PrepareTokenizerBeforeWrite(
+        in.string(), pinned, lsxcommon::integrity::TokenizerSpecialIds{});
+    INFO("status: " << st.ToString());
+    REQUIRE(st.ok());
+    CHECK(fs::exists(pinned / "tokenizer_vocab.arrow"));
+    CHECK(fs::exists(pinned / "tokenizer_merges.arrow"));
+
+    fs::remove_all(base, ec);
+}

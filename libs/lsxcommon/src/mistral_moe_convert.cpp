@@ -605,6 +605,28 @@ arrow::Status ConvertMistralModel(const std::string &input_dir,
 
     const fs::path base = output_root;
     const fs::path pinned_dir = base / "pinned";
+    // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
+    // This ran after the last write until 2026-12-03, so a missing or
+    // malformed tokenizer left a complete weight tree on disk that nothing
+    // could load. The helper creates the pinned dir, builds into it, and
+    // removes it again on failure, so a refusal here costs nothing.
+    // ── tokenizer (byte-level BPE, tokenizer.json) ─────────────────────────
+    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
+    if (fs::exists(tok_path))
+    {
+        TokenizerSpecialPolicy tok_policy;
+        tok_policy.pretokenizer = 7;
+        ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
+            input_dir, pinned_dir,
+            integrity::TokenizerSpecialIds{.bos_required = true,
+                                           .eos_required = true,
+                                           .pad_required = true}, tok_policy));
+    }
+    else if (!SyntheticGeometryAllowed())
+    {
+        return arrow::Status::Invalid("tokenizer.json not found in ", input_dir);
+    }
+
     std::error_code ec;
     fs::create_directories(pinned_dir, ec);
 
@@ -654,22 +676,6 @@ arrow::Status ConvertMistralModel(const std::string &input_dir,
             PinnedSchema::MakeBatch(recs),
             pinned_dir / LayerFile(layer, ".arrow")));
 
-    // ── tokenizer (byte-level BPE, tokenizer.json) ─────────────────────────
-    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
-    if (fs::exists(tok_path))
-    {
-        TokenizerSpecialPolicy tok_policy;
-        tok_policy.pretokenizer = 7;
-        ARROW_RETURN_NOT_OK(integrity::BuildAndVerifyTokenizer(
-            tok_path.string(), pinned_dir,
-            integrity::TokenizerSpecialIds{.bos_required = true,
-                                           .eos_required = true,
-                                           .pad_required = true}, tok_policy));
-    }
-    else if (!SyntheticGeometryAllowed())
-    {
-        return arrow::Status::Invalid("tokenizer.json not found in ", input_dir);
-    }
 
     // ── index ──────────────────────────────────────────────────────────────
     std::vector<long long> moe_layers;

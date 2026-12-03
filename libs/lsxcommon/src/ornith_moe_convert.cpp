@@ -398,6 +398,25 @@ arrow::Status ConvertOrnithMoeModel(const std::string &input_dir,
 
     const fs::path base = fs::path(output_root);
     const fs::path pinned_dir = base / "pinned";
+    // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
+    // This ran after the last write until 2026-12-03, so a missing or
+    // malformed tokenizer left a complete weight tree on disk that nothing
+    // could load. The helper creates the pinned dir, builds into it, and
+    // removes it again on failure, so a refusal here costs nothing.
+    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
+    bool tokenizer_ok = false;
+    if (fs::exists(tok_path)) {
+        TokenizerSpecialPolicy tok_policy;
+        tok_policy.pretokenizer = 5;
+        ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
+            input_dir, pinned_dir,
+            integrity::TokenizerSpecialIds{.bos_required = false,
+                                           .eos_required = true}, tok_policy));
+        tokenizer_ok = true;
+    } else if (!SyntheticGeometryAllowed()) {
+        return arrow::Status::Invalid("tokenizer.json not found in ", input_dir);
+    }
+
     const fs::path router_dir = base / "router";
     const fs::path shared_dir = base / "shared";
     // No mtp/: v1 ships no ballast (design §1.4), so the artifact's mask names
@@ -698,19 +717,6 @@ arrow::Status ConvertOrnithMoeModel(const std::string &input_dir,
     }
     top.total_pinned_tensors = static_cast<int>(total_pinned);
 
-    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
-    bool tokenizer_ok = false;
-    if (fs::exists(tok_path)) {
-        TokenizerSpecialPolicy tok_policy;
-        tok_policy.pretokenizer = 5;
-        ARROW_RETURN_NOT_OK(integrity::BuildAndVerifyTokenizer(
-            tok_path.string(), pinned_dir,
-            integrity::TokenizerSpecialIds{.bos_required = false,
-                                           .eos_required = true}, tok_policy));
-        tokenizer_ok = true;
-    } else if (!SyntheticGeometryAllowed()) {
-        return arrow::Status::Invalid("tokenizer.json not found in ", input_dir);
-    }
 
     {
         std::ostringstream j;

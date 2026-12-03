@@ -566,6 +566,33 @@ arrow::Status ConvertBeamModel(const std::string &input_dir,
 
     const fs::path base = fs::path(output_root);
     const fs::path pinned_dir = base / "pinned";
+    // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
+    // This ran after the last write until 2026-12-03, so a missing or
+    // malformed tokenizer left a complete weight tree on disk that nothing
+    // could load. The helper creates the pinned dir, builds into it, and
+    // removes it again on failure, so a refusal here costs nothing.
+    // Tokenizer: the reference tokenizer emits NO BOS (bos_token is null;
+    // the Harmony template spells <|start|> out), and the pre-tokenizer is the
+    // Qwen2/3 single-run pattern (tokenizer_kind 6).
+    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
+    bool tokenizer_ok = false;
+    if (fs::exists(tok_path)) {
+        TokenizerSpecialPolicy tok_policy;
+        tok_policy.bos_id = -1;
+        tok_policy.pretokenizer = 4;
+        if (top.eos_token_id >= 0) tok_policy.eos_id = top.eos_token_id;
+        if (top.pad_token_id >= 0) tok_policy.pad_id = top.pad_token_id;
+        ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
+            input_dir, pinned_dir,
+            integrity::TokenizerSpecialIds{.bos_required = false,
+                                           .eos_required = true,
+                                           .pad_required = true},
+            tok_policy));
+        tokenizer_ok = true;
+    } else if (!SyntheticGeometryAllowed()) {
+        return arrow::Status::Invalid("tokenizer.json not found in ", input_dir);
+    }
+
     for (const fs::path &d : {base, pinned_dir}) {
         std::error_code ec;
         fs::create_directories(d, ec);
@@ -754,27 +781,6 @@ arrow::Status ConvertBeamModel(const std::string &input_dir,
 
     top.total_pinned_tensors = static_cast<int>(total_pinned);
 
-    // (5) Tokenizer: the reference tokenizer emits NO BOS (bos_token is null;
-    // the Harmony template spells <|start|> out), and the pre-tokenizer is the
-    // Qwen2/3 single-run pattern (tokenizer_kind 6).
-    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
-    bool tokenizer_ok = false;
-    if (fs::exists(tok_path)) {
-        TokenizerSpecialPolicy tok_policy;
-        tok_policy.bos_id = -1;
-        tok_policy.pretokenizer = 4;
-        if (top.eos_token_id >= 0) tok_policy.eos_id = top.eos_token_id;
-        if (top.pad_token_id >= 0) tok_policy.pad_id = top.pad_token_id;
-        ARROW_RETURN_NOT_OK(integrity::BuildAndVerifyTokenizer(
-            tok_path.string(), pinned_dir,
-            integrity::TokenizerSpecialIds{.bos_required = false,
-                                           .eos_required = true,
-                                           .pad_required = true},
-            tok_policy));
-        tokenizer_ok = true;
-    } else if (!SyntheticGeometryAllowed()) {
-        return arrow::Status::Invalid("tokenizer.json not found in ", input_dir);
-    }
 
     // (6) Conversion-time VRAM profile. The routed experts are STREAMED from
     // the host store (277 GB at NVFP4 does not fit the card), so they are

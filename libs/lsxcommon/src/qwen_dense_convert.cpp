@@ -575,6 +575,22 @@ arrow::Status ConvertQwenModel(const std::string &input_path, const std::string 
 
     // Build pinned outputs per layer.
     auto pinned_dir = fs::path(output_root) / "pinned";
+    // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
+    // This ran after the last write until 2026-12-03, so a missing or
+    // malformed tokenizer left a complete weight tree on disk that nothing
+    // could load. The helper creates the pinned dir, builds into it, and
+    // removes it again on failure, so a refusal here costs nothing.
+    // (8) Tokenizer, before any weight is written (mandatory).
+    auto tok_path = fs::path(input_path) / "tokenizer.json";
+    if (!fs::exists(tok_path))
+        return arrow::Status::Invalid("tokenizer.json not found in ", input_path);
+    TokenizerSpecialPolicy tok_policy;
+    tok_policy.pretokenizer = 5;
+    ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
+        input_path, pinned_dir,
+        integrity::TokenizerSpecialIds{.bos_required = false,
+                                       .eos_required = true}, tok_policy));
+
     if (!fs::exists(pinned_dir))
         fs::create_directories(pinned_dir);
 
@@ -901,16 +917,6 @@ arrow::Status ConvertQwenModel(const std::string &input_path, const std::string 
     auto st = WriteQwenModelIndex(output_root, top);
     if (!st.ok()) return st;
 
-    // (8) Build and verify the binary tokenizer (mandatory).
-    auto tok_path = fs::path(input_path) / "tokenizer.json";
-    if (!fs::exists(tok_path))
-        return arrow::Status::Invalid("tokenizer.json not found in ", input_path);
-    TokenizerSpecialPolicy tok_policy;
-    tok_policy.pretokenizer = 5;
-    ARROW_RETURN_NOT_OK(integrity::BuildAndVerifyTokenizer(
-        tok_path.string(), pinned_dir,
-        integrity::TokenizerSpecialIds{.bos_required = false,
-                                       .eos_required = true}, tok_policy));
 
     return arrow::Status::OK();
 }

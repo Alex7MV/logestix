@@ -690,6 +690,33 @@ arrow::Status ConvertXingModel(const std::string &input_dir,
 
     const fs::path base = output_root;
     const fs::path pinned_dir = base / "pinned";
+    // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
+    // This ran after the last write until 2026-12-03, so a missing or
+    // malformed tokenizer left a complete weight tree on disk that nothing
+    // could load. The helper creates the pinned dir, builds into it, and
+    // removes it again on failure, so a refusal here costs nothing.
+    // Tokenizer: SentencePiece-BPE (tokenizer.model). Synthetic fixtures omit
+    // it; a real checkpoint must carry it.
+    const fs::path spm_path = fs::path(input_dir) / "tokenizer.model";
+    if (fs::exists(spm_path))
+    {
+        // Xing spells its specials <_start>/<_end>/<_pad> (tokenizer_config.json
+        // added_tokens_decoder ids 1/2/3) — the LLaMA-style defaults the shared
+        // sp-bpe builder used to assume would resolve to -1 and fail the
+        // integrity gate.
+        ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
+            input_dir, pinned_dir,
+            integrity::TokenizerSpecialIds{.bos_required = true,
+                                           .eos_required = true,
+                                           .pad_required = true},
+            {}, SpSpecialTokens{"<_start>", "<_end>", "<_pad>", "<unk>"},
+            integrity::TokenizerSource::kSentencePiece));
+    }
+    else if (!SyntheticGeometryAllowed())
+    {
+        return arrow::Status::Invalid("tokenizer.model not found in ", input_dir);
+    }
+
     // No mtp/: v1 ships no ballast (design §1.4). The MTP layer is counted in
     // the index (`mtp_tensors`) and not written, so every plane in the tree is
     // one the load path can reach.
@@ -851,26 +878,6 @@ arrow::Status ConvertXingModel(const std::string &input_dir,
         ARROW_RETURN_NOT_OK(WriteBatchOr(DenseNvfp4Schema::MakeBatch(recs),
                                          pinned_dir / LayerFile(layer, "_nvfp4.arrow")));
 
-    // Tokenizer: SentencePiece-BPE (tokenizer.model). Synthetic fixtures omit
-    // it; a real checkpoint must carry it.
-    const fs::path spm_path = fs::path(input_dir) / "tokenizer.model";
-    if (fs::exists(spm_path))
-    {
-        // Xing spells its specials <_start>/<_end>/<_pad> (tokenizer_config.json
-        // added_tokens_decoder ids 1/2/3) — the LLaMA-style defaults the shared
-        // sp-bpe builder used to assume would resolve to -1 and fail the
-        // integrity gate.
-        ARROW_RETURN_NOT_OK(integrity::BuildAndVerifyTokenizerSentencePiece(
-            spm_path.string(), pinned_dir,
-            integrity::TokenizerSpecialIds{.bos_required = true,
-                                           .eos_required = true,
-                                           .pad_required = true},
-            SpSpecialTokens{"<_start>", "<_end>", "<_pad>", "<unk>"}));
-    }
-    else if (!SyntheticGeometryAllowed())
-    {
-        return arrow::Status::Invalid("tokenizer.model not found in ", input_dir);
-    }
 
     // Index.
     std::vector<long long> dense_layers, moe_layers;

@@ -313,6 +313,26 @@ arrow::Status ConvertAliceModel(const std::string &input_dir,
 
     const fs::path base = fs::path(output_root);
     const fs::path pinned_dir = base / "pinned";
+    // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
+    // This ran after the last write until 2026-12-03, so a missing or
+    // malformed tokenizer left a complete weight tree on disk that nothing
+    // could load. The helper creates the pinned dir, builds into it, and
+    // removes it again on failure, so a refusal here costs nothing.
+    // Tokenizer: mandatory for real checkpoints; synthetic fixtures omit it.
+    const fs::path spm_path = fs::path(input_dir) / "tokenizer.model";
+    bool tokenizer_ok = false;
+    if (fs::exists(spm_path)) {
+        ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
+            input_dir, pinned_dir,
+            integrity::TokenizerSpecialIds{.bos_required = true,
+                                           .eos_required = true,
+                                           .pad_required = false},
+            {}, {}, integrity::TokenizerSource::kSentencePiece));
+        tokenizer_ok = true;
+    } else if (!SyntheticGeometryAllowed()) {
+        return arrow::Status::Invalid("tokenizer.model not found in ", input_dir);
+    }
+
     const fs::path experts_dir = base / "experts";
     // No mtp/: v1 ships no ballast (design §1.4). The MTP head is counted and
     // dropped, so every plane in the tree is one the load path reaches and the
@@ -533,19 +553,6 @@ arrow::Status ConvertAliceModel(const std::string &input_dir,
     total_pinned += static_cast<int64_t>(E) * 3;  // expert tensors
     top.total_pinned_tensors = static_cast<int>(total_pinned);
 
-    // Tokenizer: mandatory for real checkpoints; synthetic fixtures omit it.
-    const fs::path spm_path = fs::path(input_dir) / "tokenizer.model";
-    bool tokenizer_ok = false;
-    if (fs::exists(spm_path)) {
-        ARROW_RETURN_NOT_OK(integrity::BuildAndVerifyTokenizerSentencePiece(
-            spm_path.string(), pinned_dir,
-            integrity::TokenizerSpecialIds{.bos_required = true,
-                                           .eos_required = true,
-                                           .pad_required = false}));
-        tokenizer_ok = true;
-    } else if (!SyntheticGeometryAllowed()) {
-        return arrow::Status::Invalid("tokenizer.model not found in ", input_dir);
-    }
 
     // VRAM profile.
     VramGeometry vg;

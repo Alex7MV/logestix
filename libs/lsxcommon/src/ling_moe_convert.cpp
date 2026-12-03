@@ -617,6 +617,31 @@ arrow::Status ConvertLingModel(const std::string &input_dir,
 
     const fs::path base = fs::path(output_root);
     const fs::path pinned_dir = base / "pinned";
+    // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
+    // This ran after the last write until 2026-12-03, so a missing or
+    // malformed tokenizer left a complete weight tree on disk that nothing
+    // could load. The helper creates the pinned dir, builds into it, and
+    // removes it again on failure, so a refusal here costs nothing.
+    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
+    bool tokenizer_ok = false;
+    if (fs::exists(tok_path)) {
+        TokenizerSpecialPolicy tok_policy;
+        tok_policy.bos_id = -1;
+        tok_policy.pretokenizer = 3;  // Ling letter-run pattern (kind 5)
+        if (top.eos_id >= 0) tok_policy.eos_id = top.eos_id;
+        if (top.pad_id >= 0) tok_policy.pad_id = top.pad_id;
+        ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
+            input_dir, pinned_dir,
+            integrity::TokenizerSpecialIds{.bos_required = false,
+                                           .eos_required = true,
+                                           .pad_required = true},
+            tok_policy));
+        tokenizer_ok = true;
+    } else if (!synth) {
+        return arrow::Status::Invalid("tokenizer.json not found in ",
+                                      input_dir);
+    }
+
     const fs::path router_dir = base / "router";
     const fs::path shared_dir = base / "shared";
     for (const fs::path &d : {base, pinned_dir, router_dir, shared_dir}) {
@@ -858,25 +883,6 @@ arrow::Status ConvertLingModel(const std::string &input_dir,
             DenseNvfp4Schema::MakeBatch(recs),
             shared_dir / absl::StrCat("layer_", layer, "_nvfp4.arrow")));
 
-    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
-    bool tokenizer_ok = false;
-    if (fs::exists(tok_path)) {
-        TokenizerSpecialPolicy tok_policy;
-        tok_policy.bos_id = -1;
-        tok_policy.pretokenizer = 3;  // Ling letter-run pattern (kind 5)
-        if (top.eos_id >= 0) tok_policy.eos_id = top.eos_id;
-        if (top.pad_id >= 0) tok_policy.pad_id = top.pad_id;
-        ARROW_RETURN_NOT_OK(integrity::BuildAndVerifyTokenizer(
-            tok_path.string(), pinned_dir,
-            integrity::TokenizerSpecialIds{.bos_required = false,
-                                           .eos_required = true,
-                                           .pad_required = true},
-            tok_policy));
-        tokenizer_ok = true;
-    } else if (!synth) {
-        return arrow::Status::Invalid("tokenizer.json not found in ",
-                                      input_dir);
-    }
 
     VramGeometry vg;
     vg.hidden_dim = top.hidden;

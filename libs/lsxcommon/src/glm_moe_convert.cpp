@@ -526,6 +526,23 @@ arrow::Status ConvertGlmModel(
     // Mandatory layout: all converted artifacts live under <root>/logestix
     // (model.index.json, pinned/, experts/), mirroring the Qwen pipeline.
     fs::path log_root = output_root;
+    // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
+    // This ran after the last write until 2026-12-03, so a missing or
+    // malformed tokenizer left a complete weight tree on disk that nothing
+    // could load. The helper creates the pinned dir, builds into it, and
+    // removes it again on failure, so a refusal here costs nothing.
+    // (8) Tokenizer, before any weight is written (mandatory).
+    auto tokenizer_json = fs::path(input_path) / "tokenizer.json";
+    if (!fs::exists(tokenizer_json))
+        return arrow::Status::Invalid("tokenizer.json not found in ",
+                                      input_path);
+    TokenizerSpecialPolicy tok_policy;
+    tok_policy.pretokenizer = 6;
+    ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
+        input_path, log_root / "pinned",
+        integrity::TokenizerSpecialIds{.bos_required = true,
+                                       .eos_required = true}, tok_policy));
+
     fs::create_directories(log_root);
 
     auto model = lsxcommon::scan_directory(input_path);
@@ -816,18 +833,6 @@ arrow::Status ConvertGlmModel(
         static_cast<int64_t>(pinned_tensors.size()),
         static_cast<int64_t>(experts_processed),
         log_root);
-
-    // (8) Build and verify the binary tokenizer (mandatory).
-    auto tokenizer_json = fs::path(input_path) / "tokenizer.json";
-    if (!fs::exists(tokenizer_json))
-        return arrow::Status::Invalid("tokenizer.json not found in ",
-                                      input_path);
-    TokenizerSpecialPolicy tok_policy;
-    tok_policy.pretokenizer = 6;
-    ARROW_RETURN_NOT_OK(integrity::BuildAndVerifyTokenizer(
-        tokenizer_json.string(), log_root / "pinned",
-        integrity::TokenizerSpecialIds{.bos_required = true,
-                                       .eos_required = true}, tok_policy));
 
     lsxcommon::log::info(absl::StrCat(
         "Done — ", pinned_processed, " pinned tensors, ", experts_processed,

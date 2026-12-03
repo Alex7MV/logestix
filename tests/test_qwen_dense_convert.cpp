@@ -8,6 +8,7 @@
 #include <arrow/io/file.h>
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <cstdint>
 #include <map>
 
@@ -103,6 +104,35 @@ TEST_CASE("Qwen converter builds logestix-qwen index and filters MTP/Visual")
     // per-layer
     CHECK(exists(tmp / "pinned" / "layer_0.arrow"));
     CHECK(exists(tmp / "pinned" / "layer_0_nvfp4.arrow"));
+
+    remove_all(tmp);
+}
+
+TEST_CASE("Qwen converter refuses a broken tokenizer before it writes a tree")
+{
+    // Measured 2026-12-03: 31 of 47 converters built the tokenizer AFTER their
+    // last write, so a checkpoint with a good config and a broken tokenizer.json
+    // left a complete weight tree on disk and then failed — a directory that
+    // looks like a converted model and cannot be loaded. The contract now is the
+    // other order: nothing is written.
+    using namespace std::filesystem;
+    auto tmp = temp_directory_path() / "qwen_conv_tokbad";
+    remove_all(tmp);
+    create_directories(tmp);
+    const auto out = tmp / "out";
+
+    auto tensors = qwentest::BuildSyntheticQwenModel();
+    qwentest::WriteSafetensors(tmp, "model.safetensors", tensors);
+    qwentest::WriteConfig(tmp);
+    std::ofstream(tmp / "tokenizer.json") << "{ not a tokenizer";
+
+    const auto st = ConvertQwenModel(tmp.string(), out.string());
+    REQUIRE_FALSE(st.ok());
+    // Only "started" must be distinguishable from "finished" — and it must not
+    // even be that: the pinned dir is created by the helper and removed on
+    // failure, and no layer file exists.
+    CHECK_FALSE(exists(out / "pinned" / "layer_0.arrow"));
+    CHECK_FALSE(exists(out / "model.index.json"));
 
     remove_all(tmp);
 }

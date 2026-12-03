@@ -40,6 +40,41 @@ arrow::Status BuildAndVerifyTokenizerSentencePiece(
     const TokenizerSpecialIds &required_specials,
     const SpSpecialTokens &specials = {});
 
+// The ONE entry point a converter should call, and it must be called BEFORE the
+// first weight write.
+//
+// Measured 2026-12-03: 31 of 47 converters called BuildAndVerifyTokenizer after
+// their last write, so a complete weight tree could land on disk and then fail
+// on a missing or malformed tokenizer.json — a directory that looks like a
+// product and cannot be loaded. A static guard was tried first and abandoned:
+// "the earliest write marker in this file" is wrong in both directions (helpers
+// defined above the converter count as writes; a converter that writes through
+// Save* helpers has no marker at all).
+//
+// So the class of failure is removed at the one place that can: this helper
+// creates `pinned_dir`, builds into it, and on failure REMOVES it again rather
+// than leaving an empty tree that looks started.
+//
+// Which source it reads. kAuto is "tokenizer.json, else tokenizer.model", which
+// is right for the 29 byte-level-BPE families. A family whose checkpoint carries
+// a SentencePiece model must say kSentencePiece: "a tokenizer.json exists" is not
+// the same question as "this family's tokenizer is the byte-level BPE bridge",
+// and silently taking the wrong one builds an artifact whose tokenizer disagrees
+// with every golden in its suite (alice, xing).
+//
+// Neither file present is an error that names BOTH, because
+// "IOError: cannot open <path>" on a path nobody typed is what this replaces.
+// The tiktoken families (kimi, inkling) have their own bridge and do not call
+// this at all.
+enum class TokenizerSource { kAuto, kSentencePiece };
+
+arrow::Status PrepareTokenizerBeforeWrite(
+    const std::string &input_dir, const std::filesystem::path &pinned_dir,
+    const TokenizerSpecialIds &required_specials,
+    const TokenizerSpecialPolicy &policy = {},
+    const SpSpecialTokens &spm_specials = {},
+    TokenizerSource source = TokenizerSource::kAuto);
+
 // ── Source integrity ──
 
 // Raw-read every tensor at its header-claimed offsets; confirm byte size.

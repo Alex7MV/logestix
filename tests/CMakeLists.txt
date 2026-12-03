@@ -47,8 +47,12 @@ add_test(NAME test_fast_load COMMAND test_fast_load)
 
 # ── Safetensors descriptor layer (TensorInfo validation + reader) ──────
 # Host-only: synthetic shards under the temp dir, no GPU. Owns the validated
-# reader every converter calls.
-lsx_add_test(NAME test_safetensors LINK lsxcommon)
+# reader every converter calls, and the tokenizer-before-write contract (which
+# lives with the integrity helpers rather than in a new scanner: a static scan
+# for "write marker before BuildAndVerifyTokenizer" measured wrong in both
+# directions, 2026-12-03).
+lsx_add_test(NAME test_safetensors LINK lsxcommon
+    DEFINE TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 
 # ── Shared converter write helpers (host-only, synthetic batches) ──────
 lsx_add_test(NAME test_converter_helpers LINK lsxcommon)

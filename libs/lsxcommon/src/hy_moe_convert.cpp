@@ -501,6 +501,38 @@ arrow::Status ConvertHyMoeModelWithSpec(const std::string &input_dir,
 
     const fs::path base = fs::path(output_root);
     const fs::path pinned_dir = base / "pinned";
+    // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
+    // This ran after the last write until 2026-12-03, so a missing or
+    // malformed tokenizer left a complete weight tree on disk that nothing
+    // could load. The helper creates the pinned dir, builds into it, and
+    // removes it again on failure, so a refusal here costs nothing.
+    // Tokenizer: mandatory for real checkpoints; synthetic fixtures may
+    // omit it (recorded in the index). The chat template spells the BOS marker
+    // out as text, so the reference tokenizer must NOT auto-prepend BOS. The
+    // pre-tokenizer is the digit-run / CJK / 6-alternative GPT-2 family
+    // (tokenizer_kind 0, the default policy).
+    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
+    bool tokenizer_ok = false;
+    if (fs::exists(tok_path)) {
+        TokenizerSpecialPolicy tok_policy;
+        tok_policy.bos_id = -1;
+        tok_policy.pretokenizer = 0;
+        // This vocabulary has no single-byte token for CR or for the 13
+        // UTF-8-illegal lead bytes; the reference tokenizer drops "\r".
+        tok_policy.drop_unmapped_bytes = 1;
+        if (top.eos_token_id >= 0) tok_policy.eos_id = top.eos_token_id;
+        if (top.pad_token_id >= 0) tok_policy.pad_id = top.pad_token_id;
+        ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
+            input_dir, pinned_dir,
+            integrity::TokenizerSpecialIds{.bos_required = false,
+                                           .eos_required = true,
+                                           .pad_required = true},
+            tok_policy));
+        tokenizer_ok = true;
+    } else if (!SyntheticGeometryAllowed()) {
+        return arrow::Status::Invalid("tokenizer.json not found in ", input_dir);
+    }
+
     const fs::path router_dir = base / "router";
     const fs::path shared_dir = base / "shared";
     for (const fs::path &d : {base, pinned_dir, router_dir, shared_dir}) {
@@ -709,32 +741,6 @@ arrow::Status ConvertHyMoeModelWithSpec(const std::string &input_dir,
 
     top.total_pinned_tensors = static_cast<int>(total_pinned);
 
-    // (5) Tokenizer: mandatory for real checkpoints; synthetic fixtures may
-    // omit it (recorded in the index). The chat template spells the BOS marker
-    // out as text, so the reference tokenizer must NOT auto-prepend BOS. The
-    // pre-tokenizer is the digit-run / CJK / 6-alternative GPT-2 family
-    // (tokenizer_kind 0, the default policy).
-    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
-    bool tokenizer_ok = false;
-    if (fs::exists(tok_path)) {
-        TokenizerSpecialPolicy tok_policy;
-        tok_policy.bos_id = -1;
-        tok_policy.pretokenizer = 0;
-        // This vocabulary has no single-byte token for CR or for the 13
-        // UTF-8-illegal lead bytes; the reference tokenizer drops "\r".
-        tok_policy.drop_unmapped_bytes = 1;
-        if (top.eos_token_id >= 0) tok_policy.eos_id = top.eos_token_id;
-        if (top.pad_token_id >= 0) tok_policy.pad_id = top.pad_token_id;
-        ARROW_RETURN_NOT_OK(integrity::BuildAndVerifyTokenizer(
-            tok_path.string(), pinned_dir,
-            integrity::TokenizerSpecialIds{.bos_required = false,
-                                           .eos_required = true,
-                                           .pad_required = true},
-            tok_policy));
-        tokenizer_ok = true;
-    } else if (!SyntheticGeometryAllowed()) {
-        return arrow::Status::Invalid("tokenizer.json not found in ", input_dir);
-    }
 
     // (6) Conversion-time VRAM profile. Every routed expert is resident on the
     // device (this family's expert set is ~16 GiB at NVFP4), so they are
