@@ -1,6 +1,7 @@
 #include "lsxcommon/qwen_dense_arena.h"
 
 #include <algorithm>
+#include <cstdint>
 
 namespace lsxcommon::qwen {
 
