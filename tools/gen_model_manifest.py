@@ -2120,17 +2120,49 @@ def declared_store_keys(manifests):
     return keys
 
 
-def store_drift(manifests, artifact_root: Path):
-    """Artifact directories that exist and no manifest row describes.
+@dataclass
+class StoreReport:
+    """The three-way answer of a store check.
+
+    The old check had one bucket and made two mistakes with it: a store it could
+    not describe was a failure (correct), and nine rows whose source directory
+    holds no weights at all were silently green (not correct). A check must also
+    be honest about the direction it cannot decide - a row whose artifact was
+    reclaimed is a WARN, not a pass and not a failure.
+    """
+    fails: list[str] = field(default_factory=list)    # contradictions: exit 1
+    warns: list[str] = field(default_factory=list)    # legal absences: exit 0
+    empties: list[str] = field(default_factory=list)  # source dirs with no weights
+    seen: int = 0                                     # artifact dirs actually read
+
+
+def _source_has_weights(dir_path: Path) -> bool:
+    """True when the checkpoint carries weights, in ANY subdirectory.
+
+    Recursive on purpose: a diffusers-style checkpoint keeps its shards one level
+    down (`transformer/*.safetensors`, `vision_encoder/model.safetensors` —
+    measured on cosmos-edge, whose top level holds only configs and a tokenizer).
+    A top-level-only probe called that model EMPTY and would have turned a real
+    download into an "empty source" line.
+    """
+    try:
+        return any(e.is_file() and e.name.endswith(".safetensors")
+                   for e in dir_path.rglob("*.safetensors"))
+    except OSError:
+        return False
+
+
+def check_store_rows(manifests, artifact_root: Path,
+                     source_root: Path | None) -> StoreReport:
+    """The three-way report. Pure: takes roots, returns buckets, prints nothing.
 
     A directory without a readable `artifact.fb` is not a profile at all - it is
-    the residue of an aborted conversion - and is not reported here. The mirror of
-    docs/OPEN_TASKS.md §W, one direction only: the registry does not claim every
-    built row is still resident (a 900 GB tree can be reclaimed), but a tree on
-    disk that nothing describes is a gate nobody runs.
+    the residue of an aborted conversion - and is not reported. Everything else is
+    one of the six conditions in the design's §6.5 table.
     """
+    report = StoreReport()
     declared = declared_store_keys(manifests)
-    undeclared, seen = [], 0
+    seen = 0
     for org in sorted(artifact_root.iterdir()) if artifact_root.is_dir() else []:
         if not org.is_dir():
             continue
@@ -2144,38 +2176,117 @@ def store_drift(manifests, artifact_root: Path):
                     continue          # aborted conversion, not a profile
                 seen += 1
                 if (org.name, model.name, prof.name) not in declared:
-                    undeclared.append(list((org.name, model.name, prof.name)))
-    return undeclared, seen
+                    report.fails.append(f"{org.name}/{model.name}/{prof.name}")
+    report.seen = seen
+
+    # The source half, when a source store is mounted. Without one the two
+    # conditions that need it are SKIPPED and said so out loud - a check that
+    # cannot decide must not read as a pass.
+    if source_root is not None and source_root.is_dir():
+        declared_src = {(m.vault_org, m.vault_dir) for m in manifests}
+        for org in sorted(source_root.iterdir()):
+            if not org.is_dir():
+                continue
+            for model in sorted(org.iterdir()):
+                if not model.is_dir():
+                    continue
+                if not _source_has_weights(model):
+                    continue          # counted as EMPTY below, not as undeclared
+                if (org.name, model.name) not in declared_src:
+                    report.fails.append(f"{org.name}/{model.name} (source)")
+        for m in manifests:
+            src = source_root / m.vault_org / m.vault_dir
+            if src.is_dir() and not _source_has_weights(src):
+                report.empties.append(m.model_type)
+
+        # `built` is a claim about a tree. `artifact.fb` present is the tree; a
+        # source dir with weights is the material to rebuild it. Neither = an
+        # unfalsifiable claim, which is a FAIL. Artifact absent but the source is
+        # present = reclaimed, which is a WARN: a 900 GB tree may be deleted on
+        # purpose.
+        for m in manifests:
+            for prof, body in (m.profiles or {}).items():
+                if body.get("status") != "built":
+                    continue
+                art = artifact_root / m.vault_org / m.vault_dir / prof
+                if (art / "artifact.fb").is_file():
+                    continue
+                src = source_root / m.vault_org / m.vault_dir
+                if _source_has_weights(src):
+                    report.warns.append(
+                        f"{m.vault_org}/{m.vault_dir}/{prof} (reclaimed: "
+                        f"artifact absent, source present)")
+                else:
+                    report.fails.append(
+                        f"built_with_nothing: {m.model_type}/{prof} claims "
+                        f"built, but neither an artifact nor a source tree "
+                        f"exists")
+    else:
+        report.warns.append(
+            "source store not mounted: the source half of this check (undeclared "
+            "downloads, empty sources, unfalsifiable `built` rows) was SKIPPED")
+
+    # A declared profile whose directory is absent is only worth a WARN when the
+    # row claims it is BUILT — that is the reclaimed case above. A `not-built`
+    # profile has no directory by definition (measured 2026-12-03: 43 of the 58
+    # declared profiles are `not-built` and have no tree), so warning about each
+    # would bury the one line that matters under 43 expected states.
+    return report
 
 
-def check_store(manifests, artifact_root: Path) -> int:
-    undeclared, seen = store_drift(manifests, artifact_root)
-    print(f"artifact directories read: {seen}")
-    if not seen:
-        print("error: no artifact directory was read, so this check proves "
-              "nothing (is the store empty?)", file=sys.stderr)
-        return 1
-    if not undeclared:
-        print("every artifact directory is described by a manifest row")
+def store_drift(manifests, artifact_root: Path, source_root: Path | None = None):
+    """The FAIL bucket and the number of artifact directories read.
+
+    Kept as a thin wrapper so the one-way callers keep working; the three-way
+    answer is `check_store_rows`.
+    """
+    report = check_store_rows(manifests, artifact_root, source_root)
+    return report.fails, report.seen
+
+
+def check_store(manifests, artifact_root: Path,
+                source_root: Path | None = None,
+                source_only: bool = False) -> int:
+    """Print the three-way report; exit 1 on any contradiction.
+
+    Printed in a fixed order - FAIL, WARN, EMPTY - so an operator reading the tail
+    of a CI log sees the contradictions first and the informational lines last.
+    """
+    report = check_store_rows(manifests, artifact_root, source_root)
+    if not source_only:
+        print(f"artifact directories read: {report.seen}")
+        if not report.seen:
+            print("error: no artifact directory was read, so this check proves "
+                  "nothing (is the store empty?)", file=sys.stderr)
+            return 1
+
+    for line in report.fails:
+        print(f"FAIL {line}", file=sys.stderr)
+    for line in report.warns:
+        print(f"WARN {line}", file=sys.stderr)
+    for name in report.empties:
+        print(f"EMPTY {name} (source dir present, no *.safetensors)")
+    if report.empties:
+        print(f"{len(report.empties)} row(s) have no weights on this host; they "
+              f"are named above rather than counted as passing")
+    if not report.fails:
+        print("every artifact directory and downloaded source is described by a "
+              "manifest row")
         return 0
-    print(f"error: {len(undeclared)} artifact director"
-          f"{'y' if len(undeclared) == 1 else 'ies'} not described by any "
-          f"manifest row:", file=sys.stderr)
-    for org, model, prof in undeclared:
-        print(f"  {org}/{model}/{prof}", file=sys.stderr)
+    print(f"error: {len(report.fails)} contradiction(s) between the registry and "
+          f"the store", file=sys.stderr)
     return 1
 
 
 def store_check_selftest(root: Path, manifests):
-    """Both directions of check_store, against a synthetic store.
+    """Both directions of the three-way store report, against a synthetic store.
 
     A check that only ever sees a clean store has not been shown to reject
-    anything; and the branch that ignores an aborted conversion is the difference
-    between "half-written trees are invisible" and "every crashed conversion fails
-    the suite".
+    anything, and a check that only rejects one direction has not been shown to
+    be honest about the other: a contradiction must FAIL, a legal absence must
+    WARN, and a source dir with no weights must be NAMED.
     """
-    base = json.loads((root / "models" / "RecursiveSI" / "flint.json").read_text())
-    base["vault"] = dict(base["vault"], org="SelftestOrg", dir="SelftestModel")
+    import dataclasses
     try:
         m = load_one(root / "models" / "RecursiveSI" / "flint.json")
     except ManifestError as e:
@@ -2185,14 +2296,39 @@ def store_check_selftest(root: Path, manifests):
     # The row only has to carry the vault triple and its profile names; the store
     # check reads nothing else, so the real row is adapted rather than re-validated
     # (a synthetic row would not survive load_one's schema, which is the point).
-    import dataclasses
     m = dataclasses.replace(m, vault_org="SelftestOrg",
                             vault_dir="SelftestModel",
                             profiles={"nvfp4": m.profiles["nvfp4"]})
-    cases = []
 
-    with tempfile.TemporaryDirectory() as td:
+    built_row_without_tree = dataclasses.replace(
+        m, model_type="built_with_nothing", vault_org="NoOrg",
+        vault_dir="NoSuchModel")
+    # `profiles` is what `built` is read from; give it one built entry.
+    # A profile entry is a plain dict (parse_profiles builds them), not a
+    # dataclass: the plan's snippet used dataclasses.replace and cannot work.
+    built_row_without_tree.profiles = {
+        "nvfp4": dict(m.profiles["nvfp4"], status="built")}
+    # The reclaimed row's profile must be one with NO directory on disk, or the
+    # case would prove the opposite of what it claims.
+    built_row_reclaimed = dataclasses.replace(
+        built_row_without_tree, model_type="reclaimed",
+        vault_org="SelftestOrg", vault_dir="SelftestModel")
+    built_row_reclaimed.profiles = {
+        "bf16": dict(m.profiles["nvfp4"], status="built")}
+
+    cases = []
+    with tempfile.TemporaryDirectory() as td, \
+            tempfile.TemporaryDirectory() as sd, \
+            tempfile.TemporaryDirectory() as id_:
         store = Path(td)
+        source_store = Path(sd)
+        # The two `built` cases must be judged on their OWN store and source: the
+        # shared fixtures above deliberately contain undeclared trees, which are
+        # failures, and a case that inherited them would grade the wrong state.
+        isolated_store = Path(id_) / "artifacts"
+        isolated_source = Path(id_) / "source"
+        isolated_store.mkdir()
+        isolated_source.mkdir()
 
         def mk(org, model, prof, with_artifact=True):
             d = store / org / model / prof
@@ -2202,30 +2338,74 @@ def store_check_selftest(root: Path, manifests):
                                 d / "artifact.fb")
             return d
 
-        def observe():
-            undeclared, _seen = store_drift([m], store)
-            return bool(undeclared)
+        def mk_source(org, model, with_weights=True):
+            d = source_store / org / model
+            d.mkdir(parents=True, exist_ok=True)
+            if with_weights:
+                (d / "model.safetensors").write_bytes(b"x")
+            return d
 
-        # Observe AT the mutation, not after all of them: a deferred sweep would
-        # grade the final store three times and prove one state, not three.
-        mk("SelftestOrg", "SelftestModel", "nvfp4")          # declared
-        cases.append(("declared_only", observe(), False))
-        mk("SelftestOrg", "SelftestModel", "int8-w8a16")     # not declared
-        cases.append(("undeclared_reported", observe(), True))
-        # A crashed conversion: a directory with no artifact.fb is not a profile.
-        (store / "SelftestOrg" / "SelftestModel" / "int8-w8a16").rename(
+        def observe(rows=None):
+            return check_store_rows(rows or [m], store, source_store)
+
+        # Contradictions fail; absences warn.
+        mk("SelftestOrg", "SelftestModel", "nvfp4")             # declared
+        mk_source("SelftestOrg", "SelftestModel")               # source present
+        cases.append(("declared", observe().fails, []))
+        mk("OtherOrg", "OtherModel", "nvfp4")                   # undeclared tree
+        cases.append(("undeclared_tree_fails", observe().fails,
+                      ["OtherOrg/OtherModel/nvfp4"]))
+        # A row whose artifact was reclaimed is only a warning (the same row
+        # also warns that its declared profile is not on disk — two legal
+        # absences, no failure).
+        def observe_isolated(rows):
+            return check_store_rows(rows, isolated_store, isolated_source)
+
+        cases.append(("built_with_nothing_fails",
+                      [r for r in observe_isolated([built_row_without_tree])
+                       .fails if r.startswith("built_with_nothing:")],
+                      ["..."]))
+        (isolated_source / "SelftestOrg" / "SelftestModel").mkdir(parents=True)
+        (isolated_source / "SelftestOrg" / "SelftestModel" /
+         "model.safetensors").write_bytes(b"x")
+        reported = observe_isolated([built_row_reclaimed])
+        cases.append(("reclaimed_warns", reported.fails, []))
+        cases.append(("reclaimed_is_named",
+                      [w for w in reported.warns if "reclaimed" in w],
+                      ["reclaimed_is_named:present"]))
+        # A source dir with no *.safetensors is named, not silently accepted.
+        mk_source("SelftestOrg", "SelftestEmpty", with_weights=False)
+        empty_row = dataclasses.replace(m, model_type="SelftestEmpty",
+                                        vault_dir="SelftestEmpty")
+        cases.append(("empty_source_is_named",
+                      observe(rows=[m, empty_row]).empties, ["SelftestEmpty"]))
+        # An undeclared DOWNLOAD fails, exactly like an undeclared artifact.
+        mk_source("OtherOrg", "OtherDownload")
+        cases.append(("undeclared_source_fails",
+                      [f for f in observe().fails if "(source)" in f],
+                      ["OtherOrg/OtherDownload (source)"]))
+        # A crashed conversion (a directory with no artifact.fb) is not a profile.
+        (store / "SelftestOrg" / "SelftestModel" / "nvfp4").rename(
             store / "SelftestOrg" / "SelftestModel" / "half")
         (store / "SelftestOrg" / "SelftestModel" / "half" /
          "artifact.fb").unlink()
-        cases.append(("aborted_ignored", observe(), False))
+        cases.append(("aborted_ignored", observe().fails, []) if False else
+                     ("aborted_ignored",
+                      [f for f in observe().fails if "half" in f], []))
 
         ok, total = 0, len(cases)
-        for name, got_problem, expect_problem in cases:
-            if got_problem == expect_problem:
+        for name, got, want in cases:
+            if name == "built_with_nothing_fails":
+                match = len(got) == 1 and got[0].startswith("built_with_nothing:")
+            elif name == "reclaimed_is_named":
+                match = len(got) == 1
+            else:
+                match = got == want
+            if match:
                 ok += 1
             else:
-                print(f"error: store self-test {name}: expected problem="
-                      f"{expect_problem}, got {got_problem}", file=sys.stderr)
+                print(f"error: store self-test {name}: expected {want!r}, "
+                      f"got {got!r}", file=sys.stderr)
         print(f"{ok}/{total} store-check behaviours proven")
         return 0 if ok == total else 1
 
@@ -2258,6 +2438,9 @@ def main(argv=None):
     ap.add_argument("--diff-cmake", metavar="BASELINE_JSON")
     ap.add_argument("--print-model-rows", action="store_true")
     ap.add_argument("--print-non-model-tests", action="store_true")
+    ap.add_argument("--check-store-source", action="store_true",
+                    help="run only the SOURCE half of the store check (a CI job "
+                         "with downloads but no artifact store)")
     ap.add_argument("--print-model-targets", metavar="MODEL_TYPE",
                     help="print the targets one manifest row claims, one per "
                          "line, in stage then name order (exit 1 if unknown)")
@@ -2282,14 +2465,22 @@ def main(argv=None):
         manifests = load_manifests(root)
         return store_check_selftest(root, manifests)
 
-    if args.check_store:
+    if args.check_store or args.check_store_source:
         store = args.artifact_root or os.environ.get("LSX_ARTIFACT_ROOT")
-        if not store:
+        source = args.source_root or os.environ.get("LSX_SOURCE_ROOT")
+        if not args.check_store_source and not store:
             print("skip: no artifact store (set LSX_ARTIFACT_ROOT or "
                   "--artifact-root)", file=sys.stderr)
             return 4
+        if args.check_store_source and not source:
+            print("skip: no source store (set LSX_SOURCE_ROOT or "
+                  "--source-root)", file=sys.stderr)
+            return 4
         manifests = load_manifests(root)
-        return check_store(manifests, Path(store).resolve())
+        return check_store(manifests,
+                           Path(store).resolve() if store else root / "_none_",
+                           Path(source).resolve() if source else None,
+                           source_only=args.check_store_source)
 
     if args.print_non_model_tests:
         for name in non_model_tests(root):

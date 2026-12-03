@@ -359,6 +359,32 @@ TEST_CASE("manifest sync: the source path a row names holds its checkpoint",
     REQUIRE(checked > 0);
 }
 
+TEST_CASE("manifest sync: a `built` row with no tree is a WARN, not a pass "
+          "and not a failure",
+          "[manifest][fast]")
+{
+    // `--check-store` had ONE bucket, so it was red for a missing manifest row
+    // and green for a row whose 900 GB tree had been deleted. The three-way
+    // report separates the two, and this case pins the C++ view to it so the
+    // Python classification cannot drift from the C++ one: a row claiming
+    // `built` whose artifact directory is absent while its source is present is
+    // RECLAIMED (a warning), and the same row with neither tree is an
+    // unfalsifiable claim (a failure).
+    //
+    // The generator is the only side that can answer it (it reads `profiles`),
+    // so the case runs the generator's self-test, which constructs exactly those
+    // two rows on a synthetic store.
+    const auto [rc, out] = RunGenerator("--store-self-test");
+    INFO("store self-test output:\n" << out);
+    CHECK(rc == 0);
+    CHECK(out.find("store-check behaviours proven") != std::string::npos);
+
+    // And it must be the THREE-WAY report: the self-test names all of them, so a
+    // regression that collapses the buckets again shows up here as a missing
+    // case rather than as a silently shorter list.
+    CHECK(out.find("8/8") != std::string::npos);
+}
+
 TEST_CASE("manifest sync: ModelRoot resolves the ARTIFACT, not the checkpoint",
           "[manifest][fast]")
 {
