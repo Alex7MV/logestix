@@ -25,8 +25,11 @@ constexpr uint64_t kI8Sym = 1ull << 3;
 constexpr uint64_t kMxFp8 = 1ull << 4;
 constexpr uint64_t kNvFp4 = 1ull << 5;
 
+} // namespace
+
 // The CLI spelling of the pipelines a refusal can name, so the operator's next
-// command is derivable from the message.
+// command is derivable from the message. Public (not file-local) because the
+// preflight reports the resolved pipeline and must not grow a second switch.
 const char *PipelineLabel(Pipeline p)
 {
     switch (p) {
@@ -87,8 +90,6 @@ const char *PipelineLabel(Pipeline p)
     }
     return "this";
 }
-
-} // namespace
 
 PipelineKind PipelineKindOf(Pipeline p)
 {

@@ -6,6 +6,7 @@
 #include "lsxstorage/roots.h"
 #include "codec_profiles.h"
 #include "model_identity.h"
+#include "preflight.h"
 #include "lsxcommon/glm_moe_flash_convert.h"
 #include "lsxcommon/core.h"
 #include "lsxcommon/common.h"
@@ -89,6 +90,20 @@ ABSL_FLAG(std::string, codec_profile, "",
           "native codec profile to produce: bf16 | nvfp4 | int8-w8a16. Every "
           "artifact writes artifact.fb declaring the codecs it uses; empty "
           "keeps the family's historical layout.");
+ABSL_FLAG(bool, plan, false,
+          "check a conversion without reading any weights: source class, "
+          "tokenizer, shard inventory, target state, space; exit 0 when the "
+          "conversion could run. Does not check the model's SIZE sibling — "
+          "the converter's own geometry gate answers that, from headers only.");
+ABSL_FLAG(bool, allow_unregistered, false,
+          "admit a checkpoint with no models/<org>/<model>.json row, writing a "
+          "scratch artifact to --output (fixtures, spike conversions). An "
+          "explicit --codec-profile still requires a row: only the registry "
+          "knows where a store artifact belongs.");
+ABSL_FLAG(bool, force, false,
+          "overwrite a target directory that already holds a published "
+          "artifact.fb (the expected use is a re-conversion after a converter "
+          "fix). It waives the target's state and nothing else.");
 ABSL_FLAG(bool, repack_shared, false, "re-pack shared experts into shared_experts.arrow");
 ABSL_FLAG(bool, repack_experts, false, "re-pack routed experts (fp4 passthrough)");
 ABSL_FLAG(std::string, tokenizer, "", "build tokenizer Arrow files from tokenizer.json");
@@ -235,12 +250,16 @@ int main(int argc, char* argv[]) {
     // before absl::ParseCommandLine consumes argv.
     auto normalized = lsxcommon::cli::NormalizeGenerationArgv(argc, argv);
     // absl only spells flags with underscores, but the documented interface is
-    // `--codec-profile` (the codec-profile contract, design §2.6). Accept both
-    // rather than make the design document wrong.
+    // hyphenated: `--codec-profile` (the codec-profile contract, design §2.6),
+    // `--allow-unregistered` (design §6.1.6). Accept both rather than make the
+    // design document wrong.
     for (auto &arg : normalized) {
         if (arg.rfind("--codec-profile", 0) == 0)
             arg.replace(0, std::strlen("--codec-profile"),
                         "--codec_profile");
+        else if (arg.rfind("--allow-unregistered", 0) == 0)
+            arg.replace(0, std::strlen("--allow-unregistered"),
+                        "--allow_unregistered");
     }
     std::vector<char*> argv_ptrs;
     argv_ptrs.reserve(normalized.size());
@@ -566,14 +585,67 @@ int main(int argc, char* argv[]) {
     // Generation path execution option. Resolved prompt (or the default
     // blueprint prompt) is encoded through the model tokenizer and handed to
     // the single end-to-end cudaStream_t Prefill->Decode autogeneration loop.
-    if (resolution.pipeline == lsxforge::Pipeline::kGenerate) {
-        lsxcommon::runtime::GenerationCliArgs args;
+    if (resolution.pipeline == lsxforge::Pipeline::kGenerate) {        lsxcommon::runtime::GenerationCliArgs args;
         args.model_path = input_path;
         args.prompt = run_prompt;
         args.max_gen_tokens = 64;
         int rc = lsxcommon::runtime::RunCliGeneration(args);
         lsxcommon::Core::Shutdown();
         return rc;
+    }
+
+    // One preflight, two modes (design §6.1.2). `--plan` prints and exits; every
+    // conversion runs the same call and treats a refusal as fatal — there is no
+    // path where the gate is advisory.
+    //
+    // It runs after the codec profile is resolved (so the profile and the target
+    // directory are final) and before the first converter, which is the only
+    // ordering that can refuse a wrong checkpoint before a byte is read.
+    if (absl::GetFlag(FLAGS_plan) &&
+        !lsxforge::PreflightApplies(resolution.pipeline)) {
+        lsxcommon::log::error(
+            absl::StrFormat("--plan checks a checkpoint conversion; the %s path "
+                            "does not convert one (`--plan` on it would answer "
+                            "a question nobody asked)",
+                            lsxforge::PipelineLabel(resolution.pipeline)));
+        lsxcommon::Core::Shutdown();
+        return 2;
+    }
+    if (lsxforge::PreflightApplies(resolution.pipeline)) {
+        lsxforge::PreflightRequest pf;
+        pf.input = input_path;
+        pf.output = output_path;
+        pf.pipeline = resolution.pipeline;
+        pf.codec = codec_profile;
+        // An explicit --codec-profile already required a manifest row above
+        // (only the registry knows where a store artifact belongs), so
+        // --allow-unregistered cannot admit one there: the combination never
+        // reaches this call.
+        pf.allow_unregistered = absl::GetFlag(FLAGS_allow_unregistered);
+        pf.force = absl::GetFlag(FLAGS_force);
+        pf.generic = absl::GetFlag(FLAGS_generic);
+        const lsxforge::PreflightPlan plan = lsxforge::RunPreflight(pf);
+        for (const auto &issue : plan.issues) {
+            const std::string msg =
+                absl::StrCat("preflight [", issue.code, "]: ", issue.detail);
+            if (issue.severity == lsxforge::PreflightIssue::Severity::kRefusal)
+                lsxcommon::log::error(msg);
+            else
+                lsxcommon::log::warn(msg);
+        }
+        if (plan.verdict != lsxforge::PreflightVerdict::kOk ||
+            absl::GetFlag(FLAGS_plan)) {
+            if (plan.verdict == lsxforge::PreflightVerdict::kOk)
+                lsxcommon::log::info(absl::StrFormat(
+                    "plan: %s -> %s pipeline=%s profile=%s source=%.1f GiB "
+                    "estimate=%.1f GiB free=%.1f GiB",
+                    plan.model_type, plan.target_dir, plan.pipeline,
+                    plan.profile, plan.source_bytes / 1073741824.0,
+                    plan.artifact_estimate / 1073741824.0,
+                    plan.free_bytes / 1073741824.0));
+            lsxcommon::Core::Shutdown();
+            return plan.verdict == lsxforge::PreflightVerdict::kOk ? 0 : 2;
+        }
     }
 
     lsxcommon::log::info(absl::StrFormat("Converting model: %s -> %s", input_path, output_path));

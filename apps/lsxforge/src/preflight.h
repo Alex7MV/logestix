@@ -1,0 +1,132 @@
+#pragma once
+
+// ── Preflight: the checks a conversion runs before it reads a byte ─────────
+//
+// One function, two callers (design §6.1/§6.1.2): `--plan` prints it and exits,
+// every conversion runs the same call and treats a refusal as fatal. There is no
+// mode where the gate is advisory.
+//
+// Cost order is the contract. Each step aborts before the next one can spend
+// more, because the point of the gate is that a wrong checkpoint is refused in
+// milliseconds instead of after a 500 GB read (or, worse, after a full weight
+// tree was written and the tokenizer turned out to be missing).
+//
+// What this does NOT do: classify tensor names, or decide "is this the right
+// SIZE sibling". Both need knowledge that lives in 47 per-family TUs; a table
+// here would be the second copy of geometry that design §4 rejects. `--plan`
+// answers "is this the right CLASS?" (one config.json read); the converter
+// answers "is this the right size?" from its own passport.
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "codec_profiles.h"
+
+namespace lsxforge {
+
+enum class PreflightVerdict { kOk, kRefused };
+
+struct PreflightIssue {
+    enum class Severity { kRefusal, kWarning } severity;
+    // Stable, for tests. Every refusal code below has a check that emits it:
+    // a code nothing can produce is a promise this file cannot keep.
+    //
+    // Refusals:
+    //   no-family-flag            -- pipeline did not resolve (no flag, or two)
+    //   no-manifest-row           -- no models/*/*.json row and no
+    //                                --allow-unregistered
+    //   profile-not-implementable -- ProfileRefusal() said this pipeline does
+    //                                not write this codec profile
+    //   config-missing            -- no config.json beside the weights
+    //   config-unparseable        -- config.json is not the shape a class
+    //                                declaration can be compared against
+    //   source-class-mismatch     -- the checkpoint's class is not the row's
+    //   tokenizer-missing         -- no tokenizer.json/tokenizer.model/
+    //                                tiktoken.model the converter can read
+    //   tokenizer-unparseable     -- the tokenizer file is there and is not a
+    //                                document the builder accepts
+    //   shard-declared-absent     -- the index names a shard the disk lacks
+    //   shard-header-unreadable   -- a shard that exists does not carry a valid
+    //                                safetensors header. The design's step 7
+    //                                requires "a readable header" and the plan's
+    //                                code list had no name for that failure, so
+    //                                this one was added rather than reporting a
+    //                                present-but-corrupt shard as absent.
+    //   source-has-no-shards      -- no index and no *.safetensors at all
+    //                                (same reason: the plan's list had no name
+    //                                for an empty source, and it is not a
+    //                                "declared absent" shard)
+    //   target-holds-artifact     -- the target already holds artifact.fb and
+    //                                --force was not passed
+    //   not-enough-space          -- decided by ArtifactEstimate's space rule
+    //                                (Task 5); inert while the estimate is 0
+    //
+    // Warnings:
+    //   source-class-undeclared   -- the row does not declare the class, so the
+    //                                check could not run. A gap in the registry
+    //                                must not look like a verified pass.
+    //   shard-stray               -- a *.safetensors file the index does not
+    //                                name (residue of an interrupted download)
+    //   shard-index-unparseable   -- the index is broken, so the inventory fell
+    //                                back to listing files (what scan_directory
+    //                                does in the same situation)
+    //   target-not-empty          -- a tree from a killed run; re-running over
+    //                                it is the normal repair
+    std::string code;
+    std::string detail;
+};
+
+struct PreflightPlan {
+    PreflightVerdict verdict = PreflightVerdict::kOk;
+    std::vector<PreflightIssue> issues;
+    // Filled only by the checks that ran; a refused plan therefore carries
+    // zeroes for everything a refusal must not pretend to have measured.
+    std::string pipeline;  // PipelineLabel(resolution.pipeline)
+    std::string model_type, family;
+    std::string source_dir, target_dir;
+    std::string profile;
+    uint64_t source_bytes = 0;       // sum of shard file sizes
+    uint64_t artifact_estimate = 0;  // Task 5's measured-ratio estimate
+    uint64_t free_bytes = 0;
+    bool target_exists = false;
+    bool target_holds_artifact = false;
+};
+
+struct PreflightRequest {
+    // `profile` is deliberately NOT an input: the reported profile is derived
+    // from `codec` below, so a caller cannot print one label while another
+    // profile is checked (PreflightPlan::profile is the output).
+    std::string input, output;
+    // kGeneric is the default because a test or a `--generic` run is the only
+    // caller that has no family flag; kError is what ResolvePipeline returns for
+    // "no family chosen", and that is a refusal.
+    Pipeline pipeline = Pipeline::kGeneric;
+    CodecProfile codec = CodecProfile::kDefault;
+    bool allow_unregistered = false;
+    bool force = false;
+    // There is deliberately no `plan_only`: the CHECKS are identical in both
+    // modes, and the only difference is what the caller does with the verdict
+    // (print and exit, or run the converter). A flag here that no check reads
+    // would be the "declaration that is silently ignored" this tree refuses.
+    // True when the operator passed --generic. The dispatch already refuses a
+    // flagless run, so this only sharpens the refusal text; it is not a second
+    // gate.
+    bool generic = false;
+    // The class to compare against when there is no manifest row to read it
+    // from (a `--plan` on an unregistered checkpoint).
+    std::string declared_type, declared_arch;
+};
+
+// True when the pipeline converts a checkpoint, and therefore gets the gate.
+// The side paths (tokenizer, vram recompute, the two repacks, the DeepSeek NVFP4
+// repack, generation, the version banner) read a converted tree or build one
+// file; a config/shard/tokenizer gate would refuse work that never converts a
+// checkpoint.
+bool PreflightApplies(Pipeline pipeline);
+
+// Runs the checks in cost order and returns the plan. Never throws; every
+// problem is an issue.
+PreflightPlan RunPreflight(const PreflightRequest &req);
+
+} // namespace lsxforge

@@ -94,4 +94,9 @@ std::string ProfileRefusal(Pipeline pipeline, CodecProfile profile);
 // `Pipeline` -> the kind its declared-plane table is keyed by.
 PipelineKind PipelineKindOf(Pipeline p);
 
+// The CLI spelling of a pipeline ("qwen", "glm-flash", ...), so an operator's
+// next command is derivable from a message that names it. Public because the
+// preflight reports the resolved pipeline and must not grow a second switch.
+const char *PipelineLabel(Pipeline p);
+
 } // namespace lsxforge
