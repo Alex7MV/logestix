@@ -3,9 +3,11 @@
 #include "lsxcommon/hardware_target.h"
 #include "lsxstorage/artifact.h"
 #include "lsxstorage/artifact_writer.h"
+#include "lsxstorage/write_ledger.h"
 #include "lsxstorage/roots.h"
 #include "codec_profiles.h"
 #include "model_identity.h"
+#include "preflight.h"
 #include "lsxcommon/glm_moe_flash_convert.h"
 #include "lsxcommon/core.h"
 #include "lsxcommon/common.h"
@@ -89,6 +91,20 @@ ABSL_FLAG(std::string, codec_profile, "",
           "native codec profile to produce: bf16 | nvfp4 | int8-w8a16. Every "
           "artifact writes artifact.fb declaring the codecs it uses; empty "
           "keeps the family's historical layout.");
+ABSL_FLAG(bool, plan, false,
+          "check a conversion without reading any weights: source class, "
+          "tokenizer, shard inventory, target state, space; exit 0 when the "
+          "conversion could run. Does not check the model's SIZE sibling — "
+          "the converter's own geometry gate answers that, from headers only.");
+ABSL_FLAG(bool, allow_unregistered, false,
+          "admit a checkpoint with no models/<org>/<model>.json row, writing a "
+          "scratch artifact to --output (fixtures, spike conversions). An "
+          "explicit --codec-profile still requires a row: only the registry "
+          "knows where a store artifact belongs.");
+ABSL_FLAG(bool, force, false,
+          "overwrite a target directory that already holds a published "
+          "artifact.fb (the expected use is a re-conversion after a converter "
+          "fix). It waives the target's state and nothing else.");
 ABSL_FLAG(bool, repack_shared, false, "re-pack shared experts into shared_experts.arrow");
 ABSL_FLAG(bool, repack_experts, false, "re-pack routed experts (fp4 passthrough)");
 ABSL_FLAG(std::string, tokenizer, "", "build tokenizer Arrow files from tokenizer.json");
@@ -199,6 +215,11 @@ ABSL_FLAG(bool, mistral, false,
 ABSL_FLAG(bool, mistral_large4, false,
           "Mistral-Large-4-1T-A52B (MLA + DSA indexer + KV sharing + "
           "128-expert MoE) conversion pipeline");
+// The historical generic safetensors converter. No manifest row declares it, so
+// it is opt-in: a flagless run is a usage error rather than a silent fallback
+// to a code path the operator never asked for.
+ABSL_FLAG(bool, generic, false,
+          "run the generic safetensors converter (no family flag)");
 ABSL_FLAG(bool, vram_recompute, false,
           "recompute the vram block of a converted model.index.json "
           "(--input = source safetensors dir, --output = converted root)");
@@ -230,12 +251,16 @@ int main(int argc, char* argv[]) {
     // before absl::ParseCommandLine consumes argv.
     auto normalized = lsxcommon::cli::NormalizeGenerationArgv(argc, argv);
     // absl only spells flags with underscores, but the documented interface is
-    // `--codec-profile` (the codec-profile contract, design §2.6). Accept both
-    // rather than make the design document wrong.
+    // hyphenated: `--codec-profile` (the codec-profile contract, design §2.6),
+    // `--allow-unregistered` (design §6.1.6). Accept both rather than make the
+    // design document wrong.
     for (auto &arg : normalized) {
         if (arg.rfind("--codec-profile", 0) == 0)
             arg.replace(0, std::strlen("--codec-profile"),
                         "--codec_profile");
+        else if (arg.rfind("--allow-unregistered", 0) == 0)
+            arg.replace(0, std::strlen("--allow-unregistered"),
+                        "--allow_unregistered");
     }
     std::vector<char*> argv_ptrs;
     argv_ptrs.reserve(normalized.size());
@@ -422,6 +447,7 @@ int main(int argc, char* argv[]) {
     flags.ling = ling;
     flags.beam = beam;
     flags.step = step;
+    flags.generic = absl::GetFlag(FLAGS_generic);
     const lsxforge::Resolution resolution = lsxforge::ResolvePipeline(flags);
     if (resolution.pipeline == lsxforge::Pipeline::kError) {
         lsxcommon::Core::Initialize("lsxforge_runtime.log");
@@ -442,6 +468,38 @@ int main(int argc, char* argv[]) {
     lsxcommon::version();
     lsxcommon::log_gpu_info();
 
+    // ── `--input <model_type>` is resolved, not refused ────────────────────
+    // Every document in this tree scopes work by the row's `model_type`
+    // ("qwen3.5-9b"), so that is the spelling an operator already has on hand.
+    // It is not a path, though: the checkpoint lives at
+    // <source root>/<org>/<vault dir> and only the registry knows the org. So a
+    // name that is not an existing path is resolved through the manifest and the
+    // store before anything else looks at it — otherwise the run reads a
+    // directory called "qwen3.5-9b" that has never existed.
+    if (!input_path.empty() && !std::filesystem::exists(input_path)) {
+        const auto identity = lsxforge::ModelIdentityFor(input_path);
+        if (identity.has_value()) {
+            std::string why;
+            const auto dir =
+                lsx::storage::FindSourceModel(identity->model_dir, &why);
+            if (!dir.has_value()) {
+                // `why` already separates the two cases that matter: a name
+                // nothing knows ("no checkpoint named X") and a placeholder
+                // directory that records where the checkpoint belongs but holds
+                // no weights. Restating it here would only add words.
+                lsxcommon::log::error(absl::StrCat(
+                    "--input ", input_path, " is the manifest row '",
+                    identity->model_type,
+                    "', but its checkpoint is not under the source root: ", why));
+                lsxcommon::Core::Shutdown();
+                return 2;
+            }
+            lsxcommon::log::info(absl::StrCat("--input ", input_path,
+                                              " resolved to ", dir->string()));
+            input_path = dir->string();
+        }
+    }
+
     // ── Codec profile ──────────────────────────────────────────────────────
     // Resolved and validated BEFORE any conversion work: an unknown profile, or
     // one this build cannot yet produce (int8-w8a16 has no quantizer), must
@@ -449,11 +507,12 @@ int main(int argc, char* argv[]) {
     lsxforge::CodecProfile codec_profile = lsxforge::CodecProfile::kDefault;
     lsxforge::ModelIdentity codec_identity;
     std::string codec_profile_name;
-    std::string why_not;
-    // Conservative per-artifact estimate for the disk preflight. A conversion
-    // writes roughly source-size bytes for an NVFP4 profile; refusing early is
-    // much cheaper than half a tree with no artifact.fb.
-    constexpr uint64_t kArtifactEstimateBytes = uint64_t{8} << 30;
+    // Why there is no estimate constant here: the disk gate is the preflight's
+    // space step, and it books `source_bytes x the measured worst-case ratio for
+    // this profile`. A constant cannot refuse a real artifact — measured
+    // 2026-12-03 the artifacts on this host run from 4.7 GiB (qwen3.5-9b) to
+    // 1.0x its source (deepseek-v4-pro), so 8 GiB was either unrefusable or
+    // wrong for the model in front of it.
     {
         const std::string raw = absl::GetFlag(FLAGS_codec_profile);
         if (!raw.empty()) {
@@ -544,14 +603,10 @@ int main(int argc, char* argv[]) {
             }
 
             // The converter appends the content subtrees itself, so it writes
-            // straight into the profile directory.
+            // straight into the profile directory. The space check is the
+            // preflight's (it needs the shard inventory for its estimate), and
+            // it runs below on this same path.
             output_path = profile_dir;
-            if (!lsx::storage::PreflightDisk(profile_dir, kArtifactEstimateBytes,
-                                             &why_not)) {
-                lsxcommon::log::error("conversion refused: " + why_not);
-                lsxcommon::Core::Shutdown();
-                return 2;
-            }
             lsxcommon::log::info(absl::StrCat("artifact profile dir: ",
                                               output_path));
         }
@@ -568,6 +623,92 @@ int main(int argc, char* argv[]) {
         int rc = lsxcommon::runtime::RunCliGeneration(args);
         lsxcommon::Core::Shutdown();
         return rc;
+    }
+
+    // One preflight, two modes (design §6.1.2). `--plan` prints and exits; every
+    // conversion runs the same call and treats a refusal as fatal — there is no
+    // path where the gate is advisory.
+    //
+    // It runs after the codec profile is resolved (so the profile and the target
+    // directory are final) and before the first converter, which is the only
+    // ordering that can refuse a wrong checkpoint before a byte is read.
+    if (absl::GetFlag(FLAGS_plan) &&
+        !lsxforge::PreflightApplies(resolution.pipeline)) {
+        // Name what the path actually does and what to run instead. The old text
+        // ("does not convert one") was true and useless for the deepseek rows,
+        // whose documented flag IS one of these paths: an operator following
+        // docs/MODELS.md got told their own command was meaningless.
+        const auto pipeline = resolution.pipeline;
+        std::string what;
+        switch (pipeline) {
+        case lsxforge::Pipeline::kDeepseekNvfp4:
+            what = "repacks the expert planes of an ALREADY-CONVERTED tree "
+                   "(logestix-v1 -> v1-nvfp4)";
+            break;
+        case lsxforge::Pipeline::kDeepseekV41:
+        case lsxforge::Pipeline::kDeepseekPro:
+            what = "converts one checkpoint class with its own passport; its "
+                   "geometry gate is part of the converter";
+            break;
+        case lsxforge::Pipeline::kRepackShared:
+        case lsxforge::Pipeline::kRepackRouted:
+            what = "re-packs planes inside an already-converted tree";
+            break;
+        default:
+            what = "is a side path, not a checkpoint conversion";
+            break;
+        }
+        lsxcommon::log::error(absl::StrFormat(
+            "--plan validates a checkpoint conversion; the %s path %s. Point "
+            "--plan at the stage that reads the checkpoint (for a row whose "
+            "forge flag is a repack, that is the family converter or --generic), "
+            "or drop --plan to run this path.",
+            lsxforge::PipelineLabel(pipeline), what));
+        lsxcommon::Core::Shutdown();
+        return 2;
+    }
+    if (lsxforge::PreflightApplies(resolution.pipeline)) {
+        lsxforge::PreflightRequest pf;
+        pf.input = input_path;
+        pf.output = output_path;
+        pf.pipeline = resolution.pipeline;
+        pf.codec = codec_profile;
+        // An explicit --codec-profile already required a manifest row above
+        // (only the registry knows where a store artifact belongs), so
+        // --allow-unregistered cannot admit one there: the combination never
+        // reaches this call.
+        pf.allow_unregistered = absl::GetFlag(FLAGS_allow_unregistered);
+        pf.force = absl::GetFlag(FLAGS_force);
+        const lsxforge::PreflightPlan plan = lsxforge::RunPreflight(pf);
+        for (const auto &issue : plan.issues) {
+            const std::string msg =
+                absl::StrCat("preflight [", issue.code, "]: ", issue.detail);
+            switch (issue.severity) {
+            case lsxforge::PreflightIssue::Severity::kRefusal:
+                lsxcommon::log::error(msg);
+                break;
+            case lsxforge::PreflightIssue::Severity::kWarning:
+                lsxcommon::log::warn(msg);
+                break;
+            case lsxforge::PreflightIssue::Severity::kNote:
+                lsxcommon::log::info(msg);
+                break;
+            }
+        }
+        if (plan.verdict != lsxforge::PreflightVerdict::kOk ||
+            absl::GetFlag(FLAGS_plan)) {
+            if (plan.verdict == lsxforge::PreflightVerdict::kOk)
+                lsxcommon::log::info(absl::StrFormat(
+                    "plan: %s -> %s pipeline=%s profile=%s source=%.1f GiB "
+                    "estimate=%.1f GiB last-tree=%.1f GiB free=%.1f GiB",
+                    plan.model_type, plan.target_dir, plan.pipeline,
+                    plan.profile, plan.source_bytes / 1073741824.0,
+                    plan.artifact_estimate / 1073741824.0,
+                    plan.measured_tree / 1073741824.0,
+                    plan.free_bytes / 1073741824.0));
+            lsxcommon::Core::Shutdown();
+            return plan.verdict == lsxforge::PreflightVerdict::kOk ? 0 : 2;
+        }
     }
 
     lsxcommon::log::info(absl::StrFormat("Converting model: %s -> %s", input_path, output_path));
@@ -587,7 +728,14 @@ int main(int argc, char* argv[]) {
         // is not a product (design §0.2) and cannot be loaded. A flagless run
         // used to return here and leave exactly such a tree behind.
         std::string err;
-        const auto scan = lsx::storage::ScanArtifactTree(output_path);
+        // The tree was written by THIS process, so the ledger it recorded holds
+        // the digests and the classification facts for most of these files: the
+        // scan then does not re-read what it just wrote (measured 2026-12-03:
+        // that second pass is the whole artifact — 586 GB on the Ergo tree).
+        // A file touched since its rename misses and is read normally, and the
+        // verdict comes from the same rule either way.
+        const auto scan = lsx::storage::ScanArtifactTree(
+            output_path, &lsx::storage::ProcessWriteLedger());
         if (!scan.ok) {
             for (const auto &msg : scan.problems)
                 lsxcommon::log::error("artifact scan: " + msg);
@@ -680,9 +828,13 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         lsxcommon::log::info(absl::StrFormat(
-            "artifact.fb written: profile=%s mask=%llu planes=%zu",
+            "artifact.fb written: profile=%s mask=%llu planes=%zu "
+            "(scan: %lld files, %lld from the write ledger, %d threads)",
             spec.profile.c_str(), static_cast<unsigned long long>(mask),
-            spec.planes.size()));
+            spec.planes.size(),
+            static_cast<long long>(scan.files_classified),
+            static_cast<long long>(scan.files_from_ledger),
+            scan.threads_used));
         lsxcommon::Core::Shutdown();
         return 0;
     };

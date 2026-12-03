@@ -139,9 +139,13 @@
     "fsi": "declared debt (see docs/OPEN_TASKS.md)"
   },
   "report": "",
-  "notes": "",
+  "notes": "two stages: the checkpoint is converted with the generic converter (`--generic`; test_deepseek_moe_convert drives it), and `--deepseek_nvfp4` then repacks the expert planes offline (logestix-v1 -> v1-nvfp4). `--plan` validates the first stage.",
   "cooperative_cancel": true,
   "selfcheck_max_gen": 2,
   "selfcheck_bit_exact": false,
-  "selfcheck_frame_prompt": false
+  "selfcheck_frame_prompt": false,
+  "source_class": {
+    "model_type": "deepseek_v4",
+    "architectures": "DeepseekV4ForCausalLM"
+  }
 }

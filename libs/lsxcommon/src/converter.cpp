@@ -1407,8 +1407,10 @@ arrow::Status Converter::Run()
             cfg_experts_per_layer = get_i(root.value(), "n_routed_experts", 0);
     }
 
-    // (3) Verify every tensor read is complete before any output is written.
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(
+    // (3) Every source descriptor must be coherent before any output is
+    // written. The payload is not read here: the tensors this converter needs
+    // are read next, and reading them twice was a second pass over the weights.
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(
         impl_->input_path, model));
 
     auto total_shards = model.shards.size();

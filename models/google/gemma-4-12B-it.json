@@ -148,5 +148,9 @@
   "selfcheck_max_gen": 2,
   "selfcheck_bit_exact": false,
   "selfcheck_frame_prompt": false,
-  "convert_residual_plane": true
+  "convert_residual_plane": true,
+  "source_class": {
+    "model_type": "gemma4_unified",
+    "architectures": "Gemma4UnifiedForConditionalGeneration"
+  }
 }

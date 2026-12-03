@@ -125,5 +125,9 @@
   "cooperative_cancel": true,
   "selfcheck_max_gen": 2,
   "selfcheck_bit_exact": true,
-  "selfcheck_frame_prompt": false
+  "selfcheck_frame_prompt": false,
+  "source_class": {
+    "model_type": "granite_switch",
+    "architectures": "GraniteSwitchForCausalLM"
+  }
 }

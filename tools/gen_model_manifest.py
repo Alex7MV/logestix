@@ -132,6 +132,12 @@ MODEL_FIELDS = ("model_type", "display_name", "family", "variant", "model_class"
                 "tool_roundtrip", "auto_path_determinism", "cooperative_cancel",
                 "selfcheck_frame_prompt", "selfcheck_max_gen",
                 "selfcheck_bit_exact",
+                # The checkpoint CLASS this row expects, read off the source's
+                # config.json. A single pipeline serves several classes (measured:
+                # `--gemma4dense` -> gemma4_unified and gemma4), so the expectation
+                # cannot be keyed by pipeline; it belongs to the row. Omitted rows
+                # are UNDECLARED, never "passing".
+                "source_class",
                 # Conversion knobs whose right value differs BETWEEN siblings of
                 # one architecture, so it cannot live as a converter constant.
                 # One converter serves both dense Gemma-4 sizes and the second
@@ -160,7 +166,14 @@ ROW_FIELDS = ("model_type", "family", "variant", "model_class", "model_header",
               "tokenizer_kind", "tool_roundtrip", "auto_path_determinism",
               "cooperative_cancel", "selfcheck_frame_prompt",
               "selfcheck_max_gen", "selfcheck_bit_exact",
-              "convert_residual_plane")
+              "convert_residual_plane",
+              # The declared checkpoint class, emitted for the preflight's
+              # "right class?" check. `nullptr` = undeclared.
+              "source_class_type", "source_class_arch",
+              # The flag that selects this row's converter. Emitted so a
+              # refusal names the operator's own command, and so a guard can
+              # prove the flag is wired (see validate_forge_flags).
+              "forge_flag")
 
 
 class ManifestError(Exception):
@@ -229,6 +242,11 @@ class Manifest:
     # Conversion-time choice, per model: the second NVFP4 plane (the residual)
     # on every projection. See MODEL_FIELDS for why it is data and not code.
     convert_residual_plane: bool
+    # The checkpoint class this row expects (config.json model_type /
+    # architectures[0]). None when the row does not declare it, in which case
+    # the preflight reports "undeclared" rather than passing.
+    source_class_type: "str | None"
+    source_class_arch: "str | None"
     resource_lock: str
     aliases: list
     report: str
@@ -369,6 +387,9 @@ def row_values(m) -> dict:
         "selfcheck_max_gen": m.selfcheck_max_gen,
         "selfcheck_bit_exact": int(m.selfcheck_bit_exact),
         "convert_residual_plane": int(m.convert_residual_plane),
+        "source_class_type": m.source_class_type,
+        "source_class_arch": m.source_class_arch,
+        "forge_flag": m.forge_flag,
     }
 
 
@@ -384,6 +405,21 @@ def load_one(path: Path) -> Manifest:
             path.name, unknown_keys[0],
             f"unknown field(s) {unknown_keys}; a misspelled declaration is "
             f"silently ignored, so this is an error. known: {list(MODEL_FIELDS)}")
+
+    # A `source_class` that is not an object, or that carries a key this loader
+    # does not read, would silently become "undeclared" while looking declared.
+    source_class = doc.get("source_class")
+    if source_class is not None:
+        if not isinstance(source_class, dict):
+            raise ManifestError(path.name, "source_class",
+                                f"source_class must be an object, got "
+                                f"{type(source_class).__name__}")
+        unknown = set(source_class) - {"model_type", "architectures"}
+        if unknown:
+            raise ManifestError(
+                path.name, "source_class",
+                f"source_class has unknown key(s) {sorted(unknown)}; "
+                f"known: ['architectures', 'model_type']")
 
     stages = _req(doc, "stages", path.name, dict)
     unknown = set(stages) - set(STAGES)
@@ -427,6 +463,8 @@ def load_one(path: Path) -> Manifest:
         ns=_req(doc, "namespace", path.name, str),
         format_tag=doc.get("format_tag", ""),
         forge_flag=doc.get("forge_flag", ""),
+        source_class_type=(doc.get("source_class") or {}).get("model_type"),
+        source_class_arch=(doc.get("source_class") or {}).get("architectures"),
         tokenizer_kind=int(doc.get("tokenizer_kind", 0)),
         vault_org=org,
         vault_dir=_req(vault, "dir", path.name + ":vault", str),
@@ -998,6 +1036,129 @@ def check_orphans(manifests, root: Path):
     return errors
 
 
+FORGE_FLAG_RE = re.compile(r"^--[A-Za-z0-9_]+$")
+
+
+def declared_binary_flags(apps_dir: Path) -> set[str]:
+    """Every `ABSL_FLAG(bool, <name>, ...)` the lsxforge sources declare."""
+    declared: set[str] = set()
+    for src in (apps_dir / "lsxforge" / "src").glob("*.cpp"):
+        for m in re.finditer(r"ABSL_FLAG\(\s*bool\s*,\s*(\w+)", src.read_text()):
+            declared.add("--" + m.group(1))
+    return declared
+
+
+def selected_family_flags(apps_dir: Path) -> set[str]:
+    """Every flag the CLI's family table turns into a converter selection.
+
+    `declared_binary_flags` answers "does this flag exist?". That is not enough:
+    a flag can be declared and never reach the selector, in which case the run
+    exits "no family flag" and the row's documented command is broken while every
+    text check passes. `kFamilies` in `cli.cpp` is the single statement of which
+    flags select a converter (`any_action` is derived from it), so membership
+    there is the property that actually matters.
+    """
+    source = (apps_dir / "lsxforge" / "src" / "cli.cpp").read_text()
+    wired: set[str] = set()
+    # Route 1: the kFamilies table, which the family loop and `any_action` both
+    # read. Every field there is `flags.<name>` and every flag is `--<name>`.
+    start = source.find("kFamilies = {")
+    end = source.find("};", start) if start >= 0 else -1
+    if end >= 0:
+        wired |= {"--" + name for name in
+                  re.findall(r'\{"--([A-Za-z0-9_]+)"', source[start:end])}
+    # Route 2: the explicit `if (flags.<name>) return {Pipeline::k...}` chain
+    # above the table. The deepseek flags are selected there (they are repack and
+    # family-conversion entry points, not entries in the family table), and
+    # leaving them out reported four correctly wired rows as broken. The pattern
+    # demands the SELECTION, not a bare mention: `flags.x` also appears in the
+    # `any_action` expression and in `main.cpp`'s flag plumbing, either of which
+    # would pass a flag that selects nothing.
+    for m in re.finditer(r"if\s*\(\s*flags\.(\w+)\s*\)\s*return\s*\{\s*"
+                         r"Pipeline::", source):
+        wired.add("--" + m.group(1))
+    return wired
+
+
+def validate_forge_flags(manifests, apps_dir: Path) -> list[str]:
+    """Every forge_flag must name a flag the binary declares.
+
+    Text-level on purpose: the alternative is 50 hand-written flag-to-field
+    mappings in a C++ test, which is a second list of the same truth. Wiring
+    (does the flag reach a converter?) is test_lsxforge_cli's job; existence is
+    this function's.
+    """
+    declared = declared_binary_flags(apps_dir)
+    selected = selected_family_flags(apps_dir)
+    problems = []
+    for m in manifests:
+        if not m.forge_flag:
+            problems.append(f"{m.model_type}: forge_flag is empty")
+        elif not FORGE_FLAG_RE.match(m.forge_flag):
+            problems.append(
+                f"{m.model_type}: forge_flag {m.forge_flag!r} is not '--name'")
+        elif m.forge_flag not in declared:
+            problems.append(
+                f"{m.model_type}: forge_flag {m.forge_flag} is not an "
+                f"ABSL_FLAG(bool) in apps/lsxforge/src")
+        elif m.forge_flag not in selected:
+            problems.append(
+                f"{m.model_type}: forge_flag {m.forge_flag} is declared but "
+                f"absent from the kFamilies table in apps/lsxforge/src/cli.cpp, "
+                f"so it selects no converter")
+    return problems
+
+
+def print_forge_flags(manifests) -> int:
+    for m in sorted(manifests, key=lambda r: r.model_type):
+        print(f"{m.model_type}\t{m.forge_flag}")
+    return 0
+
+
+def verify_source_classes(manifests, source_root: Path) -> int:
+    """Every declared source_class must match the checkpoint it names.
+
+    A row that omits the field is reported as UNDECLARED, not as passing: an
+    unverifiable claim and a verified one must not look alike. A row whose
+    checkpoint is absent is reported as UNVERIFIABLE for the same reason.
+    """
+    bad, undeclared, unverifiable, ok = [], [], [], 0
+    for m in manifests:
+        if not (m.source_class_type or m.source_class_arch):
+            undeclared.append(m.model_type)
+            continue
+        cfg = source_root / m.vault_org / m.vault_dir / "config.json"
+        if not cfg.is_file():
+            # A checkpoint in a non-HF layout (Mistral ships params.json +
+            # tekken.json, no config.json) cannot be verified by this check, and
+            # must not look like a pass.
+            unverifiable.append(m.model_type)
+            continue
+        doc = json.loads(cfg.read_text())
+        got_type = doc.get("model_type", "")
+        got_arch = (doc.get("architectures") or [""])[0]
+        row_bad = []
+        if m.source_class_type and got_type != m.source_class_type:
+            row_bad.append(f"{m.model_type}: model_type {got_type!r} != declared "
+                           f"{m.source_class_type!r}")
+        if m.source_class_arch and got_arch != m.source_class_arch:
+            row_bad.append(f"{m.model_type}: architectures[0] {got_arch!r} != "
+                           f"declared {m.source_class_arch!r}")
+        if row_bad:
+            bad.extend(row_bad)          # counted per ROW, not per field
+        else:
+            ok += 1
+    print(f"source_class: ok={ok} undeclared={len(undeclared)} "
+          f"unverifiable={len(unverifiable)} mismatched={len(bad)}")
+    for name in undeclared:
+        print(f"  UNDECLARED {name}", file=sys.stderr)
+    for name in unverifiable:
+        print(f"  UNVERIFIABLE {name}", file=sys.stderr)
+    for line in bad:
+        print(f"  MISMATCH {line}", file=sys.stderr)
+    return 1 if bad else 0
+
+
 def non_model_tests(root: Path):
     """Test files that belong to no model: infrastructure and guards.
 
@@ -1095,10 +1256,26 @@ def cstr(value):
 
 def emit_header(manifests) -> str:
     models = sorted(manifests, key=lambda m: m.model_type)
+    # One row per (model_type, profile) that has a MEASURED tree on disk. The
+    # preflight needs it as the appeal a conservative size estimate gets: the
+    # estimate is deliberately over-booked (one worst-case ratio per profile), so
+    # a shortfall that this model's own artifact already disproved must not block
+    # a conversion. Emitted only where `artifact.tree_bytes` is recorded, so an
+    # unbuilt profile contributes nothing and the preflight reads 0 = "no
+    # history" rather than inventing one.
+    trees = []
+    for m in models:
+        for prof in sorted(m.profiles or {}):
+            body = (m.profiles[prof] or {})
+            tree = (body.get("artifact") or {}).get("tree_bytes")
+            if not tree:
+                continue
+            trees.append('    {%s, %s, %dull},'
+                         % (cstr(m.model_type), cstr(prof), int(tree)))
     rows = []
     for m in models:
         rows.append(
-            "    {%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s, %s, %d, %s, %s},"
+            "    {%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s, %s, %d, %s, %s, %s, %s, %s},"
             % (cstr(m.model_type), cstr(m.family), cstr(m.variant),
                cstr(m.model_class), cstr(m.model_header), cstr(m.passport),
                cstr(m.ns), cstr(m.format_tag), cstr(m.vault_org),
@@ -1110,7 +1287,10 @@ def emit_header(manifests) -> str:
                "true" if m.selfcheck_frame_prompt else "false",
                m.selfcheck_max_gen,
                "true" if m.selfcheck_bit_exact else "false",
-               "true" if m.convert_residual_plane else "false"))
+               "true" if m.convert_residual_plane else "false",
+               cstr(m.source_class_type),
+               cstr(m.source_class_arch),
+               cstr(m.forge_flag)))
     targets = []
     for m in models:
         for t in sorted(m.targets(), key=lambda x: (x.stage, x.name)):
@@ -1152,6 +1332,22 @@ struct ModelRow {{
     // plane (the residual) on every projection. TRUE only where the ~8-bit body
     // still fits the card the model is served on.
     bool convert_residual_plane;
+    // The checkpoint class this row expects (config.json model_type /
+    // architectures[0]); nullptr when the row does not declare it, in which case
+    // the preflight reports "undeclared" rather than passing.
+    const char *source_class_type; const char *source_class_arch;
+    // The flag that gets this row to its artifact (`--qwen`, `--deepseek_v41`).
+    // Emitted so a refusal can name the operator's OWN command instead of
+    // pointing at a document, and so a guard can prove every row's flag selects
+    // a converter (a declared-but-unwired flag is the --gigachat4-708b class).
+    const char *forge_flag;
+}};
+// One MEASURED artifact tree: `artifact.tree_bytes` from the row's profile. The
+// preflight compares the free space against the conservative estimate first and
+// against this second: a shortfall the model's own history disproves is a
+// warning, not a refusal.
+struct ProfileTreeRow {{
+    const char *model_type; const char *profile; unsigned long long tree_bytes;
 }};
 struct TargetRow {{
     const char *model_type; const char *stage; const char *target;
@@ -1172,16 +1368,31 @@ inline constexpr LifecycleRow kLifecycle[] = {{
 inline constexpr DebtRow kDebt[] = {{
 {chr(10).join(debt)}
 }};
+inline constexpr ProfileTreeRow kProfileTrees[] = {{
+{chr(10).join(trees)}
+}};
 inline constexpr std::size_t kModelCount = {len(models)};
 inline constexpr std::size_t kLifecycleCount = {len(lifecycle)};
 inline constexpr std::size_t kDebtCount = {len(debt)};
 inline constexpr std::size_t kTargetCount = {len(targets)};
+inline constexpr std::size_t kProfileTreeCount = {len(trees)};
 }}  // namespace lsxmanifest
 """
 
 
 def _env_list(env):
     return ";".join(env)
+
+
+def sanitise_label(model_type: str) -> str:
+    """A ctest label that is safe under -L (a regex).
+
+    `.` is the only metacharacter in the 50 ids today, but the rule is general:
+    anything outside [A-Za-z0-9_-] becomes `_`. Docs must still ANCHOR the
+    filter, because six ids are a prefix of another model's id (`kimi-k3` /
+    `kimi-k3.1-pro`), so an unanchored -L selects the sibling too.
+    """
+    return "model-" + re.sub(r"[^A-Za-z0-9_-]", "_", model_type)
 
 
 def emit_cmake(manifests) -> str:
@@ -1197,6 +1408,15 @@ def emit_cmake(manifests) -> str:
     three deepseek rows) is registered ONCE; re-registering a name would make one
     manifest's label and timeout silently win over another's.
     """
+    # target name -> every row that claims it. 34 targets are shared
+    # (test_deepseek_tool_framing belongs to all four deepseek rows), and a
+    # renamed target cannot carry two names while a label list can. The map is
+    # built BEFORE the emit loop because that loop skips every later claimer.
+    claimers: dict[str, set[str]] = {}
+    for m in manifests:
+        for t in m.targets():
+            claimers.setdefault(t.name, set()).add(m.model_type)
+
     emitted = set()
     out = ["# generated by tools/gen_model_manifest.py from models/<org>/<model>.json -- do not edit", ""]
     for m in sorted(manifests, key=lambda x: x.model_type):
@@ -1205,10 +1425,15 @@ def emit_cmake(manifests) -> str:
             if t.name in emitted:
                 continue
             emitted.add(t.name)
+            # The category FIRST, then one label per claiming row. Quoted: CMake
+            # would otherwise split the `;`-list into separate arguments, and the
+            # guard reads the quoted form.
+            labels = ";".join([t.label] + sorted(
+                sanitise_label(mt) for mt in claimers[t.name]))
             if t.stage == "perf":
                 out.append(f"add_test(NAME {t.name} COMMAND {PERF_BINARY} "
                            f"\"{t.perf_case}\")")
-                props = [f"LABELS {t.label}"]
+                props = [f'LABELS "{labels}"']
                 if t.timeout:
                     props.append(f"TIMEOUT {t.timeout}")
                 if t.skip:
@@ -1224,7 +1449,7 @@ def emit_cmake(manifests) -> str:
                 continue
 
             if t.command != t.name or t.filter:
-                props = [f"LABELS {t.label}"]
+                props = [f'LABELS "{labels}"']
                 if t.timeout:
                     props.append(f"TIMEOUT {t.timeout}")
                 if t.skip:
@@ -1254,7 +1479,7 @@ def emit_cmake(manifests) -> str:
                     out.append(f"set_tests_properties({t.name} PROPERTIES "
                                + " ".join(props) + ")")
                 out.append(f"set_tests_properties({t.name} PROPERTIES "
-                           f"LABELS {t.label})")
+                           f'LABELS "{labels}")')
                 # The placement pin and the expected hash. A recorded hash that no
                 # target passes to the runtime is a declaration nothing consults,
                 # which is the class of rot this generator exists to prevent.
@@ -1281,7 +1506,7 @@ def emit_cmake(manifests) -> str:
                     out.append(f"set_tests_properties({t.name} PROPERTIES "
                                + " ".join(props) + ")")
                 out.append(f"set_tests_properties({t.name} PROPERTIES "
-                           f"LABELS {t.label})")
+                           f'LABELS "{labels}")')
                 out.append("")
                 continue
 
@@ -1295,7 +1520,13 @@ def emit_cmake(manifests) -> str:
                 if t.defines:
                     args.append("DEFINE " + " ".join(
                         '"' + d.replace('"', '\\"') + '"' for d in t.defines))
-                args.append(f"LABEL {t.label}")
+                # The helper's LABEL argument is a ONE-VALUE keyword, and
+                # cmake_parse_arguments splits on `;` before one-value parsing,
+                # so a label LIST passed there is truncated to the category and
+                # the model labels are dropped (measured on this tree's helper).
+                # Its own contract says to omit it in that case; the quoted
+                # property call below merges with what the helper wrote, so
+                # SKIP/TIMEOUT/ENV/RESOURCE_LOCK all survive.
                 if t.timeout:
                     args.append(f"TIMEOUT {t.timeout}")
                 if t.skip:
@@ -1304,6 +1535,8 @@ def emit_cmake(manifests) -> str:
                     args.append(f'ENV "{_env_list(t.env)}"')
                 emit = "lsx_add_cuda_test" if t.cuda else "lsx_add_test"
                 out.append(emit + "(" + " ".join(args) + ")")
+                out.append(f"set_tests_properties({t.name} PROPERTIES "
+                           f'LABELS "{labels}")')
                 if t.resource_lock:
                     out.append(f'set_tests_properties({t.name} PROPERTIES '
                                f'RESOURCE_LOCK "{t.resource_lock}")')
@@ -1326,7 +1559,7 @@ def emit_cmake(manifests) -> str:
                 out.append(f"set_tests_properties({t.name} PROPERTIES "
                            f'ENVIRONMENT "{_env_list(t.env)}")')
             out.append(f"set_tests_properties({t.name} PROPERTIES "
-                       f"LABELS {t.label})")
+                       f'LABELS "{labels}")')
             out.append("")
     return "\n".join(out)
 
@@ -1963,62 +2196,368 @@ def declared_store_keys(manifests):
     return keys
 
 
-def store_drift(manifests, artifact_root: Path):
-    """Artifact directories that exist and no manifest row describes.
+@dataclass(frozen=True)
+class StoreProblem:
+    """One contradiction between the registry and the store.
+
+    Structured, not a formatted string: a declared waiver has to match an
+    IDENTITY (`kind` + `org/model[/profile]`), and a waiver that matched on text
+    would silently stop matching the day a message grew a suffix.
+    """
+    kind: str          # "artifact" | "source" | "built_with_nothing"
+    path: str          # "org/model" or "org/model/profile"
+    detail: str = ""   # only for built_with_nothing, which names the model_type
+
+    def render(self) -> str:
+        if self.kind == "source":
+            return f"{self.path} (source)"
+        if self.kind == "built_with_nothing":
+            return f"built_with_nothing: {self.detail}"
+        return self.path
+
+
+@dataclass
+class StoreReport:
+    """The three-way answer of a store check.
+
+    The old check had one bucket and made two mistakes with it: a store it could
+    not describe was a failure (correct), and nine rows whose source directory
+    holds no weights at all were silently green (not correct). A check must also
+    be honest about the direction it cannot decide - a row whose artifact was
+    reclaimed is a WARN, not a pass and not a failure.
+    """
+    fails: list[StoreProblem] = field(default_factory=list)  # contradictions
+    warns: list[str] = field(default_factory=list)    # legal absences: exit 0
+    empties: list[str] = field(default_factory=list)  # source dirs with no weights
+    seen: int = 0                                     # artifact dirs actually read
+
+
+def _source_has_weights(dir_path: Path) -> bool:
+    """True when the checkpoint carries weights, in ANY subdirectory.
+
+    Recursive on purpose: a diffusers-style checkpoint keeps its shards one level
+    down (`transformer/*.safetensors`, `vision_encoder/model.safetensors` —
+    measured on cosmos-edge, whose top level holds only configs and a tokenizer).
+    A top-level-only probe called that model EMPTY and would have turned a real
+    download into an "empty source" line.
+    """
+    try:
+        return any(e.is_file() and e.name.endswith(".safetensors")
+                   for e in dir_path.rglob("*.safetensors"))
+    except OSError:
+        return False
+
+
+def check_store_rows(manifests, artifact_root: Path,
+                     source_root: Path | None,
+                     include_artifacts: bool = True) -> StoreReport:
+    """The three-way report. Pure: takes roots, returns buckets, prints nothing.
 
     A directory without a readable `artifact.fb` is not a profile at all - it is
-    the residue of an aborted conversion - and is not reported here. The mirror of
-    docs/OPEN_TASKS.md §W, one direction only: the registry does not claim every
-    built row is still resident (a 900 GB tree can be reclaimed), but a tree on
-    disk that nothing describes is a gate nobody runs.
+    the residue of an aborted conversion - and is not reported. Everything else is
+    one of the six conditions in the design's §6.5 table.
+
+    `include_artifacts=False` is the source-only half of the check (a CI job with
+    downloads but no artifact store). It must skip BOTH artifact-side verdicts -
+    the undeclared-artifact scan and the `built_with_nothing`/reclaimed pair -
+    because without an artifact root every `built` row looks like a lie: measured
+    2026-12-03, running the source half against `_none_` produced 15 bogus
+    `built_with_nothing` failures for models whose trees are plainly there.
     """
+    report = StoreReport()
     declared = declared_store_keys(manifests)
-    undeclared, seen = [], 0
-    for org in sorted(artifact_root.iterdir()) if artifact_root.is_dir() else []:
-        if not org.is_dir():
-            continue
-        for model in sorted(org.iterdir()):
-            if not model.is_dir():
+    seen = 0
+    if include_artifacts:
+        for org in sorted(artifact_root.iterdir()) if artifact_root.is_dir() else []:
+            if not org.is_dir():
                 continue
-            for prof in sorted(model.iterdir()):
-                if not prof.is_dir():
+            for model in sorted(org.iterdir()):
+                if not model.is_dir():
                     continue
-                if not (prof / "artifact.fb").is_file():
-                    continue          # aborted conversion, not a profile
-                seen += 1
-                if (org.name, model.name, prof.name) not in declared:
-                    undeclared.append(list((org.name, model.name, prof.name)))
-    return undeclared, seen
+                for prof in sorted(model.iterdir()):
+                    if not prof.is_dir():
+                        continue
+                    if not (prof / "artifact.fb").is_file():
+                        continue          # aborted conversion, not a profile
+                    seen += 1
+                    if (org.name, model.name, prof.name) not in declared:
+                        report.fails.append(StoreProblem(
+                            "artifact", f"{org.name}/{model.name}/{prof.name}"))
+    report.seen = seen
+
+    # The source half, when a source store is mounted. Without one the two
+    # conditions that need it are SKIPPED and said so out loud - a check that
+    # cannot decide must not read as a pass.
+    if source_root is not None and source_root.is_dir():
+        declared_src = {(m.vault_org, m.vault_dir) for m in manifests}
+        for org in sorted(source_root.iterdir()):
+            if not org.is_dir():
+                continue
+            for model in sorted(org.iterdir()):
+                if not model.is_dir():
+                    continue
+                if not _source_has_weights(model):
+                    continue          # counted as EMPTY below, not as undeclared
+                if (org.name, model.name) not in declared_src:
+                    report.fails.append(StoreProblem(
+                        "source", f"{org.name}/{model.name}"))
+        for m in manifests:
+            src = source_root / m.vault_org / m.vault_dir
+            if src.is_dir() and not _source_has_weights(src):
+                report.empties.append(m.model_type)
+
+        # `built` is a claim about a tree. `artifact.fb` present is the tree; a
+        # source dir with weights is the material to rebuild it. Neither = an
+        # unfalsifiable claim, which is a FAIL. Artifact absent but the source is
+        # present = reclaimed, which is a WARN: a 900 GB tree may be deleted on
+        # purpose. Skipped in the source-only half, which cannot see an artifact
+        # and would call every built row a lie.
+        for m in (manifests if include_artifacts else ()):
+            for prof, body in (m.profiles or {}).items():
+                if body.get("status") != "built":
+                    continue
+                art = artifact_root / m.vault_org / m.vault_dir / prof
+                if (art / "artifact.fb").is_file():
+                    continue
+                src = source_root / m.vault_org / m.vault_dir
+                if _source_has_weights(src):
+                    report.warns.append(
+                        f"{m.vault_org}/{m.vault_dir}/{prof} (reclaimed: "
+                        f"artifact absent, source present)")
+                else:
+                    report.fails.append(StoreProblem(
+                        "built_with_nothing", f"{m.model_type}/{prof}",
+                        detail=(f"{m.model_type}/{prof} claims built, but "
+                                f"neither an artifact nor a source tree exists")))
+    else:
+        report.warns.append(
+            "source store not mounted: the source half of this check (undeclared "
+            "downloads, empty sources, unfalsifiable `built` rows) was SKIPPED")
+
+    # A declared profile whose directory is absent is only worth a WARN when the
+    # row claims it is BUILT — that is the reclaimed case above. A `not-built`
+    # profile has no directory by definition (measured 2026-12-03: 43 of the 58
+    # declared profiles are `not-built` and have no tree), so warning about each
+    # would bury the one line that matters under 43 expected states.
+    return report
 
 
-def check_store(manifests, artifact_root: Path) -> int:
-    undeclared, seen = store_drift(manifests, artifact_root)
-    print(f"artifact directories read: {seen}")
-    if not seen:
-        print("error: no artifact directory was read, so this check proves "
-              "nothing (is the store empty?)", file=sys.stderr)
-        return 1
-    if not undeclared:
-        print("every artifact directory is described by a manifest row")
+STORE_DRIFT_FILE = "store_drift.json"
+
+
+@dataclass(frozen=True)
+class DriftWaiver:
+    kind: str
+    path: str
+    reason: str
+    owner: str = ""     # who is expected to close it
+
+
+class DriftWaiverError(Exception):
+    pass
+
+
+def load_drift_waivers(root: Path) -> list[DriftWaiver]:
+    """Declared, accepted store drift: `tools/store_drift.json`.
+
+    A contradiction on disk that nobody has decided about is a FAIL, and it must
+    stay one - that is the whole point of the check. But a host accumulates
+    downloads nobody catalogued yet, and a `fast` guard that is red for them
+    fails every unrelated ingestion in the meantime, which is how a real
+    contradiction learns to look normal. So a KNOWN contradiction may be
+    DECLARED here with a reason and an owner, the same way a model row declares
+    `golden_debt`; the check reads the declaration and prints it as WAIVED.
+
+    Both directions are enforced: an entry that no longer matches anything on
+    disk is a FAIL ("stale waiver"). Landing the row that fixes it therefore
+    forces the waiver's removal instead of leaving a claim that silently outlives
+    its subject.
+
+    A missing file is not an error: a tree with a clean store has nothing to
+    declare.
+    """
+    path = root / "tools" / STORE_DRIFT_FILE
+    if not path.is_file():
+        return []
+    try:
+        doc = json.loads(path.read_text())
+    except json.JSONDecodeError as e:
+        raise DriftWaiverError(f"{path}: {e}") from e
+    if not isinstance(doc, dict) or not isinstance(doc.get("entries"), list):
+        raise DriftWaiverError(
+            f"{path}: expected an object with an 'entries' list")
+    out = []
+    for i, raw in enumerate(doc["entries"]):
+        where = f"{path}: entries[{i}]"
+        if not isinstance(raw, dict):
+            raise DriftWaiverError(f"{where}: expected an object")
+        unknown = sorted(set(raw) - {"kind", "path", "reason", "owner"})
+        if unknown:
+            raise DriftWaiverError(f"{where}: unknown field(s) {unknown}")
+        kind = raw.get("kind")
+        if kind not in ("artifact", "source"):
+            # `built_with_nothing` is NOT waivable on purpose: it says a row
+            # claims a tree that does not exist, which is a lie in the registry,
+            # not an undecided download. A waiver there would hide the one
+            # contradiction the registry itself is responsible for.
+            raise DriftWaiverError(
+                f"{where}: kind must be 'artifact' or 'source' (a "
+                f"'built_with_nothing' claim is a registry defect and cannot be "
+                f"waived)")
+        p = raw.get("path")
+        if not isinstance(p, str) or len(p.split("/")) != (2 if kind == "source" else 3):
+            raise DriftWaiverError(
+                f"{where}: path must be 'org/model' for kind 'source' and "
+                f"'org/model/profile' for kind 'artifact'")
+        reason = raw.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise DriftWaiverError(
+                f"{where}: a waiver without a reason is a silenced failure")
+        out.append(DriftWaiver(kind, p, reason.strip(), raw.get("owner", "")))
+    return out
+
+
+@dataclass
+class StoreVerdict:
+    """The report after the declared waivers are applied."""
+    unwaived: list[StoreProblem] = field(default_factory=list)
+    waived: list[tuple[StoreProblem, DriftWaiver]] = field(default_factory=list)
+    # A waiver whose subject is now DESCRIBED by a row: the fix landed, so the
+    # declaration must go. This is the "both directions" half of the mechanism.
+    stale: list[DriftWaiver] = field(default_factory=list)
+    # A waiver whose subject is simply not on THIS host. Not a failure: the store
+    # is a per-machine mirror, so a clean CI checkout legitimately lacks the drift
+    # a developer's box has. Absence is not a fix, and treating it as one would
+    # make the guard red on the very hosts that have nothing wrong.
+    absent: list[DriftWaiver] = field(default_factory=list)
+    warns: list[str] = field(default_factory=list)
+    empties: list[str] = field(default_factory=list)
+    seen: int = 0
+
+    @property
+    def ok(self) -> bool:
+        return not self.unwaived and not self.stale
+
+
+def apply_waivers(report: StoreReport, waivers: list[DriftWaiver],
+                  declared_artifacts: set[tuple[str, str, str]] | None = None,
+                  declared_sources: set[tuple[str, str]] | None = None
+                  ) -> StoreVerdict:
+    """Split the report's contradictions into decided and undeclared ones.
+
+    Pure, so the self-test can drive it without a store on disk. `declared_*` are
+    what the REGISTRY says exists; they are how a waiver is told apart from one
+    whose subject this host simply does not hold.
+    """
+    by_key = {(w.kind, w.path): w for w in waivers}
+    verdict = StoreVerdict(warns=list(report.warns), empties=list(report.empties),
+                           seen=report.seen)
+    used = set()
+    for problem in report.fails:
+        key = (problem.kind, problem.path)
+        waiver = by_key.get(key)
+        if waiver is None:
+            verdict.unwaived.append(problem)
+        else:
+            used.add(key)
+            verdict.waived.append((problem, waiver))
+
+    for waiver in waivers:
+        if (waiver.kind, waiver.path) in used:
+            continue
+        covered = False
+        if waiver.kind == "artifact" and declared_artifacts is not None:
+            covered = tuple(waiver.path.split("/")) in declared_artifacts
+        elif waiver.kind == "source" and declared_sources is not None:
+            covered = tuple(waiver.path.split("/")) in declared_sources
+        (verdict.stale if covered else verdict.absent).append(waiver)
+    return verdict
+
+
+def store_drift(manifests, artifact_root: Path, source_root: Path | None = None):
+    """The FAIL bucket and the number of artifact directories read.
+
+    Kept as a thin wrapper so the one-way callers keep working; the three-way
+    answer is `check_store_rows`.
+    """
+    report = check_store_rows(manifests, artifact_root, source_root)
+    return report.fails, report.seen
+
+
+def check_store(manifests, artifact_root: Path,
+                source_root: Path | None = None,
+                source_only: bool = False,
+                waivers: list[DriftWaiver] | None = None) -> int:
+    """Print the verdict; exit 1 on any UNDECLARED contradiction.
+
+    Printed in a fixed order - FAIL, WARN, WAIVED, EMPTY - so an operator reading
+    the tail of a CI log sees what stops the build first and the informational
+    lines last. A waived contradiction is printed on every run: a declaration
+    that stopped being visible would be indistinguishable from a fix.
+    """
+    report = check_store_rows(manifests, artifact_root, source_root,
+                              include_artifacts=not source_only)
+    # A waiver belongs to the half that produced it: an `artifact` waiver is
+    # meaningless (and would read as stale) when only the source store was
+    # scanned.
+    applicable = [w for w in (waivers or [])
+                  if not source_only or w.kind == "source"]
+    verdict = apply_waivers(
+        report, applicable,
+        declared_artifacts=declared_store_keys(manifests),
+        declared_sources={(m.vault_org, m.vault_dir) for m in manifests})
+    if not source_only:
+        print(f"artifact directories read: {verdict.seen}")
+        if not verdict.seen:
+            print("error: no artifact directory was read, so this check proves "
+                  "nothing (is the store empty?)", file=sys.stderr)
+            return 1
+
+    for problem in verdict.unwaived:
+        print(f"FAIL {problem.render()}", file=sys.stderr)
+    for waiver in verdict.stale:
+        print(f"FAIL stale waiver {waiver.kind} {waiver.path} in tools/"
+              f"{STORE_DRIFT_FILE}: nothing on disk matches it any more, so the "
+              f"declaration outlived its subject - remove it", file=sys.stderr)
+    for line in verdict.warns:
+        print(f"WARN {line}", file=sys.stderr)
+    for problem, waiver in verdict.waived:
+        owner = f" [{waiver.owner}]" if waiver.owner else ""
+        print(f"WAIVED {problem.render()}: {waiver.reason}{owner}")
+    for waiver in verdict.absent:
+        print(f"NOTE waiver {waiver.kind} {waiver.path} is not present on this "
+              f"host (nothing to waive here)")
+    for name in verdict.empties:
+        print(f"EMPTY {name} (source dir present, no *.safetensors)")
+    if verdict.empties:
+        print(f"{len(verdict.empties)} row(s) have no weights on this host; they "
+              f"are named above rather than counted as passing")
+    if verdict.ok:
+        if verdict.waived:
+            print(f"every contradiction is either fixed or declared in tools/"
+                  f"{STORE_DRIFT_FILE} ({len(verdict.waived)} declared)")
+        else:
+            print("every artifact directory and downloaded source is described "
+                  "by a manifest row")
         return 0
-    print(f"error: {len(undeclared)} artifact director"
-          f"{'y' if len(undeclared) == 1 else 'ies'} not described by any "
-          f"manifest row:", file=sys.stderr)
-    for org, model, prof in undeclared:
-        print(f"  {org}/{model}/{prof}", file=sys.stderr)
+    print(f"error: {len(verdict.unwaived)} undeclared contradiction(s) and "
+          f"{len(verdict.stale)} stale waiver(s) (a stale one is a waiver whose "
+          f"path the registry now describes: the fix landed, remove the entry)",
+          file=sys.stderr)
     return 1
 
 
 def store_check_selftest(root: Path, manifests):
-    """Both directions of check_store, against a synthetic store.
+    """Every verdict of the store check, against synthetic stores.
 
     A check that only ever sees a clean store has not been shown to reject
-    anything; and the branch that ignores an aborted conversion is the difference
-    between "half-written trees are invisible" and "every crashed conversion fails
-    the suite".
+    anything, and a check that only rejects one direction has not been shown to be
+    honest about the other: a contradiction must FAIL, a legal absence must WARN,
+    a source dir with no weights must be NAMED, a DECLARED contradiction must be
+    waived and still printed, and a declaration that outlived its subject must
+    FAIL.
     """
-    base = json.loads((root / "models" / "RecursiveSI" / "flint.json").read_text())
-    base["vault"] = dict(base["vault"], org="SelftestOrg", dir="SelftestModel")
+    import dataclasses
     try:
         m = load_one(root / "models" / "RecursiveSI" / "flint.json")
     except ManifestError as e:
@@ -2028,14 +2567,40 @@ def store_check_selftest(root: Path, manifests):
     # The row only has to carry the vault triple and its profile names; the store
     # check reads nothing else, so the real row is adapted rather than re-validated
     # (a synthetic row would not survive load_one's schema, which is the point).
-    import dataclasses
     m = dataclasses.replace(m, vault_org="SelftestOrg",
                             vault_dir="SelftestModel",
                             profiles={"nvfp4": m.profiles["nvfp4"]})
+
+    built_row_without_tree = dataclasses.replace(
+        m, model_type="built_with_nothing", vault_org="NoOrg",
+        vault_dir="NoSuchModel")
+    # A profile entry is a plain dict (parse_profiles builds them), not a
+    # dataclass: `profiles` is what `built` is read from.
+    built_row_without_tree.profiles = {
+        "nvfp4": dict(m.profiles["nvfp4"], status="built")}
+    built_row_reclaimed = dataclasses.replace(
+        built_row_without_tree, model_type="reclaimed",
+        vault_org="SelftestOrg", vault_dir="SelftestModel")
+    built_row_reclaimed.profiles = {
+        "bf16": dict(m.profiles["nvfp4"], status="built")}
+
     cases = []
 
-    with tempfile.TemporaryDirectory() as td:
+    def check(name, got, want):
+        cases.append((name, got, want))
+
+    with tempfile.TemporaryDirectory() as td, \
+            tempfile.TemporaryDirectory() as sd, \
+            tempfile.TemporaryDirectory() as id_:
         store = Path(td)
+        source_store = Path(sd)
+        # The two `built` cases are judged on their OWN store and source: the
+        # shared fixtures below deliberately contain undeclared trees, which are
+        # failures, and a case that inherited them would grade the wrong state.
+        isolated_store = Path(id_) / "artifacts"
+        isolated_source = Path(id_) / "source"
+        isolated_store.mkdir()
+        isolated_source.mkdir()
 
         def mk(org, model, prof, with_artifact=True):
             d = store / org / model / prof
@@ -2045,32 +2610,180 @@ def store_check_selftest(root: Path, manifests):
                                 d / "artifact.fb")
             return d
 
-        def observe():
-            undeclared, _seen = store_drift([m], store)
-            return bool(undeclared)
+        def mk_source(org, model, with_weights=True):
+            d = source_store / org / model
+            d.mkdir(parents=True, exist_ok=True)
+            if with_weights:
+                (d / "model.safetensors").write_bytes(b"x")
+            return d
 
-        # Observe AT the mutation, not after all of them: a deferred sweep would
-        # grade the final store three times and prove one state, not three.
-        mk("SelftestOrg", "SelftestModel", "nvfp4")          # declared
-        cases.append(("declared_only", observe(), False))
-        mk("SelftestOrg", "SelftestModel", "int8-w8a16")     # not declared
-        cases.append(("undeclared_reported", observe(), True))
-        # A crashed conversion: a directory with no artifact.fb is not a profile.
-        (store / "SelftestOrg" / "SelftestModel" / "int8-w8a16").rename(
+        def observe(rows=None):
+            return check_store_rows(rows or [m], store, source_store)
+
+        def rendered(report):
+            return [p.render() for p in report.fails]
+
+        def verdict(rows=None, waivers=()):
+            return apply_waivers(observe(rows), list(waivers))
+
+        # --- The three buckets ---------------------------------------------
+        mk("SelftestOrg", "SelftestModel", "nvfp4")             # declared
+        mk_source("SelftestOrg", "SelftestModel")               # source present
+        check("declared", rendered(observe()), [])
+        mk("OtherOrg", "OtherModel", "nvfp4")                   # undeclared tree
+        check("undeclared_tree_fails", rendered(observe()),
+              ["OtherOrg/OtherModel/nvfp4"])
+
+        def observe_isolated(rows):
+            return check_store_rows(rows, isolated_store, isolated_source)
+
+        check("built_with_nothing_fails",
+              [p.render() for p in observe_isolated([built_row_without_tree])
+               .fails],
+              ["built_with_nothing: built_with_nothing/nvfp4 claims built, but "
+               "neither an artifact nor a source tree exists"])
+        (isolated_source / "SelftestOrg" / "SelftestModel").mkdir(parents=True)
+        (isolated_source / "SelftestOrg" / "SelftestModel" /
+         "model.safetensors").write_bytes(b"x")
+        reported = observe_isolated([built_row_reclaimed])
+        check("reclaimed_warns", rendered(reported), [])
+        check("reclaimed_is_named",
+              len([w for w in reported.warns if "reclaimed" in w]), 1)
+        # A source dir with no *.safetensors is named, not silently accepted.
+        mk_source("SelftestOrg", "SelftestEmpty", with_weights=False)
+        empty_row = dataclasses.replace(m, model_type="SelftestEmpty",
+                                        vault_dir="SelftestEmpty")
+        check("empty_source_is_named",
+              observe(rows=[m, empty_row]).empties, ["SelftestEmpty"])
+        # An undeclared DOWNLOAD fails, exactly like an undeclared artifact.
+        mk_source("OtherOrg", "OtherDownload")
+        check("undeclared_source_fails",
+              [x for x in rendered(observe()) if x.endswith("(source)")],
+              ["OtherOrg/OtherDownload (source)"])
+        # Removed again so the waiver cases below have exactly ONE
+        # contradiction to reason about; a case that inherits an extra one grades
+        # arithmetic, not behaviour.
+        shutil.rmtree(source_store / "OtherOrg" / "OtherDownload")
+        # A crashed conversion (a directory with no artifact.fb) is not a profile.
+        (store / "SelftestOrg" / "SelftestModel" / "nvfp4").rename(
             store / "SelftestOrg" / "SelftestModel" / "half")
         (store / "SelftestOrg" / "SelftestModel" / "half" /
          "artifact.fb").unlink()
-        cases.append(("aborted_ignored", observe(), False))
+        check("aborted_ignored",
+              [x for x in rendered(observe()) if "half" in x], [])
 
-        ok, total = 0, len(cases)
-        for name, got_problem, expect_problem in cases:
-            if got_problem == expect_problem:
+        # --- Declared waivers, both directions ------------------------------
+        # A waiver turns a known contradiction into a printed, non-fatal line.
+        w = DriftWaiver("artifact", "OtherOrg/OtherModel/nvfp4", "known", "op")
+        v = verdict(waivers=[w])
+        check("waiver_admits_declared",
+              (len(v.unwaived), len(v.waived), len(v.stale), v.ok),
+              (0, 1, 0, True))
+        check("waiver_keeps_it_visible", v.waived[0][0].render(),
+              "OtherOrg/OtherModel/nvfp4")
+
+        # A waiver that names something else neither silences this one nor makes
+        # itself stale - its subject simply is not here (a clean CI checkout is
+        # exactly this: no drift, so nothing to waive and nothing to fix).
+        v = verdict(waivers=[DriftWaiver("artifact", "OtherOrg/Elsewhere/nvfp4",
+                                         "known")])
+        check("waiver_for_another_path_does_not_apply",
+              (len(v.unwaived), len(v.stale), len(v.absent), v.ok),
+              (1, 0, 1, False))
+
+        # THE BOTH-DIRECTIONS HALF. A waiver whose path the registry now DESCRIBES
+        # means the fix landed, so the declaration must go. Modelled by making the
+        # covered row a real manifest row and dropping the on-disk drift.
+        (store / "OtherOrg" / "OtherModel" / "nvfp4" / "artifact.fb").unlink()
+        (store / "OtherOrg" / "OtherModel" / "nvfp4").rmdir()
+        covered_row = dataclasses.replace(m, model_type="OtherModel",
+                                          vault_org="OtherOrg",
+                                          vault_dir="OtherModel")
+        covered = check_store_rows([m, covered_row], store, source_store)
+        v = apply_waivers(covered, [w],
+                          declared_artifacts=declared_store_keys(
+                              [m, covered_row]),
+                          declared_sources={("SelftestOrg", "SelftestModel"),
+                                            ("OtherOrg", "OtherModel")})
+        check("waiver_for_a_fixed_path_is_stale",
+              (len(v.unwaived), len(v.stale), len(v.absent), v.ok),
+              (0, 1, 0, False))
+        # ... while a waiver whose path this host does not hold at all is only a
+        # note, because absence from one store is not evidence of a fix.
+        v = apply_waivers(covered, [w],
+                          declared_artifacts=declared_store_keys([m]),
+                          declared_sources={("SelftestOrg", "SelftestModel")})
+        check("waiver_absent_from_this_host_is_not_a_failure",
+              (len(v.unwaived), len(v.stale), len(v.absent), v.ok),
+              (0, 0, 1, True))
+
+        # Kind matters: a SOURCE waiver does not cover the ARTIFACT of the same
+        # path (different contradictions, different fixes).
+        mk_source("OtherOrg", "OtherDownload")
+        v = verdict(waivers=[DriftWaiver("source", "OtherOrg/OtherDownload",
+                                         "known")])
+        check("waiver_matches_its_kind",
+              (len(v.unwaived), len(v.waived), v.ok), (0, 1, True))
+        v = verdict(waivers=[DriftWaiver("artifact", "OtherOrg/OtherDownload",
+                                         "known")])
+        check("wrong_kind_does_not_apply",
+              (len(v.unwaived), len(v.waived), v.ok), (1, 0, False))
+        shutil.rmtree(source_store / "OtherOrg" / "OtherDownload")
+
+        # --- The source-only half does not judge the artifact half -----------
+        # Measured 2026-12-03: run against a source store alone, every `built` row
+        # looked like `built_with_nothing` (15 bogus failures) and every artifact
+        # waiver looked stale. Neither half may report on the other.
+        src_only = check_store_rows([built_row_without_tree], Path(id_),
+                                    isolated_source, include_artifacts=False)
+        check("source_only_skips_built_with_nothing",
+              [p.render() for p in src_only.fails
+               if p.kind == "built_with_nothing"], [])
+
+        # --- The declaration file itself ------------------------------------
+        def waiver_file(body, name="waiverroot"):
+            d = Path(id_) / name
+            (d / "tools").mkdir(parents=True, exist_ok=True)
+            (d / "tools" / STORE_DRIFT_FILE).write_text(json.dumps(body))
+            return d
+
+        check("no_file_means_no_waivers",
+              load_drift_waivers(Path(id_) / "absent"), [])
+        ok_root = waiver_file({"entries": [
+            {"kind": "source", "path": "a/b", "reason": "r", "owner": "o"}]})
+        check("file_loads",
+              [(x.kind, x.path) for x in load_drift_waivers(ok_root)],
+              [("source", "a/b")])
+
+        def rejects(body, name):
+            try:
+                load_drift_waivers(waiver_file(body, name))
+            except DriftWaiverError:
+                return True
+            return False
+
+        check("built_with_nothing_not_waivable", rejects({"entries": [
+            {"kind": "built_with_nothing", "path": "a/b", "reason": "r"}]},
+            "r1"), True)
+        check("waiver_without_reason_rejected", rejects({"entries": [
+            {"kind": "source", "path": "a/b"}]}, "r2"), True)
+        check("source_waiver_needs_two_segments", rejects({"entries": [
+            {"kind": "source", "path": "a/b/c", "reason": "r"}]}, "r3"), True)
+        check("artifact_waiver_needs_three_segments", rejects({"entries": [
+            {"kind": "artifact", "path": "a/b", "reason": "r"}]}, "r4"), True)
+        check("unknown_field_rejected", rejects({"entries": [
+            {"kind": "source", "path": "a/b", "reason": "r", "why": "x"}]},
+            "r5"), True)
+
+        ok = 0
+        for name, got, want in cases:
+            if got == want:
                 ok += 1
             else:
-                print(f"error: store self-test {name}: expected problem="
-                      f"{expect_problem}, got {got_problem}", file=sys.stderr)
-        print(f"{ok}/{total} store-check behaviours proven")
-        return 0 if ok == total else 1
+                print(f"error: store self-test {name}: expected {want!r}, "
+                      f"got {got!r}", file=sys.stderr)
+        print(f"{ok}/{len(cases)} store-check behaviours proven")
+        return 0 if ok == len(cases) else 1
 
 
 def main(argv=None):
@@ -2101,6 +2814,23 @@ def main(argv=None):
     ap.add_argument("--diff-cmake", metavar="BASELINE_JSON")
     ap.add_argument("--print-model-rows", action="store_true")
     ap.add_argument("--print-non-model-tests", action="store_true")
+    ap.add_argument("--check-store-source", action="store_true",
+                    help="run only the SOURCE half of the store check (a CI job "
+                         "with downloads but no artifact store)")
+    ap.add_argument("--validate-forge-flags", action="store_true",
+                    help="assert every row's forge_flag is declared by the "
+                         "binary AND wired to a converter (exit 2 on a gap)")
+    ap.add_argument("--print-model-targets", metavar="MODEL_TYPE",
+                    help="print the targets one manifest row claims, one per "
+                         "line, in stage then name order (exit 1 if unknown)")
+    ap.add_argument("--verify-source-classes", action="store_true",
+                    help="compare every row's declared source_class against the "
+                         "checkpoint's config.json")
+    ap.add_argument("--source-root",
+                    help="the checkpoint store; defaults to LSX_SOURCE_ROOT")
+    ap.add_argument("--list-forge-flags", action="store_true",
+                    help="one '<model_type>\\t<forge_flag>' per row, for the "
+                         "check that every flag exists in the binary")
     ap.add_argument("--print-selfcheck-targets", action="store_true",
                     help="one Paris SelfCheck target per line, for a serial sweep")
     args = ap.parse_args(argv)
@@ -2114,19 +2844,47 @@ def main(argv=None):
         manifests = load_manifests(root)
         return store_check_selftest(root, manifests)
 
-    if args.check_store:
+    if args.check_store or args.check_store_source:
         store = args.artifact_root or os.environ.get("LSX_ARTIFACT_ROOT")
-        if not store:
+        source = args.source_root or os.environ.get("LSX_SOURCE_ROOT")
+        if not args.check_store_source and not store:
             print("skip: no artifact store (set LSX_ARTIFACT_ROOT or "
                   "--artifact-root)", file=sys.stderr)
             return 4
+        if args.check_store_source and not source:
+            print("skip: no source store (set LSX_SOURCE_ROOT or "
+                  "--source-root)", file=sys.stderr)
+            return 4
         manifests = load_manifests(root)
-        return check_store(manifests, Path(store).resolve())
+        try:
+            waivers = load_drift_waivers(root)
+        except DriftWaiverError as e:
+            # A malformed declaration is a configure-style error, not a store
+            # verdict: it must fail the same way on every host, store or not.
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        return check_store(manifests,
+                           Path(store).resolve() if store else root / "_none_",
+                           Path(source).resolve() if source else None,
+                           source_only=args.check_store_source,
+                           waivers=waivers)
 
     if args.print_non_model_tests:
         for name in non_model_tests(root):
             print(name)
         return 0
+
+    if args.print_model_targets:
+        manifests = load_manifests(root)
+        for m in manifests:
+            if m.model_type != args.print_model_targets:
+                continue
+            for t in sorted(m.targets(),
+                            key=lambda x: (STAGES.index(x.stage), x.name)):
+                print(t.name)
+            return 0
+        print(f"unknown model_type: {args.print_model_targets}", file=sys.stderr)
+        return 1
 
     try:
         manifests = load_manifests(root)
@@ -2151,6 +2909,38 @@ def main(argv=None):
         for e in errors:
             print("  " + e, file=sys.stderr)
         return 2
+
+    # A row that names a flag the binary does not declare documents a command
+    # nobody can run (`--gigachat4-708b` vs `--gigachat4_708b`, measured
+    # 2026-12-03). The check lives here, next to the manifests, because the
+    # generator already reads apps/ text and a C++ test would need a second,
+    # hand-written flag-to-field list to do the same job.
+    flag_problems = validate_forge_flags(manifests, root / "apps")
+    if flag_problems:
+        for p in flag_problems:
+            print(f"error: {p}", file=sys.stderr)
+        return 2
+
+    if args.list_forge_flags:
+        return print_forge_flags(manifests)
+
+    if args.validate_forge_flags:
+        # The same check the block above just passed, stated as a result instead
+        # of an exit code: a test that only ever sees a green configure step
+        # cannot tell a live check from a removed one.
+        print(f"forge_flag: {len(manifests)} rows, every flag is declared by the "
+              f"binary and reaches its selector")
+        return 0
+
+    if args.verify_source_classes:
+        # Exit 4 when the store is not mounted: "nothing to verify" must not read
+        # as "everything verified" (the same honesty rule --check-store follows).
+        src = args.source_root or os.environ.get("LSX_SOURCE_ROOT")
+        if not src:
+            print("skip: no checkpoint store (set LSX_SOURCE_ROOT or "
+                  "--source-root)", file=sys.stderr)
+            return 4
+        return verify_source_classes(manifests, Path(src).resolve())
 
     if args.print_selfcheck_targets:
         # Exists so a sweep is derived from the manifests instead of a hand-typed
@@ -2180,6 +2970,15 @@ def main(argv=None):
 
     if args.check:
         rc = 0
+        # The declaration file is a repository artifact, so its SYNTAX is checked
+        # without any store mounted: a typo in tools/store_drift.json must fail on
+        # every host, not only on one that happens to have the drift. Whether each
+        # entry still matches disk is --check-store's job (it needs the store).
+        try:
+            load_drift_waivers(root)
+        except DriftWaiverError as e:
+            print(f"error: {e}", file=sys.stderr)
+            rc = 1
         docs = root / "docs" / "MODELS.md"
         want = emit_docs(manifests, perf_baseline(root))
         got = docs.read_text() if docs.is_file() else ""

@@ -542,7 +542,7 @@ arrow::Status ConvertMuseDenseModel(const std::string &input_path,
         ARROW_RETURN_NOT_OK(CheckFrozenGeometry(top));
     }
 
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_path, model));
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_path, model));
 
     const auto expected = generate_expected_names(top);
     std::vector<std::string> present_names;
@@ -609,6 +609,29 @@ arrow::Status ConvertMuseDenseModel(const std::string &input_path,
     };
 
     const auto pinned_dir = fs::path(output_root) / "pinned";
+    // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
+    // This ran after the last write until 2026-12-03, so a missing or
+    // malformed tokenizer left a complete weight tree on disk that nothing
+    // could load. The helper creates the pinned dir, builds into it, and
+    // removes it again on failure, so a refusal here costs nothing.
+    // Tokenizer bridge (mandatory): o200k/Llama-3 byte-level BPE, kind 3.
+    // The ATEM markers are added tokens (special:true) above the BPE table;
+    // the encoder matches them literally before BPE.
+    const auto tok_path = fs::path(input_path) / "tokenizer.json";
+    if (!fs::exists(tok_path))
+        return arrow::Status::Invalid("tokenizer.json not found in ",
+                                      input_path);
+    TokenizerSpecialPolicy tok_policy;
+    tok_policy.pretokenizer = 1;
+    tok_policy.bos_id = top.bos_id;
+    tok_policy.eos_id = top.eos_ids.empty() ? INT32_MIN : top.eos_ids.front();
+    tok_policy.pad_id = top.pad_id;
+    ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
+        input_path, pinned_dir,
+        integrity::TokenizerSpecialIds{.bos_required = true,
+                                       .eos_required = true,
+                                       .pad_required = true}, tok_policy));
+
     fs::create_directories(pinned_dir);
 
     std::vector<TensorRecord> global_raw;
@@ -711,23 +734,6 @@ arrow::Status ConvertMuseDenseModel(const std::string &input_path,
 
     ARROW_RETURN_NOT_OK(WriteMuseDenseModelIndex(output_root, top));
 
-    // Tokenizer bridge (mandatory): o200k/Llama-3 byte-level BPE, kind 3.
-    // The ATEM markers are added tokens (special:true) above the BPE table;
-    // the encoder matches them literally before BPE.
-    const auto tok_path = fs::path(input_path) / "tokenizer.json";
-    if (!fs::exists(tok_path))
-        return arrow::Status::Invalid("tokenizer.json not found in ",
-                                      input_path);
-    TokenizerSpecialPolicy tok_policy;
-    tok_policy.pretokenizer = 1;
-    tok_policy.bos_id = top.bos_id;
-    tok_policy.eos_id = top.eos_ids.empty() ? INT32_MIN : top.eos_ids.front();
-    tok_policy.pad_id = top.pad_id;
-    ARROW_RETURN_NOT_OK(integrity::BuildAndVerifyTokenizer(
-        tok_path.string(), pinned_dir,
-        integrity::TokenizerSpecialIds{.bos_required = true,
-                                       .eos_required = true,
-                                       .pad_required = true}, tok_policy));
 
     return arrow::Status::OK();
 }

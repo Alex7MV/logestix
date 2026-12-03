@@ -134,5 +134,9 @@
     "muse-glimmer-30b"
   ],
   "notes": "Dense gated attention: 52 layers, hidden 6656, 32Q/2KV x128, [sliding x3, full-NoPE] x13, centered norms, untied FP16 head, softcap 20. BF16 -> NVFP4.",
-  "report": "docs/model-reports/2026-11-19-Muse-Glimmer-30B.md"
+  "report": "docs/model-reports/2026-11-19-Muse-Glimmer-30B.md",
+  "source_class": {
+    "model_type": "muse_glimmer",
+    "architectures": "MuseGlimmerForConditionalGeneration"
+  }
 }

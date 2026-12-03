@@ -126,5 +126,9 @@
   "cooperative_cancel": true,
   "selfcheck_max_gen": 48,
   "selfcheck_bit_exact": true,
-  "selfcheck_frame_prompt": true
+  "selfcheck_frame_prompt": true,
+  "source_class": {
+    "model_type": "inkling_mm_model",
+    "architectures": "InklingForConditionalGeneration"
+  }
 }

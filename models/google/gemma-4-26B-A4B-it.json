@@ -121,5 +121,9 @@
   "notes": "",
   "selfcheck_max_gen": 2,
   "selfcheck_bit_exact": false,
-  "selfcheck_frame_prompt": true
+  "selfcheck_frame_prompt": true,
+  "source_class": {
+    "model_type": "gemma4",
+    "architectures": "Gemma4ForConditionalGeneration"
+  }
 }

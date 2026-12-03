@@ -709,7 +709,6 @@ bool TreeHasNvfp4Planes(const fs::path &pinned_dir)
 } // namespace
 
 
-
 // Host decode of one stored NVFP4 record. The converter needs this to express a
 // residual stack: plane k holds the error the planes BEFORE it still leave, so the
 // writer has to know what it wrote. Deliberately independent of the CUDA decoder —
@@ -906,7 +905,7 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
             "no text-pathway layer tensors found in ",
             transformer_dir.string());
 
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(transformer_dir, model));
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(transformer_dir, model));
 
     // Expected text tensors, from the CONFIG's layer count, so a checkpoint
     // missing a whole layer fails here rather than at load.
@@ -1001,6 +1000,29 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
 
     // ── Write the artifact tree ────────────────────────────────────────────
     const fs::path pinned_dir = fs::path(output_root) / "pinned";
+    // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
+    // This ran after the last write until 2026-12-03, so a missing or
+    // malformed tokenizer left a complete weight tree on disk that nothing
+    // could load. The helper creates the pinned dir, builds into it, and
+    // removes it again on failure, so a refusal here costs nothing.
+    fs::path tok_path = root / "text_tokenizer" / "tokenizer.json";
+    if (!fs::exists(tok_path)) tok_path = root / "tokenizer.json";
+    if (!fs::exists(tok_path))
+        return arrow::Status::Invalid("tokenizer.json not found in ",
+                                      input_path);
+    TokenizerSpecialPolicy tok_policy;
+    tok_policy.pretokenizer = 7;   // tokenizer_kind 9 (MistralWordStream)
+    tok_policy.bos_id = top.bos_id;
+    tok_policy.eos_id = top.eos_id;
+    tok_policy.pad_id = top.pad_id;
+    ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
+        tok_path.parent_path().string(), pinned_dir,
+        integrity::TokenizerSpecialIds{
+            .bos_required = top.bos_id >= 0,
+            .eos_required = true,
+            .pad_required = top.pad_id >= 0},
+        tok_policy));
+
     if (!fs::exists(pinned_dir)) fs::create_directories(pinned_dir);
 
     // One place that turns a 2-D weight into the int8 plane pair, so the fused
@@ -1267,24 +1289,6 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
     ARROW_RETURN_NOT_OK(WriteCosmosModelIndex(
         output_root, top, deferred, lsxcommon::CodecProfileName(profile),
         residual, residual_planes));
-
-    fs::path tok_path = root / "text_tokenizer" / "tokenizer.json";
-    if (!fs::exists(tok_path)) tok_path = root / "tokenizer.json";
-    if (!fs::exists(tok_path))
-        return arrow::Status::Invalid("tokenizer.json not found in ",
-                                      input_path);
-    TokenizerSpecialPolicy tok_policy;
-    tok_policy.pretokenizer = 7;   // tokenizer_kind 9 (MistralWordStream)
-    tok_policy.bos_id = top.bos_id;
-    tok_policy.eos_id = top.eos_id;
-    tok_policy.pad_id = top.pad_id;
-    ARROW_RETURN_NOT_OK(integrity::BuildAndVerifyTokenizer(
-        tok_path.string(), pinned_dir,
-        integrity::TokenizerSpecialIds{
-            .bos_required = top.bos_id >= 0,
-            .eos_required = true,
-            .pad_required = top.pad_id >= 0},
-        tok_policy));
 
     lsxcommon::log::info(absl::StrFormat(
         "cosmos conversion: %d pinned tensors, %d deferred "

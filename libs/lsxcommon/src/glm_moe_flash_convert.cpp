@@ -543,11 +543,34 @@ arrow::Status ConvertGlm5NextModel(const std::string &input_dir,
                     "unrecognized tensor in glm5_next checkpoint: ", t.name);
         }
 
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_dir, model));
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_dir, model));
 
     // Unified vault convention: <output_root>/logestix.
     const fs::path base = fs::path(output_root);
     const fs::path pinned_dir = base / "pinned";
+    // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
+    // This ran after the last write until 2026-12-03, so a missing or
+    // malformed tokenizer left a complete weight tree on disk that nothing
+    // could load. The helper creates the pinned dir, builds into it, and
+    // removes it again on failure, so a refusal here costs nothing.
+    // Tokenizer: mandatory for real checkpoints (byte-level BPE, specials
+    // from config: eos trio + pad).
+    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
+    if (fs::exists(tok_path)) {
+        TokenizerSpecialPolicy tok_policy;
+        tok_policy.pretokenizer = 6;
+        ARROW_RETURN_NOT_OK(
+            integrity::PrepareTokenizerBeforeWrite(
+                input_dir, pinned_dir,
+                integrity::TokenizerSpecialIds{
+                    .bos_required = false,
+                    .eos_required = true},
+                tok_policy));
+    } else if (!SyntheticGeometryAllowed()) {
+        return arrow::Status::Invalid("tokenizer.json not found in ",
+                                      input_dir);
+    }
+
     for (const fs::path &d : {base, pinned_dir}) {
         std::error_code ec;
         fs::create_directories(d, ec);
@@ -779,22 +802,6 @@ arrow::Status ConvertGlm5NextModel(const std::string &input_dir,
         frozen::kNumExperts, " experts, ", visual_skipped,
         " visual tensors skipped"));
 
-    // Tokenizer: mandatory for real checkpoints (byte-level BPE, specials
-    // from config: eos trio + pad).
-    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
-    if (fs::exists(tok_path)) {
-        TokenizerSpecialPolicy tok_policy;
-        tok_policy.pretokenizer = 6;
-        ARROW_RETURN_NOT_OK(
-            integrity::BuildAndVerifyTokenizer(tok_path.string(), pinned_dir,
-                                               integrity::TokenizerSpecialIds{
-                                                   .bos_required = false,
-                                                   .eos_required = true},
-                                               tok_policy));
-    } else if (!SyntheticGeometryAllowed()) {
-        return arrow::Status::Invalid("tokenizer.json not found in ",
-                                      input_dir);
-    }
 
     // Structural manifest (index). Deterministic byte content.
     {

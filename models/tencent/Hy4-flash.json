@@ -131,5 +131,9 @@
   "notes": "Engram/ViT/DFly2 cut and counted. SelfCheck, CODE and DET green; FSI 2/3 (FSI-TEST-02 numericises where the golden is symbolic).",
   "selfcheck_max_gen": 8,
   "selfcheck_bit_exact": true,
-  "selfcheck_frame_prompt": true
+  "selfcheck_frame_prompt": true,
+  "source_class": {
+    "model_type": "hy_v4_flash",
+    "architectures": "HYV4FlashForConditionalGeneration"
+  }
 }

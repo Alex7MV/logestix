@@ -397,3 +397,32 @@ TEST_CASE("GLM converter aborts on missing tokenizer.json", "[glm][convert][inte
     CHECK(st.ToString().find("tokenizer.json") != std::string::npos);
     fs::remove_all(base);
 }
+TEST_CASE("GLM converter refuses an unclassifiable tensor",
+          "[glm][convert][integrity]")
+{
+    // "skipped" was indistinguishable from "ballast by a named rule", so a
+    // checkpoint from another family converted as long as the geometry matched
+    // — the passport checks geometry, and geometry was all it had. The
+    // converter now refuses the name, which is the only signal a GLM passport
+    // does not carry.
+    namespace fs = std::filesystem;
+    auto base = fs::temp_directory_path() / "logestix_glm_unclassified";
+    fs::remove_all(base);
+
+    auto in = GlmBuildInput(base, /*with_tok=*/true);
+    // A name that is PLAUSIBLE: it has a layer index and a `weight` suffix, so it
+    // looks like a real tensor rather than metadata. `__metadata__` would be
+    // skipped by any sane reader and would not test the refusal.
+    auto tensors = glmtest::BuildSyntheticModel();
+    tensors.push_back({"model.layers.0.not_a_glm_tensor.weight", "BF16",
+                       {16, 16}, glmtest::MakeBf16(256)});
+    glmtest::WriteSafetensors(in, "model-00001-of-00001.safetensors", tensors);
+
+    auto out = base / "converted";
+    const auto st = lsxcommon::glm::ConvertGlmModel(in.string(), out);
+    INFO("ConvertGlmModel error: " << st.ToString());
+    REQUIRE_FALSE(st.ok());
+    CHECK(st.ToString().find("not_a_glm_tensor.weight") != std::string::npos);
+    CHECK(st.ToString().find("unrecognized tensor") != std::string::npos);
+    fs::remove_all(base);
+}

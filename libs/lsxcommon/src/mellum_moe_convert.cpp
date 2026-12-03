@@ -534,8 +534,9 @@ arrow::Status ConvertMellumModel(const std::string &input_dir,
                                       expert_index.size(),
                                       " != layers * experts * 3");
 
-    // (2) Source reads must be complete before any output is written. The routed
-    // payloads are re-read by the expert pass, so they are skipped here.
+    // (2) Every source descriptor must be coherent before any output is
+    // written. The routed payloads are skipped from this pass and read once by
+    // the expert pass below, and nothing here reads a payload at all.
     {
         SafetensorsModel resident_only;
         for (const auto &shard : model.shards) {
@@ -550,11 +551,38 @@ arrow::Status ConvertMellumModel(const std::string &input_dir,
             if (!s.tensors.empty()) resident_only.shards.push_back(std::move(s));
         }
         ARROW_RETURN_NOT_OK(
-            integrity::VerifyAllTensorReads(input_dir, resident_only));
+            integrity::VerifyTensorDescriptors(input_dir, resident_only));
     }
 
     const fs::path base = fs::path(output_root);
     const fs::path pinned_dir = base / "pinned";
+    // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
+    // This ran after the last write until 2026-12-03, so a missing or
+    // malformed tokenizer left a complete weight tree on disk that nothing
+    // could load. The helper creates the pinned dir, builds into it, and
+    // removes it again on failure, so a refusal here costs nothing.
+    // Tokenizer: tokenizer_kind 14 (Digits + ByteLevel composite), and the
+    // reference tokenizer prepends NO bos — the chat template spells
+    // <|im_start|> itself, so an auto-BOS would duplicate the frame.
+    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
+    bool tokenizer_ok = false;
+    if (fs::exists(tok_path)) {
+        TokenizerSpecialPolicy tok_policy;
+        tok_policy.bos_id = -1;
+        tok_policy.pretokenizer = 12;
+        if (top.eos_token_id >= 0) tok_policy.eos_id = top.eos_token_id;
+        if (top.pad_token_id >= 0) tok_policy.pad_id = top.pad_token_id;
+        ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
+            input_dir, pinned_dir,
+            integrity::TokenizerSpecialIds{.bos_required = false,
+                                           .eos_required = true,
+                                           .pad_required = true},
+            tok_policy));
+        tokenizer_ok = true;
+    } else if (!SyntheticGeometryAllowed()) {
+        return arrow::Status::Invalid("tokenizer.json not found in ", input_dir);
+    }
+
     {
         std::error_code ec;
         fs::create_directories(pinned_dir, ec);
@@ -775,27 +803,6 @@ arrow::Status ConvertMellumModel(const std::string &input_dir,
 
     top.total_pinned_tensors = static_cast<int>(total_pinned);
 
-    // (5) Tokenizer: tokenizer_kind 14 (Digits + ByteLevel composite), and the
-    // reference tokenizer prepends NO bos — the chat template spells
-    // <|im_start|> itself, so an auto-BOS would duplicate the frame.
-    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
-    bool tokenizer_ok = false;
-    if (fs::exists(tok_path)) {
-        TokenizerSpecialPolicy tok_policy;
-        tok_policy.bos_id = -1;
-        tok_policy.pretokenizer = 12;
-        if (top.eos_token_id >= 0) tok_policy.eos_id = top.eos_token_id;
-        if (top.pad_token_id >= 0) tok_policy.pad_id = top.pad_token_id;
-        ARROW_RETURN_NOT_OK(integrity::BuildAndVerifyTokenizer(
-            tok_path.string(), pinned_dir,
-            integrity::TokenizerSpecialIds{.bos_required = false,
-                                           .eos_required = true,
-                                           .pad_required = true},
-            tok_policy));
-        tokenizer_ok = true;
-    } else if (!SyntheticGeometryAllowed()) {
-        return arrow::Status::Invalid("tokenizer.json not found in ", input_dir);
-    }
 
     // The profile directory must be self-sufficient (invariant I5): copy the
     // chat template INSIDE the artifact.

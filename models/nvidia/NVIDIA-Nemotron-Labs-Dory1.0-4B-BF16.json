@@ -126,5 +126,9 @@
   "notes": "looped nGPT: 16+40*2+16 mixers/token, per_loop KV, 2 loops",
   "selfcheck_max_gen": 2,
   "selfcheck_bit_exact": true,
-  "selfcheck_frame_prompt": false
+  "selfcheck_frame_prompt": false,
+  "source_class": {
+    "model_type": "dory",
+    "architectures": "DoryForCausalLM"
+  }
 }

@@ -543,7 +543,9 @@ arrow::Status ConvertMinimaxMoeModel(const std::string &input_dir,
         if (!layer_kind_count.contains(l))
             return arrow::Status::Invalid("layer ", l, " has no tensors");
 
-    // (2) Source reads must be complete before any output is written. Skip the
+    // (2) Every source descriptor must be coherent before any output is
+    // written. The payload is not read here: the tensors this converter needs
+    // are read next, and reading them twice was a second pass over the weights. Skip the
     // routed-expert payloads here: they are re-read (and verified) by the
     // expert pass below, and a full pass would read the 800 GB tree twice.
     {
@@ -559,12 +561,41 @@ arrow::Status ConvertMinimaxMoeModel(const std::string &input_dir,
             }
             if (!s.tensors.empty()) resident_only.shards.push_back(std::move(s));
         }
-        ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_dir,
+        ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_dir,
                                                             resident_only));
     }
 
     const fs::path base = fs::path(output_root);
     const fs::path pinned_dir = base / "pinned";
+    // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
+    // This ran after the last write until 2026-12-03, so a missing or
+    // malformed tokenizer left a complete weight tree on disk that nothing
+    // could load. The helper creates the pinned dir, builds into it, and
+    // removes it again on failure, so a refusal here costs nothing.
+    // Tokenizer: mandatory for real checkpoints; synthetic fixtures may
+    // omit it (recorded in the index). The chat template spells `]~b]` out as
+    // text, so the reference tokenizer must NOT auto-prepend BOS.
+    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
+    bool tokenizer_ok = false;
+    if (fs::exists(tok_path)) {
+        TokenizerSpecialPolicy tok_policy;
+        tok_policy.bos_id = -1;
+        // The checkpoint's tokenizer.json uses the Llama-3/o200k pattern
+        // (case-run alternatives, no CJK split), not the legacy GPT-2 3-split.
+        tok_policy.pretokenizer = 1;
+        if (top.eos_token_id >= 0) tok_policy.eos_id = top.eos_token_id;
+        if (top.pad_token_id >= 0) tok_policy.pad_id = top.pad_token_id;
+        ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
+            input_dir, pinned_dir,
+            integrity::TokenizerSpecialIds{.bos_required = false,
+                                           .eos_required = true,
+                                           .pad_required = true},
+            tok_policy));
+        tokenizer_ok = true;
+    } else if (!SyntheticGeometryAllowed()) {
+        return arrow::Status::Invalid("tokenizer.json not found in ", input_dir);
+    }
+
     const fs::path router_dir = base / "router";
     const fs::path shared_dir = base / "shared";
     for (const fs::path &d : {base, pinned_dir, router_dir, shared_dir}) {
@@ -894,29 +925,6 @@ arrow::Status ConvertMinimaxMoeModel(const std::string &input_dir,
     top.total_pinned_tensors = static_cast<int>(total_pinned);
     top.skipped_visual_tensors = visual_skipped;
 
-    // (5) Tokenizer: mandatory for real checkpoints; synthetic fixtures may
-    // omit it (recorded in the index). The chat template spells `]~b]` out as
-    // text, so the reference tokenizer must NOT auto-prepend BOS.
-    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
-    bool tokenizer_ok = false;
-    if (fs::exists(tok_path)) {
-        TokenizerSpecialPolicy tok_policy;
-        tok_policy.bos_id = -1;
-        // The checkpoint's tokenizer.json uses the Llama-3/o200k pattern
-        // (case-run alternatives, no CJK split), not the legacy GPT-2 3-split.
-        tok_policy.pretokenizer = 1;
-        if (top.eos_token_id >= 0) tok_policy.eos_id = top.eos_token_id;
-        if (top.pad_token_id >= 0) tok_policy.pad_id = top.pad_token_id;
-        ARROW_RETURN_NOT_OK(integrity::BuildAndVerifyTokenizer(
-            tok_path.string(), pinned_dir,
-            integrity::TokenizerSpecialIds{.bos_required = false,
-                                           .eos_required = true,
-                                           .pad_required = true},
-            tok_policy));
-        tokenizer_ok = true;
-    } else if (!SyntheticGeometryAllowed()) {
-        return arrow::Status::Invalid("tokenizer.json not found in ", input_dir);
-    }
 
     // (6) Conversion-time VRAM profile.
     VramGeometry vg;

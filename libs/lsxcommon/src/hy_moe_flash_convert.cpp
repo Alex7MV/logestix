@@ -542,6 +542,33 @@ arrow::Status ConvertHy4FlashModel(const std::string &input_path,
         return arrow::Status::Invalid("config declares no layers");
     ARROW_RETURN_NOT_OK(CheckFrozenGeometry(cfg));
 
+    // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
+    // This ran after the last write until 2026-12-03, so a missing or
+    // malformed tokenizer left a complete weight tree on disk that nothing
+    // could load. The helper creates the pinned dir, builds into it, and
+    // removes it again on failure, so a refusal here costs nothing.
+    // Tokenizer (byte-level BPE, Hunyuan pre-tokenizer family).
+    const fs::path tok_json = fs::path(input_path) / "tokenizer.json";
+    if (fs::exists(tok_json)) {
+        TokenizerSpecialPolicy policy;
+        // The chat template spells every marker out itself and the reference
+        // tokenizer prepends nothing, so no automatic BOS.
+        policy.bos_id = -1;
+        policy.pretokenizer = 11;  // HunyuanWordStream -> tokenizer_kind 13
+        if (cfg.eos >= 0) policy.eos_id = cfg.eos;
+        if (cfg.pad >= 0) policy.pad_id = cfg.pad;
+        ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
+            input_path, log_root / "pinned",
+            integrity::TokenizerSpecialIds{.bos_required = false,
+                                           .eos_required = true,
+                                           .pad_required = true},
+            policy));
+    } else if (!SyntheticGeometryAllowed()) {
+        return arrow::Status::Invalid("tokenizer.json not found in ",
+                                      input_path);
+    }
+
+
     std::vector<LayerShape> shapes;
     std::string why;
     ARROW_RETURN_NOT_OK(ReadHy4LayerShapes(input_path, shapes, why));
@@ -808,26 +835,6 @@ arrow::Status ConvertHy4FlashModel(const std::string &input_path,
             cfg.layers, total_experts));
     }
 
-    // (4) Tokenizer (byte-level BPE, Hunyuan pre-tokenizer family).
-    const fs::path tok_json = fs::path(input_path) / "tokenizer.json";
-    if (fs::exists(tok_json)) {
-        TokenizerSpecialPolicy policy;
-        // The chat template spells every marker out itself and the reference
-        // tokenizer prepends nothing, so no automatic BOS.
-        policy.bos_id = -1;
-        policy.pretokenizer = 11;  // HunyuanWordStream -> tokenizer_kind 13
-        if (cfg.eos >= 0) policy.eos_id = cfg.eos;
-        if (cfg.pad >= 0) policy.pad_id = cfg.pad;
-        ARROW_RETURN_NOT_OK(integrity::BuildAndVerifyTokenizer(
-            tok_json.string(), log_root / "pinned",
-            integrity::TokenizerSpecialIds{.bos_required = false,
-                                           .eos_required = true,
-                                           .pad_required = true},
-            policy));
-    } else if (!SyntheticGeometryAllowed()) {
-        return arrow::Status::Invalid("tokenizer.json not found in ",
-                                      input_path);
-    }
 
     // (5) Conversion-time VRAM profile. Routed experts are streamed, so they are
     // classified as such; everything else is resident.

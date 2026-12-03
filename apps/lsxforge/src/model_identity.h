@@ -28,12 +28,25 @@ struct ModelIdentity {
     // unloadable). Defaulted false so a converter that ignores it produces a
     // loadable 4-bit tree rather than an unloadable one.
     bool convert_residual_plane = false;
+    // The checkpoint class this row expects (config.json model_type /
+    // architectures[0]). Empty when the row does not declare it, in which case
+    // the preflight reports "undeclared" rather than passing.
+    std::string source_class_type;
+    std::string source_class_arch;
+    // The flag that selects this row's converter ("--qwen"). A refusal names it
+    // instead of pointing at a document: the operator's own command is the thing
+    // they can retype, and the registry is the only side that knows it.
+    std::string forge_flag;
 };
 
 // Resolves a checkpoint directory (or a bare name) to its manifest identity.
-// Accepts an org-nested path too: ".../Qwen/Qwen3.5-9B" matches the vault dir
-// "Qwen3.5-9B". Returns nullopt when the manifest has no such model, because
-// guessing an identity would put an artifact somewhere nothing looks for it.
+// Accepts, in this order: the last path component (".../Qwen/Qwen3.5-9B" matches
+// the vault dir "Qwen3.5-9B"), the whole string, and the row's `model_type`
+// ("qwen3.5-9b"). The model_type form is accepted because every document in this
+// tree scopes work by it, so it is the spelling an operator already has; refusing
+// it produced "not a model in the manifest" for a model that is in the manifest.
+// Returns nullopt when nothing matches, because guessing an identity would put an
+// artifact somewhere nothing looks for it.
 std::optional<ModelIdentity> ModelIdentityFor(const std::string &input_path);
 
 // <ARTIFACT_ROOT>/<org>/<model_dir>/<profile>, or empty when the root is unset.

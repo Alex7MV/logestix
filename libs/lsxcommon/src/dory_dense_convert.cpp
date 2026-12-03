@@ -617,7 +617,7 @@ arrow::Status ConvertDoryModel(const std::string &input_path,
         }
     }
 
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_path, model));
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_path, model));
     ARROW_RETURN_NOT_OK(integrity::CheckTensorCoverage(
         GenerateExpectedNames(top), present, "dory"));
     {
@@ -631,6 +631,29 @@ arrow::Status ConvertDoryModel(const std::string &input_path,
     }
 
     const fs::path pinned_dir = fs::path(output_root) / "pinned";
+    // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
+    // This ran after the last write until 2026-12-03, so a missing or
+    // malformed tokenizer left a complete weight tree on disk that nothing
+    // could load. The helper creates the pinned dir, builds into it, and
+    // removes it again on failure, so a refusal here costs nothing.
+    const fs::path tok_path = fs::path(input_path) / "tokenizer.json";
+    if (fs::exists(tok_path)) {
+        TokenizerSpecialPolicy tok_policy;
+        tok_policy.pretokenizer = 7;   // o200k case runs (Nemotron/Mistral)
+        // The reference tokenizer never emits BOS (`add_bos_token: false`);
+        // the chat template spells <|im_start|> out as a control token.
+        tok_policy.bos_id = -1;
+        ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
+            input_path, pinned_dir,
+            integrity::TokenizerSpecialIds{.bos_required = false,
+                                           .eos_required = true,
+                                           .pad_required = false},
+            tok_policy));
+    } else if (!SyntheticGeometryAllowed()) {
+        return arrow::Status::Invalid("tokenizer.json not found in ",
+                                      input_path);
+    }
+
     if (!fs::exists(pinned_dir)) fs::create_directories(pinned_dir);
 
     // Global edges + the per-vocabulary logit scale stay raw (FP16/BF16): the
@@ -777,23 +800,6 @@ arrow::Status ConvertDoryModel(const std::string &input_path,
 
     ARROW_RETURN_NOT_OK(WriteDoryModelIndex(output_root, top));
 
-    const fs::path tok_path = fs::path(input_path) / "tokenizer.json";
-    if (fs::exists(tok_path)) {
-        TokenizerSpecialPolicy tok_policy;
-        tok_policy.pretokenizer = 7;   // o200k case runs (Nemotron/Mistral)
-        // The reference tokenizer never emits BOS (`add_bos_token: false`);
-        // the chat template spells <|im_start|> out as a control token.
-        tok_policy.bos_id = -1;
-        ARROW_RETURN_NOT_OK(integrity::BuildAndVerifyTokenizer(
-            tok_path.string(), pinned_dir,
-            integrity::TokenizerSpecialIds{.bos_required = false,
-                                           .eos_required = true,
-                                           .pad_required = false},
-            tok_policy));
-    } else if (!SyntheticGeometryAllowed()) {
-        return arrow::Status::Invalid("tokenizer.json not found in ",
-                                      input_path);
-    }
     return arrow::Status::OK();
 }
 

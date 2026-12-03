@@ -124,5 +124,9 @@
   "cooperative_cancel": true,
   "selfcheck_frame_prompt": true,
   "selfcheck_max_gen": 2,
-  "selfcheck_bit_exact": false
+  "selfcheck_bit_exact": false,
+  "source_class": {
+    "model_type": "deepseek_v41",
+    "architectures": "DeepseekV41ForCausalLM"
+  }
 }

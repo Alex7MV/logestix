@@ -2,6 +2,7 @@
 #include "lsxcommon/arrow_validate.h"
 #include "lsxcommon/diagnostics.h"
 #include "lsxcommon/log.h"
+#include "lsxstorage/write_ledger.h"
 #include "nvfp4_scale.h"
 #include <arrow/type_fwd.h>
 #include <arrow/builder.h>
@@ -1049,6 +1050,75 @@ bool ArrowWriteFailureInjected()
 #endif
 }
 
+// An OutputStream that hashes and counts every byte on its way to the real file.
+//
+// The post-write scan re-read the whole tree to produce two things: a SHA-256 per
+// file and a codec classification from the same bytes. Both are known at write
+// time — the hasher follows the bytes, and the classification is derived from the
+// batch we are writing — so the scan can be given them instead of reading 586 GB
+// a second time (measured 2026-12-03 on the Ergo conversion).
+//
+// Wrapping the stream rather than hashing a buffer keeps ONE write path: the IPC
+// writer decides what bytes exist (footer, padding, compression), and only those
+// bytes are hashed, so the digest is of the file as it landed.
+class HashingOutputStream : public arrow::io::OutputStream {
+public:
+    HashingOutputStream(std::shared_ptr<arrow::io::OutputStream> inner,
+                        lsx::storage::LedgerHasher *hasher)
+        : inner_(std::move(inner)), hasher_(hasher) {}
+
+    arrow::Status Write(const void *data, int64_t nbytes) override {
+        ARROW_RETURN_NOT_OK(inner_->Write(data, nbytes));
+        if (hasher_ != nullptr && nbytes > 0)
+            hasher_->Update(data, static_cast<std::size_t>(nbytes));
+        written_ += nbytes;
+        return arrow::Status::OK();
+    }
+
+    arrow::Status Flush() override { return inner_->Flush(); }
+    arrow::Status Close() override { return inner_->Close(); }
+    arrow::Status Abort() override { return inner_->Abort(); }
+    arrow::Result<int64_t> Tell() const override { return inner_->Tell(); }
+    bool closed() const override { return inner_->closed(); }
+    int64_t written() const { return written_; }
+
+private:
+    std::shared_ptr<arrow::io::OutputStream> inner_;
+    lsx::storage::LedgerHasher *hasher_ = nullptr;
+    int64_t written_ = 0;
+};
+
+// The facts the scanner's classification needs, read off the batch being written:
+// column names, plus the `name` and `dtype` columns when the schema has them. No
+// decode, no Arrow type crossing a TU boundary, and no second opinion about the
+// codec — `verify.cpp` derives that from these facts with the rule it already
+// applies to a read file.
+lsx::storage::LedgerFacts FactsOfBatch(const arrow::RecordBatch &batch)
+{
+    lsx::storage::LedgerFacts facts;
+    const auto &schema = *batch.schema();
+    int name_col = -1, dtype_col = -1;
+    for (int i = 0; i < schema.num_fields(); ++i) {
+        const std::string &name = schema.field(i)->name();
+        facts.columns.push_back(name);
+        if (name == "name") name_col = i;
+        if (name == "dtype") dtype_col = i;
+    }
+    facts.num_rows = batch.num_rows();
+    for (int col : {name_col, dtype_col}) {
+        if (col < 0) continue;
+        auto *arr = batch.column(col).get();
+        auto &values = col == name_col ? facts.names : facts.dtypes;
+        if (arr->type_id() != arrow::Type::STRING) continue;
+        const auto &typed =
+            static_cast<const arrow::StringArray &>(*arr);
+        values.reserve(static_cast<std::size_t>(typed.length()));
+        for (int64_t r = 0; r < typed.length(); ++r)
+            values.push_back(typed.GetString(r));
+    }
+    return facts;
+}
+
 } // namespace
 
 arrow::Status WriteRecordBatchToFile(
@@ -1074,14 +1144,19 @@ arrow::Status WriteRecordBatchToFile(
            std::to_string(write_seq.fetch_add(1));
     TempFileGuard guard{tmp};
 
+    lsx::storage::LedgerHasher hasher;
+    int64_t written = 0;
+    lsx::storage::LedgerFacts facts = FactsOfBatch(*batch);
     {
         ARROW_ASSIGN_OR_RAISE(auto outfile,
             arrow::io::FileOutputStream::Open(tmp.string()));
+        auto hashing = std::make_shared<HashingOutputStream>(outfile, &hasher);
         ARROW_ASSIGN_OR_RAISE(auto writer,
-            arrow::ipc::MakeFileWriter(outfile.get(), batch->schema()));
+            arrow::ipc::MakeFileWriter(hashing.get(), batch->schema()));
         ARROW_RETURN_NOT_OK(writer->WriteRecordBatch(*batch));
         ARROW_RETURN_NOT_OK(writer->Close());
-        ARROW_RETURN_NOT_OK(outfile->Close());
+        ARROW_RETURN_NOT_OK(hashing->Close());
+        written = hashing->written();
     }
     if (ArrowWriteFailureInjected())
         return arrow::Status::IOError("injected Arrow write failure for ",
@@ -1102,6 +1177,25 @@ arrow::Status WriteRecordBatchToFile(
         return arrow::Status::IOError("cannot commit artifact ", path.string(),
                                       ": ", ec.message());
     guard.armed = false;
+
+    // Record what just landed, with the mtime read AFTER the rename so anything
+    // that touches the file later misses the entry and gets a real read. This is
+    // the only consumer of the digest on the write path: the emitter still hashes
+    // what it copies, and `--verify` (a new process) starts with an empty ledger.
+    {
+        lsx::storage::LedgerEntry entry;
+        entry.digest = hasher.Final();
+        entry.bytes = written;
+        std::error_code time_ec;
+        entry.mtime = static_cast<int64_t>(
+            std::filesystem::last_write_time(path, time_ec)
+                .time_since_epoch()
+                .count());
+        if (time_ec) entry.mtime = 0;  // 0 can never match: forces a read
+        entry.facts = std::move(facts);
+        lsx::storage::ProcessWriteLedger().Record(path, entry);
+    }
+
     lsxcommon::log::debug(absl::StrCat(
         "[DIAG] wrote batch to ", path.string(), " (", batch->num_columns(),
         " columns, ", batch->num_rows(), " rows)"));

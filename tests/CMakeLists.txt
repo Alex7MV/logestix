@@ -47,8 +47,12 @@ add_test(NAME test_fast_load COMMAND test_fast_load)
 
 # ── Safetensors descriptor layer (TensorInfo validation + reader) ──────
 # Host-only: synthetic shards under the temp dir, no GPU. Owns the validated
-# reader every converter calls.
-lsx_add_test(NAME test_safetensors LINK lsxcommon)
+# reader every converter calls, and the tokenizer-before-write contract (which
+# lives with the integrity helpers rather than in a new scanner: a static scan
+# for "write marker before BuildAndVerifyTokenizer" measured wrong in both
+# directions, 2026-12-03).
+lsx_add_test(NAME test_safetensors LINK lsxcommon
+    DEFINE TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 
 # ── Shared converter write helpers (host-only, synthetic batches) ──────
 lsx_add_test(NAME test_converter_helpers LINK lsxcommon)
@@ -4953,7 +4957,11 @@ lsx_add_test(NAME test_ctest_labels_guard
     # there. Link the abseil pieces the header needs.
     LINK absl::strings absl::log_internal_log_sink_set
     DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\""
-           "LSX_MANIFEST_GENERATED_DIR=\"${LSX_MANIFEST_GENERATED_DIR}\"")
+           "LSX_MANIFEST_GENERATED_DIR=\"${LSX_MANIFEST_GENERATED_DIR}\""
+    # The compiled claim table (lsxmanifest::kTargets) is the oracle for the
+    # model-label guard: a target's owning rows are facts the registry states,
+    # so the guard reads them instead of re-parsing the emitted comments.
+    INCLUDE "${LSX_MANIFEST_GENERATED_DIR}")
 
 # Guard: model test-suite autonomy + full-lifecycle coverage. Host-only static
 # scan: per-model lifecycle registry (convert -> load -> model -> kernels ->
@@ -6701,6 +6709,15 @@ set_tests_properties(test_manifest_generator_selftest PROPERTIES TIMEOUT 120)
 # 3 of 14 directories outside the registry (the three int8-w8a16 trees). The
 # per-model check reads the manifests, because the compiled table carries only the
 # PREFERRED profile and would call every second profile undeclared.
+#
+# A contradiction nobody has decided about FAILS, and that stays true. But a host
+# accumulates downloads nobody catalogued yet, and a red `fast` guard for them
+# fails every unrelated ingestion until someone decides - which is how a real
+# contradiction learns to look normal. So a KNOWN contradiction may be DECLARED in
+# tools/store_drift.json with a reason and an owner (the same "declared debt"
+# pattern a model row's golden_debt uses); the check prints it as WAIVED on every
+# run, and a declaration whose path the registry now describes FAILS as stale, so
+# landing the fix forces its removal.
 add_test(NAME test_manifest_store_guard
          COMMAND "${LSX_PYTHON3}" "${PROJECT_SOURCE_DIR}/tools/gen_model_manifest.py"
                  --check-store --root "${PROJECT_SOURCE_DIR}")
@@ -6718,6 +6735,21 @@ add_test(NAME test_manifest_store_guard_selftest
                  --store-self-test --root "${PROJECT_SOURCE_DIR}")
 set_tests_properties(test_manifest_store_guard_selftest PROPERTIES LABELS fast)
 set_tests_properties(test_manifest_store_guard_selftest PROPERTIES TIMEOUT 120)
+
+# ── Each row's declared checkpoint class ──────────────────────────────────
+# A row may declare what class of checkpoint it converts (config.json
+# model_type / architectures[0]). This proves the declaration against the
+# checkpoint, so a row filled in from memory is caught. `--source-root` falls
+# back to LSX_SOURCE_ROOT and the process exits 4 when neither is set: an
+# unmounted store must report "nothing to verify", never a green run that read
+# nothing. The command deliberately passes no --source-root so that a machine
+# without the vault SKIPs instead of failing.
+add_test(NAME test_manifest_source_class_guard
+         COMMAND "${LSX_PYTHON3}" "${PROJECT_SOURCE_DIR}/tools/gen_model_manifest.py"
+                 --verify-source-classes --root "${PROJECT_SOURCE_DIR}")
+set_tests_properties(test_manifest_source_class_guard PROPERTIES LABELS fast)
+set_tests_properties(test_manifest_source_class_guard PROPERTIES TIMEOUT 120)
+set_tests_properties(test_manifest_source_class_guard PROPERTIES SKIP_RETURN_CODE 4)
 
 # ── Cosmos3-Edge source oracle self-test (host-only, label fast) ──────────
 # The oracle is the SOURCE of this family's FSI/CODE/DET goldens, so its

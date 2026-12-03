@@ -15,6 +15,8 @@
 // the big weight files are: the artifact reader mmaps the buffer and verifies it
 // in place.
 
+#include "lsxstorage/write_ledger.h"
+
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -144,8 +146,19 @@ struct ScanReport {
     // would look like a change that simply did not help on a 374 GB tree.
     int threads_used = 1;
     int64_t files_classified = 0;
+    // Files whose digest and codec came from the write ledger instead of a read.
+    // Counted and logged for the same reason `threads_used` is: a scan that
+    // silently re-read the whole tree would look like a change that did not
+    // help, and a scan that skipped MORE than it should must be visible.
+    int64_t files_from_ledger = 0;
 };
 
-ScanReport ScanArtifactTree(const fs::path &tree_root);
+// Scans a converted tree. `ledger`, when given, is a process-scoped record of the
+// files THIS process just wrote: an entry whose size and mtime still match the
+// file on disk supplies the digest and the classification without a read. Every
+// other file is read exactly as before, and the verdict is computed from the same
+// facts either way — the ledger changes the cost of the scan, never its answer.
+ScanReport ScanArtifactTree(const fs::path &tree_root,
+                            const WriteLedger *ledger = nullptr);
 
 } // namespace lsx::storage

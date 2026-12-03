@@ -173,5 +173,9 @@
     "mellum2-12b-a2.5b-thinking"
   ],
   "report": "docs/model-reports/2026-11-29-Mellum2-12B-A2.5B-Thinking.md",
-  "notes": "hybrid sliding/full GQA, two rope tables, routed-only MoE"
+  "notes": "hybrid sliding/full GQA, two rope tables, routed-only MoE",
+  "source_class": {
+    "model_type": "mellum",
+    "architectures": "MellumForCausalLM"
+  }
 }

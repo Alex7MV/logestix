@@ -8,7 +8,7 @@
   "passport": "libs/lsxcommon/src/gigachat_moe_708b_constants.h",
   "namespace": "lsxcommon::gigachat4_708b::frozen",
   "format_tag": "logestix-gigachat4-708b-nvfp4",
-  "forge_flag": "--gigachat4-708b",
+  "forge_flag": "--gigachat4_708b",
   "tokenizer_kind": 3,
   "vault": {
     "org": "ai-sage",
@@ -142,5 +142,9 @@
     "gigachat4-708b-a41b"
   ],
   "notes": "GigaChat4 708B-A41B: 64 layers, 61 MoE (256 experts, top-8), 16 full-attention DSA layers; the expert set streams from host RAM",
-  "report": "docs/model-reports/2026-11-27-GigaChat4-708B-A41B.md"
+  "report": "docs/model-reports/2026-11-27-GigaChat4-708B-A41B.md",
+  "source_class": {
+    "model_type": "gigachat4",
+    "architectures": "GigaChat4ForCausalLM"
+  }
 }

@@ -98,7 +98,10 @@ std::string RowKey(const lsxmanifest::ModelRow &r)
                         r.selfcheck_frame_prompt ? 1 : 0, "\t",
                         r.selfcheck_max_gen, "\t",
                         r.selfcheck_bit_exact ? 1 : 0, "\t",
-                        r.convert_residual_plane ? 1 : 0);
+                        r.convert_residual_plane ? 1 : 0, "\t",
+                        r.source_class_type ? r.source_class_type : "", "\t",
+                        r.source_class_arch ? r.source_class_arch : "", "\t",
+                        r.forge_flag ? r.forge_flag : "");
 }
 
 std::string Escaped(const std::string &s)
@@ -235,6 +238,73 @@ TEST_CASE("manifest sync: no unclaimed model test file", "[manifest][fast]")
     REQUIRE(offenders.empty());
 }
 
+TEST_CASE("manifest sync: every forge_flag is a flag the binary SENDS work to",
+          "[manifest][fast]")
+{
+    // Measured 2026-12-03: models/ai-sage/GigaChat4-708B-A41B.json declared
+    // "--gigachat4-708b" while the binary's flag is "--gigachat4_708b";
+    // `lsxforge --gigachat4-708b` exits 1 with "Unknown command line flag",
+    // so the flag documented in docs/MODELS.md was a command nobody could run.
+    const auto [rc, out] = RunGenerator("--list-forge-flags");
+    INFO("generator exit " << rc);
+    REQUIRE(rc == 0);
+
+    // Every line is "<model_type>\t<flag>". Each flag must appear in the
+    // binary's own ABSL_FLAG(bool, ...) declarations.
+    const fs::path forge_src = kRoot / "apps" / "lsxforge" / "src";
+    std::string declared;
+    for (const auto &e : fs::directory_iterator(forge_src))
+        if (e.path().extension() == ".cpp") {
+            std::ifstream in(e.path());
+            declared += std::string((std::istreambuf_iterator<char>(in)),
+                                    std::istreambuf_iterator<char>());
+        }
+
+    int checked = 0;
+    for (const auto &line : Lines(out)) {
+        const std::vector<std::string> parts =
+            absl::StrSplit(line, '\t');
+        REQUIRE(parts.size() == 2);
+        const std::string flag = parts[1];
+        INFO(line);
+        CHECK(flag.rfind("--", 0) == 0);
+        // ABSL_FLAG(bool, gigachat4_708b, ...) is spelled without the dashes.
+        CHECK(declared.find("ABSL_FLAG(bool, " + flag.substr(2)) !=
+              std::string::npos);
+        ++checked;
+    }
+    CHECK(checked >= 50);
+
+    // The SAME fact through the compiled table, because the text scan above
+    // cannot see wiring: a flag can be a real ABSL_FLAG and still never reach the
+    // selector (the row's documented command then exits "no family flag" while
+    // every text check passes). The generator refuses that at configure time; this
+    // asserts the emitted column carries the flag so a refusal can name it.
+    for (std::size_t i = 0; i < lsxmanifest::kModelCount; ++i)
+    {
+        const auto &row = lsxmanifest::kModels[i];
+        INFO("model " << row.model_type);
+        REQUIRE(row.forge_flag != nullptr);
+        CHECK(std::string(row.forge_flag).rfind("--", 0) == 0);
+        // And the binary really declares it: the name after `--` appears as an
+        // ABSL_FLAG(bool, <name>, ...) in the source the generator scanned.
+        CHECK(declared.find(std::string("ABSL_FLAG(bool, ") +
+                            (row.forge_flag + 2) + ",") != std::string::npos);
+    }
+
+    // Declaring a flag is not wiring it. A flag can be a real ABSL_FLAG and never
+    // reach the selector, in which case the row's documented command exits "no
+    // family flag" while every text check passes — the --gigachat4-708b defect in
+    // its second form. The generator refuses that at configure time (it reads the
+    // same cli.cpp the compiler compiles, and requires the flag to be in the
+    // kFamilies table or in an `if (flags.<name>) return {Pipeline::...}` line);
+    // this asserts the check is live rather than describing itself.
+    const auto [vrc, vout] = RunGenerator("--validate-forge-flags");
+    INFO(vout);
+    CHECK(vrc == 0);
+    CHECK(vout.find("nothing was converted") == std::string::npos);
+}
+
 // ── Store layout: a row must name a place that exists ─────────────────────
 //
 // The store is ORG-NESTED (`<source root>/<org>/<model>`), the way Hugging Face
@@ -317,6 +387,48 @@ TEST_CASE("manifest sync: the source path a row names holds its checkpoint",
                                        << ", empty placeholders: " << placeholders);
     // A green run that checked nothing would prove nothing.
     REQUIRE(checked > 0);
+}
+
+TEST_CASE("manifest sync: a `built` row with no tree is a WARN, not a pass "
+          "and not a failure",
+          "[manifest][fast]")
+{
+    // `--check-store` had ONE bucket, so it was red for a missing manifest row
+    // and green for a row whose 900 GB tree had been deleted. The three-way
+    // report separates the two, and this case pins the C++ view to it so the
+    // Python classification cannot drift from the C++ one: a row claiming
+    // `built` whose artifact directory is absent while its source is present is
+    // RECLAIMED (a warning), and the same row with neither tree is an
+    // unfalsifiable claim (a failure).
+    //
+    // The generator is the only side that can answer it (it reads `profiles`),
+    // so the case runs the generator's self-test, which constructs exactly those
+    // two rows on a synthetic store.
+    const auto [rc, out] = RunGenerator("--store-self-test");
+    INFO("store self-test output:\n" << out);
+    CHECK(rc == 0);
+    CHECK(out.find("store-check behaviours proven") != std::string::npos);
+
+    // And it must be the THREE-WAY report: the self-test names all of them, so a
+    // regression that collapses the buckets again shows up here as a missing
+    // case rather than as a silently shorter list. The expectation is
+    // "every case the self-test lists passed", not a hard-coded denominator: a
+    // pinned count only tests that nobody added a case.
+    CHECK(out.find("error: store self-test") == std::string::npos);
+    {
+        // "<passed>/<total> store-check behaviours proven": a green run must
+        // have proven every case it lists, and a real number of them.
+        const auto slash = out.find('/');
+        REQUIRE(slash != std::string::npos);
+        const auto space = out.find(' ', slash);
+        REQUIRE(space != std::string::npos);
+        const int passed =
+            std::stoi(out.substr(out.find_last_of(' ', slash) + 1,
+                                 slash - out.find_last_of(' ', slash) - 1));
+        const int total = std::stoi(out.substr(slash + 1, space - slash - 1));
+        CHECK(passed == total);
+        CHECK(passed >= 20);
+    }
 }
 
 TEST_CASE("manifest sync: ModelRoot resolves the ARTIFACT, not the checkpoint",

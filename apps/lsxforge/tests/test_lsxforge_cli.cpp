@@ -185,10 +185,51 @@ TEST_CASE("forge cli: --muse selects the Muse-Glimmer pipeline",
     CHECK(rb.error.find("--muse") != std::string::npos);
 }
 
-TEST_CASE("forge cli: no family flag falls back to the generic converter",
+TEST_CASE("forge cli: every family flag is an action flag",
           "[lsxforge][cli]")
 {
-    CHECK(ResolvePipeline(Base()).pipeline == Pipeline::kGeneric);
+    // Seven flags were missing from the hand-written any_action list, so
+    // `--mellum` with no --input printed nothing and exited 0: a typo in a
+    // conversion command read as success. Measured 2026-12-03 against
+    // build/linux-debug/apps/lsxforge/lsxforge.
+    using Setter = void (*)(Flags &);
+    const struct { const char *name; Setter set; } cases[] = {
+        {"--mellum",      [](Flags &f) { f.mellum = true; }},
+        {"--xing",        [](Flags &f) { f.xing = true; }},
+        {"--mistral",     [](Flags &f) { f.mistral = true; }},
+        {"--mistral_large4", [](Flags &f) { f.mistral_large4 = true; }},
+        {"--nemotron_ultra", [](Flags &f) { f.nemotron_ultra = true; }},
+        {"--hy4_flash",   [](Flags &f) { f.hy4_flash = true; }},
+        {"--granite_switch", [](Flags &f) { f.granite_switch = true; }},
+    };
+    for (const auto &c : cases) {
+        CAPTURE(c.name);
+        Flags f;                       // no --input at all
+        c.set(f);
+        const auto r = ResolvePipeline(f);
+        REQUIRE(r.pipeline == Pipeline::kError);
+        CHECK(r.error.find("--input") != std::string::npos);
+    }
+
+    // Control: --gigachat4_708b was ALREADY in any_action (it exits 2 today,
+    // measured), so this case must not regress while the seven above are fixed.
+    Flags g4;
+    g4.gigachat4_708b = true;
+    CHECK(ResolvePipeline(g4).pipeline == Pipeline::kError);
+}
+
+TEST_CASE("forge cli: the generic converter is opt-in", "[lsxforge][cli]")
+{
+    // A flagless run used to fall through to the historical generic converter,
+    // which no manifest row declares: forgetting the family flag silently took
+    // a different code path instead of being refused.
+    const auto r = ResolvePipeline(Base());
+    REQUIRE(r.pipeline == Pipeline::kError);
+    CHECK(r.error.find("--generic") != std::string::npos);
+
+    Flags g = Base();
+    g.generic = true;
+    CHECK(ResolvePipeline(g).pipeline == Pipeline::kGeneric);
 }
 
 TEST_CASE("forge cli: repack and vram-recompute side paths", "[lsxforge][cli]")

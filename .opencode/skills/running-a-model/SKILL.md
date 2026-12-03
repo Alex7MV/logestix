@@ -170,10 +170,10 @@ developer-side checklist is `ingesting-a-model` § Definition of done):
 | # | Gate | Command |
 |---|---|---|
 | 1 | the shared fast suite (guards included) | `ctest --preset linux-debug` |
-| 2 | the model's own row: convert/load/model/kernels/selfcheck/parity | `ctest --test-dir build/linux-release-znver4-aocc -R "<model_type>" -j 1` |
+| 2 | the model's own row: convert/load/model/kernels/selfcheck/parity | `ctest --test-dir build/linux-release-znver4-aocc -L "^model-qwen3_6-35b-a3b$" -j 1` |
 | 3 | SelfCheck: Paris + ≥3 bit-exact cycles | same set — the `_selfcheck` target is part of the row |
 | 4 | FSI / CODE / DET goldens recorded and green | same set — one target per (model, gate) |
-| 5 | tool calling: native render + parse round-trip | `ctest -R "<model_type>|<family>_tool_framing"` |
+| 5 | tool calling: native render + parse round-trip | the row's label, plus `ctest -R "<family>_tool_framing"` for the family target (two kinds of selector, so two filters) |
 | 6 | perf baseline entry + perf-labelled target green (Release only) | `ctest --test-dir build/linux-release-znver4-aocc -R test_perf_baseline_<model>` |
 | 7 | no HIGH item open for the family | `docs/OPEN_TASKS.md` |
 
@@ -442,8 +442,18 @@ $B/lsxbenchmark/lsxbenchmark --model <root> --bench --max-gen 2048 \
 ```
 
 The model's own ctest targets are the acceptance evidence, and they are scoped by
-design — `-R "<model_type>"`, never a label sweep:
+design — the row's `model-<id>` label, never a category sweep:
 
 ```bash
-ctest --test-dir build/linux-release-znver4-aocc -R "<model_type>" -j 1
+ctest --test-dir build/linux-release-znver4-aocc -L "^model-qwen3_6-35b-a3b$" -j 1
 ```
+
+`<sanitised id>` is the row's `model_type` with `.` written as `_`
+(`qwen3.6-35b-a3b` is `^model-qwen3_6-35b-a3b$`), and the anchors are
+load-bearing: six ids are a prefix of another id (`kimi-k3` / `kimi-k3.1-pro`,
+`minimax-m3` / `minimax-m3.1-flash`,
+`nemotron-3.5-lightning-30b-a3b` / `…-a3b-nvfp4`,
+`deepseek-v4.1-flash` / `deepseek-v4.1-flash-1017`, `inkling` / `inkling-2-*`).
+Unanchored, the `kimi-k3` filter selects 23 tests instead of 13.
+`python3 tools/gen_model_manifest.py --print-model-targets <model_type>` lists
+what a row claims.

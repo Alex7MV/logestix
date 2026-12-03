@@ -38,3 +38,21 @@ target_include_directories(test_model_identity PRIVATE
 target_link_libraries(test_model_identity PRIVATE lsxstorage Catch2::Catch2WithMain)
 add_test(NAME test_model_identity COMMAND test_model_identity)
 set_tests_properties(test_model_identity PROPERTIES LABELS fast)
+
+# Preflight: the gate a conversion runs before it reads a payload byte. Host
+# only — every check is a filesystem/JSON check, and the fixtures are temp trees
+# built by the test itself.
+add_executable(test_forge_preflight
+    test_forge_preflight.cpp
+    ../src/preflight.cpp
+    ../src/artifact_estimate.cpp
+    ../src/cli.cpp
+    ../src/codec_profiles.cpp
+    ../src/model_identity.cpp)
+target_include_directories(test_forge_preflight PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    "${LSX_MANIFEST_GENERATED_DIR}")
+target_link_libraries(test_forge_preflight PRIVATE
+    lsxcommon lsxstorage Catch2::Catch2WithMain)
+add_test(NAME test_forge_preflight COMMAND test_forge_preflight)
+set_tests_properties(test_forge_preflight PROPERTIES LABELS fast)

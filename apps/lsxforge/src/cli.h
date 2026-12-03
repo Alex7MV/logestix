@@ -127,6 +127,9 @@ struct Flags {
     bool inkling_loop = false;
     bool inkling_varloop = false;
     bool muse = false;
+    // Explicit opt-in for the historical generic converter. No manifest row
+    // declares it, so it must never be reached by omission.
+    bool generic = false;
 };
 
 // Parses the "--layers first:last" conversion window (inclusive, both bounds

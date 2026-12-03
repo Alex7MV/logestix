@@ -173,9 +173,24 @@ TEST_CASE("Qwen: tokenizer without bos special still converts", "[qwen][integrit
     std::string content = read_file(f.tmp / "tokenizer.json");
     auto p0 = content.find("{\"id\":0,\"content\":\"<|bos|>\"");
     REQUIRE(p0 != std::string::npos);
-    auto p1 = content.find(',', p0);
-    REQUIRE(p1 != std::string::npos);
-    content.erase(p0, p1 - p0 + 1);
+    // Remove the WHOLE added-token OBJECT, not everything up to the next comma:
+    // that comma is inside the object (after "content"), so the old edit left
+    // `"added_tokens":["content":"<|bos|>",...` — invalid JSON. The converter
+    // then failed with "tokenizer: no model object", which named the parse
+    // failure as a missing field and made this look like a converter defect
+    // (docs/open-tasks/live/engine-defects.md A3.11). The property under test is
+    // "a tokenizer with no bos entry still converts", so the edit has to produce
+    // a document that is merely bos-less.
+    std::size_t depth = 0, p1 = p0;
+    do {
+        REQUIRE(p1 < content.size());
+        if (content[p1] == '{') ++depth;
+        else if (content[p1] == '}') --depth;
+        ++p1;
+    } while (depth > 0);
+    // `p1` is one past the closing brace; consume a trailing comma if present.
+    if (p1 < content.size() && content[p1] == ',') ++p1;
+    content.erase(p0, p1 - p0);
     {
         std::ofstream out(f.tmp / "tokenizer.json");
         out << content;
