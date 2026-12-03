@@ -699,8 +699,15 @@ arrow::Status ConvertGlmModel(
                 pinned_tensors.push_back(std::move(t));
                 ++pinned_processed;
             } else {
-                lsxcommon::log::warn(absl::StrCat(
-                    "  Unclassified tensor: ", tensor.name, " (skipped)"));
+                // This converter has no ballast list: every tensor in a GLM-5.2
+                // checkpoint is claimed by one of the eight parse_* rules, and
+                // the flash sibling skips only what it names explicitly
+                // (Visual, .weight_scale_inv). So a name no rule claims means
+                // this is not a GLM checkpoint, which the geometry check alone
+                // cannot tell. Same contract as the 23 converters that already
+                // reject unknown names.
+                return arrow::Status::Invalid(
+                    "unrecognized tensor in GLM checkpoint: ", tensor.name);
             }
         }
     }
