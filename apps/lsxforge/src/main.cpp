@@ -199,6 +199,11 @@ ABSL_FLAG(bool, mistral, false,
 ABSL_FLAG(bool, mistral_large4, false,
           "Mistral-Large-4-1T-A52B (MLA + DSA indexer + KV sharing + "
           "128-expert MoE) conversion pipeline");
+// The historical generic safetensors converter. No manifest row declares it, so
+// it is opt-in: a flagless run is a usage error rather than a silent fallback
+// to a code path the operator never asked for.
+ABSL_FLAG(bool, generic, false,
+          "run the generic safetensors converter (no family flag)");
 ABSL_FLAG(bool, vram_recompute, false,
           "recompute the vram block of a converted model.index.json "
           "(--input = source safetensors dir, --output = converted root)");
@@ -422,6 +427,7 @@ int main(int argc, char* argv[]) {
     flags.ling = ling;
     flags.beam = beam;
     flags.step = step;
+    flags.generic = absl::GetFlag(FLAGS_generic);
     const lsxforge::Resolution resolution = lsxforge::ResolvePipeline(flags);
     if (resolution.pipeline == lsxforge::Pipeline::kError) {
         lsxcommon::Core::Initialize("lsxforge_runtime.log");

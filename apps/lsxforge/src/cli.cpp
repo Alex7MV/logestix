@@ -7,59 +7,15 @@ namespace lsxforge {
 
 Resolution ResolvePipeline(const Flags &flags)
 {
-    // Any action flag at all means the user asked for work, so an empty
-    // --input is a usage error rather than a request for the version banner.
-    const bool any_action =
-        flags.repack_shared || flags.repack_experts || flags.vram_recompute ||
-        flags.deepseek_nvfp4 || flags.deepseek_v41 || flags.deepseek_pro ||
-        flags.glm ||
-        flags.kimi || flags.kimi_k3 || flags.kimi_k31_pro || flags.qwen ||
-        flags.qwen35moe || flags.qwen36moe ||
-        flags.ornith || flags.qwen38flashnext || flags.gemma4 ||
-        flags.gemma4dense ||
-        flags.nemotron || flags.nemotron_nvfp4 || flags.gigachat ||
-        flags.gigachat4 || flags.gigachat4_708b ||
-        flags.glmflash || flags.granite || flags.phi || flags.dory ||
-        flags.cosmos || flags.mimo ||
-        flags.alice || flags.minimax || flags.minimax_flash || flags.hy ||
-        flags.hy_simulmt ||
-        flags.flint ||
-        flags.ling || flags.beam || flags.step || flags.inkling ||
-        flags.inkling_base || flags.inkling_loop ||
-        flags.inkling_varloop || flags.muse;
-
-    // --tokenizer supplies the source directory itself (main() assigns
-    // input_path = FLAGS_tokenizer before doing any work).
-    const bool has_input = !flags.input.empty() || !flags.tokenizer.empty();
-
-    // A bare `lsxforge` prints the version banner; no work, no conversion.
-    if (!any_action && !flags.run && !has_input)
-        return {Pipeline::kVersion, {}};
-    if (!has_input)
-        return {Pipeline::kError,
-                "--input is required when a conversion or side-path flag is "
-                "given"};
-
-    // --run bypasses the conversion dispatch entirely: the prompt is encoded
-    // and handed to the generation loop.
-    if (flags.run) return {Pipeline::kGenerate, {}};
-
-    // Side paths, in the order main() used to test them. All of them precede
-    // the tokenizer-only branch, which is why --vram-recompute wins over
-    // --tokenizer rather than the pair being rejected.
-    if (flags.vram_recompute) return {Pipeline::kVramRecompute, {}};
-    if (flags.deepseek_nvfp4) return {Pipeline::kDeepseekNvfp4, {}};
-    if (flags.deepseek_v41) return {Pipeline::kDeepseekV41, {}};
-    if (flags.deepseek_pro) return {Pipeline::kDeepseekPro, {}};
-    if (flags.repack_shared) return {Pipeline::kRepackShared, {}};
-    if (flags.repack_experts) return {Pipeline::kRepackRouted, {}};
-
-    if (!flags.tokenizer.empty()) return {Pipeline::kTokenizer, {}};
-
     // Family flags, in the order main() tested them. The chain was
     // first-match-wins: passing two family flags silently ran the earlier one,
     // so a typo in the second flag produced a model in an unexpected layout.
     // Selecting two different converters is now rejected (exit 2).
+    //
+    // This table is also the single statement of which flags select a
+    // converter: `any_action` below is derived from it rather than repeating
+    // the list. Seven flags were missing from the hand-written version, and
+    // with no --input they exited 0 instead of 2 (measured 2026-12-03).
     const std::vector<std::pair<const char *, std::pair<Pipeline, bool>>>
         kFamilies = {
             {"--glmflash", {Pipeline::kGlmFlash, flags.glmflash}},
@@ -94,7 +50,10 @@ Resolution ResolvePipeline(const Flags &flags)
              {Pipeline::kNemotronUltra, flags.nemotron_ultra}},
             {"--gigachat", {Pipeline::kGigachat, flags.gigachat}},
             {"--gigachat4", {Pipeline::kGigachat4, flags.gigachat4}},
-            {"--gigachat4-708b",
+            // The flag is spelled with an underscore: ABSL_FLAG(bool,
+            // gigachat4_708b, ...). A dash here would name a flag the binary
+            // does not declare and that operators could not type.
+            {"--gigachat4_708b",
              {Pipeline::kGigachat4_708B, flags.gigachat4_708b}},
             {"--mimo", {Pipeline::kMimo, flags.mimo}},
             {"--qwen38flashnext",
@@ -116,6 +75,47 @@ Resolution ResolvePipeline(const Flags &flags)
             {"--muse", {Pipeline::kMuse, flags.muse}},
         };
 
+    // Any action flag at all means the user asked for work, so an empty
+    // --input is a usage error rather than a request for the version banner.
+    bool any_family = flags.generic;
+    for (const auto &entry : kFamilies)
+        any_family = any_family || entry.second.second;
+
+    const bool any_action =
+        any_family || flags.repack_shared || flags.repack_experts ||
+        flags.vram_recompute || flags.deepseek_nvfp4 || flags.deepseek_v41 ||
+        flags.deepseek_pro;
+
+    // --tokenizer supplies the source directory itself (main() assigns
+    // input_path = FLAGS_tokenizer before doing any work).
+    const bool has_input = !flags.input.empty() || !flags.tokenizer.empty();
+
+    // A bare `lsxforge` prints the version banner; no work, no conversion.
+    if (!any_action && !flags.run && !has_input)
+        return {Pipeline::kVersion, {}};
+    if (!has_input)
+        return {Pipeline::kError,
+                "--input is required when a conversion or side-path flag is "
+                "given"};
+
+    // --run bypasses the conversion dispatch entirely: the prompt is encoded
+    // and handed to the generation loop.
+    if (flags.run) return {Pipeline::kGenerate, {}};
+
+    // Side paths, in the order main() used to test them. All of them precede
+    // the tokenizer-only branch, which is why --vram-recompute wins over
+    // --tokenizer rather than the pair being rejected.
+    if (flags.vram_recompute) return {Pipeline::kVramRecompute, {}};
+    if (flags.deepseek_nvfp4) return {Pipeline::kDeepseekNvfp4, {}};
+    if (flags.deepseek_v41) return {Pipeline::kDeepseekV41, {}};
+    if (flags.deepseek_pro) return {Pipeline::kDeepseekPro, {}};
+    if (flags.repack_shared) return {Pipeline::kRepackShared, {}};
+    if (flags.repack_experts) return {Pipeline::kRepackRouted, {}};
+
+    if (!flags.tokenizer.empty()) return {Pipeline::kTokenizer, {}};
+
+    // Family flags, in the order main() tested them. A later pass below walks
+    // them again to pick the selected one.
     const char *chosen = nullptr;
     Pipeline pipeline = Pipeline::kGeneric;
     for (const auto &[name, entry] : kFamilies) {
@@ -129,7 +129,11 @@ Resolution ResolvePipeline(const Flags &flags)
     }
     if (chosen) return {pipeline, {}};
 
-    return {Pipeline::kGeneric, {}};
+    if (flags.generic) return {Pipeline::kGeneric, {}};
+
+    return {Pipeline::kError,
+            "no family flag: pass the model's forge flag (see docs/MODELS.md) "
+            "or --generic for an unregistered checkpoint"};
 }
 
 bool ParseLayerWindow(const std::string &layers, int &first, int &last,
