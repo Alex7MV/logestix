@@ -126,5 +126,9 @@
   "notes": "",
   "selfcheck_max_gen": 16,
   "selfcheck_bit_exact": true,
-  "selfcheck_frame_prompt": true
+  "selfcheck_frame_prompt": true,
+  "source_class": {
+    "model_type": "hy_v3",
+    "architectures": "HYV3ForCausalLM"
+  }
 }

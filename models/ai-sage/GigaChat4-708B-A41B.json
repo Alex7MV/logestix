@@ -142,5 +142,9 @@
     "gigachat4-708b-a41b"
   ],
   "notes": "GigaChat4 708B-A41B: 64 layers, 61 MoE (256 experts, top-8), 16 full-attention DSA layers; the expert set streams from host RAM",
-  "report": "docs/model-reports/2026-11-27-GigaChat4-708B-A41B.md"
+  "report": "docs/model-reports/2026-11-27-GigaChat4-708B-A41B.md",
+  "source_class": {
+    "model_type": "gigachat4",
+    "architectures": "GigaChat4ForCausalLM"
+  }
 }

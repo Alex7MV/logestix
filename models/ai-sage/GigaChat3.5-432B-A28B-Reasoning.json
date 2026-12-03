@@ -127,5 +127,9 @@
   "notes": "",
   "selfcheck_max_gen": 2,
   "selfcheck_bit_exact": false,
-  "selfcheck_frame_prompt": false
+  "selfcheck_frame_prompt": false,
+  "source_class": {
+    "model_type": "gigachat3_5",
+    "architectures": "GigaChat35ForCausalLM"
+  }
 }

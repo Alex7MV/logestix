@@ -132,6 +132,12 @@ MODEL_FIELDS = ("model_type", "display_name", "family", "variant", "model_class"
                 "tool_roundtrip", "auto_path_determinism", "cooperative_cancel",
                 "selfcheck_frame_prompt", "selfcheck_max_gen",
                 "selfcheck_bit_exact",
+                # The checkpoint CLASS this row expects, read off the source's
+                # config.json. A single pipeline serves several classes (measured:
+                # `--gemma4dense` -> gemma4_unified and gemma4), so the expectation
+                # cannot be keyed by pipeline; it belongs to the row. Omitted rows
+                # are UNDECLARED, never "passing".
+                "source_class",
                 # Conversion knobs whose right value differs BETWEEN siblings of
                 # one architecture, so it cannot live as a converter constant.
                 # One converter serves both dense Gemma-4 sizes and the second
@@ -160,7 +166,10 @@ ROW_FIELDS = ("model_type", "family", "variant", "model_class", "model_header",
               "tokenizer_kind", "tool_roundtrip", "auto_path_determinism",
               "cooperative_cancel", "selfcheck_frame_prompt",
               "selfcheck_max_gen", "selfcheck_bit_exact",
-              "convert_residual_plane")
+              "convert_residual_plane",
+              # The declared checkpoint class, emitted for the preflight's
+              # "right class?" check. `nullptr` = undeclared.
+              "source_class_type", "source_class_arch")
 
 
 class ManifestError(Exception):
@@ -229,6 +238,11 @@ class Manifest:
     # Conversion-time choice, per model: the second NVFP4 plane (the residual)
     # on every projection. See MODEL_FIELDS for why it is data and not code.
     convert_residual_plane: bool
+    # The checkpoint class this row expects (config.json model_type /
+    # architectures[0]). None when the row does not declare it, in which case
+    # the preflight reports "undeclared" rather than passing.
+    source_class_type: "str | None"
+    source_class_arch: "str | None"
     resource_lock: str
     aliases: list
     report: str
@@ -369,6 +383,8 @@ def row_values(m) -> dict:
         "selfcheck_max_gen": m.selfcheck_max_gen,
         "selfcheck_bit_exact": int(m.selfcheck_bit_exact),
         "convert_residual_plane": int(m.convert_residual_plane),
+        "source_class_type": m.source_class_type,
+        "source_class_arch": m.source_class_arch,
     }
 
 
@@ -384,6 +400,21 @@ def load_one(path: Path) -> Manifest:
             path.name, unknown_keys[0],
             f"unknown field(s) {unknown_keys}; a misspelled declaration is "
             f"silently ignored, so this is an error. known: {list(MODEL_FIELDS)}")
+
+    # A `source_class` that is not an object, or that carries a key this loader
+    # does not read, would silently become "undeclared" while looking declared.
+    source_class = doc.get("source_class")
+    if source_class is not None:
+        if not isinstance(source_class, dict):
+            raise ManifestError(path.name, "source_class",
+                                f"source_class must be an object, got "
+                                f"{type(source_class).__name__}")
+        unknown = set(source_class) - {"model_type", "architectures"}
+        if unknown:
+            raise ManifestError(
+                path.name, "source_class",
+                f"source_class has unknown key(s) {sorted(unknown)}; "
+                f"known: ['architectures', 'model_type']")
 
     stages = _req(doc, "stages", path.name, dict)
     unknown = set(stages) - set(STAGES)
@@ -427,6 +458,8 @@ def load_one(path: Path) -> Manifest:
         ns=_req(doc, "namespace", path.name, str),
         format_tag=doc.get("format_tag", ""),
         forge_flag=doc.get("forge_flag", ""),
+        source_class_type=(doc.get("source_class") or {}).get("model_type"),
+        source_class_arch=(doc.get("source_class") or {}).get("architectures"),
         tokenizer_kind=int(doc.get("tokenizer_kind", 0)),
         vault_org=org,
         vault_dir=_req(vault, "dir", path.name + ":vault", str),
@@ -1039,6 +1072,50 @@ def print_forge_flags(manifests) -> int:
     return 0
 
 
+def verify_source_classes(manifests, source_root: Path) -> int:
+    """Every declared source_class must match the checkpoint it names.
+
+    A row that omits the field is reported as UNDECLARED, not as passing: an
+    unverifiable claim and a verified one must not look alike. A row whose
+    checkpoint is absent is reported as UNVERIFIABLE for the same reason.
+    """
+    bad, undeclared, unverifiable, ok = [], [], [], 0
+    for m in manifests:
+        if not (m.source_class_type or m.source_class_arch):
+            undeclared.append(m.model_type)
+            continue
+        cfg = source_root / m.vault_org / m.vault_dir / "config.json"
+        if not cfg.is_file():
+            # A checkpoint in a non-HF layout (Mistral ships params.json +
+            # tekken.json, no config.json) cannot be verified by this check, and
+            # must not look like a pass.
+            unverifiable.append(m.model_type)
+            continue
+        doc = json.loads(cfg.read_text())
+        got_type = doc.get("model_type", "")
+        got_arch = (doc.get("architectures") or [""])[0]
+        row_bad = []
+        if m.source_class_type and got_type != m.source_class_type:
+            row_bad.append(f"{m.model_type}: model_type {got_type!r} != declared "
+                           f"{m.source_class_type!r}")
+        if m.source_class_arch and got_arch != m.source_class_arch:
+            row_bad.append(f"{m.model_type}: architectures[0] {got_arch!r} != "
+                           f"declared {m.source_class_arch!r}")
+        if row_bad:
+            bad.extend(row_bad)          # counted per ROW, not per field
+        else:
+            ok += 1
+    print(f"source_class: ok={ok} undeclared={len(undeclared)} "
+          f"unverifiable={len(unverifiable)} mismatched={len(bad)}")
+    for name in undeclared:
+        print(f"  UNDECLARED {name}", file=sys.stderr)
+    for name in unverifiable:
+        print(f"  UNVERIFIABLE {name}", file=sys.stderr)
+    for line in bad:
+        print(f"  MISMATCH {line}", file=sys.stderr)
+    return 1 if bad else 0
+
+
 def non_model_tests(root: Path):
     """Test files that belong to no model: infrastructure and guards.
 
@@ -1139,7 +1216,7 @@ def emit_header(manifests) -> str:
     rows = []
     for m in models:
         rows.append(
-            "    {%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s, %s, %d, %s, %s},"
+            "    {%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s, %s, %d, %s, %s, %s, %s},"
             % (cstr(m.model_type), cstr(m.family), cstr(m.variant),
                cstr(m.model_class), cstr(m.model_header), cstr(m.passport),
                cstr(m.ns), cstr(m.format_tag), cstr(m.vault_org),
@@ -1151,7 +1228,9 @@ def emit_header(manifests) -> str:
                "true" if m.selfcheck_frame_prompt else "false",
                m.selfcheck_max_gen,
                "true" if m.selfcheck_bit_exact else "false",
-               "true" if m.convert_residual_plane else "false"))
+               "true" if m.convert_residual_plane else "false",
+               cstr(m.source_class_type),
+               cstr(m.source_class_arch)))
     targets = []
     for m in models:
         for t in sorted(m.targets(), key=lambda x: (x.stage, x.name)):
@@ -1193,6 +1272,10 @@ struct ModelRow {{
     // plane (the residual) on every projection. TRUE only where the ~8-bit body
     // still fits the card the model is served on.
     bool convert_residual_plane;
+    // The checkpoint class this row expects (config.json model_type /
+    // architectures[0]); nullptr when the row does not declare it, in which case
+    // the preflight reports "undeclared" rather than passing.
+    const char *source_class_type; const char *source_class_arch;
 }};
 struct TargetRow {{
     const char *model_type; const char *stage; const char *target;
@@ -2142,6 +2225,11 @@ def main(argv=None):
     ap.add_argument("--diff-cmake", metavar="BASELINE_JSON")
     ap.add_argument("--print-model-rows", action="store_true")
     ap.add_argument("--print-non-model-tests", action="store_true")
+    ap.add_argument("--verify-source-classes", action="store_true",
+                    help="compare every row's declared source_class against the "
+                         "checkpoint's config.json")
+    ap.add_argument("--source-root",
+                    help="the checkpoint store; defaults to LSX_SOURCE_ROOT")
     ap.add_argument("--list-forge-flags", action="store_true",
                     help="one '<model_type>\\t<forge_flag>' per row, for the "
                          "check that every flag exists in the binary")
@@ -2209,6 +2297,16 @@ def main(argv=None):
 
     if args.list_forge_flags:
         return print_forge_flags(manifests)
+
+    if args.verify_source_classes:
+        # Exit 4 when the store is not mounted: "nothing to verify" must not read
+        # as "everything verified" (the same honesty rule --check-store follows).
+        src = args.source_root or os.environ.get("LSX_SOURCE_ROOT")
+        if not src:
+            print("skip: no checkpoint store (set LSX_SOURCE_ROOT or "
+                  "--source-root)", file=sys.stderr)
+            return 4
+        return verify_source_classes(manifests, Path(src).resolve())
 
     if args.print_selfcheck_targets:
         # Exists so a sweep is derived from the manifests instead of a hand-typed

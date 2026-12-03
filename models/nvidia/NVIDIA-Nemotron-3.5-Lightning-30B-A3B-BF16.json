@@ -118,5 +118,9 @@
   "selfcheck_frame_prompt": false,
   "aliases": [
     "nvidia-nemotron-3.5-lightning-30b-a3b-bf16"
-  ]
+  ],
+  "source_class": {
+    "model_type": "nemotron_h",
+    "architectures": "NemotronHForCausalLM"
+  }
 }

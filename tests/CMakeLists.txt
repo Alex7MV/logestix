@@ -6719,6 +6719,21 @@ add_test(NAME test_manifest_store_guard_selftest
 set_tests_properties(test_manifest_store_guard_selftest PROPERTIES LABELS fast)
 set_tests_properties(test_manifest_store_guard_selftest PROPERTIES TIMEOUT 120)
 
+# ── Each row's declared checkpoint class ──────────────────────────────────
+# A row may declare what class of checkpoint it converts (config.json
+# model_type / architectures[0]). This proves the declaration against the
+# checkpoint, so a row filled in from memory is caught. `--source-root` falls
+# back to LSX_SOURCE_ROOT and the process exits 4 when neither is set: an
+# unmounted store must report "nothing to verify", never a green run that read
+# nothing. The command deliberately passes no --source-root so that a machine
+# without the vault SKIPs instead of failing.
+add_test(NAME test_manifest_source_class_guard
+         COMMAND "${LSX_PYTHON3}" "${PROJECT_SOURCE_DIR}/tools/gen_model_manifest.py"
+                 --verify-source-classes --root "${PROJECT_SOURCE_DIR}")
+set_tests_properties(test_manifest_source_class_guard PROPERTIES LABELS fast)
+set_tests_properties(test_manifest_source_class_guard PROPERTIES TIMEOUT 120)
+set_tests_properties(test_manifest_source_class_guard PROPERTIES SKIP_RETURN_CODE 4)
+
 # ── Cosmos3-Edge source oracle self-test (host-only, label fast) ──────────
 # The oracle is the SOURCE of this family's FSI/CODE/DET goldens, so its
 # arithmetic and its capture framing are instruments the suite must pin: an

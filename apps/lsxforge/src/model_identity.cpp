@@ -42,6 +42,13 @@ std::optional<ModelIdentity> ModelIdentityFor(const std::string &input_path)
         // Per-model conversion knobs travel with the identity: the conversion
         // branch asks the registry, never a hand-written table inside lsxforge.
         id.convert_residual_plane = row.convert_residual_plane;
+        // The declared source class travels with the identity for the same
+        // reason: the preflight asks the registry what the checkpoint should be,
+        // never a table keyed by pipeline (one pipeline serves several classes).
+        if (row.source_class_type != nullptr)
+            id.source_class_type = row.source_class_type;
+        if (row.source_class_arch != nullptr)
+            id.source_class_arch = row.source_class_arch;
         if (id.org.empty()) return std::nullopt;   // cannot place it honestly
         return id;
     }

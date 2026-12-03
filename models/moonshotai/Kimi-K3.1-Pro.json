@@ -123,5 +123,9 @@
   "notes": "Same host-store bound as kimi-k3; the Pro adds the tiny indexer set, which is resident. Measured basis ~0.125 t/s: 2 x 2048 tokens ~= 9.1 h, plus two 23 GB loads, cooldown and DRAM probe ~= 9.6 h (43200 s).",
   "selfcheck_max_gen": 64,
   "selfcheck_bit_exact": true,
-  "selfcheck_frame_prompt": true
+  "selfcheck_frame_prompt": true,
+  "source_class": {
+    "model_type": "kimi_k31",
+    "architectures": "KimiK31ForConditionalGeneration"
+  }
 }

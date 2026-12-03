@@ -28,6 +28,11 @@ struct ModelIdentity {
     // unloadable). Defaulted false so a converter that ignores it produces a
     // loadable 4-bit tree rather than an unloadable one.
     bool convert_residual_plane = false;
+    // The checkpoint class this row expects (config.json model_type /
+    // architectures[0]). Empty when the row does not declare it, in which case
+    // the preflight reports "undeclared" rather than passing.
+    std::string source_class_type;
+    std::string source_class_arch;
 };
 
 // Resolves a checkpoint directory (or a bare name) to its manifest identity.

@@ -163,5 +163,9 @@
   "selfcheck_frame_prompt": false,
   "aliases": [
     "nvidia-nemotron-3-ultra-550b-a55b-bf16"
-  ]
+  ],
+  "source_class": {
+    "model_type": "nemotron_h",
+    "architectures": "NemotronHForCausalLM"
+  }
 }

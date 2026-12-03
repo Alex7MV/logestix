@@ -118,5 +118,9 @@
   "notes": "",
   "selfcheck_max_gen": 192,
   "selfcheck_bit_exact": true,
-  "selfcheck_frame_prompt": true
+  "selfcheck_frame_prompt": true,
+  "source_class": {
+    "model_type": "minimax_m3_vl",
+    "architectures": "MiniMaxM3SparseForConditionalGeneration"
+  }
 }

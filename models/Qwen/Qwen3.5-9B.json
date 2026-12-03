@@ -281,5 +281,9 @@
   "notes": "int8-w8a16 re-converted on a Jetson Orin NX 16 GB (sm_87) and gated there; nvfp4/bf16 rows are the sm_120 measurements.",
   "selfcheck_max_gen": 2,
   "selfcheck_bit_exact": false,
-  "selfcheck_frame_prompt": false
+  "selfcheck_frame_prompt": false,
+  "source_class": {
+    "model_type": "qwen3_5",
+    "architectures": "Qwen3_5ForConditionalGeneration"
+  }
 }

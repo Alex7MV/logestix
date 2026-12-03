@@ -125,5 +125,9 @@
   "selfcheck_bit_exact": true,
   "golden_debt": {},
   "notes": "Varloop sibling of inkling-2-mini: same 24-layer tower, pass count 1..5 chosen at load (default 3); mixed NVFP4/MXFP8 experts.",
-  "report": "docs/model-reports/2026-11-22-TML-d24-varloop-research.md"
+  "report": "docs/model-reports/2026-11-22-TML-d24-varloop-research.md",
+  "source_class": {
+    "model_type": "inkling2_loop",
+    "architectures": "Inkling2LoopForConditionalGeneration"
+  }
 }
