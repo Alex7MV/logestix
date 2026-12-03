@@ -3,6 +3,7 @@
 #include "lsxcommon/hardware_target.h"
 #include "lsxstorage/artifact.h"
 #include "lsxstorage/artifact_writer.h"
+#include "lsxstorage/write_ledger.h"
 #include "lsxstorage/roots.h"
 #include "codec_profiles.h"
 #include "model_identity.h"
@@ -663,7 +664,14 @@ int main(int argc, char* argv[]) {
         // is not a product (design §0.2) and cannot be loaded. A flagless run
         // used to return here and leave exactly such a tree behind.
         std::string err;
-        const auto scan = lsx::storage::ScanArtifactTree(output_path);
+        // The tree was written by THIS process, so the ledger it recorded holds
+        // the digests and the classification facts for most of these files: the
+        // scan then does not re-read what it just wrote (measured 2026-12-03:
+        // that second pass is the whole artifact — 586 GB on the Ergo tree).
+        // A file touched since its rename misses and is read normally, and the
+        // verdict comes from the same rule either way.
+        const auto scan = lsx::storage::ScanArtifactTree(
+            output_path, &lsx::storage::ProcessWriteLedger());
         if (!scan.ok) {
             for (const auto &msg : scan.problems)
                 lsxcommon::log::error("artifact scan: " + msg);
@@ -756,9 +764,13 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         lsxcommon::log::info(absl::StrFormat(
-            "artifact.fb written: profile=%s mask=%llu planes=%zu",
+            "artifact.fb written: profile=%s mask=%llu planes=%zu "
+            "(scan: %lld files, %lld from the write ledger, %d threads)",
             spec.profile.c_str(), static_cast<unsigned long long>(mask),
-            spec.planes.size()));
+            spec.planes.size(),
+            static_cast<long long>(scan.files_classified),
+            static_cast<long long>(scan.files_from_ledger),
+            scan.threads_used));
         lsxcommon::Core::Shutdown();
         return 0;
     };

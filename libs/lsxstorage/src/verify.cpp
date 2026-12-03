@@ -125,44 +125,44 @@ const char *SchemaShapeName(SchemaShape s)
     return "unknown";
 }
 
-bool ColumnsAre(const std::shared_ptr<arrow::Schema> &schema,
-                std::initializer_list<const char *> names)
+SchemaShape ClassifyShapeNames(const std::vector<std::string> &cols)
 {
-    if (!schema || schema->num_fields() != static_cast<int>(names.size()))
-        return false;
-    int i = 0;
-    for (const char *n : names) {
-        if (schema->field(i)->name() != n) return false;
-        ++i;
-    }
-    return true;
+    const auto are = [&cols](std::initializer_list<const char *> names) {
+        if (cols.size() != names.size()) return false;
+        std::size_t i = 0;
+        for (const char *n : names) {
+            if (cols[i] != n) return false;
+            ++i;
+        }
+        return true;
+    };
+    if (are({"name", "shape", "dtype", "packed", "scales", "global_scale"}))
+        return SchemaShape::kDenseNvfp4;
+    if (are({"name", "shape", "dtype", "data"}))
+        return SchemaShape::kPinned;
+    if (are({"w1_weight", "w2_weight", "w3_weight", "w1_scale", "w2_scale",
+             "w3_scale", "w1_global_scale", "w2_global_scale",
+             "w3_global_scale", "dtype"}))
+        return SchemaShape::kExpert;
+    if (are({"w1_weight", "w2_weight", "w3_weight", "w1_scale", "w2_scale",
+             "w3_scale", "w1_global_scale", "w2_global_scale",
+             "w3_global_scale"}))
+        return SchemaShape::kExpertUndeclared;
+    if (are({"token_id", "token_bytes", "is_special"}))
+        return SchemaShape::kVocab;
+    if (are({"merge_left", "merge_right", "merge_rank", "merge_token_id"}))
+        return SchemaShape::kMerges;
+    return SchemaShape::kUnknown;
 }
 
 SchemaShape ClassifyShape(const std::shared_ptr<arrow::Schema> &schema)
 {
-    if (ColumnsAre(schema, {"name", "shape", "dtype", "packed", "scales",
-                            "global_scale"}))
-        return SchemaShape::kDenseNvfp4;
-    if (ColumnsAre(schema, {"name", "shape", "dtype", "data"}))
-        return SchemaShape::kPinned;
-    // A routed/shared expert plane: the nine packed/scale columns PLUS the
-    // `dtype` the record's codec is declared in. The nine-column form is NOT an
-    // expert plane of this contract: it says what the bytes are shaped like and
-    // nothing about how they are encoded, which is the ambiguity D1 retires.
-    if (ColumnsAre(schema, {"w1_weight", "w2_weight", "w3_weight", "w1_scale",
-                            "w2_scale", "w3_scale", "w1_global_scale",
-                            "w2_global_scale", "w3_global_scale", "dtype"}))
-        return SchemaShape::kExpert;
-    if (ColumnsAre(schema, {"w1_weight", "w2_weight", "w3_weight", "w1_scale",
-                            "w2_scale", "w3_scale", "w1_global_scale",
-                            "w2_global_scale", "w3_global_scale"}))
-        return SchemaShape::kExpertUndeclared;
-    if (ColumnsAre(schema, {"token_id", "token_bytes", "is_special"}))
-        return SchemaShape::kVocab;
-    if (ColumnsAre(schema, {"merge_left", "merge_right", "merge_rank",
-                            "merge_token_id"}))
-        return SchemaShape::kMerges;
-    return SchemaShape::kUnknown;
+    if (!schema) return SchemaShape::kUnknown;
+    std::vector<std::string> cols;
+    cols.reserve(static_cast<std::size_t>(schema->num_fields()));
+    for (int i = 0; i < schema->num_fields(); ++i)
+        cols.push_back(schema->field(i)->name());
+    return ClassifyShapeNames(cols);
 }
 
 struct FileFacts {
@@ -180,6 +180,24 @@ struct FileFacts {
 // file describing two encodings is a converter defect, not a codec.
 //
 // Returns 0 and records a problem when no codec can be established.
+// The classification rule, applied to facts and nothing else.
+//
+// It used to live inline in the scan's work lambda, tied to the `Item` it was
+// filling. The write ledger needs the SAME rule over facts the writer recorded
+// (no re-read, no re-decode), and a second copy of "shape first, dtype second"
+// is exactly how a codec check drifts from a codec write — the defect class D1
+// exists to prevent. So the rule is one function and both callers feed it.
+struct Classified {
+    std::string role;
+    uint64_t mask = 0;
+    bool readable = true;
+    bool want_digest = true;
+    std::vector<std::string> problems;
+};
+
+Classified ClassifyFacts(const std::string &rel, const FileFacts &facts);
+FileFacts FactsOfLedger(const LedgerFacts &facts);
+
 uint64_t ExpertCodecFromDtypes(const std::string &rel, const FileFacts &facts,
                               VerifyReport *report)
 {
@@ -207,6 +225,102 @@ uint64_t ExpertCodecFromDtypes(const std::string &rel, const FileFacts &facts,
         return 0;
     }
     return mask;
+}
+
+// The ledger's plain facts, in the shape the classification rule consumes. The
+// column NAMES decide the schema shape (the writer recorded them from the batch
+// it wrote), so nothing here re-decodes a file.
+FileFacts FactsOfLedger(const LedgerFacts &ledger)
+{
+    FileFacts facts;
+    facts.shape = ClassifyShapeNames(ledger.columns);
+    for (const auto &c : ledger.columns)
+        if (c == "dtype") facts.has_dtype_column = true;
+    facts.names = ledger.names;
+    facts.dtypes = ledger.dtypes;
+    facts.num_rows = ledger.num_rows;
+    return facts;
+}
+
+Classified ClassifyFacts(const std::string &rel, const FileFacts &facts)
+{
+    Classified c;
+    // Tokenizer arrows are planes in their own right (the loader mmaps them), but
+    // they carry no codec of their own — they are uint8 payload tables — so they
+    // are recorded under role "meta".
+    if (rel.find("tokenizer") != std::string::npos) {
+        c.role = "meta";
+        return c;
+    }
+    if (!EndsWith(rel, ".arrow")) {
+        c.role = "meta";
+        return c;
+    }
+
+    uint64_t mask = 0;
+    // Shape first, dtype second: see the note in VerifyArtifact.
+    if (facts.shape == SchemaShape::kDenseNvfp4) {
+        c.role = "dense.nvfp4";
+        c.mask = kNvFp4;
+        return c;
+    }
+    if (facts.shape == SchemaShape::kExpert) {
+        // Role follows the SHAPE (an expert plane is expert.routed in every
+        // encoding); the codec follows the declared dtype.
+        c.role = "expert.routed";
+        VerifyReport scratch;   // problems are copied into `c` below
+        const uint64_t bit = ExpertCodecFromDtypes(rel, facts, &scratch);
+        for (const auto &problem : scratch.problems)
+            c.problems.push_back(problem);
+        if (bit == 0) {
+            c.readable = false;
+            return c;
+        }
+        c.mask = bit;
+        return c;
+    }
+    if (facts.shape == SchemaShape::kExpertUndeclared) {
+        c.role = "expert.routed";
+        c.problems.push_back(
+            "converter wrote " + rel + " as a nine-column expert file with "
+            "no dtype column; rule D1 requires every expert record to "
+            "declare its codec (NVFP4/F8_E4M3/I8/BF16) in a trailing "
+            "`dtype` field");
+        c.readable = false;
+        return c;
+    }
+    if (facts.shape == SchemaShape::kVocab || facts.shape == SchemaShape::kMerges) {
+        c.role = "meta";
+        return c;
+    }
+    if (!facts.has_dtype_column) {
+        c.problems.push_back(
+            "cannot establish a codec for " + rel + " (unknown schema shape)");
+        c.readable = false;
+        return c;
+    }
+    bool any_weight = false;
+    for (size_t k = 0; k < facts.dtypes.size(); ++k) {
+        const auto &dtype = facts.dtypes[k];
+        const std::string name =
+            k < facts.names.size() ? facts.names[k] : std::string{};
+        if (IsCompanionName(name)) continue;
+        if (dtype == "U8") {
+            c.problems.push_back(
+                "converter wrote " + rel + " with dtype U8 for '" + name +
+                "'; rule D1 requires the codec to be named "
+                "(NVFP4/F8_E4M3/I8/BF16/F32)");
+            continue;
+        }
+        const uint64_t bit = CodecForDtype(dtype);
+        if (bit != 0 && !StartsWith(name, "indices")) {
+            mask |= bit;
+            any_weight = true;
+        }
+    }
+    c.role = any_weight ? "dense" : "meta";
+    c.mask = mask;
+    return c;
 }
 
 // Reads the small columns only. These files are Arrow IPC record batches whose
@@ -606,7 +720,8 @@ VerifyReport VerifyArtifact(const fs::path &artifact_dir, bool deep)
 // yet. The point is that the emitter's plane list and the converter's intent
 // are computed from DIFFERENT inputs — one from the bytes, one from the
 // profile — so comparing them is a real check rather than a restatement.
-ScanReport ScanArtifactTree(const fs::path &tree_root)
+ScanReport ScanArtifactTree(const fs::path &tree_root,
+                            const WriteLedger *ledger)
 {
     ScanReport out;
 
@@ -685,6 +800,7 @@ ScanReport ScanArtifactTree(const fs::path &tree_root)
     if (threads < 1) threads = 1;
     out.threads_used = static_cast<int>(threads);
 
+    std::atomic<int64_t> ledger_hits{0};
     const auto work = [&](size_t i) {
         Item &it = items[i];
         const std::string &rel = *it.rel;
@@ -696,6 +812,34 @@ ScanReport ScanArtifactTree(const fs::path &tree_root)
             it.problems.push_back("cannot stat " + rel);
             it.readable = false;
             return;
+        }
+
+        // The write ledger: this process wrote these bytes minutes ago and
+        // already hashed them, so re-reading them produces a number we have.
+        // Size AND mtime must still match, so anything that touched the file
+        // since the rename falls through to the read below.
+        if (ledger != nullptr) {
+            if (const auto entry = ledger->Lookup(abs);
+                entry.has_value() && entry->bytes == it.bytes &&
+                entry->mtime != 0 &&
+                entry->mtime == static_cast<int64_t>(
+                                   fs::last_write_time(abs, size_ec)
+                                       .time_since_epoch()
+                                       .count()) &&
+                !size_ec) {
+                it.digest = entry->digest;
+                it.want_digest = true;
+                ledger_hits.fetch_add(1, std::memory_order_relaxed);
+                // Same classification the buffer path runs, from the facts the
+                // writer recorded — one rule, two inputs.
+                const Classified c = ClassifyFacts(rel, FactsOfLedger(entry->facts));
+                it.role = c.role;
+                it.mask = c.mask;
+                it.readable = c.readable;
+                it.want_digest = c.want_digest;
+                for (const auto &p : c.problems) it.problems.push_back(p);
+                return;
+            }
         }
 
         // One read of the whole file, then both consumers work on the buffer.
@@ -741,9 +885,6 @@ ScanReport ScanArtifactTree(const fs::path &tree_root)
         it.digest = Sha256::OfBytes(buf.data(), buf.size());
         it.want_digest = true;
 
-        // Tokenizer arrows are planes in their own right (the loader mmaps
-        // them), but they carry no codec of their own — they are uint8 payload
-        // tables — so they are recorded under role "meta".
         if (rel.find("tokenizer") != std::string::npos) {
             it.role = "meta";
             return;
@@ -761,73 +902,12 @@ ScanReport ScanArtifactTree(const fs::path &tree_root)
             return;
         }
 
-        uint64_t mask = 0;
-        // Shape first, dtype second: see the note in VerifyArtifact.
-        if (facts.shape == SchemaShape::kDenseNvfp4) {
-            it.role = "dense.nvfp4";
-            it.mask = kNvFp4;
-            it.want_digest = true;
-            return;
-        }
-        if (facts.shape == SchemaShape::kExpert) {
-            // Role follows the SHAPE (an expert plane is expert.routed in every
-            // encoding); the codec follows the declared dtype.
-            it.role = "expert.routed";
-            VerifyReport scratch;   // problems are copied into `it` below
-            const uint64_t bit = ExpertCodecFromDtypes(rel, facts, &scratch);
-            for (const auto &problem : scratch.problems)
-                it.problems.push_back(problem);
-            if (bit == 0) {
-                it.readable = false;
-                return;
-            }
-            it.mask = bit;
-            it.want_digest = true;
-            return;
-        }
-        if (facts.shape == SchemaShape::kExpertUndeclared) {
-            it.role = "expert.routed";
-            it.problems.push_back(
-                "converter wrote " + rel + " as a nine-column expert file with "
-                "no dtype column; rule D1 requires every expert record to "
-                "declare its codec (NVFP4/F8_E4M3/I8/BF16) in a trailing "
-                "`dtype` field");
-            it.readable = false;
-            return;
-        }
-        if (facts.shape == SchemaShape::kVocab || facts.shape == SchemaShape::kMerges) {
-            it.role = "meta";
-            it.want_digest = true;
-            return;
-        }
-        if (!facts.has_dtype_column) {
-            it.problems.push_back(
-                "cannot establish a codec for " + rel + " (unknown schema shape)");
-            it.readable = false;
-            return;
-        }
-        bool any_weight = false;
-        for (size_t k = 0; k < facts.dtypes.size(); ++k) {
-            const auto &dtype = facts.dtypes[k];
-            const std::string name =
-                k < facts.names.size() ? facts.names[k] : std::string{};
-            if (IsCompanionName(name)) continue;
-            if (dtype == "U8") {
-                it.problems.push_back(
-                    "converter wrote " + rel + " with dtype U8 for '" + name +
-                    "'; rule D1 requires the codec to be named "
-                    "(NVFP4/F8_E4M3/I8/BF16/F32)");
-                continue;
-            }
-            const uint64_t bit = CodecForDtype(dtype);
-            if (bit != 0 && !StartsWith(name, "indices")) {
-                mask |= bit;
-                any_weight = true;
-            }
-        }
-        it.role = any_weight ? "dense" : "meta";
-        it.mask = mask;
-        it.want_digest = true;
+        const Classified c = ClassifyFacts(rel, facts);
+        it.role = c.role;
+        it.mask = c.mask;
+        it.readable = c.readable;
+        it.want_digest = c.want_digest;
+        for (const auto &p : c.problems) it.problems.push_back(p);
     };
 
     std::atomic<size_t> next{0};
@@ -848,6 +928,7 @@ ScanReport ScanArtifactTree(const fs::path &tree_root)
         for (auto &th : pool) th.join();
     }
     out.files_classified = static_cast<int64_t>(items.size());
+    out.files_from_ledger = ledger_hits.load();
 
     // Problems gather in sorted-file order (deterministic), reachability first
     // because it is decided before any file is opened.

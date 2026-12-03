@@ -8,6 +8,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "lsxcommon/hardware_target.h"
+#include "lsxcommon/schema.h"
 #include "lsxstorage/artifact.h"
 #include "lsxstorage/artifact_writer.h"
 
@@ -781,4 +782,172 @@ TEST_CASE("a layer with two planes reports their union", "[storage_verify][scan]
     REQUIRE(scan.layer_codec.size() == 4);   // gap layers 0..2 stay 0
     CHECK(scan.layer_codec[3] == (kNvFp4 | kF32));
     CHECK(scan.layer_codec[0] == 0);
+}
+
+// ── The write ledger: the post-write scan does not re-read the tree ─────────
+//
+// `finish()` used to re-read and re-hash every byte it had just written. On the
+// Ergo conversion that is 586 GB read a second time (measured 2026-12-03), and
+// the only thing the read produced was a digest the writer already had.
+namespace {
+
+std::vector<uint8_t> ReadFileBytes(const fs::path &p)
+{
+    std::ifstream in(p, std::ios::binary);
+    REQUIRE(in.is_open());
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(in),
+                                std::istreambuf_iterator<char>());
+}
+
+} // namespace
+
+TEST_CASE("scan: a file this process wrote is not re-read", "[storage_verify]")
+{
+    TempDir d;
+    const auto f = d.path() / "pinned" / "layer_0.arrow";
+    fs::create_directories(f.parent_path());
+    WritePinnedArrow(f, {{"model.layers.0.mlp.up_proj.weight", "BF16"}});
+
+    WriteLedger ledger;
+    LedgerHasher h;
+    const auto bytes = ReadFileBytes(f);
+    h.Update(bytes.data(), bytes.size());
+    LedgerEntry e;
+    e.digest = h.Final();
+    e.bytes = static_cast<int64_t>(bytes.size());
+    e.mtime = static_cast<int64_t>(
+        fs::last_write_time(f).time_since_epoch().count());
+    e.facts.columns = {"name", "shape", "dtype", "data"};
+    e.facts.names = {"model.layers.0.mlp.up_proj.weight"};
+    e.facts.dtypes = {"BF16"};
+    e.facts.num_rows = 1;
+    ledger.Record(f, e);
+
+    const auto via = ScanArtifactTree(d.path(), &ledger);
+    const auto without = ScanArtifactTree(d.path(), nullptr);
+    CHECK(via.files_from_ledger >= 1);
+    CHECK(without.files_from_ledger == 0);
+    // The ledger changes the COST of the scan, never its answer.
+    CHECK(via.ok == without.ok);
+    CHECK(via.mask == without.mask);
+    REQUIRE(via.planes.size() == without.planes.size());
+    CHECK(via.planes.front().sha256 == without.planes.front().sha256);
+    CHECK(via.planes.front().role == without.planes.front().role);
+
+    // A later touch must invalidate the entry: same size, different mtime.
+    fs::last_write_time(f, fs::file_time_type::clock::now() +
+                               std::chrono::hours(1));
+    CHECK(ScanArtifactTree(d.path(), &ledger).files_from_ledger == 0);
+}
+
+TEST_CASE("scan: a stale ledger entry never hides a changed file",
+          "[storage_verify]")
+{
+    TempDir d;
+    const auto f = d.path() / "pinned" / "layer_0.arrow";
+    fs::create_directories(f.parent_path());
+    WritePinnedArrow(f, {{"model.layers.0.mlp.up_proj.weight", "BF16"}});
+
+    WriteLedger ledger;
+    LedgerEntry e;
+    e.bytes = static_cast<int64_t>(fs::file_size(f));
+    e.mtime = static_cast<int64_t>(
+        fs::last_write_time(f).time_since_epoch().count());
+    e.digest.fill(0xAB);  // deliberately WRONG
+    e.facts.columns = {"name", "shape", "dtype", "data"};
+    e.facts.names = {"model.layers.0.mlp.up_proj.weight"};
+    e.facts.dtypes = {"BF16"};
+    ledger.Record(f, e);
+
+    // Size and mtime match, so the entry IS used — and the recorded digest is
+    // what lands in the plane list, unchanged and un-"repaired". A ledger that
+    // silently re-derived the digest would hide the very staleness this test
+    // constructs.
+    const auto scanned = ScanArtifactTree(d.path(), &ledger);
+    const auto fresh = ScanArtifactTree(d.path(), nullptr);
+    REQUIRE(scanned.files_from_ledger >= 1);
+    REQUIRE(scanned.planes.size() == fresh.planes.size());
+    CHECK(scanned.planes.front().sha256 == e.digest);
+    CHECK(scanned.planes.front().sha256 != fresh.planes.front().sha256);
+}
+
+TEST_CASE("scan: a ledger entry whose facts contradict the file is caught",
+          "[storage_verify]")
+{
+    // The ledger carries the classification facts too, so a wrong set of facts
+    // must produce the same refusal a read would. Otherwise "not re-read" would
+    // also mean "not re-checked".
+    TempDir d;
+    const auto f = d.path() / "pinned" / "layer_0.arrow";
+    fs::create_directories(f.parent_path());
+    WritePinnedArrow(f, {{"model.layers.0.mlp.up_proj.weight", "U8"}});
+
+    const auto truth = ScanArtifactTree(d.path(), nullptr);
+    REQUIRE_FALSE(truth.ok);  // U8 declares no codec (rule D1)
+
+    WriteLedger ledger;
+    LedgerHasher h;
+    const auto bytes = ReadFileBytes(f);
+    h.Update(bytes.data(), bytes.size());
+    LedgerEntry e;
+    e.digest = h.Final();
+    e.bytes = static_cast<int64_t>(bytes.size());
+    e.mtime = static_cast<int64_t>(
+        fs::last_write_time(f).time_since_epoch().count());
+    // The same U8 dtype the file holds, so the SAME refusal must come back.
+    e.facts.columns = {"name", "shape", "dtype", "data"};
+    e.facts.names = {"model.layers.0.mlp.up_proj.weight"};
+    e.facts.dtypes = {"U8"};
+    ledger.Record(f, e);
+
+    const auto via = ScanArtifactTree(d.path(), &ledger);
+    CHECK(via.files_from_ledger >= 1);
+    CHECK_FALSE(via.ok);
+    CHECK(via.problems.size() == truth.problems.size());
+}
+
+TEST_CASE("scan: the real write path records what the scan then reuses",
+          "[storage_verify]")
+{
+    // The end-to-end contract: a file written through WriteRecordBatchToFile (the
+    // one writer every converter funnels through) is in the process ledger with a
+    // digest that matches the bytes, so the scan that follows `finish()` does not
+    // read it again. Stands in for a conversion because the writer is the unit.
+    TempDir d;
+    const auto f = d.path() / "pinned" / "layer_0.arrow";
+    fs::create_directories(f.parent_path());
+
+    auto name_b = std::make_shared<arrow::StringBuilder>();
+    auto shape_b = std::make_shared<arrow::StringBuilder>();
+    auto dtype_b = std::make_shared<arrow::StringBuilder>();
+    auto data_b = std::make_shared<arrow::BinaryBuilder>();
+    REQUIRE(name_b->Append("model.layers.0.mlp.up_proj.weight").ok());
+    REQUIRE(shape_b->Append("[2]").ok());
+    REQUIRE(dtype_b->Append("BF16").ok());
+    REQUIRE(data_b->Append("payload", 7).ok());
+    std::shared_ptr<arrow::Array> name_a, shape_a, dtype_a, data_a;
+    REQUIRE(name_b->Finish(&name_a).ok());
+    REQUIRE(shape_b->Finish(&shape_a).ok());
+    REQUIRE(dtype_b->Finish(&dtype_a).ok());
+    REQUIRE(data_b->Finish(&data_a).ok());
+    const auto schema = arrow::schema({arrow::field("name", arrow::utf8()),
+                                      arrow::field("shape", arrow::utf8()),
+                                      arrow::field("dtype", arrow::utf8()),
+                                      arrow::field("data", arrow::binary())});
+    const auto batch =
+        arrow::RecordBatch::Make(schema, name_a->length(),
+                                 {name_a, shape_a, dtype_a, data_a});
+
+    ProcessWriteLedger().Clear();
+    REQUIRE(lsxcommon::WriteRecordBatchToFile(batch, f).ok());
+    REQUIRE(ProcessWriteLedger().Size() == 1);
+
+    const auto via = ScanArtifactTree(d.path(), &ProcessWriteLedger());
+    const auto fresh = ScanArtifactTree(d.path(), nullptr);
+    CHECK(via.files_from_ledger == 1);
+    CHECK(via.ok == fresh.ok);
+    REQUIRE(via.planes.size() == fresh.planes.size());
+    CHECK(via.planes.front().sha256 == fresh.planes.front().sha256);
+    CHECK(via.planes.front().role == fresh.planes.front().role);
+    ProcessWriteLedger().Clear();
 }
