@@ -543,7 +543,7 @@ arrow::Status ConvertGlm5NextModel(const std::string &input_dir,
                     "unrecognized tensor in glm5_next checkpoint: ", t.name);
         }
 
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_dir, model));
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_dir, model));
 
     // Unified vault convention: <output_root>/logestix.
     const fs::path base = fs::path(output_root);

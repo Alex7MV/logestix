@@ -48,6 +48,26 @@ arrow::Status VerifyAllTensorReads(
     const std::filesystem::path &input_path,
     const SafetensorsModel &model);
 
+// The same descriptor validation, without reading the payload.
+//
+// Every converter runs a pre-write integrity pass, then reads the tensors it
+// actually wants. Verifying with VerifyAllTensorReads made that a SECOND full
+// pass over the weights: at 2026-12-03 the preflight covers "the download is
+// complete and the descriptors are coherent", so the pass only has to prove
+// that, and the payload read that follows proves the bytes.
+//
+// What it checks per shard: the file exists and is at least 8 bytes, the 8-byte
+// header length fits the file, every descriptor passes ValidateTensorInfo, and
+// every `data_end` fits inside the payload (`file_size - 8 - header_len`;
+// data_offsets are payload-relative, NOT file-relative — comparing against the
+// file size would pass a truncated shard).
+//
+// The trade, stated plainly: a payload truncated inside a tensor the converter
+// never reads is not caught here. It was never caught by the caller either —
+// that caller read every tensor it wanted immediately afterwards.
+arrow::Status VerifyTensorDescriptors(
+    const std::filesystem::path &input_path, const SafetensorsModel &model);
+
 // Check that every name in `expected` appears in `present`.
 // Missing → hard error listing each; extra → spdlog::warn.
 arrow::Status CheckTensorCoverage(

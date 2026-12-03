@@ -462,7 +462,7 @@ arrow::Status ConvertGemmaModel(const std::string &input_path,
             top.layer_types = std::move(by_shape);
     }
 
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_path, model));
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_path, model));
 
     auto expected = generate_gemma_expected_names(top);
     std::vector<std::string> present_names;

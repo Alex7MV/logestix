@@ -591,7 +591,7 @@ arrow::Status ConvertGraniteSwitchModel(const std::string &input_path,
             top.switch_cache_layers, ")");
     top.num_layers = tensor_layers;
 
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_path, model));
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_path, model));
     ARROW_RETURN_NOT_OK(integrity::CheckTensorCoverage(
         ExpectedNames(tensor_layers), present, "granite-switch"));
     ARROW_RETURN_NOT_OK(

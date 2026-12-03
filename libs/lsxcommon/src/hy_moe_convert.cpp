@@ -475,7 +475,9 @@ arrow::Status ConvertHyMoeModelWithSpec(const std::string &input_dir,
         if (!layer_kind_count.contains(l))
             return arrow::Status::Invalid("layer ", l, " has no tensors");
 
-    // (2) Source reads must be complete before any output is written. Skip the
+    // (2) Every source descriptor must be coherent before any output is
+    // written. The payload is not read here: the tensors this converter needs
+    // are read next, and reading them twice was a second pass over the weights. Skip the
     // routed-expert payloads here: they are re-read (and verified) by the
     // expert pass below.
     {
@@ -493,7 +495,7 @@ arrow::Status ConvertHyMoeModelWithSpec(const std::string &input_dir,
             }
             if (!s.tensors.empty()) resident_only.shards.push_back(std::move(s));
         }
-        ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_dir,
+        ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_dir,
                                                             resident_only));
     }
 

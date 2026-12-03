@@ -574,3 +574,54 @@ TEST_CASE("VerifyAllTensorReads: reports the first unreadable tensor",
     CHECK(!status.ok());
     CHECK(status.ToString().find("'b'") != std::string::npos);
 }
+
+TEST_CASE("VerifyTensorDescriptors: validates ranges without reading payload",
+          "[safetensors]")
+{
+    // The point is what it does NOT do: the pre-write pass used to read every
+    // payload byte, and 26 converters then read the same bytes again — one full
+    // pass over the weights that produced nothing the caller did not re-derive.
+    // Uses the file's own helpers (WriteShardFile/FreshDir above): a descriptor
+    // check that needed a new fixture would not be testing the real layout.
+    const fs::path dir = FreshDir("desc_ok");
+    const std::string header =
+        R"({"t.a":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}})";
+    WriteShardFile(dir / "model.safetensors", header, SeqBytes(8));
+    auto model = lsxcommon::scan_directory(dir.string());
+    REQUIRE(!model.shards.empty());
+
+    CHECK(lsxcommon::integrity::VerifyTensorDescriptors(dir, model).ok());
+
+    // A descriptor whose range is past the payload is a hard error. Both offsets
+    // move together: shifting only `data_end` would trip ValidateTensorInfo's
+    // kSizeMismatch ("data_offsets span != numel * dtype width") before the range
+    // check ever runs, and the test would then be asserting the wrong refusal.
+    auto bad = model;
+    bad.shards[0].tensors[0].data_begin += 64;
+    bad.shards[0].tensors[0].data_end += 64;
+    const auto st = lsxcommon::integrity::VerifyTensorDescriptors(dir, bad);
+    REQUIRE_FALSE(st.ok());
+    CHECK(st.ToString().find("exceeds") != std::string::npos);
+
+    // A malformed descriptor is still refused, with its own message — the
+    // descriptor validation is not replaced by the range check.
+    auto malformed = model;
+    malformed.shards[0].tensors[0].data_end += 64;  // span no longer matches
+    const auto mst = lsxcommon::integrity::VerifyTensorDescriptors(dir, malformed);
+    REQUIRE_FALSE(mst.ok());
+    CHECK(mst.ToString().find("data_offsets span") != std::string::npos);
+
+    // Proof it never opens the payload: the file carries the header and NO
+    // payload bytes, so the descriptor's claimed range is past EOF. A reader
+    // would fail on the read; only the size arithmetic rejects it, which is
+    // precisely the trade recorded in the spec (§6.2.1). The message names the
+    // file and the tensor, not an Arrow decompression error.
+    const fs::path hdr_dir = FreshDir("desc_header_only");
+    WriteShardFile(hdr_dir / "model.safetensors", header, {});
+    auto hdr = lsxcommon::scan_directory(hdr_dir.string());
+    REQUIRE(!hdr.shards.empty());
+    const auto hst = lsxcommon::integrity::VerifyTensorDescriptors(hdr_dir, hdr);
+    REQUIRE_FALSE(hst.ok());
+    CHECK(hst.ToString().find("model.safetensors") != std::string::npos);
+    CHECK(hst.ToString().find("t.a") != std::string::npos);
+}

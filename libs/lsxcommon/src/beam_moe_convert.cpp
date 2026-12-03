@@ -544,7 +544,9 @@ arrow::Status ConvertBeamModel(const std::string &input_dir,
             "routed-expert inventory size ", expert_index.size(),
             " != moe_layers * experts * 3");
 
-    // (2) Source reads must be complete before any output is written.
+    // (2) Every source descriptor must be coherent before any output is
+    // written. The payload is not read here: the tensors this converter needs
+    // are read next, and reading them twice was a second pass over the weights.
     {
         SafetensorsModel resident_only;
         for (const auto &shard : model.shards) {
@@ -558,7 +560,7 @@ arrow::Status ConvertBeamModel(const std::string &input_dir,
             }
             if (!s.tensors.empty()) resident_only.shards.push_back(std::move(s));
         }
-        ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_dir,
+        ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_dir,
                                                             resident_only));
     }
 

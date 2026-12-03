@@ -484,8 +484,10 @@ arrow::Status ConvertQwen38FlashNextModel(const std::string &input_dir,
                                       " != split_ngram_parts ",
                                       top.split_ngram_parts);
 
-    // (2) Source reads must be complete before any output is written.
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_dir, model));
+    // (2) Every source descriptor must be coherent before any output is
+    // written. The payload is not read here: the tensors this converter needs
+    // are read next, and reading them twice was a second pass over the weights.
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_dir, model));
 
     // Unified vault convention: <output_root>/logestix.
     const fs::path base = fs::path(output_root);

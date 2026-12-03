@@ -5,6 +5,8 @@
 #include <absl/strings/str_cat.h>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 namespace lsxcommon::integrity {
@@ -131,6 +133,62 @@ arrow::Status VerifyAllTensorReads(
             if (read.error == TensorReadError::kInvalidDescriptor)
                 return arrow::Status::Invalid(read.detail);
             return arrow::Status::IOError(read.detail);
+        }
+    }
+    return arrow::Status::OK();
+}
+
+arrow::Status VerifyTensorDescriptors(
+    const std::filesystem::path &input_path,
+    const SafetensorsModel &model)
+{
+    for (const auto &shard : model.shards) {
+        const std::filesystem::path path = input_path / shard.filename;
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(path, ec);
+        if (ec)
+            return arrow::Status::IOError(path.string(), ": cannot stat: ",
+                                          ec.message());
+
+        // The header length locates the payload start; reading it is 8 bytes plus
+        // the JSON, never a tensor. `data_end` is relative to the PAYLOAD, not to
+        // the file (ReadTensorDataChecked compares against the same number), so
+        // comparing it with `size` would pass a truncated shard.
+        int64_t payload_size = 0;
+        {
+            std::ifstream f(path, std::ios::binary);
+            if (!f) return arrow::Status::IOError(path.string(), ": cannot open");
+            f.seekg(0, std::ios::end);
+            const int64_t file_size = static_cast<int64_t>(f.tellg());
+            f.seekg(0, std::ios::beg);
+            if (file_size < 8 || !f)
+                return arrow::Status::Invalid(path.string(),
+                                              ": shorter than 8 bytes");
+            uint64_t header_len = 0;
+            f.read(reinterpret_cast<char *>(&header_len), 8);
+            if (!f || f.gcount() != 8)
+                return arrow::Status::Invalid(path.string(),
+                                              ": cannot read header length");
+            if (header_len > static_cast<uint64_t>(file_size) - 8)
+                return arrow::Status::Invalid(
+                    path.string(), ": header length ",
+                    static_cast<int64_t>(header_len), " exceeds file size ",
+                    file_size);
+            payload_size = file_size - 8 - static_cast<int64_t>(header_len);
+        }
+
+        for (const auto &t : shard.tensors) {
+            const TensorInfoError d = ValidateTensorInfo(t);
+            if (d != TensorInfoError::kOk)
+                return arrow::Status::Invalid(t.name, ": ",
+                                              TensorInfoErrorMessage(d));
+            // The payload is NOT read: the converter reads the tensors it wants
+            // moments later, so reading them here was a second full pass over
+            // every weight in the model.
+            if (t.data_end > payload_size)
+                return arrow::Status::Invalid(
+                    path.string(), ": tensor '", t.name, "' exceeds the ",
+                    payload_size, "-byte payload (ends at ", t.data_end, ")");
         }
     }
     return arrow::Status::OK();

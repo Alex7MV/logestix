@@ -530,7 +530,7 @@ arrow::Status ConvertNemotronUltraModel(const std::string &input_dir,
         }
     }
 
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_dir, model));
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_dir, model));
 
     const fs::path base = fs::path(output_root);
     const fs::path pinned_dir = base / "pinned";

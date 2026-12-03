@@ -321,7 +321,7 @@ arrow::Status ConvertNemotronModel(const std::string &input_dir,
         if (!layer_kind_count.contains(l))
             return arrow::Status::Invalid("layer ", l, " has no tensors");
 
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_dir, model));
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_dir, model));
 
     const fs::path base = fs::path(output_root);
     const fs::path pinned_dir = base / "pinned";

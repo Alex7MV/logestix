@@ -617,7 +617,7 @@ arrow::Status ConvertDoryModel(const std::string &input_path,
         }
     }
 
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_path, model));
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_path, model));
     ARROW_RETURN_NOT_OK(integrity::CheckTensorCoverage(
         GenerateExpectedNames(top), present, "dory"));
     {

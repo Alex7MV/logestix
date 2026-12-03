@@ -571,8 +571,10 @@ arrow::Status ConvertGlmModel(
             cfg_experts_per_layer = get_i(root.value(), "num_experts", 0);
     }
 
-    // (3) Verify every tensor read is complete before any output is written.
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_path, model));
+    // (3) Every source descriptor must be coherent before any output is
+    // written. The payload is not read here: the tensors this converter needs
+    // are read next, and reading them twice was a second pass over the weights.
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_path, model));
 
     absl::flat_hash_map<GlmExpertKey, ExpertData, GlmExpertKeyHash> partial;
     absl::flat_hash_map<int, ExpertData> shared_by_layer;

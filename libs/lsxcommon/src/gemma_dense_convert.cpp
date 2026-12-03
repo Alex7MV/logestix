@@ -519,7 +519,7 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
         }
     }
 
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_path, model));
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_path, model));
 
     const auto expected = generate_expected_names(top);
     std::vector<std::string> present_names;

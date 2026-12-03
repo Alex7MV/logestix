@@ -656,8 +656,10 @@ arrow::Status ConvertKimiModel(
                 cfg_eos, " pad=", cfg_pad);
     }
 
-    // Verify every tensor read is complete before any output is written.
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_path, model));
+    // Every source descriptor must be coherent before any output is written.
+    // The payload is not read here: this converter reads the tensors it needs
+    // next, and reading them twice was a second pass over the weights.
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_path, model));
 
     absl::flat_hash_map<KimiExpertKey, KimiExpertParts, KimiExpertKeyHash>
         partial_int4;

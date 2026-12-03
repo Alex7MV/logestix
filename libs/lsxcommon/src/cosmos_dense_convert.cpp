@@ -906,7 +906,7 @@ arrow::Status ConvertCosmosModel(const std::string &input_path,
             "no text-pathway layer tensors found in ",
             transformer_dir.string());
 
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(transformer_dir, model));
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(transformer_dir, model));
 
     // Expected text tensors, from the CONFIG's layer count, so a checkpoint
     // missing a whole layer fails here rather than at load.

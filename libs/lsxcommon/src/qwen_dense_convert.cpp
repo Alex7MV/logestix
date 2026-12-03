@@ -547,8 +547,10 @@ arrow::Status ConvertQwenModel(const std::string &input_path, const std::string 
     int cfg_num_layers = top.num_layers;
     top.num_layers = max_layer + 1;
 
-    // (3) Source reads must be complete before any output is written.
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_path, model));
+    // (3) Every source descriptor must be coherent before any output is
+    // written. The payload is not read here: the tensors this converter needs
+    // are read next, and reading them twice was a second pass over the weights.
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_path, model));
 
     // (4) Every expected Qwen tensor must be present.
     auto expected = generate_qwen_expected_names(top);

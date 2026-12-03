@@ -510,7 +510,9 @@ arrow::Status ConvertFlintModel(const std::string &input_dir,
             "routed-expert inventory size ", expert_index.size(),
             " != moe_layers * experts * 3");
 
-    // (2) Source reads must be complete before any output is written. Skip the
+    // (2) Every source descriptor must be coherent before any output is
+    // written. The payload is not read here: the tensors this converter needs
+    // are read next, and reading them twice was a second pass over the weights. Skip the
     // routed-expert payloads here: they are re-read by the expert pass.
     {
         SafetensorsModel resident_only;
@@ -525,7 +527,7 @@ arrow::Status ConvertFlintModel(const std::string &input_dir,
             }
             if (!s.tensors.empty()) resident_only.shards.push_back(std::move(s));
         }
-        ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_dir,
+        ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_dir,
                                                             resident_only));
     }
 

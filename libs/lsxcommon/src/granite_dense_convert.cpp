@@ -350,7 +350,7 @@ arrow::Status ConvertGraniteModel(const std::string &input_path,
     top.num_layers = max_layer + 1;
 
     // Source reads must be complete before any output is written.
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_path, model));
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_path, model));
 
     auto expected = generate_granite_expected_names(top);
     std::vector<std::string> present_names;

@@ -534,8 +534,9 @@ arrow::Status ConvertMellumModel(const std::string &input_dir,
                                       expert_index.size(),
                                       " != layers * experts * 3");
 
-    // (2) Source reads must be complete before any output is written. The routed
-    // payloads are re-read by the expert pass, so they are skipped here.
+    // (2) Every source descriptor must be coherent before any output is
+    // written. The routed payloads are skipped from this pass and read once by
+    // the expert pass below, and nothing here reads a payload at all.
     {
         SafetensorsModel resident_only;
         for (const auto &shard : model.shards) {
@@ -550,7 +551,7 @@ arrow::Status ConvertMellumModel(const std::string &input_dir,
             if (!s.tensors.empty()) resident_only.shards.push_back(std::move(s));
         }
         ARROW_RETURN_NOT_OK(
-            integrity::VerifyAllTensorReads(input_dir, resident_only));
+            integrity::VerifyTensorDescriptors(input_dir, resident_only));
     }
 
     const fs::path base = fs::path(output_root);

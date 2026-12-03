@@ -612,7 +612,7 @@ arrow::Status ConvertLingModel(const std::string &input_dir,
             if (!s.tensors.empty()) resident_only.shards.push_back(std::move(s));
         }
         ARROW_RETURN_NOT_OK(
-            integrity::VerifyAllTensorReads(input_dir, resident_only));
+            integrity::VerifyTensorDescriptors(input_dir, resident_only));
     }
 
     const fs::path base = fs::path(output_root);

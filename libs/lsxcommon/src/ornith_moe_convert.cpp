@@ -391,8 +391,10 @@ arrow::Status ConvertOrnithMoeModel(const std::string &input_dir,
         if (!layer_kind_count.contains(l))
             return arrow::Status::Invalid("layer ", l, " has no tensors");
 
-    // (2) Source reads must be complete before any output is written.
-    ARROW_RETURN_NOT_OK(integrity::VerifyAllTensorReads(input_dir, model));
+    // (2) Every source descriptor must be coherent before any output is
+    // written. The payload is not read here: the tensors this converter needs
+    // are read next, and reading them twice was a second pass over the weights.
+    ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_dir, model));
 
     const fs::path base = fs::path(output_root);
     const fs::path pinned_dir = base / "pinned";
