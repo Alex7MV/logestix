@@ -1,4 +1,4 @@
-add_executable(lsxforge src/main.cpp src/cli.cpp src/codec_profiles.cpp src/model_identity.cpp src/preflight.cpp)
+add_executable(lsxforge src/main.cpp src/cli.cpp src/codec_profiles.cpp src/model_identity.cpp src/preflight.cpp src/artifact_estimate.cpp)
 # model_identity.cpp reads the generated manifest table (model_manifest.h) so a
 # model's family/model_type come from the single source of truth rather than
 # from a filename.

@@ -59,8 +59,9 @@ struct PreflightIssue {
     //                                "declared absent" shard)
     //   target-holds-artifact     -- the target already holds artifact.fb and
     //                                --force was not passed
-    //   not-enough-space          -- decided by ArtifactEstimate's space rule
-    //                                (Task 5); inert while the estimate is 0
+    //   not-enough-space          -- the conservative estimate does not fit in
+    //                                the free space and the profile's own last
+    //                                tree does not either
     //
     // Warnings:
     //   source-class-undeclared   -- the row does not declare the class, so the
@@ -73,6 +74,11 @@ struct PreflightIssue {
     //                                does in the same situation)
     //   target-not-empty          -- a tree from a killed run; re-running over
     //                                it is the normal repair
+    //   space-conservative        -- the conservative estimate does not fit, but
+    //                                the profile's own published tree does
+    //   space-unknown             -- the free-space probe failed, so the gate
+    //                                could not run; a silent pass would be the
+    //                                failure mode the step exists to prevent
     std::string code;
     std::string detail;
 };
@@ -87,7 +93,12 @@ struct PreflightPlan {
     std::string source_dir, target_dir;
     std::string profile;
     uint64_t source_bytes = 0;       // sum of shard file sizes
-    uint64_t artifact_estimate = 0;  // Task 5's measured-ratio estimate
+    uint64_t artifact_estimate = 0;  // source_bytes x measured-ratio x headroom
+    // What this profile's tree already weighs at the target, 0 when there is
+    // none. The appeal a conservative estimate gets: the plan prints it, and it
+    // is the difference between a shortfall that blocks a run and one this
+    // model's own history disproves.
+    uint64_t measured_tree = 0;
     uint64_t free_bytes = 0;
     bool target_exists = false;
     bool target_holds_artifact = false;

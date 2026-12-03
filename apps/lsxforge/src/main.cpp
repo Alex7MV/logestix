@@ -474,11 +474,12 @@ int main(int argc, char* argv[]) {
     lsxforge::CodecProfile codec_profile = lsxforge::CodecProfile::kDefault;
     lsxforge::ModelIdentity codec_identity;
     std::string codec_profile_name;
-    std::string why_not;
-    // Conservative per-artifact estimate for the disk preflight. A conversion
-    // writes roughly source-size bytes for an NVFP4 profile; refusing early is
-    // much cheaper than half a tree with no artifact.fb.
-    constexpr uint64_t kArtifactEstimateBytes = uint64_t{8} << 30;
+    // Why there is no estimate constant here: the disk gate is the preflight's
+    // space step, and it books `source_bytes x the measured worst-case ratio for
+    // this profile`. A constant cannot refuse a real artifact — measured
+    // 2026-12-03 the artifacts on this host run from 4.7 GiB (qwen3.5-9b) to
+    // 1.0x its source (deepseek-v4-pro), so 8 GiB was either unrefusable or
+    // wrong for the model in front of it.
     {
         const std::string raw = absl::GetFlag(FLAGS_codec_profile);
         if (!raw.empty()) {
@@ -569,14 +570,10 @@ int main(int argc, char* argv[]) {
             }
 
             // The converter appends the content subtrees itself, so it writes
-            // straight into the profile directory.
+            // straight into the profile directory. The space check is the
+            // preflight's (it needs the shard inventory for its estimate), and
+            // it runs below on this same path.
             output_path = profile_dir;
-            if (!lsx::storage::PreflightDisk(profile_dir, kArtifactEstimateBytes,
-                                             &why_not)) {
-                lsxcommon::log::error("conversion refused: " + why_not);
-                lsxcommon::Core::Shutdown();
-                return 2;
-            }
             lsxcommon::log::info(absl::StrCat("artifact profile dir: ",
                                               output_path));
         }
@@ -638,10 +635,11 @@ int main(int argc, char* argv[]) {
             if (plan.verdict == lsxforge::PreflightVerdict::kOk)
                 lsxcommon::log::info(absl::StrFormat(
                     "plan: %s -> %s pipeline=%s profile=%s source=%.1f GiB "
-                    "estimate=%.1f GiB free=%.1f GiB",
+                    "estimate=%.1f GiB last-tree=%.1f GiB free=%.1f GiB",
                     plan.model_type, plan.target_dir, plan.pipeline,
                     plan.profile, plan.source_bytes / 1073741824.0,
                     plan.artifact_estimate / 1073741824.0,
+                    plan.measured_tree / 1073741824.0,
                     plan.free_bytes / 1073741824.0));
             lsxcommon::Core::Shutdown();
             return plan.verdict == lsxforge::PreflightVerdict::kOk ? 0 : 2;

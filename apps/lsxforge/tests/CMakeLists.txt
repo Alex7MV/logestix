@@ -45,6 +45,7 @@ set_tests_properties(test_model_identity PROPERTIES LABELS fast)
 add_executable(test_forge_preflight
     test_forge_preflight.cpp
     ../src/preflight.cpp
+    ../src/artifact_estimate.cpp
     ../src/cli.cpp
     ../src/codec_profiles.cpp
     ../src/model_identity.cpp)

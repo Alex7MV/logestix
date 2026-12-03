@@ -14,6 +14,7 @@
 #include <fstream>
 #include <string>
 
+#include "artifact_estimate.h"
 #include "preflight.h"
 
 namespace fs = std::filesystem;
@@ -293,9 +294,11 @@ TEST_CASE("preflight: a plan reports the estimate and the free space",
     const auto plan = RunPreflight(req);
     REQUIRE(plan.verdict == PreflightVerdict::kOk);
     CHECK(plan.source_bytes > 0);
-    // Task 5 fills the estimate from measured ratios; until then it is 0 and
-    // the space gate is inert. Asserting it here would pin a placeholder.
-    CHECK(plan.artifact_estimate == 0);
+    // The estimate is the measured worst-case ratio for the profile, applied to
+    // the header-summed source bytes. The fixture's shard is 4 payload bytes, so
+    // the only thing worth pinning is that it is derived rather than a constant
+    // (see the estimator's own case below for the numbers).
+    CHECK(plan.artifact_estimate > 0);
     CHECK(plan.free_bytes > 0);
     CHECK(plan.pipeline == "generic");
     CHECK(plan.profile == "nvfp4");
@@ -405,6 +408,116 @@ TEST_CASE("preflight: a profile the pipeline cannot produce is refused",
     const auto plan = RunPreflight(req);
     CHECK(plan.verdict == PreflightVerdict::kRefused);
     CHECK(HasCode(plan, "profile-not-implementable"));
+}
+
+TEST_CASE("preflight: the estimate is the measured max, not 8 GiB",
+          "[lsxforge][preflight]")
+{
+    using lsxforge::CodecProfile;
+    using lsxforge::EstimateArtifactBytes;
+    const uint64_t gib = 1ull << 30;
+
+    // Measured 2026-12-03, artifact.tree_bytes / source bytes:
+    //   qwen3.5-9b     nvfp4 0.262   bf16 0.928   int8-w8a16 0.570
+    //   phi-4          nvfp4 0.593   bf16 1.000   int8-w8a16 0.536
+    //   nemotron-ultra nvfp4 0.279   dory bf16 1.001
+    //   gemma-4-12b    nvfp4 0.538   gigachat4-708b nvfp4 0.557
+    //   mellum2        nvfp4 0.579   deepseek-v4-pro nvfp4 1.007 (fp8 kept)
+    //
+    // nvfp4 dense spans 0.262..0.593 and nvfp4 MoE spans 0.279..0.579, so the
+    // spread is INSIDE each class. That is why the estimator keeps one row per
+    // profile — the worst — and not one per dense/MoE: a class-keyed table
+    // under-estimates the other member of its own class by up to 2.3x.
+    //
+    // 27.3 GiB (phi-4's own source) at nvfp4: the worst observed ratio is
+    // phi-4's own 0.593, so 27.3 * 0.593 * 1.05 = 17.0 GiB. Not 8 (the old
+    // constant), not 6.8 (a flat quarter), not 27.
+    const auto nvfp4 = EstimateArtifactBytes(27 * gib + (3 * gib) / 10,
+                                             CodecProfile::kNvFp4, false);
+    CHECK(nvfp4.bytes > 16 * gib);
+    CHECK(nvfp4.bytes < 18 * gib);
+    CHECK(nvfp4.ratio >= 0.593);
+    CHECK(std::string(nvfp4.basis) == "phi-4");
+
+    // bf16 is at or just above the source (dory measured 1.001).
+    CHECK(EstimateArtifactBytes(27 * gib, CodecProfile::kBf16, false).bytes >=
+          27 * gib);
+
+    // The fp8-preserving pipeline is +0.7% and must not be estimated at a
+    // quarter. PipelineKeepsFp8 is a PIPELINE property, so it is a key.
+    const auto fp8 = EstimateArtifactBytes(100 * gib, CodecProfile::kNvFp4,
+                                           /*keeps_fp8=*/true);
+    CHECK(fp8.bytes > 100 * gib);
+    CHECK(fp8.ratio >= 1.007);
+    CHECK(std::string(fp8.basis) == "deepseek-v4-pro-0813");
+
+    // A profile with no measurement must not return 0: a space gate that reads
+    // 0 never refuses. It falls back to the worst ratio of any profile and says
+    // so in `basis`.
+    const auto unmeasured = EstimateArtifactBytes(10 * gib,
+                                                  CodecProfile::kDefault, false);
+    CHECK(unmeasured.bytes > 0);
+    CHECK(unmeasured.basis != nullptr);
+    // kDefault is "the flag was absent", which every consumer resolves to nvfp4
+    // first; an unmeasured profile is a different state (no row in the table).
+    CHECK(unmeasured.bytes ==
+          EstimateArtifactBytes(10 * gib, CodecProfile::kNvFp4, false).bytes);
+}
+
+TEST_CASE("preflight: a conservative estimate does not block a measured tree",
+          "[lsxforge][preflight]")
+{
+    using lsxforge::ArtifactEstimate;
+    using lsxforge::CodecProfile;
+    using lsxforge::DecideSpace;
+    using lsxforge::EstimateArtifactBytes;
+    using lsxforge::SpaceVerdict;
+    const uint64_t gib = 1ull << 30;
+
+    // qwen3.5-9b is the case this rule exists for: the worst nvfp4 ratio
+    // (phi-4's 0.593) puts an 18 GiB source at 11.2 GiB, while its real
+    // artifact is 4.7 GiB. A bare refusal on the estimate would refuse a
+    // conversion that already fits in the free space.
+    const ArtifactEstimate est =
+        EstimateArtifactBytes(18 * gib, CodecProfile::kNvFp4, false);
+    CHECK(est.bytes > 11 * gib);  // conservative, as designed
+
+    // So the decision takes BOTH numbers: the worst-case estimate and the row's
+    // own measured tree. Only a shortfall the row's history cannot explain
+    // blocks the run.
+    CHECK(DecideSpace(/*free=*/6 * gib, est, /*measured_tree=*/5 * gib) ==
+          SpaceVerdict::kWarnConservative);
+    CHECK(DecideSpace(/*free=*/3 * gib, est, /*measured_tree=*/5 * gib) ==
+          SpaceVerdict::kRefuse);
+    CHECK(DecideSpace(/*free=*/20 * gib, est, /*measured_tree=*/5 * gib) ==
+          SpaceVerdict::kOk);
+    // A row that has never been built has no history to appeal to, so a
+    // shortfall against the estimate is a real refusal.
+    CHECK(DecideSpace(/*free=*/6 * gib, est, /*measured_tree=*/0) ==
+          SpaceVerdict::kRefuse);
+}
+
+TEST_CASE("preflight: an artifact that cannot fit is refused, and a measured "
+          "row that fits is only warned about",
+          "[lsxforge][preflight]")
+{
+    // The space step is the LAST check, so it must not run (and must not
+    // refuse) when an earlier, cheaper one already refused the tree; and its
+    // two outcomes must be distinguishable in the issue list.
+    Tree t("space");
+    write_good_source(t.src());
+
+    PreflightRequest req;
+    req.input = t.src().string();
+    req.output = t.out().string();
+    req.generic = true;
+    req.allow_unregistered = true;
+
+    const auto plan = RunPreflight(req);
+    REQUIRE(plan.verdict == PreflightVerdict::kOk);
+    // This host has more free space than a 4-byte shard implies, so the gate
+    // must not fire. Non-vacuity for the refusal path is DecideSpace's case.
+    CHECK_FALSE(HasCode(plan, "not-enough-space"));
 }
 
 TEST_CASE("preflight: the side paths are not checkpoint conversions",

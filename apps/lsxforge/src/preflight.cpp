@@ -8,6 +8,8 @@
 // points the operator at the model instead of at the download.
 #include "preflight.h"
 
+#include "artifact_estimate.h"
+
 #include "lsxcommon/safetensors.h"
 #include "model_identity.h"
 
@@ -264,6 +266,21 @@ std::vector<std::string> IndexShards(const fs::path &dir, bool *parsed)
     }
     *parsed = true;
     return names;
+}
+
+// Total bytes of the files under `dir` (metadata only: the space gate needs a
+// size, not a digest). Used for the appeal number described at the space step.
+uint64_t TreeBytes(const fs::path &dir)
+{
+    uint64_t total = 0;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        const auto size = it->file_size(ec);
+        if (!ec) total += static_cast<uint64_t>(size);
+    }
+    return total;
 }
 
 std::vector<std::string> ShardsOnDisk(const fs::path &dir)
@@ -540,18 +557,57 @@ PreflightPlan RunPreflight(const PreflightRequest &req)
     }
 
     // ── 8. Space ───────────────────────────────────────────────────────────
-    // Last, because it is the only check that needs the whole shard inventory.
-    // `artifact_estimate` is supplied by the measured-ratio estimator; while it
-    // is 0 the comparison is inert, and the call site is here so the ORDER is
-    // fixed before the number exists.
-    if (const auto free_bytes = FreeBytesAt(req.output))
+    // Last, because it is the only check that needs the whole shard inventory:
+    // the estimate is source_bytes × the measured worst-case ratio for this
+    // profile. Never a constant — an 8 GiB constant cannot refuse any real
+    // artifact on this host (they run 4.7 GiB to 1.0× the source).
+    const ArtifactEstimate estimate = EstimateArtifactBytes(
+        plan.source_bytes, req.codec, PipelineKeepsFp8(req.pipeline));
+    plan.artifact_estimate = estimate.bytes;
+    const auto free_bytes = FreeBytesAt(req.output);
+    if (free_bytes.has_value()) {
         plan.free_bytes = *free_bytes;
-    if (plan.artifact_estimate > 0 && plan.free_bytes < plan.artifact_estimate) {
-        Refuse(plan, "not-enough-space",
-               absl::StrCat("needs an estimated ", plan.artifact_estimate,
-                            " bytes for this artifact but only ",
-                            plan.free_bytes,
-                            " are free under the target's filesystem"));
+    } else {
+        // A gate that silently passes because it could not read a number is the
+        // failure mode this step exists to prevent, so it says so out loud.
+        Warn(plan, "space-unknown",
+             absl::StrCat("cannot determine the free space under '", req.output,
+                          "': the size estimate was NOT checked against disk"));
+    }
+
+    // The row's own measured tree is the appeal a conservative estimate needs:
+    // a shortfall that this model's last artifact already disproved is a
+    // warning. The number is the tree already sitting at the target — for a
+    // store conversion that is this profile's published artifact, which is the
+    // same evidence the manifest records as artifact.tree_bytes and is fresher
+    // than a recorded figure that nothing re-checks (docs/OPEN_TASKS.md I3).
+    // Measured only when the target holds an artifact: a half-written tree from
+    // a killed run is not evidence of what a complete one weighs.
+    if (plan.target_holds_artifact) plan.measured_tree = TreeBytes(target);
+
+    if (plan.free_bytes > 0) {
+        switch (DecideSpace(plan.free_bytes, estimate, plan.measured_tree)) {
+        case SpaceVerdict::kOk:
+            break;
+        case SpaceVerdict::kWarnConservative:
+            Warn(plan, "space-conservative",
+                 absl::StrCat("the conservative estimate of ",
+                              plan.artifact_estimate, " bytes (",
+                              estimate.basis, " ratio ", estimate.ratio,
+                              ") does not fit in the ", plan.free_bytes,
+                              " free, but this profile's last published tree "
+                              "weighed ",
+                              plan.measured_tree, " and did"));
+            break;
+        case SpaceVerdict::kRefuse:
+            Refuse(plan, "not-enough-space",
+                   absl::StrCat("this artifact is estimated at ",
+                                plan.artifact_estimate, " bytes (", estimate.basis,
+                                " ratio ", estimate.ratio,
+                                ", +5% headroom) but only ", plan.free_bytes,
+                                " are free under the target's filesystem"));
+            break;
+        }
     }
 
     return plan;
