@@ -507,3 +507,47 @@ the resolved directory, so the two paths agree and ctest reports "Skipped".
 Related class: `G7` (a target SKIPping on a path it never had) and the
 `AGENTS.md` rule "a gate that SKIPs is not a pass" — this was worse than a SKIP,
 because it reported a PASS.
+
+### I4. The store check's verdicts are honest, but nothing gates the registry's own gaps (2026-12-03, open)
+
+`tools/gen_model_manifest.py --check-store` now separates contradictions (FAIL)
+from absences (WARN/EMPTY), so it no longer reports green for a row whose tree is
+gone. Measured on this host 2026-12-03 with both roots set:
+
+```
+FAIL Amazon-FMR/Ergo/nvfp4
+FAIL Amazon-FMR/Ergo (source)
+FAIL JetBrains/Mellum2.1-12B-A2.5B-Instruct (source)
+FAIL baidu/ERNIE-5.5-Flash-Base-BF16 (source)
+WARN deepseek-ai/DeepSeek-V4-Pro-0813/nvfp4 (reclaimed)
+EMPTY 9 rows (minimax-m3, flint, mimo-v2.6-flash-rl, ling, mistral-large-4-1t,
+      kimi-k3, beam, step-5-preview, glm-5.2)
+```
+
+The check is therefore **red by design** until those three downloads are either
+manifested or deleted (an operator decision, not a bug in the check), and the
+Ergo row lands from `feat/ergo-1-0-ingest`. Four further gaps have no gate at
+all and are recorded here so they cannot rot silently:
+
+1. **10 rows declare no `source_class`** (`minimax-m3`, `flint`,
+   `mimo-v2.6-flash-rl`, `ling`, `mistral-large-4-1t`, `mistral-small-4-119b`,
+   `kimi-k3`, `beam`, `step-5-preview`, `glm-5.2`). For 9 of them the source
+   directory holds neither `config.json` nor weights, so there is nothing to
+   measure; `mistral-small-4-119b`'s store dir is a **66 GB partial download with
+   13 `consolidated-*-of-13` shards and no `config.json` or index**, which no
+   converter can ever read. `--verify-source-classes` prints
+   `ok=40 undeclared=10` and exits 0, and `test_manifest_source_class_guard`
+   SKIPs without a mounted vault, so this count can grow with no signal.
+   **Next step:** a `slow`-labelled check that fails when the undeclared set
+   grows (a dated baseline), and a decision on the mistral partial.
+2. **`--check-store` requires an artifact store to be configured at all**; a CI
+   job without one exits 4 and is invisible in the summary. `--check-store-source`
+   exists for that case but nothing runs it.
+3. **A re-conversion makes `artifact.bytes`/`tree_bytes` stale** and nothing
+   re-checks them — that is `I3` (second entry), still open. The preflight now
+   prefers the tree sitting at the target over the recorded figure for exactly
+   this reason, so the *size* gate degrades gracefully, but the registry number
+   itself is still unverified.
+4. **`test_manifest_store_guard` needs both roots** and SKIPs when either is
+   missing (`SKIP_RETURN_CODE 4`), so on a clean checkout the store rules are
+   unproven by ctest — `--store-self-test` covers the logic, not the data.
