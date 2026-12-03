@@ -235,6 +235,44 @@ TEST_CASE("manifest sync: no unclaimed model test file", "[manifest][fast]")
     REQUIRE(offenders.empty());
 }
 
+TEST_CASE("manifest sync: every forge_flag is a flag the binary declares",
+          "[manifest][fast]")
+{
+    // Measured 2026-12-03: models/ai-sage/GigaChat4-708B-A41B.json declared
+    // "--gigachat4-708b" while the binary's flag is "--gigachat4_708b";
+    // `lsxforge --gigachat4-708b` exits 1 with "Unknown command line flag",
+    // so the flag documented in docs/MODELS.md was a command nobody could run.
+    const auto [rc, out] = RunGenerator("--list-forge-flags");
+    INFO("generator exit " << rc);
+    REQUIRE(rc == 0);
+
+    // Every line is "<model_type>\t<flag>". Each flag must appear in the
+    // binary's own ABSL_FLAG(bool, ...) declarations.
+    const fs::path forge_src = kRoot / "apps" / "lsxforge" / "src";
+    std::string declared;
+    for (const auto &e : fs::directory_iterator(forge_src))
+        if (e.path().extension() == ".cpp") {
+            std::ifstream in(e.path());
+            declared += std::string((std::istreambuf_iterator<char>(in)),
+                                    std::istreambuf_iterator<char>());
+        }
+
+    int checked = 0;
+    for (const auto &line : Lines(out)) {
+        const std::vector<std::string> parts =
+            absl::StrSplit(line, '\t');
+        REQUIRE(parts.size() == 2);
+        const std::string flag = parts[1];
+        INFO(line);
+        CHECK(flag.rfind("--", 0) == 0);
+        // ABSL_FLAG(bool, gigachat4_708b, ...) is spelled without the dashes.
+        CHECK(declared.find("ABSL_FLAG(bool, " + flag.substr(2)) !=
+              std::string::npos);
+        ++checked;
+    }
+    CHECK(checked >= 50);
+}
+
 // ── Store layout: a row must name a place that exists ─────────────────────
 //
 // The store is ORG-NESTED (`<source root>/<org>/<model>`), the way Hugging Face

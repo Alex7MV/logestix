@@ -998,6 +998,47 @@ def check_orphans(manifests, root: Path):
     return errors
 
 
+FORGE_FLAG_RE = re.compile(r"^--[A-Za-z0-9_]+$")
+
+
+def declared_binary_flags(apps_dir: Path) -> set[str]:
+    """Every `ABSL_FLAG(bool, <name>, ...)` the lsxforge sources declare."""
+    declared: set[str] = set()
+    for src in (apps_dir / "lsxforge" / "src").glob("*.cpp"):
+        for m in re.finditer(r"ABSL_FLAG\(\s*bool\s*,\s*(\w+)", src.read_text()):
+            declared.add("--" + m.group(1))
+    return declared
+
+
+def validate_forge_flags(manifests, apps_dir: Path) -> list[str]:
+    """Every forge_flag must name a flag the binary declares.
+
+    Text-level on purpose: the alternative is 50 hand-written flag-to-field
+    mappings in a C++ test, which is a second list of the same truth. Wiring
+    (does the flag reach a converter?) is test_lsxforge_cli's job; existence is
+    this function's.
+    """
+    declared = declared_binary_flags(apps_dir)
+    problems = []
+    for m in manifests:
+        if not m.forge_flag:
+            problems.append(f"{m.model_type}: forge_flag is empty")
+        elif not FORGE_FLAG_RE.match(m.forge_flag):
+            problems.append(
+                f"{m.model_type}: forge_flag {m.forge_flag!r} is not '--name'")
+        elif m.forge_flag not in declared:
+            problems.append(
+                f"{m.model_type}: forge_flag {m.forge_flag} is not an "
+                f"ABSL_FLAG(bool) in apps/lsxforge/src")
+    return problems
+
+
+def print_forge_flags(manifests) -> int:
+    for m in sorted(manifests, key=lambda r: r.model_type):
+        print(f"{m.model_type}\t{m.forge_flag}")
+    return 0
+
+
 def non_model_tests(root: Path):
     """Test files that belong to no model: infrastructure and guards.
 
@@ -2101,6 +2142,9 @@ def main(argv=None):
     ap.add_argument("--diff-cmake", metavar="BASELINE_JSON")
     ap.add_argument("--print-model-rows", action="store_true")
     ap.add_argument("--print-non-model-tests", action="store_true")
+    ap.add_argument("--list-forge-flags", action="store_true",
+                    help="one '<model_type>\\t<forge_flag>' per row, for the "
+                         "check that every flag exists in the binary")
     ap.add_argument("--print-selfcheck-targets", action="store_true",
                     help="one Paris SelfCheck target per line, for a serial sweep")
     args = ap.parse_args(argv)
@@ -2151,6 +2195,20 @@ def main(argv=None):
         for e in errors:
             print("  " + e, file=sys.stderr)
         return 2
+
+    # A row that names a flag the binary does not declare documents a command
+    # nobody can run (`--gigachat4-708b` vs `--gigachat4_708b`, measured
+    # 2026-12-03). The check lives here, next to the manifests, because the
+    # generator already reads apps/ text and a C++ test would need a second,
+    # hand-written flag-to-field list to do the same job.
+    flag_problems = validate_forge_flags(manifests, root / "apps")
+    if flag_problems:
+        for p in flag_problems:
+            print(f"error: {p}", file=sys.stderr)
+        return 2
+
+    if args.list_forge_flags:
+        return print_forge_flags(manifests)
 
     if args.print_selfcheck_targets:
         # Exists so a sweep is derived from the manifests instead of a hand-typed

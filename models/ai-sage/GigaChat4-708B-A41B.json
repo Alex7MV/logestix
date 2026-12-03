@@ -8,7 +8,7 @@
   "passport": "libs/lsxcommon/src/gigachat_moe_708b_constants.h",
   "namespace": "lsxcommon::gigachat4_708b::frozen",
   "format_tag": "logestix-gigachat4-708b-nvfp4",
-  "forge_flag": "--gigachat4-708b",
+  "forge_flag": "--gigachat4_708b",
   "tokenizer_kind": 3,
   "vault": {
     "org": "ai-sage",
