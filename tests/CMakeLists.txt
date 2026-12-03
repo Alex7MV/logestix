@@ -4957,7 +4957,11 @@ lsx_add_test(NAME test_ctest_labels_guard
     # there. Link the abseil pieces the header needs.
     LINK absl::strings absl::log_internal_log_sink_set
     DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\""
-           "LSX_MANIFEST_GENERATED_DIR=\"${LSX_MANIFEST_GENERATED_DIR}\"")
+           "LSX_MANIFEST_GENERATED_DIR=\"${LSX_MANIFEST_GENERATED_DIR}\""
+    # The compiled claim table (lsxmanifest::kTargets) is the oracle for the
+    # model-label guard: a target's owning rows are facts the registry states,
+    # so the guard reads them instead of re-parsing the emitted comments.
+    INCLUDE "${LSX_MANIFEST_GENERATED_DIR}")
 
 # Guard: model test-suite autonomy + full-lifecycle coverage. Host-only static
 # scan: per-model lifecycle registry (convert -> load -> model -> kernels ->

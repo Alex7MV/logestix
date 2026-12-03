@@ -676,9 +676,11 @@ are shared drivers parameterised by the manifest:
 - [ ] `kType` registered; `Load` forbids a frozen-geometry mismatch.
 - [ ] Verification **scoped to this model**: `ctest --preset linux-debug` (fast
       guards, parallel) green, and every target of this row green —
-      `ctest --test-dir build/linux-debug -R "<model_type>" -j 1`. The label
-      sweeps are NOT part of a model ingestion (see "Verification"); if you ran
-      one anyway, or skipped one, say which and why.
+      `ctest --test-dir build/linux-debug -L "^model-<sanitised id>$" -j 1`.
+      The label sweeps are NOT part of a model ingestion (see "Verification");
+      if you ran one anyway, or skipped one, say which and why. `--plan` is the
+      other half of this: it is the cheap preflight (no weights read) and `-L`
+      is the verification command (weights read).
 - [ ] Converter test (label `convert`, bounded TIMEOUT, synthetic checkpoint).
 - [ ] Loader/model/kernels tests present and labelled.
 - [ ] Streaming + cancellation wired: one `Emit` per decoded token through
@@ -737,15 +739,24 @@ cmake --preset linux-debug && cmake --build --preset linux-debug
 #    This is the whole "did I break the repo" question, and it is label `fast`.
 ctest --preset linux-debug -j 24
 
-# 2. YOUR row's own lifecycle targets, by the manifest's model_type. This is the
-#    model's convert → load → model → kernels → selfcheck → fsi/code/det → perf
-#    set, derived from models/<org>/<model>.json — there is nothing to look up.
-ctest --test-dir build/linux-debug -R "<model_type>" -j 1
+# 2. YOUR row's own lifecycle targets, by the `model-<id>` label the generator
+#    puts on every target the row claims (convert → load → model → kernels →
+#    selfcheck → fsi/code/det → perf), derived from models/<org>/<model>.json.
+#    The id is the row's model_type with `.` written as `_`, and the anchors are
+#    load-bearing (six ids are a prefix of another id: `kimi-k3` / `kimi-k3.1-pro`
+#    selects 23 tests unanchored instead of 13).
+ctest --test-dir build/linux-debug -L "^model-qwen3_6-35b-a3b$" -j 1
 
 # 3. Optionally the immediate siblings that share the TUs you edited. Name them
-#    explicitly; never widen this to "the family" or "the sweep".
-ctest --test-dir build/linux-debug -R "<model_type>|<sibling>" -j 1
+#    explicitly; never widen this to "the family" or "the sweep". Two -L filters
+#    are an OR, so a sibling run is two labels.
+ctest --test-dir build/linux-debug -L "^model-<id>$|^model-<sibling>$" -j 1
 ```
+
+`python3 tools/gen_model_manifest.py --print-model-targets <model_type>` lists
+exactly what a row claims, when the count matters more than the run. A target
+two rows share carries both labels, so it runs twice in a two-row run — that is
+expected, not a duplicate registration.
 
 Real weights: run the model's selfcheck/parity targets on the **Release/AOCC
 tree**, not Debug. A Debug real-weight gate is 5-20x slower for the same verdict
@@ -753,8 +764,8 @@ tree**, not Debug. A Debug real-weight gate is 5-20x slower for the same verdict
 `linux-debug`), and perf targets `SKIP` in Debug anyway.
 
 ```
-ctest --preset linux-debug                                  # fast only
-ctest --test-dir build/linux-debug -R "<model_type>" -j 1   # this model
+ctest --preset linux-debug                                          # fast only
+ctest --test-dir build/linux-debug -L "^model-<sanitised id>$" -j 1  # this model
 cmake -DLSX_PRESET=linux-debug -DLSX_LIST=ON -P tools/test_router.cmake   # dry-run router
 ```
 
@@ -767,7 +778,7 @@ ctest --preset linux-debug-inference    # every model/CUDA target (infra changes
 ```
 
 **Report what you did not run.** If you scope the sweeps, say so in the report
-and name any red you saw in a scope you skipped — a green `-R <model_type>` is
+and name any red you saw in a scope you skipped — a green model-label run is
 not evidence about the other 42 rows, and a pre-existing red discovered during a
 cancelled sweep belongs in `docs/OPEN_TASKS.md` (or in an existing row, if it is
 already there — check before filing).
@@ -780,7 +791,10 @@ proves them — no sweep is needed for that, and none was ever needed.
 
 - **Running a full label sweep to verify one model.** It is hours of GPU-serialised
   work on 340 targets the diff cannot touch; use the fast preset plus
-  `-R "<model_type>"`.
+  `-L "^model-<sanitised id>$"`. **A name-regex on the model id is not that
+  command**: measured 2026-12-03 it selected targets for 4 of 50 rows, so it
+  reported a green run that had executed nothing. The labels exist because of
+  that measurement.
 - Adding kernels or a converter without the failing test first (TDD violation).
 - Reading geometry from `config.json` at runtime instead of frozen constants.
 - Violating a kernel-level rule that already lives in

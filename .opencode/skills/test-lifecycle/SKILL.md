@@ -104,8 +104,19 @@ to hand-edit. What a manifest needs is skill `ingesting-a-model`.
 
 ```bash
 ctest --preset linux-debug                      # the fast guards (parallel, ~3 min)
-ctest --test-dir build/linux-debug -R "<model_type>" -j 1   # that model's targets
+ctest --test-dir build/linux-debug -L "^model-qwen3_6-35b-a3b$" -j 1   # that model's targets
 ```
+
+`<sanitised id>` is the row's `model_type` with `.` written as `_` (`qwen3.6-35b-a3b`
+is `^model-qwen3_6-35b-a3b$`), and the anchors are load-bearing: six ids are a
+prefix of another id (`kimi-k3` / `kimi-k3.1-pro`, `minimax-m3` /
+`minimax-m3.1-flash`, `deepseek-v4.1-flash` / `deepseek-v4.1-flash-1017`,
+`nemotron-3.5-lightning-30b-a3b` / `…-a3b-nvfp4`, `inkling` / `inkling-2-*`).
+Unanchored, the `kimi-k3` filter selects 23 tests instead of 13. A target two
+rows share carries both labels, so it can run twice in a two-row run.
+`python3 tools/gen_model_manifest.py --print-model-targets <model_type>` lists
+what a row claims when the count matters more than the run. A name-regex on the
+model id does not work: measured 2026-12-03 it selected targets for 4 of 50 rows.
 
 The label sweeps below are for **infrastructure** changes (a shared kernel layer,
 a schema, the router, the manifest generator) — not for a model-local diff:
@@ -199,7 +210,8 @@ coverage, FP8 tiles) are the **Converter test rules** section of
 - **Running a full label sweep while ingesting ONE model.** `linux-debug-inference`
   is 350 targets across 43 models and must run `-j1` (GPU lock), i.e. hours of
   work on targets the diff cannot reach. Use `ctest --preset linux-debug` (the
-  fast guards) plus `ctest -R "<model_type>"` for the model itself; the full
+  fast guards) plus a `-L` on the row's `model-` label for the model itself;
+  the full
   sweeps are for infrastructure changes.
 - Adding a test without a label in the same commit → `test_ctest_labels_guard` red.
 - Forgetting `SKIP_RETURN_CODE 4` on a test that cannot find real weights → the

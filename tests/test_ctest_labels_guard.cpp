@@ -5,6 +5,11 @@
 
 #include <absl/strings/str_join.h>
 
+// The compiled claim table: lsxmanifest::kModels / kTargets. The model-label
+// guard's oracle is what the registry COMPILED INTO the binary, not a re-parse
+// of the generated text it is checking.
+#include "model_manifest.h"
+
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -122,7 +127,8 @@ std::vector<std::string> RegisteredTestNames(const std::string& text)
 struct LabelCall
 {
     std::vector<std::string> names;
-    std::string label;
+    std::string label;               // first category, kept for the existing cases
+    std::vector<std::string> labels; // every entry, in emission order
 };
 
 // Recognizes set_tests_properties(<names...> PROPERTIES LABELS <cat>) calls,
@@ -174,6 +180,7 @@ std::vector<LabelCall> ParseLabelCalls(const std::string& text)
                 std::regex_search(body, nm, helper_name)) {
                 LabelCall c;
                 c.label = lm[1];
+                c.labels.push_back(lm[1]);
                 c.names.push_back(nm[1]);
                 calls.push_back(std::move(c));
             }
@@ -186,8 +193,14 @@ std::vector<LabelCall> ParseLabelCalls(const std::string& text)
     // ... and it may follow TIMEOUT/SKIP_RETURN_CODE on the same line, which is
     // how a single-call registration reads. Requiring LABELS first hid
     // test_deepseek_nvfp4_repack_tool's label entirely.
+    // The generated fragment now writes a QUOTED `;`-list - the category plus
+    // one `model-<id>` per claiming row - so the capture has to run to the
+    // closing quote. The `re` delimiter is not decoration: the pattern contains
+    // `)"`, which terminates a plain R"(...)" early and fails to compile with
+    // "missing terminating \" character".
     static const std::regex label_re(
-        R"(\bLABELS\s+(fast|convert|inference|perf)\b)");
+        R"re(\bLABELS\s+"?((?:fast|convert|inference|perf)(?:;[^"\s)]*)*)"?)re",
+        std::regex::optimize);
     static const std::regex props_re(R"(PROPERTIES\s+LABELS)");
     std::smatch m;
     auto begin = text.cbegin();
@@ -200,7 +213,12 @@ std::vector<LabelCall> ParseLabelCalls(const std::string& text)
         if (std::regex_search(body, lm, label_re))
         {
             LabelCall c;
-            c.label = lm[1];
+            std::istringstream ls(lm[1]);
+            std::string item;
+            while (std::getline(ls, item, ';'))
+                if (!item.empty()) c.labels.push_back(item);
+            if (c.labels.empty()) c.labels.push_back(lm[1]);
+            c.label = c.labels.front();
             std::smatch pm;
             std::regex_search(body, pm, props_re);
             std::istringstream is(body.substr(0, pm.position()));
@@ -214,6 +232,25 @@ std::vector<LabelCall> ParseLabelCalls(const std::string& text)
     return calls;
 }
 
+// True when `label` is the sanitised id of a row in the compiled registry.
+// Defined before CheckLabelCoverage because that is where it is used; the model
+// label guard's own copy below states the sanitisation rule independently.
+bool KnownModelLabel(const std::string& label)
+{
+    for (std::size_t i = 0; i < lsxmanifest::kModelCount; ++i)
+    {
+        std::string want = "model-";
+        for (char c : std::string(lsxmanifest::kModels[i].model_type))
+        {
+            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                            (c >= '0' && c <= '9') || c == '_' || c == '-';
+            want += ok ? c : '_';
+        }
+        if (label == want) return true;
+    }
+    return false;
+}
+
 std::vector<std::string> CheckLabelCoverage(
     const std::vector<std::string>& tests, const std::vector<LabelCall>& calls)
 {
@@ -223,6 +260,25 @@ std::vector<std::string> CheckLabelCoverage(
     {
         if (!Categories().count(c.label))
             v.push_back("unknown label: " + c.label);
+        // Exactly one CATEGORY per target, and every other entry must be a
+        // model label naming a real row: a `model-` label with a typo selects
+        // the wrong set (or nothing) for the documented command.
+        int cats = 0;
+        // A call built by hand in the cases below carries only `label`; the
+        // parser fills `labels`. Treat the absent list as the single entry.
+        const std::vector<std::string> entries =
+            c.labels.empty() ? std::vector<std::string>{c.label} : c.labels;
+        for (const auto& l : entries)
+        {
+            if (Categories().count(l)) { ++cats; continue; }
+            if (l.rfind("model-", 0) != 0)
+                v.push_back("unknown label: " + l + " on " + c.names.front());
+            else if (!KnownModelLabel(l))
+                v.push_back("model label names no row: " + l);
+        }
+        if (cats != 1)
+            v.push_back("expected exactly one category label, got " +
+                        std::to_string(cats) + " on " + c.names.front());
         for (const auto& n : c.names)
         {
             const auto it = label_of.find(n);
@@ -1282,4 +1338,206 @@ lsx_add_test(NAME t_without_skip
     // by accepting everything.
     CHECK(joined.find("t_without_skip") != std::string::npos);
     fs::remove_all(dir);
+}
+
+// ── The documented per-model command must select that model's targets ──────
+//
+// `ctest -R "<model_type>"` matched 4 of 50 rows (measured 2026-12-03): the
+// command the documentation printed ran nothing for 46 models. The fix is a
+// second label per target, and the ORACLE below is the compiled claim table
+// (lsxmanifest::kTargets, one row per (model_type, stage, target)), not a scan
+// of the fragment's own comments — a target's owner is a fact the registry
+// already states, so re-deriving it from the emitter's comments would test the
+// emitter against itself.
+namespace {
+
+// The sanitisation rule, stated once. The generator applies the same regex; this
+// copy exists so the guard proves the artifact matches the rule instead of
+// trusting the emitter to describe itself.
+std::string ModelLabel(const std::string& model_type)
+{
+    std::string out = "model-";
+    for (char c : model_type)
+    {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-';
+        out += ok ? c : '_';
+    }
+    return out;
+}
+
+// Every LABELS value attached to `target`, exactly as CMake will read it.
+//
+// A generated target usually carries SEVERAL set_tests_properties calls - the
+// lock and the timeout are written first (from the target's own block) and the
+// label is a later call. A reader that matches the first call for the target and
+// then looks for LABELS inside it therefore finds nothing. Measured on the
+// fragment this task produces: that reader reports all 635 targets as
+// unlabelled. Scan every call for the target, not just the first.
+std::vector<std::string> LabelListsOf(const std::string& text,
+                                      const std::string& target)
+{
+    std::vector<std::string> out;
+    // The call body runs to the matching ')', not the first one.
+    const std::string open = "set_tests_properties(";
+    for (std::size_t p = text.find(open); p != std::string::npos;
+         p = text.find(open, p + 1))
+    {
+        std::size_t body_end = p + open.size();
+        int depth = 0;
+        for (; body_end < text.size(); ++body_end)
+        {
+            if (text[body_end] == '(') ++depth;
+            else if (text[body_end] == ')')
+            {
+                if (depth == 0) break;
+                --depth;
+            }
+        }
+        const std::string body = text.substr(p + open.size(),
+                                             body_end - (p + open.size()));
+        // The first token must be the target itself.
+        std::istringstream is(body);
+        std::string first;
+        is >> first;
+        if (first != target) continue;
+        // A custom delimiter: the pattern itself contains `)"`, which would
+        // close a plain R"(...)" early and fail to compile.
+        static const std::regex labels(R"re(\bLABELS\s+"([^"]*)")re");
+        std::smatch lm;
+        if (std::regex_search(body, lm, labels)) out.push_back(lm[1]);
+        // The helper's singular `LABEL` spelling, for the hand-written sites.
+        static const std::regex label_one(
+            R"(\bLABEL\s+(fast|convert|inference|perf)\b)");
+        if (std::regex_search(body, lm, label_one)) out.push_back(lm[1]);
+    }
+    return out;
+}
+
+std::set<std::string> LabelsOf(const std::string& text,
+                               const std::string& target)
+{
+    std::set<std::string> out;
+    for (const auto& list : LabelListsOf(text, target))
+    {
+        std::istringstream is(list);
+        std::string item;
+        while (std::getline(is, item, ';'))
+            if (!item.empty()) out.insert(item);
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("ctest labels guard: every target carries its model's label",
+          "[labels][guard]")
+{
+    const std::string text = ReadFileOrThrow(
+        std::string(LSX_MANIFEST_GENERATED_DIR) + "/model_targets.cmake");
+
+    std::size_t checked = 0;
+    std::vector<std::string> violations;
+    std::set<std::string> labelled_rows;
+    for (std::size_t i = 0; i < lsxmanifest::kTargetCount; ++i)
+    {
+        const auto& row = lsxmanifest::kTargets[i];
+        const std::string want = ModelLabel(row.model_type);
+        const auto labels = LabelsOf(text, row.target);
+        if (!labels.count(want))
+        {
+            violations.push_back(std::string(row.model_type) + " -> " +
+                                 row.target + " lacks " + want);
+            continue;
+        }
+        labelled_rows.insert(want);
+        ++checked;
+        // The category label is still exactly one, even after the model labels
+        // are appended to the same ';'-list.
+        int cats = 0;
+        for (const auto& l : labels)
+            if (Categories().count(l)) ++cats;
+        if (cats != 1)
+            violations.push_back(std::string(row.target) + " has " +
+                                 std::to_string(cats) + " category labels");
+    }
+    std::string joined;
+    for (const auto& s : violations) joined += s + "\n";
+    INFO("violations:\n" << joined);
+    CHECK(violations.empty());
+    REQUIRE(checked > 600);  // 673 (model, target) pairs, all claimed
+    // Every row, not just the popular families: a label on one target per row
+    // would satisfy a weaker check while leaving the command useless.
+    CHECK(labelled_rows.size() == lsxmanifest::kModelCount);
+}
+
+TEST_CASE("ctest labels guard: a label names exactly one model under -L",
+          "[labels][guard]")
+{
+    // `-L` is a regex, so `model-kimi-k3` would also select `kimi-k3.1-pro` if
+    // the docs omitted the anchors. This proves the DOCUMENTED form is
+    // anchored, and that the sanitised names are distinct — two rows that
+    // sanitise alike would make an anchored filter select both.
+    CHECK(ModelLabel("kimi-k3") == "model-kimi-k3");
+    CHECK(ModelLabel("kimi-k3.1-pro") == "model-kimi-k3_1-pro");
+    CHECK(ModelLabel("deepseek-v4.1-flash") == "model-deepseek-v4_1-flash");
+    CHECK(ModelLabel("minimax-m3.1-flash") == "model-minimax-m3_1-flash");
+
+    std::set<std::string> seen;
+    std::vector<std::string> dup;
+    for (std::size_t i = 0; i < lsxmanifest::kModelCount; ++i)
+    {
+        const auto label = ModelLabel(lsxmanifest::kModels[i].model_type);
+        if (!seen.insert(label).second) dup.push_back(label);
+    }
+    for (const auto& d : dup) INFO("duplicate label " << d);
+    CHECK(dup.empty());
+
+    // The six ids that are a prefix of another id make the anchors load-bearing,
+    // so the docs must carry them.
+    const char* kDocs[] = {
+        "/.opencode/skills/test-lifecycle/SKILL.md",
+        "/.opencode/skills/ingesting-a-model/SKILL.md",
+        "/.opencode/skills/running-a-model/SKILL.md",
+    };
+    const std::string root = LSX_SOURCE_DIR;
+    for (const char* rel : kDocs)
+    {
+        INFO(rel);
+        if (!fs::exists(root + rel)) continue;  // docs are not a build input
+        const std::string docs = ReadFileOrThrow(root + rel);
+        // No bare model-type filter left, and no unanchored model label.
+        CHECK_FALSE(std::regex_search(docs,
+                                      std::regex(R"(-R\s+"<model_type>")")));
+        CHECK_FALSE(std::regex_search(
+            docs, std::regex(R"(-L\s+"model-[A-Za-z0-9_.-]+")")));
+        CHECK(std::regex_search(
+            docs, std::regex(R"(-L\s+"\^model-[A-Za-z0-9_.$-]+\$")")));
+    }
+}
+
+TEST_CASE("ctest labels guard: emitted model labels all name a real row",
+          "[labels][guard]")
+{
+    // The other direction: a `model-` label that matches no manifest row is a
+    // typo that makes some documented command select the wrong set (or nothing).
+    std::set<std::string> known;
+    for (std::size_t i = 0; i < lsxmanifest::kModelCount; ++i)
+        known.insert(ModelLabel(lsxmanifest::kModels[i].model_type));
+
+    const std::string text = ReadFileOrThrow(
+        std::string(LSX_MANIFEST_GENERATED_DIR) + "/model_targets.cmake");
+    static const std::regex model_label(R"(\bmodel-[A-Za-z0-9_-]+)");
+    std::size_t found = 0;
+    std::vector<std::string> unknown;
+    for (auto it = std::sregex_iterator(text.begin(), text.end(), model_label);
+         it != std::sregex_iterator(); ++it)
+    {
+        const std::string l = it->str();
+        if (!known.count(l)) unknown.push_back(l);
+        ++found;
+    }
+    for (const auto& u : unknown) INFO("emitted label " << u);
+    CHECK(unknown.empty());
+    REQUIRE(found >= 600);
 }
