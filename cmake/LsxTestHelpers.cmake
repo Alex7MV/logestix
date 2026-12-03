@@ -184,8 +184,14 @@ endfunction()
 # requirements) and the standard CCCL/MSVC defines; the executable links
 # lsxcommon and Catch2. Arch comes from LSX_CUDA_ARCH.
 function(lsx_add_cuda_test)
+    # NO_TEST: build the executable and its OBJECT library, but leave the ctest
+    # registration to the generated fragment. A target whose row lives in
+    # models/<org>/<model>.json gets its `add_test`, label, timeout, skip code and
+    # GPU lock emitted by tools/gen_model_manifest.py; adding them here as well
+    # would register the same name twice and let one manifest's properties win
+    # silently. Same contract as lsx_add_parity_gate.
     cmake_parse_arguments(P
-        "SKIP;FMAD_OFF;NO_DLLS;ARROW_DLLS_ONLY"
+        "SKIP;FMAD_OFF;NO_DLLS;ARROW_DLLS_ONLY;NO_TEST"
         "NAME;OBJECT;LABEL;TIMEOUT"
         "SOURCES;OBJECT_LINK;LINK;INCLUDE;EXE_INCLUDE;DEFINE;ENV"
         ${ARGN})
@@ -244,18 +250,20 @@ function(lsx_add_cuda_test)
         target_include_directories(${name} PRIVATE ${P_EXE_INCLUDE})
     endif()
 
-    add_test(NAME ${name} COMMAND ${name})
-    if(P_LABEL)
-        set_tests_properties(${name} PROPERTIES LABELS ${P_LABEL})
-    endif()
-    if(P_TIMEOUT)
-        set_tests_properties(${name} PROPERTIES TIMEOUT ${P_TIMEOUT})
-    endif()
-    if(P_SKIP)
-        set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 4)
-    endif()
-    if(P_ENV)
-        set_tests_properties(${name} PROPERTIES ENVIRONMENT "${P_ENV}")
+    if(NOT P_NO_TEST)
+        add_test(NAME ${name} COMMAND ${name})
+        if(P_LABEL)
+            set_tests_properties(${name} PROPERTIES LABELS ${P_LABEL})
+        endif()
+        if(P_TIMEOUT)
+            set_tests_properties(${name} PROPERTIES TIMEOUT ${P_TIMEOUT})
+        endif()
+        if(P_SKIP)
+            set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 4)
+        endif()
+        if(P_ENV)
+            set_tests_properties(${name} PROPERTIES ENVIRONMENT "${P_ENV}")
+        endif()
     endif()
 
     if(NOT P_NO_DLLS)

@@ -258,3 +258,35 @@ rather than "fixed" because the fix is a decision, not a patch:
 
 The second option is what the tree does today, and it means the `fast` label is
 not runnable on a 16 GB edge board as shipped. Reported, not worked around.
+
+#### Ten of the `qwen3.5-9b` kernel targets had no build rule (2026-12-03)
+
+`ffd26907` ("register every model test target from its manifest") deleted the
+`foreach(...) lsx_add_cuda_test(NAME ${qt})` block from `tests/CMakeLists.txt`
+together with 1777 lines of hand-written registration. The generator emits
+`add_test` + properties **only** — `emit_cmake()` says so in its own docstring,
+and build wiring is deliberately left to `tests/CMakeLists.txt`. For these ten
+targets the wiring was never re-added, so ctest advertised a test with no
+executable behind it:
+
+```
+test_qwen_dense_mlp / _norm / _rotary / _nvfp4 / _full_attn /
+_full_attn_parallel / _linear_attn / _fused_mlp /
+_fused_linear_attn / _shuffle_reduce   ->  ***Not Run   0.00 sec
+```
+
+Measured 2026-12-03 on a Jetson Orin NX (sm_87) while finalizing that row: 10 of
+the row's 12 `kernels` targets could not run, and `-N -R qwen_dense` listed them
+as if they were covered. The whole build has **98 of 673** targets in this state.
+
+**Fixed for this row** by restoring the block with the new `NO_TEST` flag on
+`lsx_add_cuda_test`, which builds the executable and its per-file OBJECT library
+while leaving registration to the manifest — the same contract
+`lsx_add_parity_gate` already documents. Restoring the block WITHOUT that flag
+would have registered each name twice (the generator's `add_test` plus the
+helper's), letting one manifest's label and timeout silently win.
+
+This is a general defect, not a qwen one: the other 88 missing targets belong to
+other rows and are not fixed here (the operator scoped this session to one model).
+The check that would catch it is cheap — walk `ctest -N`, and for every test whose
+`COMMAND` resolves under `<build>/tests/`, assert the file exists.

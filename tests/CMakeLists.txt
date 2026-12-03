@@ -1831,6 +1831,37 @@ foreach(qt
     lsx_add_cuda_test(NAME ${qt})
 endforeach()
 
+# ── Qwen3.5 dense kernel suite: build wiring, registration from the manifest ──
+#
+# These ten carry the model row's `kernels` stage and are registered in ctest by
+# models/Qwen/Qwen3.5-9B.json. Their BUILD wiring was dropped when registration
+# moved to the generator (ffd26907 deleted this very list together with 1777 lines
+# of hand-written registration), and the generator deliberately emits `add_test`
+# only — so for eight weeks the row advertised ten kernel targets that no
+# `ctest -R qwen_dense` could run: they reported "Not Run" because no executable
+# was ever built. Restored here with NO_TEST so the registration keeps coming from
+# one place.
+#
+# Measured 2026-12-03 while finalizing this row on a Jetson Orin NX (sm_87):
+# `ctest -R qwen_dense` gave "Not Run" for 10 of the 12 kernels targets.
+foreach(qt
+    test_qwen_dense_shuffle_reduce
+    test_qwen_dense_mlp
+    test_qwen_dense_nvfp4
+    test_qwen_dense_full_attn
+    test_qwen_dense_full_attn_parallel
+    test_qwen_dense_linear_attn
+    test_qwen_dense_fused_mlp
+    test_qwen_dense_fused_linear_attn)
+    lsx_add_cuda_test(NAME ${qt} NO_TEST)
+endforeach()
+
+# The two host-side kernel tests (.cpp sources, no device code of their own).
+lsx_add_cuda_test(NAME test_qwen_dense_norm NO_TEST
+    SOURCES test_qwen_dense_norm.cpp)
+lsx_add_cuda_test(NAME test_qwen_dense_rotary NO_TEST
+    SOURCES test_qwen_dense_rotary.cpp)
+
 # ── Qwen3.5-9B model test (factory + IModel + generation) ──────────────
 add_executable(test_qwen_dense_model test_qwen_dense_model.cpp)
 target_compile_definitions(test_qwen_dense_model PRIVATE
