@@ -5,8 +5,23 @@ CMake 3.25+ (CMakePresets). Target architecture: NVIDIA Blackwell
 (CC 12.0 / 12.1), 5th-gen Tensor Cores and TMA. Max warps per SM on Blackwell:
 48 (factor into occupancy calculations).
 
-**Forbidden architectures:** Hopper (90), Ada (89), Ampere (80). No backward
-compatibility — any code targeting pre-Blackwell is rejected.
+**Architectures: Blackwell first, Ampere GA10x supported.** Two Ampere **GA10x**
+parts are real build targets, not legacy: `86` (GA102, RTX 3090) and `87` (GA10B,
+Jetson Orin). The `linux-release-sm86` and `jetson-orin-release` presets pin them,
+and `test_infrastructure_guard` proves `LSX_CUDA_ARCH=86;87` configures and emits
+both real SASS images. Blackwell-only code paths (`tcgen05`, TMA, FP4/FP8 tensor
+cores) stay behind their own `prop.major == 12` probes, so an `86;87` build is the
+same tree, not a degraded one. Two consequences to plan for rather than discover:
+GA10x has **no FP4 and no FP8 tensor core**, so the densest profile those parts
+execute is `int8-w8a16` (a `nvfp4` artifact is refused there by the codec gate, as
+designed); and `86`/`87` carry no `f`/`a` suffix — the family- and
+architecture-specific targets are Blackwell-only.
+
+**Refused architectures:** Hopper (90), Ada (89) and Ampere's **datacenter**
+sibling (80, A100), plus everything older. There is no backward compatibility
+below GA10x. The accepted set, its suffix rule and its machine-checked proof live
+in `cmake/LsxArch.cmake` + `tests/test_infrastructure_guard.cpp`; when this file
+and that module disagree, the module wins.
 
 **Toolkit/driver: matched since 2026-12-02.** CUDA Toolkit 13.5 (nvcc V13.5.37;
 minimum 13.2+) on driver **13.5** (`620.73.04`, driver API 13050), so the runtime
