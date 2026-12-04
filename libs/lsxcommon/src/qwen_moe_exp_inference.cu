@@ -19,6 +19,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <algorithm>
 #include <cmath>
 
@@ -1554,6 +1555,79 @@ cudaError_t RunExpHcMixerCached(cudaStream_t stream, const __half *d_hidden,
     return e;
 }
 
+// ── Layer-trace recorder (diagnostic only) ────────────────────────────────
+//
+// When `LSX_EXP_DUMP_LAYERS=<path>` names a file, one generation STEP dumps its
+// residual-stream and branch activations, and `LSX_EXP_DUMP_STEP=<n>` picks the
+// step (default: the last prompt step, i.e. the position whose logits become
+// the first generated token).
+//
+// This exists because a parity divergence has to be LOCALISED before it can be
+// explained: a 38-logit flip at the head can come from the embedding, the PLE
+// n-gram inject, GDN, QSA, the hc mixers or the MoE, and guessing between them is
+// how a session spends a day. Four points per layer — entry, after the PLE add,
+// after the attention branch, after the MLP branch — separate those causes with
+// one run, because the first point that differs names the component.
+//
+// Records are (label, layer, dtype, count, payload-as-f32) so a reader needs no
+// knowledge of the model. Debug-only: the flag is read once per call and the
+// whole path is skipped when it is unset.
+struct ExpLayerTrace {
+    std::FILE *fh = nullptr;
+    int step = -1;
+
+    void OpenIfRequested(int target_step)
+    {
+        const char *path = std::getenv("LSX_EXP_DUMP_LAYERS");
+        if (path == nullptr || *path == '\0') return;
+        step = target_step;
+        fh = std::fopen(path, "wb");
+        if (fh == nullptr)
+            lsxcommon::log::warn("[exp-trace] cannot open the "
+                                 "LSX_EXP_DUMP_LAYERS path");
+    }
+
+    // Reads back a device buffer and appends one record. `fp16` selects the
+    // source element width; the payload is always written as f32 so the reader
+    // compares in one dtype.
+    void Record(cudaStream_t stream, const char *label, int layer,
+                const void *src, int64_t count, bool fp16)
+    {
+        if (fh == nullptr) return;
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return;
+        int32_t hdr[3] = {layer, fp16 ? 0 : 1, static_cast<int32_t>(count)};
+        // The label field is a fixed 16 bytes, so it must be a zero-padded
+        // BUFFER: `fwrite(label, 1, 16, fh)` on a shorter string literal reads
+        // past it and writes whatever happens to follow in .rodata, which
+        // corrupts every label (found the hard way: "after_ple" came back as
+        // "after_ple router").
+        char name[16] = {};
+        std::strncpy(name, label, sizeof(name) - 1);
+        std::fwrite(name, 1, sizeof(name), fh);
+        std::fwrite(hdr, sizeof(int32_t), 3, fh);
+        std::vector<float> host(static_cast<size_t>(count));
+        if (fp16) {
+            std::vector<__half> tmp(static_cast<size_t>(count));
+            if (cudaMemcpy(tmp.data(), src, sizeof(__half) * count,
+                           cudaMemcpyDeviceToHost) != cudaSuccess)
+                return;
+            for (int64_t i = 0; i < count; ++i)
+                host[static_cast<size_t>(i)] = __half2float(tmp[static_cast<size_t>(i)]);
+        } else {
+            if (cudaMemcpy(host.data(), src, sizeof(float) * count,
+                           cudaMemcpyDeviceToHost) != cudaSuccess)
+                return;
+        }
+        std::fwrite(host.data(), sizeof(float), host.size(), fh);
+    }
+
+    void Close()
+    {
+        if (fh) { std::fclose(fh); fh = nullptr; }
+    }
+    ~ExpLayerTrace() { Close(); }
+};
+
 // ── Generation driver (Task 8) ────────────────────────────────────────────
 //
 // Incremental single-stream decode for the 48-layer qwen4_exp stack:
@@ -1989,6 +2063,17 @@ cudaError_t RunExpGeneration(
         st.host_pooled_count = 0;
     }
 
+    ExpLayerTrace trace;
+    {
+        // Default target: the last prompt step — its logits are the first
+        // generated token, which is where a decode divergence is observed.
+        int target = prompt_steps - 1;
+        if (const char *v = std::getenv("LSX_EXP_DUMP_STEP")) {
+            const int parsed = std::atoi(v);
+            if (parsed >= 0 && parsed < total_steps) target = parsed;
+        }
+        trace.OpenIfRequested(target);
+    }
     for (int step = 0; step < total_steps; ++step) {
         // Abort contract (shared lifecycle contract, ModelBase): every
         // generation loop polls the flag per step, so a cancel stops the
@@ -2101,6 +2186,10 @@ cudaError_t RunExpGeneration(
 
         for (int l = 0; l < static_cast<int>(pw.layers.size()); ++l) {
             const qwen_moe_exp::ExpLayerWeights &lw = pw.layers[l];
+            const bool tracing = trace.fh != nullptr && step == trace.step;
+            if (tracing)
+                trace.Record(stream, "layer_in", l, d_hyper,
+                             static_cast<int64_t>(HCH), /*fp16=*/true);
             // ── PLE (layer 1) ──
             if (lw.is_ple_layer) {
                 e = RunExpPleInject(stream, ple, lw.ple_key, lw.ple_value,
@@ -2115,6 +2204,9 @@ cudaError_t RunExpGeneration(
                                         ? &lw.ple_value_res
                                         : nullptr);
                 if (e != cudaSuccess) { result.error_msg = "ple"; break; }
+                if (tracing)
+                    trace.Record(stream, "after_ple", l, d_hyper,
+                                 static_cast<int64_t>(HCH), /*fp16=*/true);
             }
             // ── attn hyper-connection: mixed + inject weights ──
             if (lw.attn_hc_cache) {
@@ -2165,9 +2257,15 @@ cudaError_t RunExpGeneration(
             }
             if (e != cudaSuccess) break;
             // hyper + branch*w scatter (w from device d_inj_f).
+            if (tracing)
+                trace.Record(stream, "attn_out", l, d_act,
+                             static_cast<int64_t>(H), /*fp16=*/true);
             e = RunExpHcInjectScatter(stream, d_hyper, d_act, d_inj_f, 1, H,
                                       hc, d_hyper2);
             if (e != cudaSuccess) { result.error_msg = "hc-scatter1"; break; }
+            if (tracing)
+                trace.Record(stream, "after_attn", l, d_hyper2,
+                             static_cast<int64_t>(HCH), /*fp16=*/true);
             // ── mlp hyper-connection ──
             if (lw.mlp_hc_cache) {
                 e = RunExpHcGatedResidualCached(
@@ -2373,6 +2471,9 @@ cudaError_t RunExpGeneration(
                 lw.shared_w1_res, lw.shared_w2_res, lw.shared_w3_res);
             if (e != cudaSuccess) { result.error_msg = "shared"; break; }
             // scatter MoE output back into the streams.
+            if (tracing)
+                trace.Record(stream, "moe_out", l, d_act,
+                             static_cast<int64_t>(H), /*fp16=*/true);
             e = RunExpHcInjectScatter(stream, d_hyper2, d_act, d_inj_f, 1, H,
                                       hc, d_hyper);
             if (e != cudaSuccess) { result.error_msg = "hc-scatter2"; break; }
@@ -2390,6 +2491,9 @@ cudaError_t RunExpGeneration(
                               pw.exp_top.hc_lowrank, d_act, d_normed_scr);
         }
         if (e != cudaSuccess) { result.error_msg = "mixer"; break; }
+        if (trace.fh != nullptr && step == trace.step)
+            trace.Record(stream, "pre_head", 0, d_act,
+                         static_cast<int64_t>(H), /*fp16=*/true);
         e = RunExpHeadGemm(stream, pw.d_head_f16, d_act, d_logits_f32, H, V);
         if (e != cudaSuccess) { result.error_msg = "head"; break; }
 
