@@ -1,0 +1,113 @@
+{
+  "model_type": "qwen4-35b-a3b",
+  "display_name": "qwen4-35b-a3b",
+  "family": "qwen",
+  "variant": null,
+  "model_class": "QwenV4MoeModel",
+  "model_header": "qwen_moe_v4_model.h",
+  "passport": "libs/lsxcommon/src/qwen_moe_v4_constants.h",
+  "namespace": "lsxcommon::qwen_moe_v4::frozen",
+  "format_tag": "logestix-qwen4moe",
+  "forge_flag": "--qwen4moe",
+  "tokenizer_kind": 7,
+  "vault": {
+    "org": "Qwen",
+    "dir": "Qwen4-35B-A3B",
+    "env": "LSX_TEST_QWEN4_35B_A3B_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "not-built"
+    }
+  },
+  "lifecycle_tu": [
+    "qwen_moe_exp_model.cpp",
+    "qwen_moe_exp_inference.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_qwen_moe_v4_convert"
+    ],
+    "load": [
+      "test_qwen_moe_v4_loader"
+    ],
+    "model": [
+      "test_qwen_moe_v4_model",
+      "test_qwen_tool_framing"
+    ],
+    "kernels": [
+      "test_qwen_moe_v4_kernels"
+    ],
+    "selfcheck": [
+      "test_qwen_moe_v4_selfcheck"
+    ],
+    "fsi": [
+      "test_qwen_moe_v4_fsi_selfcheck"
+    ],
+    "code": [
+      "test_qwen_moe_v4_code_selfcheck"
+    ],
+    "det": [
+      "test_qwen_moe_v4_det_selfcheck"
+    ],
+    "mcp": [
+      "test_qwen_moe_v4_mcp_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_qwen4_35b_a3b"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_qwen4_35b_a3b",
+    "timeout": 2400
+  },
+  "target_overrides": {
+    "test_qwen_moe_v4_model": {
+      "skip": false
+    },
+    "test_qwen_moe_v4_kernels": {
+      "resource_lock": "gpu"
+    },
+    "test_qwen_moe_v4_selfcheck": {
+      "form": "selfcheck"
+    },
+    "test_qwen_moe_v4_fsi_selfcheck": {
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_qwen_moe_v4_code_selfcheck": {
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_qwen_moe_v4_det_selfcheck": {
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_qwen_moe_v4_mcp_selfcheck": {
+      "form": "parity",
+      "kind": "mcp"
+    }
+  },
+  "tool_roundtrip": true,
+  "auto_path_determinism": false,
+  "cooperative_cancel": true,
+  "selfcheck_frame_prompt": false,
+  "selfcheck_max_gen": 2,
+  "selfcheck_bit_exact": false,
+  "golden_debt": {
+    "fsi": "capture is plan stage 11 (source oracle unavailable on this host: transformers does not register qwen4_exp)",
+    "code": "see fsi",
+    "det": "see fsi",
+    "mcp": "capture is plan stage 11 (protocol-defined; needs no forward pass)"
+  },
+  "aliases": [
+    "qwen4-35b-a3b"
+  ],
+  "source_class": {
+    "model_type": "qwen4_moe",
+    "architectures": "Qwen4MoeForConditionalGeneration"
+  },
+  "report": "",
+  "notes": "qwen4_moe sibling of qwen3.8-flash-next; nvfp4 profile"
+}

@@ -165,4 +165,29 @@ int PleEmbedFloats(const Qwen4ExpTopology &exp);
 arrow::Status ConvertQwen38FlashNextModel(const std::string &input_dir,
                                           const std::string &output_root);
 
+// Per-member conversion parameters. A single body serves every qwen4 member
+// because the module graph is the same; what differs is the frozen gate, the
+// PLE row-space convention, the checkpoint class the index records, and
+// sometimes where the checkpoint keeps its byte-level BPE.
+struct Qwen4ConvertSpec {
+    const char *format_tag;  // artifact.fb format tag, e.g. "logestix-qwen4moe"
+    const char *model_name;  // written into model.index.json "model"
+    // Model-specific frozen-geometry gate; fills `why` on mismatch.
+    bool (*check_frozen)(const Qwen4ExpTopology &top, std::string &why);
+    // PLE row-space convention this member must declare. A checkpoint that
+    // disagrees is REFUSED rather than converted: for the two qwen4 members
+    // the padded row space comes out valid under both values, so a mismatch
+    // would be invisible until the wrong embeddings were read.
+    int64_t ple_seed;
+    int make_ngram_divisor;
+    // Subdirectory holding tokenizer.json / chat_template.jinja, or nullptr
+    // when they sit at the checkpoint root. The converter copies both beside
+    // the weights so the artifact is self-sufficient.
+    const char *tokenizer_subdir;
+    bool record_bos;
+};
+arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
+                                      const std::string &output_root,
+                                      const Qwen4ConvertSpec &spec);
+
 } // namespace lsxcommon::qwen_moe_exp

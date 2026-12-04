@@ -58,6 +58,7 @@ Resolution ResolvePipeline(const Flags &flags)
             {"--mimo", {Pipeline::kMimo, flags.mimo}},
             {"--qwen38flashnext",
              {Pipeline::kQwen38FlashNext, flags.qwen38flashnext}},
+            {"--qwen4moe", {Pipeline::kQwen4Moe, flags.qwen4moe}},
             {"--qwen36moe", {Pipeline::kQwen36Moe, flags.qwen36moe}},
             {"--ornith", {Pipeline::kOrnith, flags.ornith}},
             {"--qwen35moe", {Pipeline::kQwen35Moe, flags.qwen35moe}},

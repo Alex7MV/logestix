@@ -55,6 +55,13 @@ public:
         const qwen_moe_exp::Qwen4ExpTopology &top) const = 0;
 
 protected:
+    // The decode body without the fast-math scope. Each member's own Infer
+    // opens `LsxFastMathScope(EffectiveFastMathMode(cfg_))` and calls this, so
+    // the per-call policy assertion lives in the member's TU (the
+    // Qwen36MoeModel/RunInferShared precedent) instead of being inherited
+    // silently.
+    gpu::InferenceResult RunInferShared(const ModelRequest &req);
+
     void TeardownWeights() override;
 
     qwen_moe_exp::ExpPinnedWeights pw_;

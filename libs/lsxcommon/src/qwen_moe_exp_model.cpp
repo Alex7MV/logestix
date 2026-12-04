@@ -258,6 +258,15 @@ bool Qwen4ModelBase::Load()
 
 gpu::InferenceResult Qwen4ModelBase::Infer(const ModelRequest &req)
 {
+    // Model independence: this instance's own kernel-routing policy for the
+    // duration of the call. Members that override Infer assert it themselves
+    // (see QwenV4MoeModel); this path serves the members that do not.
+    const lsx_nvfp4::LsxFastMathScope fm_scope(EffectiveFastMathMode(cfg_));
+    return RunInferShared(req);
+}
+
+gpu::InferenceResult Qwen4ModelBase::RunInferShared(const ModelRequest &req)
+{
     gpu::InferenceResult r;
     if (!ValidateInferRequest(req, r)) return r;
     if (!loaded_) {
@@ -269,10 +278,9 @@ gpu::InferenceResult Qwen4ModelBase::Infer(const ModelRequest &req)
         return r;
     }
 
-    // Model independence: this model's own kernel-routing policy for the
-    // duration of the call (see LsxFastMathScope in lsx_inference_nvfp4.h).
-    const lsx_nvfp4::LsxFastMathScope fm_scope(EffectiveFastMathMode(cfg_));
-
+    // The fast-math scope is opened by Infer (and by each member that
+    // overrides it), not here: this is the body, and a scope opened inside a
+    // body could be silently dropped by a new caller.
     if (!pw_.exp_top.layer_types.empty() && pw_.exp_top.hidden_size <= 0) {
         r.error_msg = "topology not parsed";
         return r;

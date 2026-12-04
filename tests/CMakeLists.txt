@@ -4932,6 +4932,121 @@ lsx_copy_arrow_dlls(test_glm_moe_flash_model ARROW_ONLY)
 # Synthetic-converted fixture: load-side gates open only under this env.
 
 
+# ── Qwen4-35B-A3B tests (qwen4_moe member of the same decode family) ──────
+# The ctest registrations come from models/Qwen/Qwen4-35B-A3B.json via the
+# generated model_targets.cmake; these blocks are only the build reality.
+add_executable(test_qwen_moe_v4_convert test_qwen_moe_v4_convert.cpp)
+target_compile_definitions(test_qwen_moe_v4_convert PRIVATE
+    LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1)
+target_link_libraries(test_qwen_moe_v4_convert PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+target_include_directories(test_qwen_moe_v4_convert PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_qwen_moe_v4_convert PRIVATE
+    LSX_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+lsx_copy_arrow_dlls(test_qwen_moe_v4_convert)
+
+add_executable(test_qwen_moe_v4_loader test_qwen_moe_v4_loader.cpp)
+target_compile_definitions(test_qwen_moe_v4_loader PRIVATE
+    LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1)
+target_link_libraries(test_qwen_moe_v4_loader PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+target_include_directories(test_qwen_moe_v4_loader PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_qwen_moe_v4_loader PRIVATE
+    LSX_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+lsx_copy_arrow_dlls(test_qwen_moe_v4_loader)
+
+add_executable(test_qwen_moe_v4_model test_qwen_moe_v4_model.cpp)
+target_compile_definitions(test_qwen_moe_v4_model PRIVATE
+    LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1)
+target_link_libraries(test_qwen_moe_v4_model PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+target_include_directories(test_qwen_moe_v4_model PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_link_libraries(test_qwen_moe_v4_model PRIVATE lsxstorage)
+lsx_copy_arrow_dlls(test_qwen_moe_v4_model)
+
+# Kernel suite for the v4 geometry (hc lowrank 256, GDN 32 value heads, QSA
+# 16 Q heads, PLE 16x128) against the host replicas the exp suite already has.
+add_library(test_qwen_moe_v4_kernels_cu OBJECT test_qwen_moe_v4_kernels.cu)
+set_target_properties(test_qwen_moe_v4_kernels_cu PROPERTIES
+    CUDA_ARCHITECTURES OFF
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON
+)
+target_compile_options(test_qwen_moe_v4_kernels_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:${LSX_CUDA_GENCODE_FLAGS}>)
+target_compile_options(test_qwen_moe_v4_kernels_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda;-fmad=false>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<PLATFORM_ID:Windows>>:-Xcompiler=/utf-8>
+)
+target_include_directories(test_qwen_moe_v4_kernels_cu PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/include"
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src"
+    "${PROJECT_SOURCE_DIR}/third_party/simdjson/include"
+)
+target_link_libraries(test_qwen_moe_v4_kernels_cu PRIVATE
+    Catch2::Catch2WithMain lsx_dep_includes)
+target_compile_definitions(test_qwen_moe_v4_kernels_cu PRIVATE
+    LSX_KERNEL_BUDGETS_FILE="${LSX_KERNEL_BUDGETS}")
+
+add_executable(test_qwen_moe_v4_kernels)
+set_target_properties(test_qwen_moe_v4_kernels PROPERTIES LINKER_LANGUAGE CXX)
+target_link_libraries(test_qwen_moe_v4_kernels PRIVATE
+    test_qwen_moe_v4_kernels_cu lsxcommon Catch2::Catch2WithMain)
+target_include_directories(test_qwen_moe_v4_kernels PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+lsx_copy_arrow_dlls(test_qwen_moe_v4_kernels ARROW_ONLY)
+
+# SelfCheck driver + the four parity gates, wired exactly as the sibling's are.
+# The ctest registrations come from the manifest; these are only build rules.
+add_executable(test_qwen_moe_v4_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_qwen_moe_v4_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_qwen_moe_v4_selfcheck PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_qwen_moe_v4_selfcheck PRIVATE
+    "LSX_SELFCHECK_MODEL=\"qwen4-35b-a3b\"")
+lsx_copy_arrow_dlls(test_qwen_moe_v4_selfcheck)
+
+add_executable(test_qwen_moe_v4_fsi_selfcheck test_parity_gate.cpp)
+target_include_directories(test_qwen_moe_v4_fsi_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_qwen_moe_v4_fsi_selfcheck PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_qwen_moe_v4_fsi_selfcheck PRIVATE
+    "LSX_GATE_MODEL=\"qwen4-35b-a3b\"" "LSX_GATE_KIND=\"fsi\""
+    "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/fsi\"")
+
+add_executable(test_qwen_moe_v4_code_selfcheck test_parity_gate.cpp)
+target_include_directories(test_qwen_moe_v4_code_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_qwen_moe_v4_code_selfcheck PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_qwen_moe_v4_code_selfcheck PRIVATE
+    "LSX_GATE_MODEL=\"qwen4-35b-a3b\"" "LSX_GATE_KIND=\"code\""
+    "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/code\"")
+
+add_executable(test_qwen_moe_v4_det_selfcheck test_parity_gate.cpp)
+target_include_directories(test_qwen_moe_v4_det_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_qwen_moe_v4_det_selfcheck PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_qwen_moe_v4_det_selfcheck PRIVATE
+    "LSX_GATE_MODEL=\"qwen4-35b-a3b\"" "LSX_GATE_KIND=\"det\""
+    "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/det\"")
+
+add_executable(test_qwen_moe_v4_mcp_selfcheck test_parity_gate.cpp)
+target_include_directories(test_qwen_moe_v4_mcp_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_qwen_moe_v4_mcp_selfcheck PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_qwen_moe_v4_mcp_selfcheck PRIVATE
+    "LSX_GATE_MODEL=\"qwen4-35b-a3b\"" "LSX_GATE_KIND=\"mcp\""
+    "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/mcp\"")
+
 add_executable(test_qwen_moe_exp_model test_qwen_moe_exp_model.cpp)
 target_compile_definitions(test_qwen_moe_exp_model PRIVATE
     LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1)

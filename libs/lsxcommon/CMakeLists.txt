@@ -127,6 +127,8 @@ add_library(lsxcommon STATIC
     src/qwen_moe_36_convert.cpp
     src/ornith_moe_convert.cpp
     src/qwen_moe_exp_convert.cpp
+    src/qwen_moe_v4_convert.cpp
+    src/qwen_moe_v4_model.cpp
     src/xing_moe_convert.cpp
     src/xing_moe_load.cpp
     src/xing_moe_model.cpp

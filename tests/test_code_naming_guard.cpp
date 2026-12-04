@@ -26,7 +26,7 @@ std::regex SchemeRegex()
 {
     const std::string fam    = "(?:glm|qwen|gemma|kimi|deepseek|nemotron|gigachat|ornith|granite|mimo|phi|dory|alice|xing|mistral|minimax|hy|flint|ling|beam|step|inkling|muse|cosmos|mellum)";
     const std::string type   = "(?:moe|dense)";
-    const std::string var    = "(?:27b|12b|31b|37b|708b|8b|flash|36|v41|pro|nvfp4|switch|simulmt|large4|k3|ultra|base|loop|varloop|1017)";
+    const std::string var    = "(?:27b|12b|31b|37b|708b|8b|flash|36|v41|pro|nvfp4|switch|simulmt|large4|k3|ultra|base|loop|varloop|1017|v4)";
     const std::string subsys = "(?:attn|csa|head|moe|pipeline|exp|indexer)";
     const std::string tail   =
         "(?:convert"
@@ -162,6 +162,24 @@ TEST_CASE("naming guard: family files match family_type_[variant_]role[_subsyste
     }
     INFO("naming violations (" << violations.size() << "):\n" << joined);
     REQUIRE(violations.empty());
+}
+
+TEST_CASE("naming guard accepts qwen_moe_v4_* stems", "[naming][guard]")
+{
+    // The second qwen4 member (Qwen4-35B-A3B) needs its own stem: `exp` marks
+    // the 3.8 member, and a shared stem is how two members come to look like
+    // one model to every grep in the tree.
+    auto m = [](const std::string &s) {
+        return std::regex_match(s, SchemeRegex());
+    };
+    CHECK(m("qwen_moe_v4_constants"));
+    CHECK(m("qwen_moe_v4_convert"));
+    CHECK(m("qwen_moe_v4_model"));
+    CHECK(m("qwen_moe_v4_kernels"));
+    // The 3.8 member's stem must keep matching: `v4` widens the vocabulary, it
+    // does not replace `exp`.
+    CHECK(m("qwen_moe_exp_convert"));
+    CHECK(m("qwen_moe_exp_model"));
 }
 
 TEST_CASE("naming guard accepts qwen_moe_exp_* stems", "[naming][guard]")

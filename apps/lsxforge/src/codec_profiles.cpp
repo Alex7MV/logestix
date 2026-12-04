@@ -52,6 +52,7 @@ const char *PipelineLabel(Pipeline p)
     case Pipeline::kQwen36Moe: return "qwen36moe";
     case Pipeline::kOrnith: return "ornith";
     case Pipeline::kQwen38FlashNext: return "qwen38flashnext";
+    case Pipeline::kQwen4Moe: return "qwen4moe";
     case Pipeline::kGemma4: return "gemma4";
     case Pipeline::kGemma4Dense: return "gemma4-dense";
     case Pipeline::kNemotron: return "nemotron";
@@ -110,6 +111,7 @@ PipelineKind PipelineKindOf(Pipeline p)
     case Pipeline::kQwen36Moe:
     case Pipeline::kOrnith:
     case Pipeline::kQwen38FlashNext:
+    case Pipeline::kQwen4Moe:
     case Pipeline::kGemma4:
     case Pipeline::kNemotron:
     case Pipeline::kNemotronNvfp4:

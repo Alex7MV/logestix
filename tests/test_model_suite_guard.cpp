@@ -765,6 +765,12 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         {"qwen3.5-35b-a3b", {"test_qwen_tool_framing"}},
         {"qwen3.6-35b-a3b", {"test_qwen_tool_framing"}},
         {"qwen3.8-flash-next", {"test_qwen_tool_framing"}},
+        // The 4.x member frames with a DIFFERENT template (unconditional
+        // system turn with the reasoning-effort line, its own tools preamble,
+        // inline <think>, the `tool` role). The shared codec target carries
+        // its cases, pinned byte-for-byte against the checkpoint template
+        // rendered by transformers 5.15.1.
+        {"qwen4-35b-a3b", {"test_qwen_tool_framing"}},
         {"gemma-4-26b-a4b-it", {"test_gemma_tool_framing"}},
         // The 31B ships a tokenizer.json / chat_template.jinja that are
         // BYTE-IDENTICAL to the 26B's, so the shared gemma codec target proves

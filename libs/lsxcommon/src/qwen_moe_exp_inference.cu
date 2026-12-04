@@ -905,6 +905,10 @@ __global__ void ple_inject_kernel(
 cudaError_t ExpPleStateAlloc(ExpPleState &st, int H, int hc, int state_len,
                              int ple_embed_floats)
 {
+    // The workspace must hold one gathered row: a zero or negative width is an
+    // impossible geometry, not a request for a smaller scratch.
+    if (ple_embed_floats <= 0 || H <= 0 || hc <= 0 || state_len <= 0)
+        return cudaErrorInvalidValue;
     st = ExpPleState{};
     st.state_len = state_len;
     st.H = H;
@@ -921,8 +925,6 @@ cudaError_t ExpPleStateAlloc(ExpPleState &st, int H, int hc, int state_len,
     // 2048 on qwen4_moe.
     const size_t scratch_floats =
         4u * static_cast<size_t>(H) * hc + H + ple_embed_floats + 32;
-    if (scratch_floats <= static_cast<size_t>(ple_embed_floats))
-        return cudaErrorInvalidValue;
     if (cudaMalloc(reinterpret_cast<void **>(&st.d_scratch),
                    scratch_floats * sizeof(float)) != cudaSuccess)
         return cudaGetLastError();

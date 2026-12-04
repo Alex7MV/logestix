@@ -176,6 +176,7 @@ TEST_CASE("each passport defines its geometry in its own namespace or class",
         {"../include/lsxcommon/kimi_moe_load.h", "namespace kimi {"},
         {"qwen_moe_constants.h", "namespace frozen {"},
         {"qwen_moe_exp_constants.h", "namespace frozen {"},
+        {"qwen_moe_v4_constants.h", "namespace frozen {"},
         {"qwen_moe_36_constants.h", "namespace frozen {"},
         {"nemotron_moe_constants.h", "namespace frozen {"},
         {"nemotron_moe_nvfp4_constants.h", "namespace frozen {"},
@@ -208,11 +209,14 @@ TEST_CASE("cross-family geometry borrowing is forbidden", "[independence]")
     // any geometry a model needs is frozen in its own passport.
     const std::vector<std::string> qwen_files = {
         "qwen_moe_constants.h", "qwen_moe_exp_constants.h",
-        "qwen_moe_36_constants.h",
+        "qwen_moe_36_constants.h", "qwen_moe_v4_constants.h",
+        "qwen_moe_v4_model.h", "qwen_moe_v4_model.cpp",
+        "qwen_moe_v4_convert.cpp",
         "qwen_moe_model.h", "qwen_moe_exp_model.h",
         "qwen_moe_36_model.h",
         "../include/lsxcommon/qwen_moe_load.h",
         "../include/lsxcommon/qwen_moe_exp_load.h",
+        "../include/lsxcommon/qwen_moe_v4_convert.h",
     };
     const std::vector<std::string> foreign = {
         "glm_moe_load.h", "deepseek_moe_load.cuh", "gemma_moe_load.h",
@@ -295,7 +299,9 @@ TEST_CASE("every consumer model asserts its own fast-math policy per Infer",
         "qwen_base_model.cpp",      // qwen dense (3.5-9B / 3.8-27B)
         "qwen_moe_model.cpp",       // qwen3.5-35b-a3b
         "qwen_moe_36_model.cpp",    // qwen3.6-35b-a3b
-        "qwen_moe_exp_model.cpp",   // qwen3.8-flash-next
+        "qwen_moe_exp_model.cpp",   // qwen3.8-flash-next + qwen4-35b-a3b
+                                    // (Qwen4ModelBase carries Infer for both)
+        "qwen_moe_v4_model.cpp",    // qwen4-35b-a3b (passport + wire only)
         "glm_moe_flash_model.cpp",  // glm-5.3-flash
         "kimi_moe_model.cpp",       // kimi-k2.7-code (TC batch, 100 t/s round)
         "deepseek_moe_model.cpp",   // deepseek-v4-flash (family-scoped toggle)

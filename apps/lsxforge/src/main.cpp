@@ -54,6 +54,7 @@
 #include "lsxcommon/qwen_moe_36_convert.h"
 #include "lsxcommon/ornith_moe_convert.h"
 #include "lsxcommon/qwen_moe_exp_convert.h"
+#include "lsxcommon/qwen_moe_v4_convert.h"
 #include "lsxcommon/glm_moe_convert.h"
 #include "lsxcommon/kimi_moe_convert.h"
 #include "lsxcommon/qwen_dense_convert.h"
@@ -118,6 +119,8 @@ ABSL_FLAG(bool, ornith, false,
           "source layout)");
 ABSL_FLAG(bool, qwen38flashnext, false,
           "Qwen3.8-Flash-Next (qwen4_exp) conversion pipeline");
+ABSL_FLAG(bool, qwen4moe, false,
+          "Qwen4-35B-A3B (qwen4_moe) conversion pipeline");
 ABSL_FLAG(bool, gemma4, false, "Gemma-4-26B-A4B (MoE) conversion pipeline");
 ABSL_FLAG(bool, gemma4dense, false,
           "Gemma-4-31B-it (dense) conversion pipeline");
@@ -282,6 +285,7 @@ int main(int argc, char* argv[]) {
     bool qwen36moe = absl::GetFlag(FLAGS_qwen36moe);
     bool ornith = absl::GetFlag(FLAGS_ornith);
     bool qwen38flashnext = absl::GetFlag(FLAGS_qwen38flashnext);
+    bool qwen4moe = absl::GetFlag(FLAGS_qwen4moe);
     bool gemma4 = absl::GetFlag(FLAGS_gemma4);
     bool gemma4dense = absl::GetFlag(FLAGS_gemma4dense);
     bool nemotron = absl::GetFlag(FLAGS_nemotron);
@@ -405,6 +409,7 @@ int main(int argc, char* argv[]) {
     flags.qwen36moe = qwen36moe;
     flags.ornith = ornith;
     flags.qwen38flashnext = qwen38flashnext;
+    flags.qwen4moe = qwen4moe;
     flags.gemma4 = gemma4;
     flags.gemma4dense = gemma4dense;
     flags.nemotron = nemotron;
@@ -1040,7 +1045,7 @@ int main(int argc, char* argv[]) {
             }
         }
         if (flags.qwen || flags.qwen35moe || flags.qwen36moe ||
-            flags.qwen38flashnext || flags.ornith) {
+            flags.qwen38flashnext || flags.qwen4moe || flags.ornith) {
             // Qwen3.5/3.6/3.8 + Ornith: ONE Split stage, \p{L}\p{M} letter
             // runs (Han is not isolated), one digit per number word.
             // tokenizer_kind 7.
@@ -1669,6 +1674,20 @@ int main(int argc, char* argv[]) {
             return finish(1);
         }
         lsxcommon::log::info("Qwen4-exp conversion complete");
+        return finish(0);
+    }
+
+    case lsxforge::Pipeline::kQwen4Moe: {
+        lsxcommon::log::info(
+            "Qwen4-35B-A3B pipeline (unified logestix layout)");
+        auto st = lsxcommon::qwen_moe_v4::ConvertQwen4MoeModel(input_path,
+                                                              output_path);
+        if (!st.ok()) {
+            lsxcommon::log::error(absl::StrFormat(
+                "Qwen4-MoE conversion failed: %s", st.ToString()));
+            return finish(1);
+        }
+        lsxcommon::log::info("Qwen4-MoE conversion complete");
         return finish(0);
     }
 

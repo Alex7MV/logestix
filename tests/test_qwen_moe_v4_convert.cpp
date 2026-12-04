@@ -1,0 +1,204 @@
+// Qwen4-35B-A3B converter tests. Synthetic checkpoint, label `convert`, bounded
+// TIMEOUT (the manifest supplies it): converting a real 106 GB checkpoint inside
+// a test is forbidden, so every case here runs the real pipeline over a fixture.
+#include <catch2/catch_test_macros.hpp>
+
+#include "test_qwen_moe_v4_fixture.h"
+#include "lsxcommon/qwen_moe_v4_convert.h"
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+namespace fs = std::filesystem;
+using namespace lsxcommon::qwen_moe_v4;
+
+namespace {
+
+struct Env {
+    fs::path in;
+    fs::path out;
+    int64_t divisor;
+    bool with_tokenizer;
+    explicit Env(const char *tag, int64_t d = -1, bool tok = true)
+        : in(fs::temp_directory_path() / (std::string("lsx_q4_conv_in_") + tag)),
+          out(fs::temp_directory_path() / (std::string("lsx_q4_conv_out_") + tag)),
+          divisor(d),
+          with_tokenizer(tok)
+    {
+        std::error_code ec;
+        fs::remove_all(in, ec);
+        fs::remove_all(out, ec);
+        fs::create_directories(out);
+        qwen_moe_v4_test::SetEnv("LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY", "1");
+        qwen_moe_v4_test::BuildCheckpoint(in, divisor, with_tokenizer);
+    }
+    ~Env()
+    {
+        qwen_moe_v4_test::UnsetEnv("LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY");
+        std::error_code ec;
+        fs::remove_all(in, ec);
+        fs::remove_all(out, ec);
+    }
+    arrow::Status Convert() { return ConvertQwen4MoeModel(in.string(), out.string()); }
+};
+
+std::string ReadText(const fs::path &p)
+{
+    std::ifstream f(p);
+    return std::string((std::istreambuf_iterator<char>(f)),
+                       std::istreambuf_iterator<char>());
+}
+
+} // namespace
+
+TEST_CASE("v4 conversion runs the full pipeline over a synthetic checkpoint",
+          "[qwen-v4-convert]")
+{
+    Env env("full");
+    const auto st = env.Convert();
+    if (!st.ok()) FAIL(st.ToString());
+    REQUIRE(st.ok());
+
+    const std::string idx = ReadText(env.out / "model.index.json");
+    // Identity comes from the spec, not from the checkpoint's own strings.
+    REQUIRE(idx.find("\"model\": \"Qwen4-35B-A3B\"") != std::string::npos);
+    // The row-space convention is recorded so the loader can reproduce it.
+    REQUIRE(idx.find("\"make_ngram_vocab_size_divisible_by\": 512") !=
+            std::string::npos);
+    REQUIRE(idx.find("\"ple_seed\": 1234") != std::string::npos);
+    // Inventory bookkeeping: decoys counted, shards present.
+    REQUIRE(idx.find("\"skipped_visual_tensors\": 2") != std::string::npos);
+    REQUIRE(idx.find("\"ple_shards\": 2") != std::string::npos);
+    for (const char *rel : {"pinned", "router", "shared", "ple"}) {
+        INFO(rel);
+        REQUIRE(fs::is_directory(env.out / rel));
+    }
+    REQUIRE(fs::is_regular_file(env.out / "ple" / "shard_0.arrow"));
+    REQUIRE(fs::is_regular_file(env.out / "ple" / "shard_1.arrow"));
+    REQUIRE(fs::is_regular_file(env.out / "experts" / "layer_0" / "exp_0.arrow"));
+    REQUIRE(fs::is_regular_file(env.out / "experts" / "layer_3" / "exp_7.arrow"));
+}
+
+TEST_CASE("v4 conversion refuses a checkpoint whose n-gram divisor disagrees",
+          "[qwen-v4-convert]")
+{
+    // The invisible-defect class: this member needs 512 and the padded row
+    // space comes out valid under 128 as well, so only an explicit gate catches
+    // a checkpoint that changed its divisor.
+    Env env("bad_divisor", /*d=*/128);
+    const auto st = env.Convert();
+    REQUIRE_FALSE(st.ok());
+    REQUIRE(st.ToString().find("make_ngram_vocab_size_divisible_by") !=
+            std::string::npos);
+    // A refusal must not leave a half-written tree behind.
+    REQUIRE_FALSE(fs::is_regular_file(env.out / "model.index.json"));
+}
+
+TEST_CASE("v4 conversion copies the compat tokenizer and template beside the weights",
+          "[qwen-v4-convert]")
+{
+    // lsxforge's EmitArtifact looks for tokenizer.json and chat_template.jinja
+    // at the input root and then at the artifact root. This release keeps them
+    // in tokenizer-compat/, so without the copy the artifact is not
+    // self-sufficient (invariant 5) and every prompt would be unframed.
+    Env env("tok");
+    const auto st = env.Convert();
+    if (!st.ok()) FAIL(st.ToString());
+    REQUIRE(st.ok());
+    REQUIRE(fs::is_regular_file(env.out / "tokenizer.json"));
+    REQUIRE(fs::is_regular_file(env.out / "chat_template.jinja"));
+    REQUIRE(fs::is_regular_file(env.out / "pinned" / "tokenizer_vocab.arrow"));
+    REQUIRE(fs::is_regular_file(env.out / "pinned" / "tokenizer_merges.arrow"));
+    // The copies are the compat ones, byte for byte.
+    REQUIRE(ReadText(env.out / "tokenizer.json") ==
+            ReadText(env.in / "tokenizer-compat" / "tokenizer.json"));
+    REQUIRE(ReadText(env.out / "chat_template.jinja") ==
+            ReadText(env.in / "tokenizer-compat" / "chat_template.jinja"));
+}
+
+TEST_CASE("v4 conversion does not copy a root-level tiktoken encoder",
+          "[qwen-v4-convert]")
+{
+    // The release ships tiktoken.model at the root as the reference encoder.
+    // It is not the tokenizer this engine reads, and copying it into the
+    // artifact would imply it is.
+    Env env("tiktoken");
+    REQUIRE(env.Convert().ok());
+    REQUIRE_FALSE(fs::is_regular_file(env.out / "tiktoken.model"));
+}
+
+TEST_CASE("v4 conversion rejects an unrecognized tensor", "[qwen-v4-convert]")
+{
+    // The classifier must never skip a tensor it does not understand: a silent
+    // skip is a layer that loads without its weights.
+    Env env("unknown");
+    {
+        // A second shard with one tensor whose name no classifier matches.
+        std::vector<synthtest::FakeTensor> extra;
+        extra.push_back({"model.language_model.layers.0.mystery_proj.weight",
+                         "BF16", {4, 4}, synthtest::MakeBf16(16)});
+        synthtest::WriteSafetensors(env.in, "model-extra.safetensors", extra);
+    }
+    const auto st = env.Convert();
+    REQUIRE_FALSE(st.ok());
+    REQUIRE(st.ToString().find("mystery_proj") != std::string::npos);
+}
+
+TEST_CASE("the v4 frozen gate accepts the real checkpoint shape and refuses others",
+          "[qwen-v4-convert]")
+{
+    // This does not convert anything: it drives the gate with the real
+    // config's numbers, which is the cheapest proof that the passport still
+    // describes the checkpoint. Field-by-field refusals follow.
+    std::string why;
+    auto top = qwen_moe_v4_test::RealTopology();
+    REQUIRE(CheckFrozenGeometryV4(top, why));
+    REQUIRE(why.empty());
+
+    struct Case {
+        const char *what;
+        void (*mutate)(lsxcommon::qwen_moe_exp::Qwen4ExpTopology &);
+    };
+    const Case cases[] = {
+        {"hidden_size", [](auto &t) { t.hidden_size = 2560; }},
+        {"num_layers", [](auto &t) { t.num_layers = 48; t.layer_types.resize(48, "linear_attention"); }},
+        {"num_experts", [](auto &t) { t.num_experts = 512; }},
+        {"top_k", [](auto &t) { t.num_experts_per_tok = 10; }},
+        {"hc_lowrank", [](auto &t) { t.hc_lowrank = 320; }},
+        {"linear_num_value_heads", [](auto &t) { t.linear_num_value_heads = 48; }},
+        {"ngram_vocab_size_base", [](auto &t) { t.ngram_vocab_size_base = 20000000; }},
+    };
+    for (const auto &c : cases) {
+        auto bad = qwen_moe_v4_test::RealTopology();
+        c.mutate(bad);
+        std::string reason;
+        INFO(c.what);
+        REQUIRE_FALSE(CheckFrozenGeometryV4(bad, reason));
+        REQUIRE_FALSE(reason.empty());
+    }
+
+    // The hash seed is the spec's, not the gate's: ConvertQwen4ModelCommon
+    // refuses a checkpoint that disagrees, which is where a wrong seed is
+    // caught (the gate describes geometry).
+    auto wrong_seed = qwen_moe_v4_test::RealTopology();
+    wrong_seed.ple_seed = 4321;
+    REQUIRE(CheckFrozenGeometryV4(wrong_seed, why));  // geometry is unchanged
+
+    // The divisor is the one that would otherwise be invisible.
+    auto wrong_div = qwen_moe_v4_test::RealTopology();
+    wrong_div.make_ngram_divisor = 128;
+    REQUIRE_FALSE(CheckFrozenGeometryV4(wrong_div, why));
+    REQUIRE(why.find("make_ngram_vocab_size_divisible_by") != std::string::npos);
+
+    // ple_layer_ids is the 1-based/0-based trap.
+    auto wrong_ple = qwen_moe_v4_test::RealTopology();
+    wrong_ple.ple_layer_ids = {1};
+    REQUIRE_FALSE(CheckFrozenGeometryV4(wrong_ple, why));
+
+    // A single wrong layer in the hybrid pattern.
+    auto wrong_pattern = qwen_moe_v4_test::RealTopology();
+    wrong_pattern.layer_types[0] = "full_attention";
+    REQUIRE_FALSE(CheckFrozenGeometryV4(wrong_pattern, why));
+    REQUIRE(why.find("layer_types") != std::string::npos);
+}

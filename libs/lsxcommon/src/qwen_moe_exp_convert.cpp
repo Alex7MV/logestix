@@ -474,8 +474,9 @@ int64_t PleFlatRowForHead(int head, int heads_per_ngram, int64_t t0, int64_t t1,
 
 int PleEmbedFloats(const Qwen4ExpTopology &exp) { return exp.ple_embed_dim; }
 
-arrow::Status ConvertQwen38FlashNextModel(const std::string &input_dir,
-                                          const std::string &output_root)
+arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
+                                      const std::string &output_root,
+                                      const Qwen4ConvertSpec &spec)
 {
     namespace fs = std::filesystem;
 
@@ -487,11 +488,25 @@ arrow::Status ConvertQwen38FlashNextModel(const std::string &input_dir,
     if (top.num_experts_per_tok > top.num_experts)
         return arrow::Status::Invalid("num_experts_per_tok > num_experts");
 
+    // The row-space inputs are the CONFIG's, but the spec says what this
+    // member must have declared. A disagreement is the invisible-defect class:
+    // the padded size can come out valid under both values, so nothing
+    // downstream would notice a checkpoint that changed its divisor.
+    if (top.make_ngram_divisor != spec.make_ngram_divisor)
+        return arrow::Status::Invalid(
+            "make_ngram_vocab_size_divisible_by: checkpoint declares ",
+            top.make_ngram_divisor, " but this model requires ",
+            spec.make_ngram_divisor);
+    if (top.ple_seed != spec.ple_seed)
+        return arrow::Status::Invalid(
+            "PLE hash seed: checkpoint implies ", top.ple_seed,
+            " but this model requires ", spec.ple_seed);
+
     if (!SyntheticGeometryAllowed()) {
         std::string why;
-        if (!check_frozen_geometry(top, why))
-            return arrow::Status::Invalid(
-                "Qwen3.8-Flash-Next frozen geometry mismatch: ", why);
+        if (!spec.check_frozen(top, why))
+            return arrow::Status::Invalid(spec.model_name,
+                                          " frozen geometry mismatch: ", why);
     }
 
     auto model = lsxcommon::scan_directory(input_dir);
@@ -543,18 +558,30 @@ arrow::Status ConvertQwen38FlashNextModel(const std::string &input_dir,
     // removes it again on failure, so a refusal here costs nothing.
     // Tokenizer: mandatory for real checkpoints; synthetic fixtures may omit
     // it (recorded in the index).
-    const fs::path tok_path = fs::path(input_dir) / "tokenizer.json";
+    // A checkpoint may keep its byte-level BPE in a subdirectory rather than
+    // at the root (Qwen4-35B-A3B ships tokenizer-compat/ plus a tiktoken
+    // reference encoder at the root). The spec names it; anything else would
+    // have the operator rename files inside a read-only checkpoint.
+    const fs::path tok_dir =
+        spec.tokenizer_subdir
+            ? fs::path(input_dir) / spec.tokenizer_subdir
+            : fs::path(input_dir);
+    const fs::path tok_path = tok_dir / "tokenizer.json";
     bool tokenizer_ok = false;
     if (fs::exists(tok_path)) {
         TokenizerSpecialPolicy tok_policy;
         tok_policy.pretokenizer = 5;
         ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
-            input_dir, pinned_dir,
+            tok_dir, pinned_dir,
             integrity::TokenizerSpecialIds{.bos_required = false,
                                            .eos_required = true}, tok_policy));
         tokenizer_ok = true;
     } else if (!SyntheticGeometryAllowed()) {
-        return arrow::Status::Invalid("tokenizer.json not found in ", input_dir);
+        return arrow::Status::Invalid("tokenizer.json not found in ",
+                                      tok_dir.string(), " (this model reads ",
+                                      spec.tokenizer_subdir ? spec.tokenizer_subdir
+                                                            : "the checkpoint root",
+                                      ")");
     }
 
     const fs::path router_dir = base / "router";
@@ -973,7 +1000,7 @@ arrow::Status ConvertQwen38FlashNextModel(const std::string &input_dir,
         std::ostringstream j;
         j << "{\n"
           << "  \"layout\": 2,\n"
-          << "  \"model\": \"Qwen3.8-Flash-Next\",\n"
+          << "  \"model\": \"" << spec.model_name << "\",\n"
           << "  \"num_layers\": " << top.num_layers
           << ",\n  \"layer_types\": [";
         for (size_t i = 0; i < top.layer_types.size(); ++i) {
@@ -1029,6 +1056,26 @@ arrow::Status ConvertQwen38FlashNextModel(const std::string &input_dir,
         out << j.str();
     }
 
+    // Sidecars the artifact must be self-sufficient with. lsxforge's
+    // EmitArtifact looks for tokenizer.json and chat_template.jinja at the
+    // input root and then at the artifact root; a checkpoint that keeps them in
+    // a subdirectory (this one does) would leave invariant 5 unimplemented, and
+    // a converter-written copy wins over the checkpoint's by design.
+    if (spec.tokenizer_subdir) {
+        for (const char *name : {"tokenizer.json", "chat_template.jinja"}) {
+            const fs::path src = tok_dir / name;
+            const fs::path dst = base / name;
+            std::error_code ec;
+            if (!fs::is_regular_file(src, ec)) continue;
+            if (fs::is_regular_file(dst, ec)) continue;  // a converter copy wins
+            fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+            if (ec)
+                return arrow::Status::IOError("cannot copy ", src.string(),
+                                              " -> ", dst.string(), ": ",
+                                              ec.message());
+        }
+    }
+
     // Final verification: every produced arrow file must re-open cleanly.
     for (const fs::path &dir :
          {pinned_dir, router_dir, shared_dir, ple_dir}) {
@@ -1051,6 +1098,17 @@ arrow::Status ConvertQwen38FlashNextModel(const std::string &input_dir,
         top.num_layers, top.num_experts, visual_skipped, ple_shard_count,
         top.total_pinned_tensors));
     return arrow::Status::OK();
+}
+
+arrow::Status ConvertQwen38FlashNextModel(const std::string &input_dir,
+                                          const std::string &output_root)
+{
+    constexpr Qwen4ConvertSpec kSpec = {
+        "logestix-qwen38flashnext", "Qwen3.8-Flash-Next",
+        &check_frozen_geometry, /*ple_seed=*/1234,
+        /*make_ngram_divisor=*/frozen::kPleRowDivisor,
+        /*tokenizer_subdir=*/nullptr, /*record_bos=*/false};
+    return ConvertQwen4ModelCommon(input_dir, output_root, kSpec);
 }
 
 } // namespace lsxcommon::qwen_moe_exp

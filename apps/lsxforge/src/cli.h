@@ -33,6 +33,7 @@ enum class Pipeline {
     kQwen36Moe,
     kOrnith,
     kQwen38FlashNext,
+    kQwen4Moe,
     kGemma4,
     kGemma4Dense,
     kNemotron,
@@ -93,6 +94,7 @@ struct Flags {
     bool qwen36moe = false;
     bool ornith = false;
     bool qwen38flashnext = false;
+    bool qwen4moe = false;
     bool gemma4 = false;
     bool gemma4dense = false;
     bool nemotron = false;
