@@ -12,6 +12,8 @@
 
 #include "test_synth_checkpoint.h"
 
+#include "lsxcommon/qwen_moe_exp_convert.h"
+
 #include <algorithm>
 #include <cstring>
 
@@ -109,6 +111,51 @@ inline const QwenExpTestConfig &ExpCfg()
 {
     static QwenExpTestConfig cfg;
     return cfg;
+}
+
+// The same fixture values as a parsed topology, for tests that exercise the
+// load/plan path directly instead of going through a converter run.
+inline lsxcommon::qwen_moe_exp::Qwen4ExpTopology ToTopology()
+{
+    const auto &c = ExpCfg();
+    lsxcommon::qwen_moe_exp::Qwen4ExpTopology t;
+    t.num_layers = c.num_layers;
+    t.layer_types = c.layer_types;
+    t.hidden_size = c.hidden_size;
+    t.vocab_size = c.vocab_size;
+    t.num_attention_heads = c.num_attention_heads;
+    t.num_key_value_heads = c.num_key_value_heads;
+    t.head_dim = c.head_dim;
+    t.linear_num_key_heads = c.linear_num_key_heads;
+    t.linear_num_value_heads = c.linear_num_value_heads;
+    t.linear_key_head_dim = c.linear_key_head_dim;
+    t.linear_value_head_dim = c.linear_value_head_dim;
+    t.linear_conv_kernel_dim = c.linear_conv_kernel_dim;
+    t.num_experts = c.num_experts;
+    t.num_experts_per_tok = c.num_experts_per_tok;
+    t.moe_intermediate_size = c.moe_intermediate_size;
+    t.shared_expert_intermediate_size = c.shared_expert_intermediate_size;
+    t.hc_count = c.hc_count;
+    t.hc_lowrank = c.hc_lowrank;
+    t.indexer_n_heads = c.indexer_n_heads;
+    t.indexer_kv_heads = c.indexer_kv_heads;
+    t.indexer_head_dim = c.indexer_head_dim;
+    t.indexer_budget = c.indexer_budget;
+    t.indexer_compress_ratio = c.indexer_compress_ratio;
+    t.ngram_size = c.ngram_size;
+    t.heads_per_ngram = c.heads_per_ngram;
+    t.ple_embed_dim = c.ple_embed_dim;
+    t.ple_conv_kernel_size = c.ple_conv_kernel_size;
+    t.split_ngram_parts = c.split_ngram_parts;
+    t.ple_layer_ids = c.ple_layer_ids;
+    t.ngram_vocab_size_base = c.ngram_vocab_size_base;
+    t.ple_seed = c.seed;
+    t.make_ngram_divisor = 128;
+    t.eos_token_id = c.eos_token_id;
+    t.rms_norm_eps = 1e-6;
+    t.partial_rotary_factor = 0.25;
+    t.rope_theta = 10000.0;
+    return t;
 }
 
 inline void WriteExpConfig(const std::filesystem::path &dir)

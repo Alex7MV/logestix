@@ -87,8 +87,18 @@ struct ExpPleMeta {
     int num_heads = 0;
     int head_dim = 0;       // 160 on the real model
     int context_len = 0;    // ngram_size - 1
+    int split_parts = 0;    // the table's shard count (config split_ngram_parts)
     int64_t padded_vocab = 0;
 };
+
+// Computes the PLE hash meta from config + checkpoint cross-check. Prefers
+// the stored meta.arrow values; hard-verifies both against recomputation.
+// Exposed (not file-local) because it owns the row-space arithmetic that the
+// decode-side lookup must agree with, and a test has to pin that agreement
+// without a GPU. `stored_meta` may be empty.
+bool ComputePleMeta(const Qwen4ExpTopology &exp,
+                    const std::vector<TensorRecord> &stored_meta,
+                    ExpPleMeta &meta, std::string &error);
 
 // Non-owning mmap view of one PLE n-gram shard.
 struct ExpPleShardView {

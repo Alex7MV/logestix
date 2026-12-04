@@ -363,3 +363,20 @@ TEST_CASE("hostref GatedResidual matches closed-form hand computation",
     REQUIRE(inj[0] == Catch::Approx(want_i0).epsilon(1e-6));
     REQUIRE(inj[1] == Catch::Approx(want_i1).epsilon(1e-6));
 }
+
+TEST_CASE("ParseQwen4ExpConfig reads the n-gram divisor and seed",
+          "[qwen-exp-convert]")
+{
+    fs::path dir = fs::temp_directory_path() / "lsx_qwen_exp_div";
+    fs::create_directories(dir);
+    qwen_moe_exp_test::WriteExpConfig(dir);
+    auto top = ParseQwen4ExpConfig(dir.string());
+    REQUIRE(top.error_msg.empty());
+    // The fixture declares 128 and seed 1234 (the HF _build_layer_multipliers
+    // default). Neither may be a converter literal: the Qwen4 member needs 512,
+    // and for this checkpoint's row total 128 and 512 give DIFFERENT answers.
+    REQUIRE(top.make_ngram_divisor == 128);
+    REQUIRE(top.ple_seed == 1234);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}

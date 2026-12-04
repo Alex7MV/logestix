@@ -327,3 +327,50 @@ TEST_CASE("cache slots sizing does not charge resident scratch twice",
     REQUIRE(static_cast<std::size_t>(warm) * per_expert <= free_bytes);
 }
 
+
+TEST_CASE("PLE padded vocab derives from the configured divisor",
+          "[qwen-exp-loader]")
+{
+    // The defect this pins: the divisor was a literal 128 inside ComputePleMeta,
+    // so a checkpoint declaring 512 silently got 128's answer. For the Qwen4
+    // member's row total the two disagree, and nothing else in the pipeline
+    // would notice.
+    auto plan = [](int divisor) {
+        Qwen4ExpTopology exp = qwen_moe_exp_test::ToTopology();
+        exp.make_ngram_divisor = divisor;
+        ExpPleMeta meta;
+        std::string err;
+        REQUIRE(ComputePleMeta(exp, /*stored_meta=*/{}, meta, err));
+        REQUIRE(err.empty());
+        return meta.padded_vocab;
+    };
+    int64_t total = 0;
+    const auto &c = qwen_moe_exp_test::ExpCfg();
+    const int heads = (c.ngram_size - 1) * c.heads_per_ngram;
+    for (int h = 0; h < heads; ++h)
+        total += FindNthPrimeAfter(c.ngram_vocab_size_base - 1, h + 1);
+    for (int divisor : {128, 512}) {
+        const int64_t padded = plan(divisor);
+        INFO("divisor " << divisor << " total " << total << " padded "
+                        << padded);
+        REQUIRE(padded % divisor == 0);
+        REQUIRE(padded >= total);
+        // The smallest multiple of the divisor covering the row total.
+        REQUIRE(padded - total < divisor);
+    }
+    REQUIRE(plan(128) != plan(512));
+}
+
+TEST_CASE("PLE row divisor and seed reach the loaded plan", "[qwen-exp-loader]")
+{
+    LoaderEnv env;
+    ExpPinnedWeights pw;
+    std::string err;
+    REQUIRE(LoadQwen4ExpDenseWeights(env.out.string(), pw, nullptr, err));
+    const auto &c = qwen_moe_exp_test::ExpCfg();
+    REQUIRE(pw.exp_top.make_ngram_divisor == 128);
+    REQUIRE(pw.exp_top.ple_seed == c.seed);
+    REQUIRE(pw.ple_meta.split_parts == c.split_ngram_parts);
+    REQUIRE(pw.ple_meta.padded_vocab % 128 == 0);
+    pw.Free();
+}

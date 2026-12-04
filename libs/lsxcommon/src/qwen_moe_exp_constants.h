@@ -58,6 +58,10 @@ inline constexpr int kPleHeads = (kPleNgramSize - 1) * kPleHeadsPerNgram;  // 16
 inline constexpr int kPleEmbedDim = 2560;                                  // == kHidden
 inline constexpr int kPleHeadDim = kPleEmbedDim / kPleHeads;               // 160
 inline constexpr int kPleSplitParts = 128;
+// The PLE row space is padded up to a multiple of the checkpoint's own
+// make_ngram_vocab_size_divisible_by. This is the qwen4_exp member's value;
+// the qwen4_moe member declares 512 in its own passport.
+inline constexpr int kPleRowDivisor = 128;
 inline constexpr int64_t kPleNgramVocabBase = 20000000;
 inline constexpr int64_t kPleSeed = 1234;
 inline constexpr int kPleConvKernel = 4;

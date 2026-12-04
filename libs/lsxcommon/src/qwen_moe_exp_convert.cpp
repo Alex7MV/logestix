@@ -78,6 +78,11 @@ bool check_frozen_geometry(const Qwen4ExpTopology &top, std::string &why)
     if (top.heads_per_ngram != kPleHeadsPerNgram) return bad("heads_per_ngram", top.heads_per_ngram, kPleHeadsPerNgram);
     if (top.ple_embed_dim != kPleEmbedDim) return bad("ple_embed_dim", top.ple_embed_dim, kPleEmbedDim);
     if (top.split_ngram_parts != kPleSplitParts) return bad("split_ngram_parts", top.split_ngram_parts, kPleSplitParts);
+    // The PLE row space is padded to a multiple of this, so a config that
+    // disagrees with the passport silently reads the wrong shard rows.
+    if (top.make_ngram_divisor != kPleRowDivisor)
+        return bad("make_ngram_vocab_size_divisible_by",
+                   top.make_ngram_divisor, kPleRowDivisor);
     for (int i = 0; i < top.num_layers; ++i) {
         const std::string want = (i % kFullAttnInterval == kFullAttnInterval - 1)
                                      ? "full_attention" : "linear_attention";
@@ -194,6 +199,12 @@ Qwen4ExpTopology ParseQwen4ExpConfig(const std::string &input_dir)
     top.ple_embed_dim = get_i(src, "ple_embed_dim", 0);
     top.ple_conv_kernel_size = get_i(src, "ple_conv_kernel_size", 4);
     top.split_ngram_parts = get_i(src, "split_ngram_parts", 128);
+    // Row-space inputs. The real checkpoints carry the divisor but no seed, so
+    // `seed` defaults to HF's 1234 (the fixtures declare it explicitly).
+    top.make_ngram_divisor =
+        get_i(src, "make_ngram_vocab_size_divisible_by", 128);
+    if (auto v = src["seed"].get_int64(); v.error() == simdjson::SUCCESS)
+        top.ple_seed = v.value();
     if (auto v = src["ngram_vocab_size_base"].get_int64();
         v.error() == simdjson::SUCCESS)
         top.ngram_vocab_size_base = v.value();
@@ -229,7 +240,6 @@ Qwen4ExpTopology ParseQwen4ExpConfig(const std::string &input_dir)
     }
     return top;
 }
-
 ParsedExpTensor classify_qwen4_exp_tensor(const std::string &name)
 {
     ParsedExpTensor r;
@@ -822,7 +832,7 @@ arrow::Status ConvertQwen38FlashNextModel(const std::string &input_dir,
     const bool has_ple = !ple_meta_records.empty();
     if (has_ple) {
         int64_t mult[3];
-        Splitmix64Multipliers(frozen::kPleSeed, 0, top.vocab_size,
+        Splitmix64Multipliers(top.ple_seed, 0, top.vocab_size,
                               top.ngram_size, mult);
         const int ple_heads = (top.ngram_size - 1) * top.heads_per_ngram;
         bool mult_ok = false, offs_ok = false, sizes_ok = false;
@@ -861,7 +871,7 @@ arrow::Status ConvertQwen38FlashNextModel(const std::string &input_dir,
         if (!mult_ok)
             return arrow::Status::Invalid(
                 "PLE layer_multipliers mismatch vs splitmix64(seed=",
-                frozen::kPleSeed, ")");
+                top.ple_seed, ")");
         if (!sizes_ok || !offs_ok)
             return arrow::Status::Invalid(
                 "PLE ngram prime table mismatch vs recomputation");
@@ -968,6 +978,9 @@ arrow::Status ConvertQwen38FlashNextModel(const std::string &input_dir,
           << ",\n  \"ple_conv_kernel_size\": " << top.ple_conv_kernel_size
           << ",\n  \"split_ngram_parts\": " << top.split_ngram_parts
           << ",\n  \"ngram_vocab_size_base\": " << top.ngram_vocab_size_base
+          << ",\n  \"make_ngram_vocab_size_divisible_by\": "
+          << top.make_ngram_divisor
+          << ",\n  \"ple_seed\": " << top.ple_seed
           << ",\n  \"ple_layer_ids\": ["
           << (top.ple_layer_ids.empty() ? -1 : top.ple_layer_ids[0]) << "]"
           << ",\n  \"output_gate_type\": \"" << top.output_gate_type << "\""

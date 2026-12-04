@@ -94,6 +94,14 @@ struct Qwen4ExpTopology {
     int indexer_budget = 2048, indexer_compress_ratio = 4;
     int ngram_size = 3, heads_per_ngram = 8, ple_embed_dim = 0;
     int ple_conv_kernel_size = 4, split_ngram_parts = 128;
+    // PLE row space. `make_ngram_divisor` is the checkpoint's own
+    // make_ngram_vocab_size_divisible_by (128 on qwen4_exp, 512 on qwen4_moe);
+    // `ple_seed` is the _build_layer_multipliers seed (the real checkpoints
+    // carry no `seed` key, so it stays HF's 1234 default unless a config says
+    // otherwise). Both were converter literals until 2026-12-04, which is
+    // invisible on the two members only because 160003584 divides by both.
+    int make_ngram_divisor = 128;
+    int64_t ple_seed = 1234;
     // output_gate_type: "sigmoid" (qwen4_exp default) vs "silu" (qwen3.5).
     // Drives the GDN RMSNormGated gate activation.
     std::string output_gate_type = "sigmoid";

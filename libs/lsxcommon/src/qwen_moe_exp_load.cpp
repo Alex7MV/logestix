@@ -114,6 +114,12 @@ bool ParseExpIndex(const std::filesystem::path &idx_path,
     exp.ple_embed_dim = gi("ple_embed_dim", 0);
     exp.ple_conv_kernel_size = gi("ple_conv_kernel_size", 4);
     exp.split_ngram_parts = gi("split_ngram_parts", 128);
+    // Both default to the qwen4_exp member's values, so an artifact written
+    // before 2026-12-04 (no such fields) loads unchanged.
+    exp.make_ngram_divisor = gi("make_ngram_vocab_size_divisible_by", 128);
+    if (auto v = root["ple_seed"].get_int64();
+        v.error() == simdjson::SUCCESS)
+        exp.ple_seed = v.value();
     if (auto v = root["ngram_vocab_size_base"].get_int64();
         v.error() == simdjson::SUCCESS)
         exp.ngram_vocab_size_base = v.value();
@@ -160,8 +166,11 @@ bool ParseExpIndex(const std::filesystem::path &idx_path,
     return true;
 }
 
-// Computes the PLE hash meta from config + checkpoint cross-check. Prefers
-// the stored meta.arrow values; hard-verifies both against recomputation.
+} // namespace
+
+// Out of the anonymous namespace: the load path and the decode-side lookup must
+// agree on this row space, so ComputePleMeta is declared in the header and a
+// host test pins the agreement without a GPU.
 bool ComputePleMeta(const Qwen4ExpTopology &exp,
                     const std::vector<TensorRecord> &stored_meta,
                     ExpPleMeta &meta, std::string &error)
@@ -171,11 +180,22 @@ bool ComputePleMeta(const Qwen4ExpTopology &exp,
         error = absl::StrCat("PLE head count out of range: ", heads);
         return false;
     }
+    if (exp.split_ngram_parts <= 0) {
+        error = absl::StrCat("PLE split_ngram_parts out of range: ",
+                             exp.split_ngram_parts);
+        return false;
+    }
+    if (exp.make_ngram_divisor <= 0) {
+        error = absl::StrCat("PLE make_ngram_divisor out of range: ",
+                             exp.make_ngram_divisor);
+        return false;
+    }
     meta.num_heads = heads;
     meta.head_dim = exp.ple_embed_dim > 0
         ? exp.ple_embed_dim / heads : 0;
     meta.context_len = exp.ngram_size - 1;
-    Splitmix64Multipliers(frozen::kPleSeed, 0, exp.vocab_size,
+    meta.split_parts = exp.split_ngram_parts;
+    Splitmix64Multipliers(exp.ple_seed, 0, exp.vocab_size,
                           exp.ngram_size, meta.multipliers);
     int64_t total = 0;
     for (int h = 0; h < heads; ++h) {
@@ -184,7 +204,9 @@ bool ComputePleMeta(const Qwen4ExpTopology &exp,
         meta.head_offsets[h] = total;
         total += meta.head_vocab_sizes[h];
     }
-    const int64_t divisor = 128;
+    // The checkpoint's own make_ngram_vocab_size_divisible_by, not a literal:
+    // qwen4_exp declares 128 and qwen4_moe declares 512.
+    const int64_t divisor = exp.make_ngram_divisor;
     meta.padded_vocab = (total + divisor - 1) / divisor * divisor;
 
     // Cross-check stored buffers when present (bit-exact requirement).
@@ -235,8 +257,6 @@ bool ComputePleMeta(const Qwen4ExpTopology &exp,
     }
     return true;
 }
-
-} // namespace
 
 void ExpLayerWeightsFree(ExpLayerWeights &lw)
 {
