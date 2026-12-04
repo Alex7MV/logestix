@@ -18,7 +18,56 @@
   "preferred_profile": "nvfp4",
   "profiles": {
     "nvfp4": {
-      "status": "not-built"
+      "status": "built",
+      "artifact": {
+        "sha256": "9e227555420dfc5f52c36c7fc37b3e063eb7bbd9c1c1d6b55f4bf0bd1ea3db2a",
+        "bytes": 1390968,
+        "tree_bytes": 61482460052,
+        "planes": 10576,
+        "store": "Qwen/Qwen4-35B-A3B/nvfp4",
+        "target": "nvidia:sm_120"
+      },
+      "codecs": [
+        "bf16",
+        "nvfp4",
+        "f32"
+      ],
+      "codec_mask": 34,
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 11751,
+          "text": "Paris",
+          "logits_hash": "10972152d52d82f0",
+          "date": "2026-12-04",
+          "device": "RTX 5090 32 GB (sm_120), CUDA 13.5"
+        },
+        "fsi": {
+          "result": "fail",
+          "cases": "2/3",
+          "date": "2026-12-04",
+          "failing_case": "FSI-TEST-02",
+          "reason": "symbolic vs numeric substitution at answer token 15; source margin at the fork 1.375 logits (Rate +26.000 vs 1 +24.625)"
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-04"
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-04"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-04"
+        }
+      },
+      "target": "nvidia:sm_120"
     }
   },
   "lifecycle_tu": [
