@@ -27,6 +27,7 @@ through the `Retired IDs` table in `open-tasks/README.md`.
 
 | model | file | state |
 |---|---|---|
+| qwen4-35b-a3b | [`qwen4-35b-a3b`](open-tasks/live/models/qwen4-35b-a3b.md) | `R1` FSI-02 red on a measured **1.375-logit** fork (symbolic vs numeric form; source `Rate` +26.000 vs engine `1` +24.625); the residual-plane placement was not attempted. `R2` the tool round-trip is red on a **0.000000** source top1-top2 margin. `R3` the declared 1 048 576-token window is not shipped (262 144 verified). Everything else green: SelfCheck Paris ×3 `10972152d52d82f0`, CODE 3/3, DET 3/3, MCP 3/3, **74.33 t/s** (58.44 bit-exact) with all 10 240 expert slots resident |
 | Beam-1.0-501B-A23B | [`beam-1.0-501b-a23b`](open-tasks/live/models/beam-1.0-501b-a23b.md) | `R8` FSI/CODE/DET are declared debt — the 934 GB source exceeds 750 GB of RAM; 1.61 t/s |
 
 | DeepSeek-V4-Pro-0813 | [`deepseek-v4-pro-0813`](open-tasks/live/models/deepseek-v4-pro-0813.md) | `R3` FSI-02 red: the model inlines the constants instead of the symbolic form; 0.77 t/s, host-store bound. `D5` attribution: H2D copy is **59.8 %** of the wall at 8.4 GB/s, and it is serialisation-bound (the drive does 27.4 GB/s concurrent, one reader 5.3 GB/s), so the host-expert backend SHOULD help this model most — adapter not written; `D6` carries the >RAM decision table. **Excluded from the logits-hash rule by operator decision 2026-12-02: its 899 GB tree is no longer on this host, so its 2026-12-01 pass cannot be re-hashed; declared per-profile debt instead** |
