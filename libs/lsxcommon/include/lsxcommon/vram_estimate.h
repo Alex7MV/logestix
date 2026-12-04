@@ -11,6 +11,11 @@ struct VramTensorInfo {
     std::string name;           // safetensors tensor name
     std::int64_t numel = 0;     // element count
     std::int64_t raw_bytes = 0; // original size: dtype_size * numel
+    // Output-channel count of a 2-D weight (shape[0]), 0 when unknown. A
+    // per-channel codec carries one companion value per ROW, so its size cannot
+    // be derived from `numel` alone: leave it 0 and the estimate cannot bill the
+    // scales, which is why every caller that can fill it does.
+    std::int64_t rows = 0;
 };
 
 // Memory residency class of a tensor in the converted model.
@@ -21,6 +26,11 @@ enum class VramTensorClass { Resident, RoutedExpert };
 struct VramTensorPolicy {
     bool (*is_nvfp4)(const std::string &name) = nullptr;
     VramTensorClass (*mem_class)(const std::string &name) = nullptr;
+    // Optional: the `int8-w8a16` plane (numel int8 codes + one fp32 scale per
+    // row, see int8_quant.h). Distinct from is_nvfp4 because the two cost
+    // different bytes; a tree holds one of them per tensor, so a policy that
+    // marks a tensor both is a caller bug (nvfp4 wins, the historical path).
+    bool (*is_int8)(const std::string &name) = nullptr;
     // Optional: tensors that also carry a second NVFP4 plane (the residual
     // w - dequant(base), see quantize_residual_tensor_gpu). They cost 2x the
     // NVFP4 bytes. Null -> no tensor has one.

@@ -172,15 +172,38 @@ TEST_CASE("the refusal names the profile and the pipeline", "[forge_profile]") {
     CHECK(why.find("qwen35moe") != std::string::npos);
 }
 
-TEST_CASE("only the four converters that take a profile consume one",
+TEST_CASE("only the converters that take a profile consume one",
           "[forge_profile]") {
     for (auto p : {Pipeline::kPhi, Pipeline::kDory, Pipeline::kCosmos,
-                   Pipeline::kQwenDense})
+                   Pipeline::kQwenDense, Pipeline::kGraniteSwitch})
         CHECK(PipelineConsumesProfile(p));
     for (auto p : {Pipeline::kQwen35Moe, Pipeline::kQwen36Moe, Pipeline::kGlm,
                    Pipeline::kKimi, Pipeline::kNemotron, Pipeline::kGeneric,
                    Pipeline::kGranite, Pipeline::kMuse})
         CHECK_FALSE(PipelineConsumesProfile(p));
+}
+
+TEST_CASE("granite-switch accepts int8-w8a16 and refuses a bf16 tree it cannot measure",
+          "[forge_profile]") {
+    // The family's converter learns the `int8-w8a16` encoding (per-channel INT8
+    // codes + f32 scale per row), which is the densest thing GA10x executes, so
+    // an Orin NX can run this checkpoint at all. Every other profile it already
+    // wrote stays accepted.
+    CHECK(ProfileRefusal(Pipeline::kGraniteSwitch, CodecProfile::kInt8W8A16).empty());
+    CHECK(ProfileRefusal(Pipeline::kGraniteSwitch, CodecProfile::kNvFp4).empty());
+    CHECK(ProfileRefusal(Pipeline::kGraniteSwitch, CodecProfile::kDefault).empty());
+
+    // `bf16` is the one profile the family does NOT implement, and the refusal
+    // must happen HERE — before a byte is read — rather than in the converter
+    // after the tree was half written. It is also not a silent capability gap: a
+    // bf16 tree of this checkpoint is ~17 GB, more than the 10.55 GiB pool of the
+    // board the profile ships for, so writing one would publish an artifact
+    // nobody can gate.
+    const std::string why =
+        ProfileRefusal(Pipeline::kGraniteSwitch, CodecProfile::kBf16);
+    CHECK_FALSE(why.empty());
+    CHECK(why.find("bf16") != std::string::npos);
+    CHECK(why.find("granite-switch") != std::string::npos);
 }
 
 // The FP8-passthrough families. DeepSeek-V4-Pro ships its MLA projections as

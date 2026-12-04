@@ -71,12 +71,19 @@ std::vector<lsx::storage::PlaneDecl> DeclaredPlanes(CodecProfile p,
                                                    bool fp8_passthrough = false);
 
 // True when the selected pipeline's converter takes a codec profile at all.
-// Exactly four families do (`ConvertPhiModel`, `ConvertDoryModel`,
-// `ConvertCosmosModel`, `ConvertQwenModel`); every other pipeline writes its
-// historical NVFP4 layout and IGNORES the flag. That asymmetry is why a profile
-// has to be refused for those pipelines before the conversion runs: the
-// converter would not fail, it would write a tree that disagrees with its label.
+// Exactly five families do (`ConvertPhiModel`, `ConvertDoryModel`,
+// `ConvertCosmosModel`, `ConvertQwenModel`, `ConvertGraniteSwitchModel`); every
+// other pipeline writes its historical NVFP4 layout and IGNORES the flag. That
+// asymmetry is why a profile has to be refused for those pipelines before the
+// conversion runs: the converter would not fail, it would write a tree that
+// disagrees with its label.
 bool PipelineConsumesProfile(Pipeline p);
+
+// True when the pipeline's converter implements THIS profile. A pipeline can
+// consume profiles and still implement only a subset of them: granite-switch
+// writes nvfp4 and int8-w8a16 but has no bf16 artifact contract, so a bf16
+// request is refused before any work rather than written and left unmetered.
+bool PipelineImplementsProfile(Pipeline p, CodecProfile resolved);
 
 // True when the pipeline preserves SOURCE F8_E4M3 dense planes verbatim instead
 // of quantizing them: DeepSeek-V4-Pro / V4.1 carry FP8 MLA projections with

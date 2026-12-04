@@ -146,6 +146,15 @@ void GraniteSwitchLayerWeights::Free()
     gate_up.res.Free();
     down.base.Free();
     down.res.Free();
+    // The stored (int8/bf16) planes live in their own arena: clearing the handles
+    // is enough once it is released, and the views must not outlive it.
+    for (auto *p : {&qkv, &o, &gate_up, &down})
+        p->dense = gemv::DenseWeight{};
+    if (d_arena_dense) {
+        cudaFree(d_arena_dense);
+        d_arena_dense = nullptr;
+        arena_bytes_dense = 0;
+    }
     if (d_arena) {
         cudaFree(d_arena);
         d_arena = nullptr;
@@ -170,6 +179,15 @@ void GraniteSwitchPinnedWeights::Free()
 {
     head.Free();  // non-owning view
     embed.Free();
+    // The stored (int8/bf16) edges: the handles are views into the arena, so they
+    // are cleared and the arena is what gets released.
+    head_dense = gemv::DenseWeight{};
+    embed_dense = gemv::DenseWeight{};
+    if (d_arena_dense) {
+        cudaFree(d_arena_dense);
+        d_arena_dense = nullptr;
+        arena_bytes_dense = 0;
+    }
     cudaFree(d_final_norm);
     d_final_norm = nullptr;
     final_norm_size = 0;
@@ -179,6 +197,18 @@ void GraniteSwitchPinnedWeights::Free()
 }
 
 namespace {
+
+// Device pool, printed at each stage of a load. On a Jetson the page cache of the
+// artifact files and the device allocations are one physical pool, so where a
+// load runs out is a measurement, not an inference from the tree size.
+void LogPool(const char *stage)
+{
+    std::size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
+        log::info(absl::StrCat("[granite_switch_load] pool at ", stage, ": ",
+                               free_b >> 20, " MiB free of ", total_b >> 20,
+                               " MiB"));
+}
 
 bool LoadLayer(const TensorBatchViews &raw, const TensorBatchViews *adapters,
                const DenseNvfp4BatchViews &nv,
@@ -260,7 +290,14 @@ bool LoadLayer(const TensorBatchViews &raw, const TensorBatchViews *adapters,
     cudaError_t e = RunUploadJobs(std::move(jobs), &lw.d_arena,
                                   &lw.arena_bytes, stream, ring, bytes_acc,
                                   nullptr);
-    if (e != cudaSuccess) return false;
+    if (e != cudaSuccess) {
+        // Named, not swallowed: a load that dies here used to print nothing at
+        // all, which is what made an out-of-memory a few layers in
+        // indistinguishable from a truncated artifact.
+        log::error(absl::StrCat("[granite_switch_load] norms/adapters upload "
+                                "failed: ", cudaGetErrorString(e)));
+        return false;
+    }
 
     struct Plane {
         const char *suffix;
@@ -275,7 +312,12 @@ bool LoadLayer(const TensorBatchViews &raw, const TensorBatchViews *adapters,
     for (const Plane &pl : planes) {
         e = UploadNvfp4Weight(FindNvfp4Suffix(nv, pl.suffix), pl.proj->base,
                               stream, ring, bytes_acc, nullptr);
-        if (e != cudaSuccess) return false;
+        if (e != cudaSuccess) {
+            log::error(absl::StrCat("[granite_switch_load] ", pl.suffix,
+                                    " nvfp4 plane failed: ",
+                                    cudaGetErrorString(e)));
+            return false;
+        }
         // FindNvfp4Suffix matches by SUFFIX, and "<name>.res" ends with
         // "<name>" only if the search string omits nothing — so the residual is
         // looked up with its own suffix rather than reusing the base's.
@@ -284,13 +326,71 @@ bool LoadLayer(const TensorBatchViews &raw, const TensorBatchViews *adapters,
         if (res != nullptr) {
             e = UploadNvfp4Weight(res, pl.proj->res, stream, ring, bytes_acc,
                                   nullptr);
-            if (e != cudaSuccess) return false;
+            if (e != cudaSuccess) {
+                log::error(absl::StrCat("[granite_switch_load] ", res_suffix,
+                                        " residual plane failed: ",
+                                        cudaGetErrorString(e)));
+                return false;
+            }
         }
     }
 
-    lw.loaded = lw.d_input_norm && lw.d_post_norm && lw.qkv.base.d_packed &&
-                lw.o.base.d_packed && lw.gate_up.base.d_packed &&
-                lw.down.base.d_packed;
+    // ── The stored (non-NVFP4) encoding ────────────────────────────────────
+    //
+    // An `int8-w8a16` tree holds I8 codes plus a `<name>.scale` F32 companion in
+    // the RAW batch and no `*_nvfp4.arrow` at all, so every upload above was a
+    // no-op and the projections must be read here. One shared helper picks the
+    // encoding the tree holds (AppendStoredPlaneJobs), so this family cannot
+    // disagree with phi/qwen/cosmos about what "stored" means.
+    {
+        std::vector<UploadJob> dense_jobs;
+        std::int64_t want_bytes = 0;
+        for (const Plane &pl : planes) {
+            const std::size_t before = dense_jobs.size();
+            fastload::AppendStoredPlaneJobs(raw, pl.suffix, &pl.proj->dense,
+                                            dense_jobs);
+            for (std::size_t i = before; i < dense_jobs.size(); ++i) {
+                const auto *t = dense_jobs[i].t;
+                if (!t) continue;
+                std::int64_t n = 1;
+                for (std::int64_t d = 0; d < t->rank; ++d) n *= t->shape[d];
+                want_bytes += n * (t->dtype == "F32" ? 4 : 1);
+            }
+            if (dense_jobs.size() == before)
+                log::error(absl::StrCat("[granite_switch_load] ", pl.suffix,
+                                        " has no stored plane in this tree"));
+        }
+        if (want_bytes > 0)
+            log::info(absl::StrCat("[granite_switch_load] stored planes: ",
+                                   dense_jobs.size(), " tensors, ",
+                                   want_bytes >> 20, " MiB to upload"));
+        if (!dense_jobs.empty()) {
+            std::string why;
+            e = RunUploadJobs(std::move(dense_jobs), &lw.d_arena_dense,
+                              &lw.arena_bytes_dense, stream, ring, bytes_acc,
+                              &why);
+            if (e != cudaSuccess) {
+                // The interesting failure on a Jetson: an int8 tree is ~8.7 GB of
+                // resident planes and the device pool is the same physical memory
+                // as the page cache, so this is where an over-subscribed load
+                // reports itself.
+                log::error(absl::StrCat(
+                    "[granite_switch_load] stored planes upload failed: ",
+                    cudaGetErrorString(e), " - ", why, " (dense arena ",
+                    lw.arena_bytes_dense >> 20, " MiB)"));
+                return false;
+            }
+        }
+    }
+
+    // A layer is loaded when its four projections are resident in EITHER
+    // encoding. Testing only d_packed is what once left every layer of a bf16
+    // tree marked incomplete while the weights were in fact on the device.
+    const auto resident = [](const GraniteSwitchProjection &p) {
+        return p.base.d_packed != nullptr || p.dense.valid();
+    };
+    lw.loaded = lw.d_input_norm && lw.d_post_norm && resident(lw.qkv) &&
+                resident(lw.o) && resident(lw.gate_up) && resident(lw.down);
     if (!lw.loaded)
         log::error("[granite_switch_load] layer weights incomplete");
     return lw.loaded;
@@ -327,7 +427,21 @@ bool LoadGraniteSwitchPinnedWeights(const std::string &output_root,
 
     fastload::StreamDrain drain{stream};
     PinnedStagingRing ring;
-    if (!ring.ok()) return false;
+    if (!ring.ok()) {
+        log::error("[granite_switch_load] pinned staging ring allocation failed");
+        return false;
+    }
+    // The pool this load actually has, reported before the first weight lands. On
+    // a Jetson the page cache of the artifact files and the device allocations are
+    // one physical pool, so "how much is left" is not derivable from the tree size
+    // and has to be measured.
+    {
+        std::size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
+            log::info(absl::StrCat("[granite_switch_load] device pool: ",
+                                   free_b >> 20, " MiB free of ", total_b >> 20,
+                                   " MiB"));
+    }
     std::uint64_t &bytes_acc = pw.resident_bytes;
     bytes_acc = 0;
 
@@ -367,6 +481,11 @@ bool LoadGraniteSwitchPinnedWeights(const std::string &output_root,
         }
     }
 
+    // ── Global edges: whichever encoding this tree keeps them in ───────────
+    //
+    // nvfp4 packs the tied table as nibbles; int8-w8a16 (and bf16) keep the
+    // checkpoint's own BF16 plane, which is also what the logits projection
+    // needs. Exactly one of the two exists per artifact.
     if (fs::exists(pinned_dir / "global_nvfp4.arrow")) {
         auto nv_res =
             LoadDenseNvfp4BatchViews(pinned_dir / "global_nvfp4.arrow");
@@ -381,50 +500,141 @@ bool LoadGraniteSwitchPinnedWeights(const std::string &output_root,
             pw.Free();
             return false;
         }
+        ReleaseFilePages(pinned_dir / "global_nvfp4.arrow");
+        nv_res->records.clear();
+    } else if (fs::exists(pinned_dir / "global.arrow")) {
+        // Scoped: the views must die before the pages can be released, and this
+        // file holds the largest single tensor of the tree.
+        {
+            auto raw_res = LoadTensorBatchViews(pinned_dir / "global.arrow");
+            if (!raw_res.ok()) {
+                log::error("[granite_switch_load] global.arrow read failed");
+                pw.Free();
+                return false;
+            }
+            const TensorView *emb = FindTensorSuffix(*raw_res, "embed_tokens.weight");
+            if (!emb || emb->rank != 2) {
+                log::error("[granite_switch_load] embed missing from global.arrow");
+                pw.Free();
+                return false;
+            }
+            std::vector<UploadJob> jobs;
+            fastload::AppendStoredPlaneJobs(*raw_res, "embed_tokens.weight",
+                                            &pw.embed_dense, jobs);
+            if (jobs.empty()) {
+                log::error(
+                    "[granite_switch_load] embed plane is neither I8 nor BF16");
+                pw.Free();
+                return false;
+            }
+            const cudaError_t e =
+                RunUploadJobs(std::move(jobs), &pw.d_arena_dense,
+                              &pw.arena_bytes_dense, stream, ring, bytes_acc,
+                              nullptr);
+            if (e != cudaSuccess) {
+                pw.Free();
+                return false;
+            }
+        }
+        ReleaseFilePages(pinned_dir / "global.arrow");
+        LogPool("dense embed uploaded");
     }
-    if (!pw.embed.d_packed) {
+
+    if (pw.embed.d_packed == nullptr && !pw.embed_dense.valid()) {
         log::error("[granite_switch_load] embed missing");
         pw.Free();
         return false;
     }
-    // Tied LM head: same matrix, scaled by 1/logits_scaling. The scale is a
-    // power of two, so folding it into global_scale is exact.
-    pw.head = pw.embed;
-    pw.head.global_scale =
-        pw.embed.global_scale / static_cast<float>(pw.top.logits_scaling);
-    pw.head.view_only = true;
+    if (pw.embed_dense.valid()) {
+        // Tied LM head over the dense table. logits_scaling cannot be folded into
+        // a `global_scale` here (there is none), so the arithmetic is applied to
+        // the logits row after the projection; the handle records that it is owed
+        // by keeping the checkpoint's scaling on the view.
+        pw.head_dense = pw.embed_dense;
+        log::info(absl::StrCat("[granite_switch_load] dense tied table: ",
+                               pw.embed_dense.rows, "x", pw.embed_dense.cols,
+                               " (logits scaling ",
+                               static_cast<int>(pw.top.logits_scaling), ")"));
+    } else {
+        // Tied LM head: same matrix, scaled by 1/logits_scaling. The scale is a
+        // power of two here, so folding it into global_scale is exact.
+        pw.head = pw.embed;
+        pw.head.global_scale =
+            pw.embed.global_scale / static_cast<float>(pw.top.logits_scaling);
+        pw.head.view_only = true;
+    }
 
     pw.layers.resize(static_cast<size_t>(pw.top.num_layers));
     for (int l = 0; l < pw.top.num_layers; ++l) {
         auto raw_path = pinned_dir / absl::StrCat("layer_", l, ".arrow");
         auto nv_path = pinned_dir / absl::StrCat("layer_", l, "_nvfp4.arrow");
         auto ad_path = pinned_dir / absl::StrCat("layer_", l, "_adapters.arrow");
-        if (!fs::exists(raw_path) || !fs::exists(nv_path)) {
-            log::error("[granite_switch_load] missing layer " + std::to_string(l));
+        // The raw batch is present in EVERY tree (norms, adapters, and the int8
+        // codes); the nvfp4 batch only in an nvfp4 tree.
+        if (!fs::exists(raw_path)) {
+            log::error("[granite_switch_load] missing layer " +
+                       std::to_string(l));
             pw.Free();
             return false;
         }
-        auto raw = LoadTensorBatchViews(raw_path);
-        auto nv = LoadDenseNvfp4BatchViews(nv_path);
-        if (!raw.ok() || !nv.ok()) {
-            pw.Free();
-            return false;
-        }
-        TensorBatchViews ad;
-        if (fs::exists(ad_path)) {
-            auto ad_res = LoadTensorBatchViews(ad_path);
-            if (!ad_res.ok()) {
+        // The batches live in this inner scope ON PURPOSE. On a Jetson the page
+        // cache and the device pool are one physical memory, so each layer's
+        // file pages must go back before the next layer allocates — and a page
+        // that is still MAPPED cannot be handed back. Closing the scope first is
+        // what makes the release below take effect; calling it with the views
+        // alive is the mistake the qwen3.5-9b load made on 2026-12-02, which
+        // `tests/test_schema_views.cpp` now pins and which cost that model ~5 GiB
+        // of ceiling here.
+        bool layer_ok = false;
+        {
+            auto raw = LoadTensorBatchViews(raw_path);
+            if (!raw.ok()) {
+                log::error(absl::StrCat("[granite_switch_load] layer ", l,
+                                        " raw batch unreadable"));
                 pw.Free();
                 return false;
             }
-            ad = std::move(*ad_res);
-        }
-        if (!LoadLayer(*raw, fs::exists(ad_path) ? &ad : nullptr, *nv, pw.top,
-                       pw.layers[static_cast<size_t>(l)], stream, ring,
-                       bytes_acc)) {
+            DenseNvfp4BatchViews nv;
+            if (fs::exists(nv_path)) {
+                auto nv_res = LoadDenseNvfp4BatchViews(nv_path);
+                if (!nv_res.ok()) {
+                    log::error(absl::StrCat("[granite_switch_load] layer ", l,
+                                            " nvfp4 batch unreadable"));
+                    pw.Free();
+                    return false;
+                }
+                nv = std::move(*nv_res);
+            } else if (pw.top.codec_profile == "nvfp4") {
+                // An index that claims nvfp4 with no nvfp4 batch is a truncated
+                // tree, not an int8 one: name it instead of failing later on
+                // empty handles.
+                log::error(absl::StrCat("[granite_switch_load] layer ", l,
+                                        " is absent from an nvfp4 tree"));
+                pw.Free();
+                return false;
+            }
+            TensorBatchViews ad;
+            if (fs::exists(ad_path)) {
+                auto ad_res = LoadTensorBatchViews(ad_path);
+                if (!ad_res.ok()) {
+                    log::error(absl::StrCat("[granite_switch_load] layer ", l,
+                                            " adapter batch unreadable"));
+                    pw.Free();
+                    return false;
+                }
+                ad = std::move(*ad_res);
+            }
+            layer_ok = LoadLayer(*raw, fs::exists(ad_path) ? &ad : nullptr, nv,
+                                 pw.top, pw.layers[static_cast<size_t>(l)],
+                                 stream, ring, bytes_acc);
+        }   // <- the mappings die here, so the release below can drop the pages
+        if (!layer_ok) {
             pw.Free();
             return false;
         }
+        ReleaseFilePages(raw_path);
+        if (fs::exists(nv_path)) ReleaseFilePages(nv_path);
+        if (fs::exists(ad_path)) ReleaseFilePages(ad_path);
     }
 
     pw.resident_bytes = bytes_acc;

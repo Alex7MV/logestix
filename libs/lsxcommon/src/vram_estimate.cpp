@@ -49,10 +49,22 @@ VramProfile EstimateVram(const std::vector<VramTensorInfo> &tensors,
     for (const auto &t : tensors) {
         const bool quantized =
             policy.is_nvfp4 && policy.is_nvfp4(t.name);
-        std::uint64_t bytes = quantized
-            ? static_cast<std::uint64_t>(
-                  Nvfp4ConvertedBytes(t.numel, geom.nvfp4_scale_block))
-            : static_cast<std::uint64_t>(t.raw_bytes);
+        // One encoding per tensor. int8 codes are one byte per element plus one
+        // fp32 per output row; a residual plane belongs to the NVFP4 arithmetic
+        // only, so `quantized` (nvfp4) is what gates it below.
+        const bool int8_quantized = !quantized && policy.is_int8 &&
+                                    policy.is_int8(t.name);
+        std::uint64_t bytes;
+        if (int8_quantized) {
+            bytes = static_cast<std::uint64_t>(t.numel) +
+                    static_cast<std::uint64_t>(t.rows > 0 ? t.rows : 0) *
+                        sizeof(float);
+        } else if (quantized) {
+            bytes = static_cast<std::uint64_t>(
+                Nvfp4ConvertedBytes(t.numel, geom.nvfp4_scale_block));
+        } else {
+            bytes = static_cast<std::uint64_t>(t.raw_bytes);
+        }
         // Residual planes are full NVFP4 records of the same shape: one extra
         // record per plane. `residual_planes` defaults to 1, which is the
         // historical doubling — a policy that does not state a depth keeps the

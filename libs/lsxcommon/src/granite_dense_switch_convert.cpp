@@ -16,6 +16,7 @@
 #include <absl/strings/str_format.h>
 
 #include "lsxcommon/converter.h"
+#include "lsxcommon/int8_quant.h"
 #include "lsxcommon/log.h"
 #include "lsxcommon/model_integrity.h"
 #include "lsxcommon/safetensors.h"
@@ -241,6 +242,17 @@ GraniteSwitchTopology load_granite_switch_topology(
         if (root["model"].get_string().get(name) == simdjson::SUCCESS)
             top.model_name.assign(name);
     }
+    {
+        // The encoding and the residual placement, as the builder wrote them. A
+        // tree converted before these fields existed is nvfp4 with the measured
+        // attention-plane placement, which is what the struct already defaults to
+        // — so an absent field keeps describing the historical artifact.
+        std::string_view s;
+        if (root["codec_profile"].get_string().get(s) == simdjson::SUCCESS)
+            top.codec_profile.assign(s);
+        if (root["residual"].get_string().get(s) == simdjson::SUCCESS)
+            top.residual.assign(s);
+    }
     auto get_int_array = [&](const char *k, std::vector<int> &out) {
         out.clear();
         simdjson::ondemand::array arr;
@@ -345,7 +357,8 @@ arrow::Status WriteGraniteSwitchModelIndex(
       << ",\n  \"logits_scaling\": " << top.logits_scaling
       << ",\n  \"tie_word_embeddings\": "
       << (top.tie_word_embeddings ? "true" : "false")
-      << ",\n  \"residual\": \"" << ResidualPlaneTag() << "\""
+      << ",\n  \"codec_profile\": \"" << top.codec_profile << "\""
+      << ",\n  \"residual\": \"" << top.residual << "\""
       << ",\n  \"num_adapters\": " << top.num_adapters
       << ",\n  \"adapter_names\": " << str_array(top.adapter_names)
       << ",\n  \"adapter_ranks\": " << int_array(top.adapter_ranks)
@@ -545,9 +558,24 @@ bool AllZeroBf16(const std::vector<uint8_t> &data)
 } // namespace
 
 arrow::Status ConvertGraniteSwitchModel(const std::string &input_path,
-                                        const std::string &output_root)
+                                        const std::string &output_root,
+                                        lsxcommon::CodecProfile profile)
 {
     namespace fs = std::filesystem;
+    // ONE branch for the weight encoding (design §2.6). The two encodings differ
+    // in what a BASE projection becomes; the embedding stays the family's own
+    // BF16 plane under every profile (it is also the LM head and the gather
+    // table), and the residual plane belongs to the NVFP4 arithmetic only.
+    const bool nvfp4_weights = lsxcommon::ProfileUsesNvfp4Weights(profile);
+    const bool int8_weights = profile == lsxcommon::CodecProfile::kInt8W8A16;
+    if (!nvfp4_weights && !int8_weights)
+        return arrow::Status::Invalid(
+            "codec profile '", lsxcommon::CodecProfileName(profile),
+            "' is not implemented for the granite-switch pipeline");
+    lsxcommon::log::info(absl::StrFormat(
+        "granite-switch conversion: codec profile '%s' (%s weights)",
+        lsxcommon::CodecProfileName(profile),
+        nvfp4_weights ? "NVFP4-packed" : "int8 per-channel"));
     auto model = scan_directory(input_path);
     if (model.shards.empty())
         return arrow::Status::Invalid("no safetensors shards found in ",
@@ -670,6 +698,17 @@ arrow::Status ConvertGraniteSwitchModel(const std::string &input_path,
                 return arrow::Status::IOError("failed to read ", t.name);
 
             if (p.kind == K2::Embed) {
+                // The tied embedding is also the LM head and the gather table.
+                // Under `int8-w8a16` it stays the checkpoint's own BF16 plane:
+                // per-channel int8 on a gather buys no bytes worth having (one
+                // row is read per token) and the logits projection then reads a
+                // plain dense table. Under nvfp4 it is packed, as it always was.
+                if (int8_weights) {
+                    global_raw.push_back(
+                        {t.name, t.dtype, t.shape, std::move(data)});
+                    ++total_pinned;
+                    continue;
+                }
                 DenseNvfp4Record r;
                 r.name = t.name;
                 r.shape = t.shape;
@@ -703,6 +742,33 @@ arrow::Status ConvertGraniteSwitchModel(const std::string &input_path,
                 ++total_pinned;
                 continue;
             }
+            if (int8_weights && granite_switch_tensor_is_nvfp4(p.kind)) {
+                // `int8-w8a16`: I8 codes + one F32 scale per output row, as a
+                // sibling record in the same PinnedSchema file (the arithmetic is
+                // lsxcommon/int8_quant.h). No residual plane: the residual exists
+                // to recover 4-bit body error, and 8-bit codes do not need it.
+                TensorRecord r;
+                r.name = NvName(t.name);
+                r.dtype = "I8";
+                r.shape = t.shape;
+                std::vector<uint8_t> scale_bytes;
+                if (!int8q::QuantizeWeightToPlane(data.data(), t.numel(),
+                                                 t.dtype, t.shape, r.data,
+                                                 scale_bytes))
+                    return arrow::Status::IOError(
+                        "int8 quantisation failed for ", t.name);
+                TensorRecord srec;
+                srec.name = r.name + ".scale";
+                srec.dtype = "F32";
+                srec.shape = {t.shape[0]};
+                srec.data = std::move(scale_bytes);
+                raw_by_layer[p.layer].push_back(std::move(r));
+                raw_by_layer[p.layer].push_back(std::move(srec));
+                // The codes and their scale are one logical tensor: the record
+                // count must not claim one plane where the tree holds a pair.
+                total_pinned += 2;
+                continue;
+            }
             DenseNvfp4Record r;
             r.name = NvName(t.name);
             r.shape = t.shape;
@@ -711,7 +777,8 @@ arrow::Status ConvertGraniteSwitchModel(const std::string &input_path,
                                           nullptr, t.shape, {}, r.packed,
                                           r.scales, r.global_scale))
                 return arrow::Status::IOError("quantize failed: ", t.name);
-            const bool want_residual = kResidualPlane != ResidualPlane::kNone &&
+            const bool want_residual = nvfp4_weights &&
+                                       kResidualPlane != ResidualPlane::kNone &&
                                        ResidualCovers(p.kind);
             if (want_residual) {
                 // Second plane: w - dequant(base), decoded as one more GEMV with
@@ -840,23 +907,35 @@ arrow::Status ConvertGraniteSwitchModel(const std::string &input_path,
         std::vector<VramTensorInfo> inv;
         for (auto &shard : model.shards)
             for (auto &t : shard.tensors)
-                inv.push_back({t.name, t.numel(), t.byte_size()});
-        top.vram = EstimateVram(
-            inv,
-            {+[](const std::string &n) {
-                 return granite_switch_tensor_is_nvfp4(
-                     classify_granite_switch_tensor(n).kind);
-             },
-             // The residual plane doubles exactly the tensors that carry one, so
-             // the profile must know the placement. Without this the 8B's attn
-             // build advertised the 4-bit-only min_bytes (5.51 GB) and the
-             // governor would have under-requested by the plane's ~0.9 GB.
-             nullptr,
-             +[](const std::string &n) {
-                 return ResidualCovers(classify_granite_switch_tensor(n).kind);
-             }},
-            vg);
+                inv.push_back({t.name, t.numel(), t.byte_size(),
+                               t.shape.empty() ? 0 : t.shape[0]});
+        // One encoding per tree, and the estimate follows it: int8 codes cost
+        // numel + 4 bytes per output row, NVFP4 nibbles cost numel/2 + numel/16.
+        VramTensorPolicy policy;
+        policy.is_nvfp4 = +[](const std::string &n) {
+            return granite_switch_tensor_is_nvfp4(
+                classify_granite_switch_tensor(n).kind);
+        };
+        // The residual plane doubles exactly the tensors that carry one, so the
+        // profile must know the placement. Without this the 8B's attn build
+        // advertised the 4-bit-only min_bytes (5.51 GB) and the governor would
+        // have under-requested by the plane's ~0.9 GB.
+        if (nvfp4_weights) {
+            policy.has_residual = +[](const std::string &n) {
+                return ResidualCovers(classify_granite_switch_tensor(n).kind);
+            };
+        } else {
+            policy.is_int8 = policy.is_nvfp4;   // same set of linear projections
+        }
+        top.vram = EstimateVram(inv, policy, vg);
     }
+
+    // What this tree actually holds, recorded beside the geometry so a reader (and
+    // the loader's log) does not have to infer the encoding from file names.
+    top.codec_profile = lsxcommon::CodecProfileName(profile);
+    top.residual = (nvfp4_weights && kResidualPlane != ResidualPlane::kNone)
+                       ? ResidualPlaneTag()
+                       : "none";
 
     ARROW_RETURN_NOT_OK(WriteGraniteSwitchModelIndex(output_root, top));
 

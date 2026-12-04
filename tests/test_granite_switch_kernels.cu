@@ -1,6 +1,7 @@
 #include <catch2/catch_all.hpp>
 
 #include <lsxcommon/granite_dense_switch_inference.h>
+#include <lsxcommon/lsx_weight_gemm.h>
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -178,4 +179,112 @@ TEST_CASE("granite-switch rope and attention", "[granite_switch][kernels]")
             }
         }
     cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dout);
+}
+
+// ── The encoding a projection is stored in ────────────────────────────────
+//
+// The family's decode calls ONE entry point (`RunWeightGemm`, the model-neutral
+// dispatcher) so a tree's storage encoding never leaks into the layer body. These
+// cases pin the half the int8-w8a16 profile relies on: a per-channel INT8 plane
+// with a f32 scale per output row produces `sum_k (code*scale) * x`, at the decode
+// step (seq 1) and above it, and an incomplete projection fails loudly instead of
+// reading a null plane.
+
+TEST_CASE("granite-switch int8 projection matches the dequantized reference",
+          "[granite_switch][kernels]")
+{
+    const int K = 32, N = 12;
+
+    std::vector<float> w(static_cast<size_t>(N) * K), x(3 * K);
+    // Cast to a SIGNED type: `(i % 17) - 8` on a size_t underflows to ~1.8e19 and
+    // produces weights whose scales are 7e15, which is a fixture bug that looks
+    // exactly like a broken kernel.
+    for (int i = 0; i < N * K; ++i) w[static_cast<size_t>(i)] = 0.05f * ((i % 17) - 8);
+    for (int i = 0; i < 3 * K; ++i) x[static_cast<size_t>(i)] = 0.01f * ((i % 11) - 5);
+
+    // Quantize exactly as the converter does (scale = max_abs_row / 127).
+    std::vector<int8_t> q(w.size());
+    std::vector<float> scale(N);
+    for (int n = 0; n < N; ++n) {
+        float max_abs = 0.0f;
+        for (int k = 0; k < K; ++k)
+            max_abs = std::max(max_abs, std::fabs(w[n * K + k]));
+        scale[n] = max_abs == 0.0f ? 0.0f : max_abs / 127.0f;
+        for (int k = 0; k < K; ++k) {
+            const float v = scale[n] == 0.0f ? 0.0f : w[n * K + k] / scale[n];
+            const float r = std::nearbyint(v);
+            q[n * K + k] = static_cast<int8_t>(
+                std::max(-127.0f, std::min(127.0f, r)));
+        }
+    }
+
+    int8_t *dq = Dev(q);
+    float *ds = Dev(scale);
+    auto hx = H(x);
+    __half *dx = Dev(hx);
+
+    for (int seq : {1, 3}) {
+        INFO("seq " << seq);
+        __half *dy = nullptr;
+        REQUIRE(cudaMalloc(&dy, static_cast<size_t>(seq) * N * sizeof(__half)) ==
+                cudaSuccess);
+        lsxcommon::gemv::DenseWeight dense;
+        dense.d_data = dq;
+        dense.rows = N;
+        dense.cols = K;
+        dense.dtype = lsxcommon::gemv::LxDtype::kI8;
+        dense.d_scale = ds;
+        // A tree holds one encoding: the NVFP4 handle is empty here, exactly as
+        // the loader leaves it on an int8 artifact.
+        const lsxcommon::lsx_nvfp4::LsxNvfp4Weight nv{};
+        const auto e = lsxcommon::RunWeightGemm(
+            0, dx, nv, dense, dy, {seq, K, N});
+        REQUIRE(e == cudaSuccess);
+        auto got = Host(dy, static_cast<size_t>(seq) * N);
+        for (int t = 0; t < seq; ++t)
+            for (int n = 0; n < N; ++n) {
+                double ref = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    // The int8 plane's own value, not the fp32 original: the
+                    // reference dequantizes first, so this compares the KERNEL
+                    // against the storage contract, not against the source.
+                    const double wq =
+                        static_cast<double>(q[n * K + k]) * scale[n];
+                    ref += wq * static_cast<double>(x[t * K + k]);
+                }
+                // fp32 accumulate, one rounding to fp16 at the end.
+                CHECK(F(got[t * N + n]) ==
+                      Catch::Approx(ref).margin(std::fabs(ref) * 1e-3 + 1e-3));
+            }
+        cudaFree(dy);
+    }
+
+    // Neither encoding: a projection the loader never filled must not silently
+    // produce zeros, which is what a GEMV over a null pointer would look like.
+    {
+        __half out{};
+        lsxcommon::gemv::DenseWeight absent;
+        const lsxcommon::lsx_nvfp4::LsxNvfp4Weight nv{};
+        CHECK(lsxcommon::RunWeightGemm(0, dx, nv, absent, &out, {1, K, N}) ==
+              cudaErrorNotSupported);
+    }
+
+    // Codes without scales is the half-armed plane: it must be refused rather
+    // than multiply by a garbage scale.
+    {
+        __half *dy = nullptr;
+        REQUIRE(cudaMalloc(&dy, static_cast<size_t>(N) * sizeof(__half)) ==
+                cudaSuccess);
+        lsxcommon::gemv::DenseWeight half;
+        half.d_data = dq;
+        half.rows = N;
+        half.cols = K;
+        half.dtype = lsxcommon::gemv::LxDtype::kI8;   // d_scale left null
+        const lsxcommon::lsx_nvfp4::LsxNvfp4Weight nv{};
+        CHECK(lsxcommon::RunWeightGemm(0, dx, nv, half, dy, {1, K, N}) ==
+              cudaErrorNotSupported);
+        cudaFree(dy);
+    }
+
+    cudaFree(dq); cudaFree(ds); cudaFree(dx);
 }

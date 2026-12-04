@@ -1,6 +1,7 @@
 #include <catch2/catch_all.hpp>
 
 #include <lsxcommon/granite_dense_switch_convert.h>
+#include <lsxcommon/int8_quant.h>
 #include <lsxcommon/schema.h>
 
 #include "nvfp4_scale.h"
@@ -236,6 +237,206 @@ TEST_CASE("granite-switch converter builds the pinned layout",
     CHECK(Contains(rn, "model.norm.weight"));
     CHECK(Contains(rn, "model.switch.codebook"));
 
+    remove_all(tmp);
+}
+
+TEST_CASE("granite-switch converts to int8-w8a16 as per-row codes and scales",
+          "[granite_switch][convert]")
+{
+    // The `int8-w8a16` profile: symmetric per-output-channel INT8 weights with a
+    // FP32 scale companion per row, activations untouched (BF16/FP16). It is the
+    // densest encoding GA10x executes natively — sm_86/sm_87 have no FP4 and no
+    // FP8 tensor core — so a Jetson Orin NX can only run this checkpoint through
+    // it. The arithmetic is `lsxcommon/int8_quant.h`; what this case owns is that
+    // the CONVERTER writes exactly that pair, on exactly the linear projections,
+    // and nothing NVFP4-shaped.
+    using namespace std::filesystem;
+    auto tmp = temp_directory_path() / "granite_switch_int8";
+    remove_all(tmp);
+    create_directories(tmp);
+    gswtest::BuildConverted(tmp);
+    copy_file(TOKENIZER_TEST_DATA_DIR "/synthetic_tok.json",
+              tmp / "tokenizer.json");
+
+    REQUIRE(ConvertGraniteSwitchModel(tmp.string(), tmp.string(),
+                                      lsxcommon::CodecProfile::kInt8W8A16)
+                .ok());
+
+    const auto pinned = tmp / "pinned";
+
+    // No NVFP4 plane anywhere: an artifact that carried nibbles would be
+    // unloadable on the silicon this profile exists for.
+    CHECK_FALSE(exists(pinned / "global_nvfp4.arrow"));
+    CHECK_FALSE(exists(pinned / "layer_0_nvfp4.arrow"));
+    CHECK_FALSE(exists(pinned / "layer_1_nvfp4.arrow"));
+
+    // The four linear projections per layer: an I8 code plane plus its F32
+    // scale companion, named `<record>.scale`.
+    {
+        auto raw = lsxcommon::LoadTensorBatchViews(pinned / "layer_0.arrow");
+        REQUIRE(raw.ok());
+        const struct {
+            const char *suffix;
+            int rows;   // N: output features
+            int cols;   // K: input features
+        } want[] = {
+            {"self_attn.qkv_proj.weight", gswtest::QOut() + 2 * gswtest::KVOut(),
+             gswtest::Cfg().hidden_size},
+            {"self_attn.o_proj.weight", gswtest::Cfg().hidden_size,
+             gswtest::QOut()},
+            {"shared_mlp.gate_up_proj.weight",
+             2 * gswtest::Cfg().intermediate_size, gswtest::Cfg().hidden_size},
+            {"shared_mlp.down_proj.weight", gswtest::Cfg().hidden_size,
+             gswtest::Cfg().intermediate_size},
+        };
+        for (const auto &w : want) {
+            const std::string base = std::string("model.layers.0.") + w.suffix;
+            INFO(base);
+            const lsxcommon::TensorView *q = nullptr;
+            const lsxcommon::TensorView *s = nullptr;
+            for (const auto &t : raw->tensors) {
+                if (t.name == base) q = &t;
+                if (t.name == base + ".scale") s = &t;
+            }
+            REQUIRE(q != nullptr);
+            REQUIRE(s != nullptr);
+            CHECK(q->dtype == "I8");
+            REQUIRE(q->rank == 2);
+            CHECK(q->shape[0] == w.rows);
+            CHECK(q->shape[1] == w.cols);
+            CHECK(q->bytes == static_cast<size_t>(w.rows) * w.cols);
+            // The companion is one fp32 per OUTPUT row; a mismatch here is codes
+            // multiplied by a reinterpreted garbage scale at decode time.
+            CHECK(s->dtype == "F32");
+            REQUIRE(s->rank == 1);
+            CHECK(s->shape[0] == w.rows);
+            CHECK(s->bytes == static_cast<size_t>(w.rows) * sizeof(float));
+        }
+        // No residual plane: 8-bit codes do not need one, and writing one would
+        // cost the bytes the profile exists to save.
+        for (const auto &t : raw->tensors)
+            CHECK(std::string(t.name).find(".res") == std::string::npos);
+    }
+
+    // The tied embedding stays a BF16 plane (it is also the LM head and the
+    // gather table): per-channel int8 on a gather buys nothing and the logits
+    // projection needs a dense table to read.
+    {
+        auto g = lsxcommon::LoadTensorBatchViews(pinned / "global.arrow");
+        REQUIRE(g.ok());
+        const lsxcommon::TensorView *e = nullptr;
+        for (const auto &t : g->tensors)
+            if (t.name == "model.embed_tokens.weight") e = &t;
+        REQUIRE(e != nullptr);
+        CHECK(e->dtype == "BF16");
+        REQUIRE(e->rank == 2);
+        CHECK(e->shape[0] == gswtest::Cfg().vocab_size);
+        CHECK(e->shape[1] == gswtest::Cfg().hidden_size);
+    }
+
+    // The adapter planes are unchanged by the profile: LoRA ranks are tiny and
+    // stay BF16 whatever the base encoding is.
+    CHECK(exists(pinned / "layer_0_adapters.arrow"));
+
+    remove_all(tmp);
+}
+
+TEST_CASE("granite-switch int8 codes reconstruct within the documented bound",
+          "[granite_switch][convert]")
+{
+    // The profile's contract is the one int8_quant.h states:
+    //   |dequant(q) - w| <= max_abs_row * (1/254 + 2^-23)
+    // per element. Asserting it here (rather than "some error exists") is what
+    // makes a wrong scale plane — a scale taken from the wrong axis, or from the
+    // neighbouring row — fail as a bound violation instead of as a slightly
+    // worse model no gate can distinguish.
+    using namespace std::filesystem;
+    auto tmp = temp_directory_path() / "granite_switch_int8_err";
+    remove_all(tmp);
+    create_directories(tmp);
+    auto tensors = gswtest::BuildModel();
+    gswtest::WriteSafetensors(tmp, "model.safetensors", tensors);
+    gswtest::WriteConfig(tmp);
+    copy_file(TOKENIZER_TEST_DATA_DIR "/synthetic_tok.json",
+              tmp / "tokenizer.json");
+    REQUIRE(ConvertGraniteSwitchModel(tmp.string(), tmp.string(),
+                                      lsxcommon::CodecProfile::kInt8W8A16)
+                .ok());
+
+    auto raw =
+        lsxcommon::LoadTensorBatchViews(tmp / "pinned" / "layer_0.arrow");
+    REQUIRE(raw.ok());
+    const std::string base =
+        "model.layers.0.self_attn.qkv_proj.weight";
+    const lsxcommon::TensorView *q = nullptr;
+    const lsxcommon::TensorView *s = nullptr;
+    for (const auto &t : raw->tensors) {
+        if (t.name == base) q = &t;
+        if (t.name == base + ".scale") s = &t;
+    }
+    REQUIRE(q != nullptr);
+    REQUIRE(s != nullptr);
+    const auto src = SourceBf16(tensors, SourceNameFor(base));
+    REQUIRE(!src.empty());
+
+    const int rows = static_cast<int>(q->shape[0]);
+    const int cols = static_cast<int>(q->shape[1]);
+    REQUIRE(src.size() == static_cast<size_t>(rows) * cols);
+    const float *scale = reinterpret_cast<const float *>(s->data);
+
+    double worst_ratio = 0.0;   // |err| / max_abs_row
+    for (int r = 0; r < rows; ++r) {
+        float max_abs = 0.0f;
+        for (int c = 0; c < cols; ++c)
+            max_abs = std::max(
+                max_abs, std::fabs(src[static_cast<size_t>(r) * cols + c]));
+        if (max_abs == 0.0f) continue;
+        const float bound = lsxcommon::int8q::Int8MaxAbsErrorBound(max_abs);
+        for (int c = 0; c < cols; ++c) {
+            const int8_t code =
+                reinterpret_cast<const int8_t *>(q->data)[r * cols + c];
+            const float dq = static_cast<float>(code) * scale[r];
+            const float err =
+                std::fabs(dq - src[static_cast<size_t>(r) * cols + c]);
+            INFO("row " << r << " col " << c << " err " << err << " bound "
+                        << bound);
+            CHECK(err <= bound);
+            worst_ratio = std::max(worst_ratio,
+                                   static_cast<double>(err) / max_abs);
+        }
+        // -128 is never produced: the codes are symmetric around zero, which is
+        // what lets the dequant be a bare multiply (int8_quant.h).
+        for (int c = 0; c < cols; ++c)
+            CHECK(reinterpret_cast<const int8_t *>(q->data)[r * cols + c] !=
+                  -128);
+    }
+    CHECK(worst_ratio > 0.0);          // something was actually quantized
+    CHECK(worst_ratio <= 1.0 / 254.0 + 1e-6);
+
+    remove_all(tmp);
+}
+
+TEST_CASE("the flagless granite-switch conversion is still nvfp4",
+          "[granite_switch][convert]")
+{
+    // One profile branch must not move the historical one: every existing
+    // artifact and gate of this family was produced by the flagless call, and its
+    // numbers are only comparable while that call keeps writing nibbles.
+    using namespace std::filesystem;
+    auto tmp = temp_directory_path() / "granite_switch_default_profile";
+    remove_all(tmp);
+    create_directories(tmp);
+    gswtest::BuildConverted(tmp);
+    copy_file(TOKENIZER_TEST_DATA_DIR "/synthetic_tok.json",
+              tmp / "tokenizer.json");
+    REQUIRE(ConvertGraniteSwitchModel(tmp.string(), tmp.string()).ok());
+    CHECK(exists(tmp / "pinned" / "global_nvfp4.arrow"));
+    CHECK(exists(tmp / "pinned" / "layer_0_nvfp4.arrow"));
+    // Nibbles, not codes: the historical layout is NVFP4 and the residual plane
+    // of the measured placement still rides on top of it.
+    const auto names = DenseNvfp4NamesIn(tmp / "pinned" / "layer_0_nvfp4.arrow");
+    CHECK(Contains(names, "model.layers.0.self_attn.qkv_proj.weight"));
+    CHECK(Contains(names, "model.layers.0.self_attn.qkv_proj.weight.res"));
     remove_all(tmp);
 }
 

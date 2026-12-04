@@ -336,3 +336,46 @@ TEST_CASE("Residual stack depth scales the NVFP4 bytes", "[vram]")
         CHECK(v.max_bytes == one_plane + 37748736ull);
     }
 }
+
+TEST_CASE("the int8-w8a16 plane is numel codes plus one fp32 scale per row",
+          "[vram]")
+{
+    // The profile stores a 2-D weight as `rows*cols` int8 codes plus `rows` fp32
+    // scales (lsxcommon/int8_quant.h). The estimate must say so: reporting the
+    // SOURCE bytes for an int8 tree over-books a Jetson Orin NX's 10.55 GiB
+    // allocatable pool by 2x and can refuse a conversion that fits, and reporting
+    // NVFP4 bytes (numel/2 + numel/16) under-books it by ~40%.
+    constexpr auto kAllInt8 = +[](const std::string &) { return true; };
+    constexpr auto kNoneInt8 = +[](const std::string &) { return false; };
+
+    // 2048 rows x 4096 cols: 8 388 608 codes (8 MiB) + 2048 scales (8 KiB).
+    VramTensorInfo t{"layers.0.self_attn.qkv_proj.weight",
+                     2048LL * 4096, 2LL * 2048 * 4096};
+    t.rows = 2048;
+    std::vector<VramTensorInfo> tensors = {t};
+
+    VramTensorPolicy p;
+    p.is_nvfp4 = kNoneNvfp4;
+    p.is_int8 = kAllInt8;
+    auto v = lsxcommon::EstimateVram(tensors, p, BaseGeom());
+    const std::uint64_t want = 2048ull * 4096 + 2048ull * 4;
+    CHECK(v.min_bytes == want);
+
+    // The same inventory without the predicate is the BF16 passthrough, which is
+    // what a policy that forgot the plane would report.
+    VramTensorPolicy forgetful;
+    forgetful.is_nvfp4 = kNoneNvfp4;
+    forgetful.is_int8 = kNoneInt8;
+    auto bf = lsxcommon::EstimateVram(tensors, forgetful, BaseGeom());
+    CHECK(bf.min_bytes == 2ull * 2048 * 4096);
+    CHECK(v.min_bytes < bf.min_bytes);
+
+    // An int8 tensor never doubles for a residual plane: 8 bits do not need one,
+    // and the converter writes none.
+    VramTensorPolicy with_res;
+    with_res.is_nvfp4 = kNoneNvfp4;
+    with_res.is_int8 = kAllInt8;
+    with_res.has_residual = kAllNvfp4;
+    auto r = lsxcommon::EstimateVram(tensors, with_res, BaseGeom());
+    CHECK(r.min_bytes == want);
+}
