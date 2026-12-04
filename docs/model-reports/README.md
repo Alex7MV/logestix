@@ -33,11 +33,19 @@ What goes in (mandatory):
 Keep the publishable section free of repository-internal file paths; move those
 to Evidence. Do not rewrite a gate result: a SKIP is a gap, never a pass.
 
-`docs/model-reports/2026-12-01-host-cpu-moe-backend.md` is the one entry here
-that is not a model: it reports a **layer** (the host CPU routed-expert backend,
-stage 1) measured across three pilots, because the design's acceptance asks for
-one report for the layer rather than one per model. The per-model measurements it
-cites live in the pilots' open-tasks files.
+Two entries here are not models. `2026-12-01-host-cpu-moe-backend.md` reports a
+**layer** (the host CPU routed-expert backend, stage 1) measured across three
+pilots, because the design's acceptance asks for one report for the layer rather
+than one per model; the per-model measurements it cites live in the pilots'
+open-tasks files. `2026-11-30-ampere-int8-w8a16.md` reports a **codec profile**
+(the `int8-w8a16` acceptance) rather than a checkpoint: its numeric work was done
+on `sm_120` and the `sm_86` half is a build-and-codegen proof, stated as such.
+
+A report whose model card already has a row, but measured on a different profile
+or host, is its own entry with the profile in the name — `int8-w8a16` on a Jetson
+Orin NX is a different artifact, a different numeric class and a different set of
+budgets from NVFP4 on an RTX 5090, so collapsing them into one row would hide the
+only thing the row could tell you.
 
 | model | report |
 |---|---|
@@ -54,8 +62,9 @@ cites live in the pilots' open-tasks files.
 | Kimi-K3 | `2026-11-03-Kimi-K3.md` |
 | granite-4.2-30b | `2026-11-03-granite-4.2-30b.md` |
 | Qwen3.8-Flash-Next | `2026-11-04-Qwen3.8-Flash-Next.md` |
-| Mistral-Small-4-119B-2603-NVFP4 | `2026-11-06-Mistral-Small-4-119B-2603-NVFP4.md` |
 | Kimi-K3.1-Pro | `2026-11-05-Kimi-K3.1-Pro.md` |
+| Mistral-Small-4-119B-2603-NVFP4 | `2026-11-06-Mistral-Small-4-119B-2603-NVFP4.md` |
+| Granite-Switch-4.1-8B | `2026-11-07-Granite-Switch-4.1-8B.md` |
 | NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16 | `2026-11-10-NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16.md` |
 | NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16 | `2026-11-11-NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16.md` |
 | NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 | `2026-11-13-NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16.md` |
@@ -71,5 +80,9 @@ cites live in the pilots' open-tasks files.
 | Gemma-4-12B-IT | `2026-11-28-Gemma-4-12B-IT.md` |
 | Cosmos3-Edge (text tower) | `2026-11-29-Cosmos3-Edge.md` |
 | Mellum2-12B-A2.5B-Thinking | `2026-11-29-Mellum2-12B-A2.5B-Thinking.md` |
+| `int8-w8a16` Ampere profile (codec, not a model) | `2026-11-30-ampere-int8-w8a16.md` |
+| host CPU routed-expert backend (layer, not a model) | `2026-12-01-host-cpu-moe-backend.md` |
+| Qwen3.5-9B (Orin NX, `int8-w8a16`) | `2026-12-03-Qwen3.5-9B-orin-int8-w8a16.md` |
+| Granite-Switch-4.1-8B (Orin NX, `int8-w8a16`) | `2026-12-04-Granite-Switch-4.1-8B-orin-int8-w8a16.md` |
 | Qwen4-35B-A3B | `2026-12-04-Qwen4-35B-A3B.md` |
 | Qwen 35B-A3B, three generations (comparison) | `2026-12-04-Qwen-3.5-vs-3.6-vs-4-35B-A3B-Comparison.md` |
