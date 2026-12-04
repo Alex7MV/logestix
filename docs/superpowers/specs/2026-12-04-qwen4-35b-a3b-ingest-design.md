@@ -577,3 +577,30 @@ stays in the suite, because it is the gate that found A4. Whether its *verdict*
 can be green on this card is decided by the FSI/CODE/DET measurements, not by
 this prompt — and if it cannot, the debt is recorded with this table as its
 evidence.
+
+### A6. NEW — the three extraction gates are captured with effort=off
+
+FSI/CODE/DET ask for a single line of output. With the template's default
+(`reasoning_effort: high`) this member reasons for ~500 tokens and the 512-token
+window cuts the answer off before the expression: the first capture produced
+`PV=CF*sum_` for FSI-01 with a `raw` that never reached the formula. The 3.8
+sibling's goldens are `enable_thinking=False` captures whose `raw` is 34/72/19
+characters, and that is the state the checkpoint answers these three in.
+
+The choice is safe for replay because the parity driver does **not** re-render
+the prompt: `fsi_selfcheck.cpp` reads `input_ids` straight out of the golden
+(`req.input_ids = c.input_ids`), so the engine is fed exactly the ids the source
+saw. A golden therefore fixes both the wire and the answer; the model's own
+default effort only decides what the operator gets from an unframed prompt.
+
+The tool round-trip and the native tool wire stay on `effort=high`, because that
+is the served default a client sees.
+
+### A7. NEW — `trust_remote_code` must stay OFF for this release
+
+The checkpoint root ships `tokenization_qwen4.py`, which imports `xgrammar`
+(not installed), so `AutoTokenizer(..., trust_remote_code=True)` raises
+`ImportError` before any capture. The byte-level BPE in `tokenizer-compat/`
+needs no remote code and is what the engine reads, so the oracle, the capture
+scripts and the preflight all point there. One file, one tokenizer, for both the
+gate and the engine.
