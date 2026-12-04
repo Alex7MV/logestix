@@ -124,6 +124,10 @@ const PerfModel kQwen36 = {
 const PerfModel kQwen38 = {
     "qwen3.8-flash-next", "The capital of France is",
     2048};
+// The qwen4_moe member. Same canonical protocol (2048 generated tokens) and the
+// same control prompt as its sibling, so the two rows are directly comparable.
+const PerfModel kQwen4 = {
+    "qwen4-35b-a3b", "The capital of France is", 2048};
 const PerfModel kKimi = {
     "kimi-k2.7-code", "The capital of France is", 2048};
 const PerfModel kQwen27 = {
@@ -716,6 +720,11 @@ TEST_CASE("perf baseline: qwen3.6-35b-a3b", "[perf]")
 TEST_CASE("perf baseline: qwen3.8-flash-next", "[perf]")
 {
     RunPerfModel(kQwen38);
+}
+
+TEST_CASE("perf baseline: qwen4-35b-a3b", "[perf]")
+{
+    RunPerfModel(kQwen4);
 }
 
 TEST_CASE("perf baseline: kimi-k2.7-code", "[perf]")

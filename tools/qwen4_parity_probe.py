@@ -71,14 +71,19 @@ def probe_golden(args, tok):
     lm.eval()
     rows = []
     for c in cases:
-        ids = torch.tensor([c["input_ids"]], dtype=torch.long)
+        prompt = list(c["input_ids"])
+        if args.prefix:
+            extra = tok(args.prefix, add_special_tokens=False).input_ids
+            prompt = prompt + extra
+        ids = torch.tensor([prompt], dtype=torch.long)
         with torch.no_grad():
             logits = lm(ids).logits[0, -1].float()
         top = torch.topk(logits, 5)
         vals = top.values.tolist()
         idxs = top.indices.tolist()
         margin = vals[0] - vals[1]
-        print(f"\n=== {c['id']} ({len(c['input_ids'])} prompt tokens) ===")
+        tag = f" + prefix {args.prefix!r}" if args.prefix else ""
+        print(f"\n=== {c['id']} ({len(prompt)} tokens{tag}) ===")
         for v, i in zip(vals, idxs):
             print(f"  {i:>7} {v:+.6f}  {tok.decode([i])!r}")
         print(f"  margin top1-top2: {margin:.6f}")
@@ -97,6 +102,8 @@ def main():
     ap.add_argument("--json")
     ap.add_argument("--golden", help="fsi/code/det golden JSON: probe its cases")
     ap.add_argument("--only", help="restrict --golden to one case id")
+    ap.add_argument("--prefix", help="teacher-force this continuation before "
+                                     "reading the logits (stage-2 fork probe)")
     args = ap.parse_args()
 
     from transformers import AutoTokenizer
