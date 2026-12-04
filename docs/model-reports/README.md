@@ -71,3 +71,4 @@ cites live in the pilots' open-tasks files.
 | Gemma-4-12B-IT | `2026-11-28-Gemma-4-12B-IT.md` |
 | Cosmos3-Edge (text tower) | `2026-11-29-Cosmos3-Edge.md` |
 | Mellum2-12B-A2.5B-Thinking | `2026-11-29-Mellum2-12B-A2.5B-Thinking.md` |
+| Qwen4-35B-A3B | `2026-12-04-Qwen4-35B-A3B.md` |

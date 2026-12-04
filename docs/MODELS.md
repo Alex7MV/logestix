@@ -661,7 +661,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - geometry: `libs/lsxcommon/src/qwen_moe_v4_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-qwen4moe`, forge `--qwen4moe`
 - tokenizer kind 7
-- store `Qwen/Qwen4-35B-A3B` (env `LSX_TEST_QWEN4_35B_A3B_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs bf16|nvfp4|f32, sha256 `9e227555420d…`, selfcheck pass, fsi fail, code pass, det pass, mcp pass
+- store `Qwen/Qwen4-35B-A3B` (env `LSX_TEST_QWEN4_35B_A3B_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs bf16|nvfp4|f32, sha256 `fe9ae8e7b65d…`, selfcheck pass, fsi fail, code pass, det pass, mcp pass
 - lifecycle TUs: `qwen_moe_exp_model.cpp`, `qwen_moe_exp_inference.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
 - perf: 58.44 t/s (r3, 2026-12-04)

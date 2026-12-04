@@ -20,10 +20,10 @@
     "nvfp4": {
       "status": "built",
       "artifact": {
-        "sha256": "9e227555420dfc5f52c36c7fc37b3e063eb7bbd9c1c1d6b55f4bf0bd1ea3db2a",
+        "sha256": "fe9ae8e7b65dfaa7400dd908a91f7c093abf43f2a5df6a5b1c77472e3bc25b50",
         "bytes": 1390968,
-        "tree_bytes": 61482460052,
-        "planes": 10576,
+        "tree_bytes": 62772916036,
+        "planes": 10575,
         "store": "Qwen/Qwen4-35B-A3B/nvfp4",
         "target": "nvidia:sm_120"
       },
