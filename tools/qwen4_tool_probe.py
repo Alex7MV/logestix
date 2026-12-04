@@ -27,8 +27,11 @@ def main():
 
     from transformers import AutoTokenizer
 
+    # `trust_remote_code` stays OFF: the checkpoint's root `tokenization_qwen4.py`
+    # pulls in `xgrammar`, which is not a dependency. `tokenizer-compat/` is the
+    # plain tokenizer this tree ships, and it is what the converter reads.
     tok = AutoTokenizer.from_pretrained(
-        os.path.join(model_path, "tokenizer-compat"), trust_remote_code=True)
+        os.path.join(model_path, "tokenizer-compat"), trust_remote_code=False)
 
     tool = {
         "type": "function",
