@@ -706,9 +706,58 @@ std::vector<std::string> CheckConvertTimeout(
 //   * `fast` is host-only by contract, so a `fast` target must NOT hold the GPU
 //     lock — 140 fast targets serialising on one lock is a slow suite, and a
 //     slow suite is a suite people stop running.
+// The names a `foreach(<var> ...)` loop iterates, resolved from
+// `set(<var> items...)`, `foreach(<var> IN LISTS <var>)` and a literal item
+// list. A property set inside a loop (`foreach(_bt IN LISTS
+// LSX_KERNEL_BUDGET_TESTS) set_tests_properties(${_bt} ... RESOURCE_LOCK ...)`)
+// is invisible to a reader that only parses set_tests_properties, which made
+// every budget test look unlocked to the lock readers.
+std::map<std::string, std::vector<std::string>> LoopItems(
+    const std::string& cmake_text)
+{
+    std::map<std::string, std::vector<std::string>> list_items;
+    static const std::regex set_re(
+        R"(\bset\s*\(\s*(\w+)((?:\s+(?!PARENT_SCOPE\b)[A-Za-z0-9_]+)+)\s*\))");
+    {
+        std::smatch sm;
+        auto b = cmake_text.cbegin();
+        while (std::regex_search(b, cmake_text.cend(), sm, set_re)) {
+            std::istringstream is(sm[2].str());
+            std::string tok;
+            auto& items = list_items[sm[1].str()];
+            while (is >> tok) items.push_back(tok);
+            b = sm.suffix().first;
+        }
+    }
+    std::map<std::string, std::vector<std::string>> loop_items;
+    static const std::regex fe_re(
+        R"(foreach\s*\(\s*(\w+)((?:\s+(?!IN\b|LISTS\b|RANGE\b)[A-Za-z0-9_]+)+)\s*\))");
+    static const std::regex fe_lists_re(
+        R"(foreach\s*\(\s*(\w+)\s+IN\s+LISTS\s+(\w+)\s*\))");
+    {
+        std::smatch fm;
+        auto b = cmake_text.cbegin();
+        while (std::regex_search(b, cmake_text.cend(), fm, fe_lists_re)) {
+            const auto it = list_items.find(fm[2].str());
+            if (it != list_items.end()) loop_items[fm[1].str()] = it->second;
+            b = fm.suffix().first;
+        }
+        b = cmake_text.cbegin();
+        while (std::regex_search(b, cmake_text.cend(), fm, fe_re)) {
+            std::istringstream is(fm[2].str());
+            std::string tok;
+            auto& items = loop_items[fm[1].str()];
+            while (is >> tok) items.push_back(tok);
+            b = fm.suffix().first;
+        }
+    }
+    return loop_items;
+}
+
 std::set<std::string> LocksDeclared(const std::string& text)
 {
     std::set<std::string> out;
+    const auto loop_items = LoopItems(text);
     static const std::regex re(
         R"(set_tests_properties\(([^)]*?)\s+PROPERTIES[^)]*RESOURCE_LOCK\s+\"?([A-Za-z0-9_]+))");
     auto begin = text.cbegin();
@@ -716,7 +765,16 @@ std::set<std::string> LocksDeclared(const std::string& text)
     while (std::regex_search(begin, text.cend(), m, re)) {
         std::istringstream names(m[1]);
         std::string n;
-        while (names >> n) out.insert(n);
+        while (names >> n) {
+            if (n.size() > 3 && n.front() == '$' && n[1] == '{' &&
+                n.back() == '}') {
+                const auto it = loop_items.find(n.substr(2, n.size() - 3));
+                if (it != loop_items.end())
+                    out.insert(it->second.begin(), it->second.end());
+                continue;
+            }
+            out.insert(n);
+        }
         begin = m.suffix().first;
     }
     return out;
@@ -998,6 +1056,18 @@ std::string StripCommentsAndLiterals(const std::string& text)
     return out;
 }
 
+// Does this source ALLOCATE device memory (or start a stream), rather than
+// merely mention the API? The distinction matters: allocating is what moves the
+// device-global free-VRAM number that a locked probe is measuring, so an
+// unlocked allocator is a neighbour's leak report.
+bool AllocatesDeviceMemory(const std::string& text)
+{
+    const std::string code = StripCommentsAndLiterals(text);
+    return code.find("cudaMalloc") != std::string::npos ||
+           code.find("cudaMallocAsync") != std::string::npos ||
+           code.find("cudaMallocHost") != std::string::npos;
+}
+
 // Does this source CALL cudaMemGetInfo (not merely mention it)?
 bool MeasuresGlobalVram(const std::string& text)
 {
@@ -1023,6 +1093,99 @@ std::vector<std::string> CheckGlobalVramProbesHoldLock(
                     "GlobalVramProbeExempt)");
     }
     return v;
+}
+
+// The other half of the same invariant: a target that ALLOCATES on the device
+// must hold the lock too, because the lock is per-ctest-process and an unlocked
+// allocator runs alongside every locked probe. Measured 2026-12-04: the two
+// deepseek A3.3 leak probes (which hold the lock) reported a 7-23 MB "leak"
+// whenever an unlocked `fast` allocator overlapped them — test_expert_store,
+// test_stream_scratch and test_fast_load all did. The rule was stated
+// ("a target that allocates on the GPU must hold the lock") but only enforced
+// for labels that imply GPU work, so a `fast` allocator slipped through.
+std::vector<std::string> CheckAllocatorsHoldLock(
+    const std::vector<std::pair<std::string, std::string>>& name_and_source,
+    const std::set<std::string>& locked)
+{
+    std::vector<std::string> v;
+    const auto& exempt = HostOnlyDespiteLabel();
+    for (const auto& [name, text] : name_and_source) {
+        if (!AllocatesDeviceMemory(text)) continue;
+        if (locked.count(name) != 0) continue;
+        if (exempt.count(name) != 0) continue;
+        v.push_back(name +
+                    ": allocates device memory (cudaMalloc/cudaMallocAsync/"
+                    "cudaMallocHost) but declares no RESOURCE_LOCK \"gpu\" — an "
+                    "unlocked allocator pollutes every locked target that "
+                    "samples free VRAM, which reads as a neighbour's leak (add "
+                    "the lock; `fast` is a label, not an exemption)");
+    }
+    return v;
+}
+
+TEST_CASE("ctest labels guard: device allocators declare RESOURCE_LOCK",
+          "[labels][guard]")
+{
+    const fs::path root(LSX_SOURCE_DIR);
+    const fs::path generated(LSX_MANIFEST_GENERATED_DIR "/model_targets.cmake");
+
+    std::set<std::string> registered;
+    std::set<std::string> locked;
+    const std::string hand = ReadFileOrThrow(root / "tests" / "CMakeLists.txt");
+    for (const auto& c : ParseLabelCalls(hand))
+        for (const auto& n : c.names) registered.insert(n);
+    for (const auto& n : LocksDeclared(hand)) locked.insert(n);
+    std::error_code ec;
+    if (fs::exists(generated, ec)) {
+        const std::string frag = ReadFileOrThrow(generated);
+        for (const auto& c : ParseLabelCalls(frag))
+            for (const auto& n : c.names) registered.insert(n);
+        for (const auto& n : LocksDeclared(frag)) locked.insert(n);
+    }
+
+    std::vector<std::pair<std::string, std::string>> name_and_source;
+    for (const auto& n : registered) {
+        for (const char* ext : {".cpp", ".cu"}) {
+            const fs::path p = root / "tests" / (n + ext);
+            if (!fs::exists(p, ec)) continue;
+            name_and_source.emplace_back(n, ReadFileOrThrow(p));
+            break;
+        }
+    }
+    // Non-vacuity: the scan has to have found allocators, or an empty violation
+    // list means "nothing allocates" rather than "everything is locked".
+    std::size_t allocators = 0;
+    for (const auto& [n, t] : name_and_source)
+        if (AllocatesDeviceMemory(t)) ++allocators;
+    INFO("sources scanned: " << name_and_source.size() << ", device allocators: "
+                             << allocators);
+    REQUIRE(allocators >= 3);
+
+    auto v = CheckAllocatorsHoldLock(name_and_source, locked);
+    std::string joined;
+    for (const auto& s : v) joined += s + "\n";
+    INFO("device allocators without the GPU lock (" << v.size() << "):\n"
+                                                    << joined);
+    CHECK(v.empty());
+}
+
+TEST_CASE("ctest labels guard: the allocator-lock rule bites", "[labels][guard]")
+{
+    // Synthetic input, so the check above cannot pass by finding nothing.
+    const std::set<std::string> locked = {"locked_alloc"};
+    CHECK(!CheckAllocatorsHoldLock({{"free_alloc", "cudaMalloc(&p, 16);"}}, locked)
+               .empty());
+    CHECK(CheckAllocatorsHoldLock({{"locked_alloc", "cudaMalloc(&p, 16);"}},
+                                  locked)
+              .empty());
+    CHECK(CheckAllocatorsHoldLock({{"no_alloc", "int main() { return 0; }"}},
+                                  locked)
+              .empty());
+    // Prose is not a call: a comment naming the API must not look like an
+    // allocator, or the rule flags its own documentation.
+    CHECK(CheckAllocatorsHoldLock(
+              {{"prose", "// this target never calls cudaMalloc\nint x;"}}, locked)
+              .empty());
 }
 
 TEST_CASE("ctest labels guard: global-VRAM probes declare RESOURCE_LOCK",

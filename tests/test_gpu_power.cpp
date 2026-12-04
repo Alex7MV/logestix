@@ -59,7 +59,17 @@ TEST_CASE("GpuPowerSampler: injected reader aggregates samples",
     GpuPowerSampler sampler(reader, 1);
     REQUIRE_FALSE(sampler.running());
     sampler.Start();
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // Wait for the sampler thread to actually PRODUCE a sample, not for a fixed
+    // 50 ms. `Start()` only spawns the thread; under `ctest -j4` on a 4-core box
+    // the new thread may not get a quantum before `Stop()` flips `running_`, and
+    // an empty `samples_` comes back as `valid == false` — measured 2026-12-04,
+    // this failed once in three sweeps while the sampler itself was correct. The
+    // condition is the reader's own counter, so the wait is bounded and cannot
+    // pass by sleeping.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (n.load() == 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    REQUIRE(n.load() > 0);   // the sampler thread ran; anything else is a hang
     const PowerStats s = sampler.Stop();
     REQUIRE(s.valid);
     REQUIRE(s.samples > 0);

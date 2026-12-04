@@ -171,7 +171,20 @@ TEST_CASE("cpu moe: bad shapes are refused, not read")
 TEST_CASE("cpu moe: the AVX-512 path is the one selected here")
 {
     // A silent fallback to scalar would read as "the intrinsics did not help".
-    REQUIRE(lsxcommon::cpu::moe::HostHasAvx512());
+    //
+    // But this claim is only MEASURABLE on a host that has the ISA. The library
+    // compiles the vector path behind `LSX_CPU_MOE_X86` (set for
+    // __x86_64__/_M_X64 only), and on any other target — every aarch64 board,
+    // i.e. the Jetson this tree also ships for — HostHasAvx512() and
+    // UsingAvx512Path() both answer false BY DESIGN, so an unconditional REQUIRE
+    // asserts x86 hardware on an ARM host. Same convention (and same message
+    // shape) as test_gigachat_moe_708b_model and test_perf_baseline, which SKIP
+    // when the AVX-512 expert path is absent.
+    //
+    // Nothing is lost on a non-x86 host: the next case exercises RowDot against
+    // an independent f64 reference, which is the coverage that matters there.
+    if (!lsxcommon::cpu::moe::HostHasAvx512())
+        SKIP("no AVX-512 on this host; the vector path is x86-64 only");
     REQUIRE(lsxcommon::cpu::moe::UsingAvx512Path());
 }
 

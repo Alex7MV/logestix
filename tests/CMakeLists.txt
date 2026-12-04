@@ -38,12 +38,18 @@ lsx_copy_arrow_dlls(test_core)
 
 add_test(NAME test_core COMMAND test_core)
 
-# ── Shared fastload helper test (host-only, no CUDA allocations) ────────
+# ── Shared fastload helper test (uploads through the staging ring) ──────
 add_executable(test_fast_load test_fast_load.cpp)
 target_link_libraries(test_fast_load PRIVATE lsxcommon Catch2::Catch2WithMain)
 target_include_directories(test_fast_load PRIVATE
     ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
 add_test(NAME test_fast_load COMMAND test_fast_load)
+# RESOURCE_LOCK: despite the "host-only" note this file used to carry, it uploads
+# through the staging ring and copies the device bytes back (cudaMemcpy on
+# d_packed), so its device footprint is real while it runs. Left unlocked it is a
+# neighbour's allocation inside a locked leak probe's before/after window
+# (measured 2026-12-04, the deepseek A3.3 probes).
+set_tests_properties(test_fast_load PROPERTIES RESOURCE_LOCK "gpu")
 
 # ── Safetensors descriptor layer (TensorInfo validation + reader) ──────
 # Host-only: synthetic shards under the temp dir, no GPU. Owns the validated
@@ -1141,7 +1147,9 @@ set_tests_properties(test_cpu_thread_pool PROPERTIES
                      ENVIRONMENT "LSX_CPU_MOE_THREADS=8")
 
 # ── Host NVFP4 row dot (AVX-512 + scalar fallback, host-only) ───────────
-lsx_add_test(NAME test_cpu_moe_gemv LINK lsxcommon)
+# SKIP: the AVX-512 selection case is unmeasurable on a host without the ISA
+# (aarch64 builds answer false by design), so the target is skip-capable.
+lsx_add_test(NAME test_cpu_moe_gemv LINK lsxcommon SKIP)
 set_tests_properties(test_cpu_moe_gemv PROPERTIES LABELS fast)
 
 # ── Host routed-expert FFN, both activation variants (host-only) ────────
@@ -1186,11 +1194,15 @@ set_tests_properties(test_cpu_moe_hybrid_seam PROPERTIES
 
 # ── Neutral elementwise cast kernels (dedup Ф3, one per direction) ──────
 lsx_add_cuda_test(NAME test_kernels_common LABEL inference)
+# RESOURCE_LOCK: this test cudaMallocs its own device buffers and launches; the
+# helper does not add the lock, so a neighbour sampling free VRAM sees it.
+set_tests_properties(test_kernels_common PROPERTIES RESOURCE_LOCK "gpu")
 
 # ── Neutral AttnRes depth mixer (shared by alice / kimi-k3, dedup Ф3) ───
 # FMAD_OFF mirrors the family TUs; the kernel itself uses explicit *_rn so
 # the result is flag-independent (pinned by the CPU-reference cases).
 lsx_add_cuda_test(NAME test_attnres_kernels FMAD_OFF LABEL inference)
+set_tests_properties(test_attnres_kernels PROPERTIES RESOURCE_LOCK "gpu")
 
 # ── Staging-ring bandwidth floor (pinned pread + DMA) ─────────────────
 # A budget test: it SKIPs without a record for this GPU and takes the shared gpu
@@ -1205,7 +1217,14 @@ target_link_libraries(test_expert_store PRIVATE lsxcommon Catch2::Catch2WithMain
 lsx_copy_arrow_dlls(test_expert_store)
 
 add_test(NAME test_expert_store COMMAND test_expert_store)
-set_tests_properties(test_expert_store PROPERTIES SKIP_RETURN_CODE 4)
+# RESOURCE_LOCK: this test cudaMallocs device buffers and copies through a stream,
+# so while it runs the device-global free-VRAM number is moving. A locked leak
+# probe sharing the sweep then reads this target's allocation as its own and
+# fails (measured 2026-12-04: test_deepseek_moe_loader/test_deepseek_moe_pro_loader
+# reported a 7-23 MB "leak" that way). `fast` is a label, not an exemption -- the
+# lock is the neighbour's precondition, same reasoning as test_gpu_perf.
+set_tests_properties(test_expert_store PROPERTIES SKIP_RETURN_CODE 4
+    RESOURCE_LOCK "gpu")
 
 # ── Qwen3.5-9B converter test (name parser + index + round-trip) ────────
 add_executable(test_qwen_dense_convert test_qwen_dense_convert.cpp)
@@ -4054,6 +4073,10 @@ add_executable(test_stream_scratch test_stream_scratch.cpp)
 target_link_libraries(test_stream_scratch PRIVATE lsxcommon
     Catch2::Catch2WithMain)
 add_test(NAME test_stream_scratch COMMAND test_stream_scratch)
+# RESOURCE_LOCK: cudaMallocAsync + a real stream, so the device-global free-VRAM
+# number moves while it runs. Same class as test_expert_store above: unlocked it
+# pollutes any locked target that samples free VRAM (measured 2026-12-04).
+set_tests_properties(test_stream_scratch PROPERTIES RESOURCE_LOCK "gpu")
 
 add_executable(test_granite_tool_framing test_granite_tool_framing.cpp)
 target_link_libraries(test_granite_tool_framing PRIVATE lsxcommon
