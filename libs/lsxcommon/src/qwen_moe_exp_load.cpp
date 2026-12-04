@@ -1318,17 +1318,39 @@ bool LoadQwen4ExpPleShards(const std::string &model_path, ExpPinnedWeights &pw,
     return true;
 }
 
-std::size_t GenContextBytes(int max_seq)
+ExpPleArenaPlan PlanExpPleArena(int max_seq, int ple_embed_floats, int vocab)
 {
-    using namespace frozen;
+    ExpPleArenaPlan p;
+    if (max_seq <= 0 || ple_embed_floats <= 0 || vocab <= 0) return p;
+    p.ple_embed_floats = ple_embed_floats;
+    // The gather region must hold every token's row, and at least one row plus
+    // a whole vocab row so a seq-1 run still has somewhere to put the logits.
+    const int64_t gather = static_cast<int64_t>(max_seq) * ple_embed_floats;
+    const int64_t floor = static_cast<int64_t>(vocab) + ple_embed_floats;
+    p.emb_floats = gather > floor ? gather : floor;
+    p.logits_offset = p.emb_floats;
+    // Two fp32 logits buffers are carved after the gather (RunExpGeneration:
+    // the pre-softcap pass and the argmax copy).
+    p.total_floats = p.logits_offset + 2LL * max_seq * vocab;
+    return p;
+}
+
+std::size_t GenContextBytes(const Qwen4ExpTopology &top, int max_seq)
+{
     if (max_seq <= 0) return 0;
 
-    const int H = kHidden, HCH = kHcHidden, NH = kHeads, HD = kHeadDim;
-    const int NKV = kKVHeads, rot = kRotaryDim;
-    const int KD = kLinearNumKeyHeads * kLinearKeyHeadDim;
-    const int VD = kLinearNumValueHeads * kLinearValueHeadDim;
+    const int H = top.hidden_size;
+    const int HC = top.hc_count;
+    const int HCH = H * HC;
+    const int NH = top.num_attention_heads, HD = top.head_dim;
+    const int NKV = top.num_key_value_heads;
+    const int rot = static_cast<int>(HD * top.partial_rotary_factor);
+    const int KD = top.linear_num_key_heads * top.linear_key_head_dim;
+    const int VD = top.linear_num_value_heads * top.linear_value_head_dim;
     const int S = KD * 2 + VD;
-    const int nv = kLinearNumValueHeads;
+    const int nv = top.linear_num_value_heads;
+    const int K = top.num_experts_per_tok;
+    const int I = top.moe_intermediate_size;
 
     // Arena carving replica (qwen_moe_exp_inference.cu RunExpGeneration):
     // the __half and float sections of the persistent scratch.
@@ -1338,38 +1360,78 @@ std::size_t GenContextBytes(int max_seq)
         2 * (std::size_t)(NKV * HD) + 2 * (std::size_t)rot +
         2 * (std::size_t)S + 3 * (std::size_t)VD + 2 * (std::size_t)nv;
     std::size_t half_fixed =
-        (std::size_t)kTopK * 2 * kMoeIntermediate +
-        (std::size_t)kTopK * kMoeIntermediate + (std::size_t)kTopK * H +
-        2 * (std::size_t)kMoeIntermediate + 2 * (std::size_t)H +
-        kSharedIntermediate;
-    std::size_t float_per_tok = 2 * (std::size_t)kVocab +
-                                2 * (std::size_t)H + 16 + 2560 +
+        (std::size_t)K * 2 * I + (std::size_t)K * I + (std::size_t)K * H +
+        2 * (std::size_t)I + 2 * (std::size_t)H +
+        static_cast<std::size_t>(top.shared_expert_intermediate_size);
+    const ExpPleArenaPlan plan =
+        PlanExpPleArena(max_seq, top.ple_embed_dim, top.vocab_size);
+    // The gather region is an explicit plan term rather than a per-token
+    // literal, so the logits offset and the reserve cannot disagree.
+    std::size_t float_fixed =
+        static_cast<std::size_t>(plan.emb_floats) + 1024 +
+        2 * (std::size_t)max_seq * static_cast<std::size_t>(top.vocab_size);
+    std::size_t float_per_tok = 2 * (std::size_t)H + 16 +
                                 2 * (std::size_t)nv;
     const std::size_t half_bytes =
         ((half_per_tok * (std::size_t)max_seq + half_fixed) * sizeof(__half) +
          255) &
         ~(std::size_t)255;
     const std::size_t float_bytes =
-        ((float_per_tok * (std::size_t)max_seq + 1024) * sizeof(float) + 255) &
+        ((float_per_tok * (std::size_t)max_seq + float_fixed) * sizeof(float) +
+         255) &
         ~(std::size_t)255;
 
     // KV history (KvCache::Allocate): full-attention k/v + linear qkv
     // history scale with max_seq; the linear GDN column state does not.
-    constexpr int kFull = kLayers / kFullAttnInterval;
-    constexpr int kLin = kLayers - kFull;
+    const int full_layers = [&top] {
+        int n = 0;
+        for (const auto &t : top.layer_types)
+            if (t == "full_attention") ++n;
+        return n;
+    }();
+    const int lin_layers = top.num_layers - full_layers;
     const std::size_t kv_bytes =
-        2 * (std::size_t)kFull * (std::size_t)max_seq * NKV * HD *
+        2 * (std::size_t)full_layers * (std::size_t)max_seq * NKV * HD *
             sizeof(__half) +
-        (std::size_t)kLin * (std::size_t)max_seq * S * sizeof(__half) +
-        (std::size_t)kLin * nv * kLinearValueHeadDim * kLinearKeyHeadDim *
-            kLinearNumKeyHeads * sizeof(float);
+        (std::size_t)lin_layers * (std::size_t)max_seq * S * sizeof(__half) +
+        (std::size_t)lin_layers * nv * top.linear_value_head_dim *
+            top.linear_key_head_dim * top.linear_num_key_heads *
+            sizeof(float);
 
     return half_bytes + float_bytes + 4096 + kv_bytes;
 }
 
+std::size_t GenContextBytes(int max_seq)
+{
+    // The qwen4_exp member's footprint, from its passport.
+    using namespace frozen;
+    Qwen4ExpTopology top;
+    top.hidden_size = kHidden;
+    top.num_layers = kLayers;
+    top.hc_count = kHcCount;
+    top.num_attention_heads = kHeads;
+    top.num_key_value_heads = kKVHeads;
+    top.head_dim = kHeadDim;
+    top.partial_rotary_factor = kPartialRotaryFactor;
+    top.linear_num_key_heads = kLinearNumKeyHeads;
+    top.linear_num_value_heads = kLinearNumValueHeads;
+    top.linear_key_head_dim = kLinearKeyHeadDim;
+    top.linear_value_head_dim = kLinearValueHeadDim;
+    top.num_experts_per_tok = kTopK;
+    top.moe_intermediate_size = kMoeIntermediate;
+    top.shared_expert_intermediate_size = kSharedIntermediate;
+    top.vocab_size = kVocab;
+    top.ple_embed_dim = kPleEmbedDim;
+    top.layer_types.assign(static_cast<size_t>(kLayers), "linear_attention");
+    for (int l = kFullAttnInterval - 1; l < kLayers; l += kFullAttnInterval)
+        top.layer_types[static_cast<size_t>(l)] = "full_attention";
+    return GenContextBytes(top, max_seq);
+}
+
 int SizeExpertCacheSlots(std::size_t free_bytes, std::size_t per_expert_bytes,
                          int total_experts, int max_seq, int slots_pct,
-                         std::size_t already_resident_bytes)
+                         std::size_t already_resident_bytes,
+                         const Qwen4ExpTopology *top)
 {
     // max_seq-independent post-cache floor: persistent fp16 embed table
     // (V x H x 2B ~ 1.2 GiB), per-layer TC fused builds (~1.6 GiB), driver
@@ -1389,8 +1451,11 @@ int SizeExpertCacheSlots(std::size_t free_bytes, std::size_t per_expert_bytes,
     // reserve in place holds back. The floor (per-load TC fused builds, driver
     // margin) is refunded only for the part the embed table occupies, and the
     // cap below keeps the arithmetic from going negative.
-    const std::size_t total_reserve =
-        GenContextBytes(max_seq) + kPostCacheFloorBytes;
+    // `top` is the member's loaded topology; null keeps the qwen4_exp
+    // footprint the pre-2026-12-04 callers assumed.
+    const std::size_t context_bytes =
+        top ? GenContextBytes(*top, max_seq) : GenContextBytes(max_seq);
+    const std::size_t total_reserve = context_bytes + kPostCacheFloorBytes;
     const std::size_t refund = already_resident_bytes < total_reserve
                                    ? already_resident_bytes
                                    : total_reserve;

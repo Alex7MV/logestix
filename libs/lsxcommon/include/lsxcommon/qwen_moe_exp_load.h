@@ -201,7 +201,29 @@ bool LoadQwen4ExpPleShards(const std::string &model_path, ExpPinnedWeights &pw,
 // function of the supported context, not a fixed constant (the model-neutral
 // 8 GiB reserve was tuned for models with ~150k vocab; qwen38's V=248320
 // alone makes the arena ~4.5 GiB at a 2k context — the max-gen-2048 OOM).
+// `top` is the member's loaded topology, NOT the passport: the reserve must
+// describe the arena this model actually carves.
+std::size_t GenContextBytes(const Qwen4ExpTopology &top, int max_seq);
+// The qwen4_exp member's footprint, from its passport. Kept for callers that
+// predate the topology form.
 std::size_t GenContextBytes(int max_seq);
+
+// Float-region plan of the PLE gather + fp32 logits inside one generation's
+// arena. Host-computable, so the layout is assertable without a GPU.
+//
+// The regions must not overlap: the gather writes `max_seq * ple_embed_floats`
+// floats and the logits start must be at or after the end of it, while also
+// leaving room for one full vocab row. Until 2026-12-04 the logits started at
+// `d_emb_rows + vocab` and the two only missed each other because
+// `max_seq * 2560 >= 248320` for the contexts in use — an accident of the
+// qwen4_exp geometry, not a layout.
+struct ExpPleArenaPlan {
+    int64_t emb_floats = 0;       // gather region reserved for the run
+    int64_t logits_offset = 0;    // first float of the fp32 logits region
+    int64_t ple_embed_floats = 0; // one token's gather width
+    int64_t total_floats = 0;     // logits_offset + both logits buffers
+};
+ExpPleArenaPlan PlanExpPleArena(int max_seq, int ple_embed_floats, int vocab);
 
 // Model-aware LRU slot sizing: lifecycle::ExpertCacheSlots with a reserve of
 // GenContextBytes(max_seq) + kPostCacheFloorBytes (embed dequant + TC fused
@@ -217,7 +239,8 @@ std::size_t GenContextBytes(int max_seq);
 // Pass the resident bytes to refund them; 0 (the default) is a cold load.
 int SizeExpertCacheSlots(std::size_t free_bytes, std::size_t per_expert_bytes,
                          int total_experts, int max_seq, int slots_pct,
-                         std::size_t already_resident_bytes = 0);
+                         std::size_t already_resident_bytes = 0,
+                         const Qwen4ExpTopology *top = nullptr);
 
 // Bytes of the generation-context footprint (arena + fp16 embed table) that are
 // CURRENTLY allocated by this process. 0 before the first decode. Feeds

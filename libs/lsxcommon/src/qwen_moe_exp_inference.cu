@@ -1673,7 +1673,12 @@ cudaError_t RunExpGeneration(
     float_elems += (size_t)max_seq * H;            // d_moe_acc
     float_elems += (size_t)max_seq * H;            // d_mixed_f (hc mixed out)
     float_elems += (size_t)max_seq * 16;           // hc inject weights
-    float_elems += (size_t)max_seq * 2560;         // PLE gathered emb rows
+    // PLE gather + the two fp32 logits buffers, as an explicit plan: the
+    // gather region must end before the logits start, and that used to hold
+    // only because max_seq*2560 >= V by accident of the 3.8 geometry.
+    const ExpPleArenaPlan arena_plan =
+        PlanExpPleArena(max_seq, pw.exp_top.ple_embed_dim, V);
+    float_elems += (size_t)arena_plan.emb_floats;  // PLE gathered emb rows
     float_elems += 1024;                           // gate/argmax scratch
     float_elems += (size_t)max_seq * V;            // fp32 logits
     float_elems += (size_t)max_seq * V;            // fp32 logits
@@ -1760,11 +1765,12 @@ cudaError_t RunExpGeneration(
     float *d_inj_f = d_mixed_f + (size_t)max_seq * H;
     float *d_gate_val = d_inj_f + (size_t)max_seq * 16;
     float *d_maxv_scratch = d_gate_val + 16;
-    // PLE gathered embedding rows: [heads*head_dim] = 2560 floats. Must NOT
-    // alias d_gate_val/d_maxv_scratch (they are written by MoE shared-combine
-    // and the sampler between the gather and the PLE kernel at layer 1).
+    // PLE gathered embedding rows: [heads*head_dim] floats (2560 on
+    // qwen4_exp, 2048 on qwen4_moe). Must NOT alias d_gate_val/
+    // d_maxv_scratch (they are written by MoE shared-combine and the sampler
+    // between the gather and the PLE kernel at layer 1).
     float *d_emb_rows = d_maxv_scratch + 16;
-    float *d_logits_f32 = d_emb_rows + (size_t)V;
+    float *d_logits_f32 = d_emb_rows + (size_t)arena_plan.logits_offset;
     uint8_t *extra = reinterpret_cast<uint8_t *>(base) + half_bytes + float_bytes;
     uint8_t *d_xq = extra;
     uint8_t *d_xqs = d_xq + xq_bytes;
@@ -1805,7 +1811,11 @@ cudaError_t RunExpGeneration(
     // cudaStreamSynchronize that kept it alive forced a full pipeline flush
     // every token. Pinned + persistent keeps the H2D truly stream-ordered.
     float *h_emb_rows = nullptr;
-    constexpr int kEmbRowsCap = 32 * 256;  // ExpPleMeta::kMaxHeads * head_dim
+    // Upper bound over every legal geometry: ExpPleMeta::kMaxHeads (32) times
+    // the widest head_dim any member uses (256). A member whose gather exceeds
+    // it falls back to a pageable buffer below, so this is a fast path, not a
+    // limit on which geometry can run.
+    constexpr int kEmbRowsCap = ExpPleMeta::kMaxHeads * 256;
     cudaMallocHost(reinterpret_cast<void **>(&h_emb_rows),
                    sizeof(float) * kEmbRowsCap);
     cudaEvent_t tok_ready_ev = nullptr;

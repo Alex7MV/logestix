@@ -374,3 +374,48 @@ TEST_CASE("PLE row divisor and seed reach the loaded plan", "[qwen-exp-loader]")
     REQUIRE(pw.ple_meta.padded_vocab % 128 == 0);
     pw.Free();
 }
+
+TEST_CASE("PLE gather and logits regions never overlap", "[qwen-exp-loader]")
+{
+    // The defect: the logits buffer started at d_emb_rows + V, which was safe
+    // only because max_seq*2560 >= V by accident of the 3.8 geometry. At the
+    // Qwen4 member's 2048-wide gather the same arithmetic still works for the
+    // default context, but nothing in the layout says so.
+    for (int ple : {2048, 2560}) {           // qwen4_moe, qwen4_exp
+        for (int max_seq : {8, 64, 2688}) {
+            const auto p = PlanExpPleArena(max_seq, ple, 248320);
+            INFO("ple " << ple << " max_seq " << max_seq);
+            // the whole gather fits before the logits start
+            REQUIRE(p.logits_offset >=
+                    static_cast<int64_t>(max_seq) * p.ple_embed_floats);
+            // one full logits row fits even at seq 1
+            REQUIRE(p.logits_offset >= 248320);
+            // and both fp32 logits buffers fit after it
+            REQUIRE(p.total_floats ==
+                    p.logits_offset + 2LL * max_seq * 248320);
+        }
+    }
+    // The 3.8 member's offsets are preserved exactly.
+    REQUIRE(PlanExpPleArena(2688, 2560, 248320).logits_offset ==
+            2688LL * 2560);
+}
+
+TEST_CASE("gen-context reserve follows the member's topology",
+          "[qwen-exp-loader]")
+{
+    // GenContextBytes is the LRU reserve charged on every Load, so it must
+    // describe THIS model's arena: a member with half the hidden size and a
+    // quarter of the experts must not budget the sibling's footprint.
+    Qwen4ExpTopology v4 = qwen_moe_exp_test::ToTopology();
+    v4.hidden_size = 2048;
+    v4.vocab_size = 248320;
+    v4.ple_embed_dim = 2048;
+    Qwen4ExpTopology big = v4;
+    big.ple_embed_dim = 2560;               // the qwen4_exp row width
+    const int seq = 2688;
+    REQUIRE(GenContextBytes(v4, seq) > 0);
+    REQUIRE(GenContextBytes(v4, seq) < GenContextBytes(big, seq));
+    // The ple row width alone accounts for the difference.
+    REQUIRE(GenContextBytes(big, seq) - GenContextBytes(v4, seq) >=
+            static_cast<std::size_t>(seq) * (2560 - 2048) * sizeof(float));
+}

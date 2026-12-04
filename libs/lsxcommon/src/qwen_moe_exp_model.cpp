@@ -179,7 +179,8 @@ bool Qwen38FlashNextModel::Load()
                 qwen_moe_exp::GenContextResidentBytes();
             slots = qwen_moe_exp::SizeExpertCacheSlots(
                 free_bytes, per_expert, total_experts, kSizingMaxSeq,
-                perf::CurrentKnobs().expert_slots_pct, resident);
+                perf::CurrentKnobs().expert_slots_pct, resident,
+                &pw_.exp_top);
             if (slots > 0 && slots < total_experts)
                 log::info(absl::StrCat(
                     "[qwen38-model] free=", free_bytes >> 20, "MiB, resident ",
