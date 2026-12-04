@@ -10,6 +10,7 @@
 
 #include "artifact_estimate.h"
 
+#include "lsxcommon/qwen_moe_v4_convert.h"
 #include "lsxcommon/safetensors.h"
 #include "lsxstorage/artifact_writer.h"
 
@@ -149,15 +150,24 @@ const char *ShapeName(TokenizerShape s)
 std::optional<TokenizerShape> FindTokenizer(const fs::path &dir, fs::path *out)
 {
     std::error_code ec;
-    for (const auto &[name, shape] :
-         std::vector<std::pair<const char *, TokenizerShape>>{
-             {"tokenizer.json", TokenizerShape::kJson},
-             {"tiktoken.model", TokenizerShape::kTikToken},
-             {"tokenizer.model", TokenizerShape::kSentencePiece}}) {
-        const fs::path p = dir / name;
-        if (fs::is_regular_file(p, ec)) {
-            *out = p;
-            return shape;
+    // A checkpoint may keep its byte-level BPE in a subdirectory rather than at
+    // the root. `tokenizer-compat/` is not a guess: it is the SAME constant the
+    // family's converter reads (kQwen4TokenizerSubdir), so the gate and the
+    // converter cannot look in different places. Searching it BEFORE the root
+    // matters for Qwen4-35B-A3B, whose root carries a `tiktoken.model`
+    // reference encoder that is not the tokenizer this engine reads.
+    for (const fs::path &base :
+         {dir / lsxcommon::qwen_moe_v4::kQwen4TokenizerSubdir, dir}) {
+        for (const auto &[name, shape] :
+             std::vector<std::pair<const char *, TokenizerShape>>{
+                 {"tokenizer.json", TokenizerShape::kJson},
+                 {"tiktoken.model", TokenizerShape::kTikToken},
+                 {"tokenizer.model", TokenizerShape::kSentencePiece}}) {
+            const fs::path p = base / name;
+            if (fs::is_regular_file(p, ec)) {
+                *out = p;
+                return shape;
+            }
         }
     }
     return std::nullopt;

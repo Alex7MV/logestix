@@ -82,6 +82,9 @@ OVERRIDES = {
     # qwen3.8-flash-next is an experimental "qwen4_exp" arch (same patches as
     # the FSI capture): layer-type allowlist + KV-cache mapping + PLE shards.
     "qwen3.8-flash-next": {"loader": "qwen4_exp"},
+    # qwen4-35b-a3b: qwen4_moe member; tools/qwen4_oracle registers the config
+    # class and fuses the 128 PLE shards (see its module docstring).
+    "qwen4-35b-a3b": {"loader": "qwen4_moe"},
     # qwen3.8-27b is a Qwen3_5 VLM checkpoint; the text language model is
     # loaded directly (loader remaps the model.language_model prefix) and
     # sharded GPU+CPU because 27B bf16 does not fit 32 GiB VRAM.
@@ -770,6 +773,20 @@ def capture(model, model_type, out, max_new_tokens, device_map=None):
         opts.update(inkling_loop_oracle.capture_opts())
         print("device:", lm.device, "threads:", opts.get("threads", 64),
               file=sys.stderr)
+    elif opts.get("loader") == "qwen4_moe":
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import qwen4_oracle
+        # Refuse to capture from a model whose module graph does not match the
+        # checkpoint: such a golden describes a different model.
+        matched, problems = qwen4_oracle.verify_shapes(
+            model, qwen4_oracle.load(model, wrapper="text"))
+        print(f"oracle shape check: {matched} matched, {len(problems)} problems",
+              file=sys.stderr)
+        if problems:
+            raise SystemExit(
+                "refusing to capture a golden from a mismatched module graph")
+        lm = qwen4_oracle.load(model)
+        opts.update(qwen4_oracle.capture_opts())
     elif opts.get("loader") == "qwen4_exp":
         lm = _load_qwen4_exp(model)
     else:

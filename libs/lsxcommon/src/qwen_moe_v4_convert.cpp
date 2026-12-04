@@ -160,9 +160,7 @@ arrow::Status ConvertQwen4MoeModel(const std::string &input_dir,
         "logestix-qwen4moe", "Qwen4-35B-A3B",
         &check_frozen_geometry_v4, /*ple_seed=*/1234,
         /*make_ngram_divisor=*/512,
-        // This release keeps the byte-level BPE in tokenizer-compat/ and ships
-        // a tiktoken reference encoder at the root.
-        /*tokenizer_subdir=*/"tokenizer-compat", /*record_bos=*/true};
+        /*tokenizer_subdir=*/kQwen4TokenizerSubdir, /*record_bos=*/true};
     return qwen_moe_exp::ConvertQwen4ModelCommon(input_dir, output_root,
                                                 kSpec);
 }

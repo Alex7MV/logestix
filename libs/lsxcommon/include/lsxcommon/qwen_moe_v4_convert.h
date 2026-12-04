@@ -12,6 +12,13 @@
 
 namespace lsxcommon::qwen_moe_v4 {
 
+// Where this release keeps its byte-level BPE (tokenizer.json + chat_template
+// .jinja) while the model root carries a `tiktoken.model` reference encoder.
+// The converter copies both files from here into the artifact, and lsxforge's
+// preflight looks here before the root, so the gate and the converter cannot
+// disagree about which file is the tokenizer.
+inline constexpr const char *kQwen4TokenizerSubdir = "tokenizer-compat";
+
 // Converts a Qwen4-35B-A3B checkpoint (33 BF16 shards + config.json + the
 // tokenizer-compat/ BPE files) into the unified artifact layout.
 // Format tag: logestix-qwen4moe.

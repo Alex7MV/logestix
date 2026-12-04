@@ -65,6 +65,13 @@ OVERRIDES = {
     # mapping predate "qwen_sparse_attention", and the PLE n-gram embedding is
     # shipped as 128 shards. The custom loader patches both.
     "qwen3.8-flash-next": {"loader": "qwen4_exp"},
+    # qwen4-35b-a3b is the qwen4_moe member of the same decode family. Two
+    # differences from its qwen4_exp sibling: the installed transformers does
+    # not register `qwen4_moe` at all (tools/qwen4_oracle patches the config
+    # allowlist, exactly as the sibling's loader did), and the PLE n-gram table
+    # ships as 128 shards of 1250028 rows rather than one fused tensor — the
+    # oracle reads rows-per-shard from the shard, never from a constant.
+    "qwen4-35b-a3b": {"loader": "qwen4_moe"},
     # granite-4.2 is a reasoning model whose non-thinking mode gets FSI-02
     # wrong; low-effort thinking answers all three correctly. Its chat template
     # lives in chat_template.jinja (not tokenizer_config).
@@ -776,6 +783,22 @@ def capture(model, model_type, out, max_new_tokens, device_map=None,
               file=sys.stderr)
     elif opts.get("loader") == "qwen4_exp":
         lm = _load_qwen4_exp(model)
+        print("device:", next(lm.parameters()).device)
+    elif opts.get("loader") == "qwen4_moe":
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import qwen4_oracle
+        matched, problems = qwen4_oracle.verify_shapes(
+            model, qwen4_oracle.load(model, wrapper="text"))
+        print(f"oracle shape check: {matched} matched, {len(problems)} problems",
+              file=sys.stderr)
+        for problem in problems[:10]:
+            print("  ", problem, file=sys.stderr)
+        if problems:
+            raise SystemExit(
+                "refusing to capture a golden from a model whose module graph "
+                "does not match the checkpoint")
+        lm = qwen4_oracle.load(model)
+        opts.update(qwen4_oracle.capture_opts())
         print("device:", next(lm.parameters()).device)
     else:
         load_kwargs = {"trust_remote_code": opts["trust_remote_code"]}
