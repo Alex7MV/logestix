@@ -711,7 +711,8 @@ __device__ __forceinline__ float bf16_one_plus(const uint8_t *bits, int idx)
 // 26.2 M DP FMAs — the dominant decode cost when confined to one block).
 __global__ void ple_row_proj_kernel(Nvfp4RowView w,
                                     const float *__restrict__ d_emb_row,
-                                    int rows, float *__restrict__ out)
+                                    int rows, float *__restrict__ out,
+                                    bool add)
 {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) return;
@@ -737,7 +738,10 @@ __global__ void ple_row_proj_kernel(Nvfp4RowView w,
         }
         acc += static_cast<double>(dv) * d_emb_row[c];
     }
-    out[r] = static_cast<float>(acc);
+    // The residual plane folds in here: the same dependent sum, added to the
+    // base row. Placed on the row instead of in the kernel's caller so the two
+    // planes share one fp32 tail.
+    out[r] = add ? out[r] + static_cast<float>(acc) : static_cast<float>(acc);
 }
 
 // One block (1024 threads) per token. Parallel decomposition of the
@@ -948,6 +952,8 @@ void ExpPleStateFree(ExpPleState &st)
 
 static void LaunchPleInjectKernel(const Nvfp4RowView &kv,
                                   const Nvfp4RowView &vv,
+                                  const Nvfp4RowView &kv_res,
+                                  const Nvfp4RowView &vv_res,
                                   const uint8_t *nk, const uint8_t *nq,
                                   const uint8_t *nc, const float *cw,
                                   const float *emb, __half *hid,
@@ -973,9 +979,18 @@ static void LaunchPleInjectKernel(const Nvfp4RowView &kv,
     const int n = H * hc;
     const int proj_block = 256;
     ple_row_proj_kernel<<<(n + proj_block - 1) / proj_block, proj_block, 0,
-                          stream>>>(kv, emb, n, scratch);
+                          stream>>>(kv, emb, n, scratch, false);
     ple_row_proj_kernel<<<(H + proj_block - 1) / proj_block, proj_block, 0,
-                          stream>>>(vv, emb, H, scratch + 4 * n);
+                          stream>>>(vv, emb, H, scratch + 4 * n, false);
+    // Residual planes (optional): the same row, accumulated in place. The
+    // ple_inject_kernel below consumes `scratch`, so the add must happen before
+    // it — same stream, same ordering.
+    if (kv_res.d_packed)
+        ple_row_proj_kernel<<<(n + proj_block - 1) / proj_block, proj_block, 0,
+                              stream>>>(kv_res, emb, n, scratch, true);
+    if (vv_res.d_packed)
+        ple_row_proj_kernel<<<(H + proj_block - 1) / proj_block, proj_block, 0,
+                              stream>>>(vv_res, emb, H, scratch + 4 * n, true);
 
     void *args[] = {&kv_a, &vv_a, &nk_a, &nq_a, &nc_a, &cw_a, &emb_a,
                     &hid_a, &win_a, &scratch_a, &state_len_a, &H_a, &hc_a,
@@ -1025,7 +1040,9 @@ LSX_EXP_NOINLINE cudaError_t RunExpPleInject(cudaStream_t stream, ExpPleState &s
                             const uint8_t *d_ple_conv_bf16,
                             const int32_t *d_token, const float *d_emb_row,
                             int heads, int head_dim, float eps,
-                            __half *d_hidden)
+                            __half *d_hidden,
+                            const lsx_nvfp4::LsxNvfp4Weight *key_proj_res,
+                            const lsx_nvfp4::LsxNvfp4Weight *value_proj_res)
 {
     (void)heads;
     (void)head_dim;
@@ -1059,11 +1076,26 @@ LSX_EXP_NOINLINE cudaError_t RunExpPleInject(cudaStream_t stream, ExpPleState &s
         cudaError_t ce = cudaGetLastError();
         if (ce != cudaSuccess) return ce;
     }
+    // Residual planes travel as views; a null pointer keeps the kernel's
+    // zero-add path, so a 4-bit-only tree is byte-identical.
+    const Nvfp4RowView kv_res =
+        key_proj_res && key_proj_res->d_packed
+            ? Nvfp4RowView{key_proj_res->d_packed, key_proj_res->d_scales,
+                           key_proj_res->global_scale, key_proj_res->cols}
+            : Nvfp4RowView{nullptr, nullptr, 0.f, 0};
+    const Nvfp4RowView vv_res =
+        value_proj_res && value_proj_res->d_packed
+            ? Nvfp4RowView{value_proj_res->d_packed,
+                           value_proj_res->d_scales,
+                           value_proj_res->global_scale,
+                           value_proj_res->cols}
+            : Nvfp4RowView{nullptr, nullptr, 0.f, 0};
     LaunchPleInjectKernel(
         Nvfp4RowView{key_proj.d_packed, key_proj.d_scales,
                      key_proj.global_scale, key_proj.cols},
         Nvfp4RowView{value_proj.d_packed, value_proj.d_scales,
                      value_proj.global_scale, value_proj.cols},
+        kv_res, vv_res,
         d_norm_key, d_norm_query, d_norm_conv,
         d_conv_w, d_emb_row, d_hidden, st.d_window, st.d_scratch,
         st.state_len, H, hc, 4, 3, eps, stream);
@@ -1271,7 +1303,10 @@ cudaError_t BuildExpHcDequantCache(cudaStream_t stream,
                                    const lsx_nvfp4::LsxNvfp4Weight &down,
                                    const lsx_nvfp4::LsxNvfp4Weight &up,
                                    const lsx_nvfp4::LsxNvfp4Weight &inject_w,
-                                   ExpHcDequantCache &out)
+                                   ExpHcDequantCache &out,
+                                   const lsx_nvfp4::LsxNvfp4Weight &down_res,
+                                   const lsx_nvfp4::LsxNvfp4Weight &up_res,
+                                   const lsx_nvfp4::LsxNvfp4Weight &inject_res)
 {
     out.Free();
     const int64_t de = static_cast<int64_t>(down.rows) * down.cols;
@@ -1323,6 +1358,31 @@ cudaError_t BuildExpHcDequantCache(cudaStream_t stream,
                 inject_w.d_scales, inject_w.scale_bytes,
                 inject_w.global_scale, out.inject, ie) != cudaSuccess) {
             cudaError_t le = cudaGetLastError();
+            out.Free();
+            return le;
+        }
+    }
+    // Residual planes, accumulated into the same fp16 buffers. Zero decode
+    // cost: the hc path consumes these caches instead of the NVFP4 planes, so
+    // the second plane is paid once at load and never per token.
+    const auto add_res = [&](const lsx_nvfp4::LsxNvfp4Weight &res, __half *dst,
+                             int64_t elems) -> cudaError_t {
+        if (res.d_packed == nullptr) return cudaSuccess;
+        return gpu::dequant_shared_nvfp4(stream, res.d_packed, res.packed_bytes,
+                                         res.d_scales, res.scale_bytes,
+                                         res.global_scale, dst, elems, true);
+    };
+    if (cudaError_t le = add_res(down_res, out.down, de); le != cudaSuccess) {
+        out.Free();
+        return le;
+    }
+    if (cudaError_t le = add_res(up_res, out.up, ue); le != cudaSuccess) {
+        out.Free();
+        return le;
+    }
+    if (have_inject) {
+        if (cudaError_t le = add_res(inject_res, out.inject, ie);
+            le != cudaSuccess) {
             out.Free();
             return le;
         }
@@ -2036,7 +2096,12 @@ cudaError_t RunExpGeneration(
                                     lw.d_ple_norm_conv, lw.d_ple_conv_bf16,
                                     d_ids, d_emb_rows, pw.ple_meta.num_heads,
                                     pw.ple_meta.head_dim, (float)eps,
-                                    d_hyper);
+                                    d_hyper,
+                                    lw.ple_key_res.d_packed ? &lw.ple_key_res
+                                                            : nullptr,
+                                    lw.ple_value_res.d_packed
+                                        ? &lw.ple_value_res
+                                        : nullptr);
                 if (e != cudaSuccess) { result.error_msg = "ple"; break; }
             }
             // ── attn hyper-connection: mixed + inject weights ──
@@ -2292,7 +2357,8 @@ cudaError_t RunExpGeneration(
             e = moe::RunMoESharedCombine(
                 stream, lw.shared_w1, lw.shared_w2, lw.shared_w3,
                 lw.d_shared_gate, d_mixed, 1, H, SI, d_moe_acc,
-                d_si, d_sh, d_gate_val, d_act, shared_xq, shared_xqs);
+                d_si, d_sh, d_gate_val, d_act, shared_xq, shared_xqs,
+                lw.shared_w1_res, lw.shared_w2_res, lw.shared_w3_res);
             if (e != cudaSuccess) { result.error_msg = "shared"; break; }
             // scatter MoE output back into the streams.
             e = RunExpHcInjectScatter(stream, d_hyper2, d_act, d_inj_f, 1, H,

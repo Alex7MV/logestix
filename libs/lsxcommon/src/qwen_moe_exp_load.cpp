@@ -272,14 +272,27 @@ void ExpLayerWeightsFree(ExpLayerWeights &lw)
     lw.mlp_hc_down.Free();
     lw.mlp_hc_up.Free();
     lw.mlp_hc_inject.Free();
+    // Residual planes: a plane the loader uploaded and Free() forgot is
+    // invisible on one load and an out-of-memory on the next.
+    lw.attn_hc_down_res.Free();
+    lw.attn_hc_up_res.Free();
+    lw.attn_hc_inject_res.Free();
+    lw.mlp_hc_down_res.Free();
+    lw.mlp_hc_up_res.Free();
+    lw.mlp_hc_inject_res.Free();
     if (lw.d_router) { cudaFree(lw.d_router); lw.d_router = nullptr; }
     lw.router_bytes = 0;
     lw.shared_w1.Free();
     lw.shared_w2.Free();
     lw.shared_w3.Free();
+    lw.shared_w1_res.Free();
+    lw.shared_w2_res.Free();
+    lw.shared_w3_res.Free();
     if (lw.d_shared_gate) { cudaFree(lw.d_shared_gate); lw.d_shared_gate = nullptr; }
     lw.ple_key.Free();
     lw.ple_value.Free();
+    lw.ple_key_res.Free();
+    lw.ple_value_res.Free();
     if (lw.d_ple_conv_bf16) { cudaFree(lw.d_ple_conv_bf16); lw.d_ple_conv_bf16 = nullptr; }
     lw.ple_conv_bytes = 0;
     if (lw.d_ple_norm_key) { cudaFree(lw.d_ple_norm_key); lw.d_ple_norm_key = nullptr; }
@@ -301,6 +314,8 @@ void ExpPinnedWeights::Free()
     if (mixer_hc_cache) { mixer_hc_cache->Free(); delete mixer_hc_cache; mixer_hc_cache = nullptr; }
     mixer_down.Free();
     mixer_up.Free();
+    mixer_down_res.Free();
+    mixer_up_res.Free();
     if (d_final_norm) { cudaFree(d_final_norm); d_final_norm = nullptr; }
     final_norm_size = 0;
     for (auto &l : layers) ExpLayerWeightsFree(l);
@@ -455,6 +470,14 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
                 e = UploadNvfp4Weight(
                     fastload::FindNvfp4Suffix(*nv_res, "hyper_connection_mixer.input_mix_weight_up.weight"),
                     pw.mixer_up, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess)
+                e = UploadNvfp4Weight(
+                    fastload::FindNvfp4Suffix(*nv_res, "hyper_connection_mixer.input_mix_weight_down.weight.res"),
+                    pw.mixer_down_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess)
+                e = UploadNvfp4Weight(
+                    fastload::FindNvfp4Suffix(*nv_res, "hyper_connection_mixer.input_mix_weight_up.weight.res"),
+                    pw.mixer_up_res, stream, ring, bytes_acc, &job_error);
             if (e != cudaSuccess || !pw.mixer_down.d_packed ||
                 !pw.mixer_up.d_packed) {
                 error = "global hc mixer weights incomplete";
@@ -466,7 +489,8 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
                                   ? BuildExpHcDequantCache(
                                         stream, pw.mixer_down, pw.mixer_up,
                                         lsx_nvfp4::LsxNvfp4Weight{},
-                                        *pw.mixer_hc_cache)
+                                        *pw.mixer_hc_cache,
+                                        pw.mixer_down_res, pw.mixer_up_res)
                                   : cudaErrorMemoryAllocation;
             if (mhe != cudaSuccess) {
                 error = "global hc mixer dequant cache build failed";
@@ -618,6 +642,21 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
             if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "self_attn.o_proj.weight"), lw.attn.o, stream, ring, bytes_acc, &job_error);
             if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "self_attn.indexer.index_qk_proj.weight"), lw.indexer_qk, stream, ring, bytes_acc, &job_error);
         }
+        // Residual planes. Optional by construction: a tree converted without
+        // them has no `.res` record, UploadNvfp4Weight(nullptr) is a no-op, and
+        // the member stays null so the decode skips the accumulate pass.
+        if (e == cudaSuccess && is_linear) {
+            e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "linear_attn.in_proj_qkv.weight.res"), lw.attn.qkv_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "linear_attn.in_proj_z.weight.res"), lw.attn.z_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "linear_attn.in_proj_b.weight.res"), lw.attn.b_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "linear_attn.in_proj_a.weight.res"), lw.attn.a_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "linear_attn.out_proj.weight.res"), lw.attn.out_res, stream, ring, bytes_acc, &job_error);
+        } else if (e == cudaSuccess) {
+            e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "self_attn.q_proj.weight.res"), lw.attn.q_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "self_attn.k_proj.weight.res"), lw.attn.k_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "self_attn.v_proj.weight.res"), lw.attn.v_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "self_attn.o_proj.weight.res"), lw.attn.o_res, stream, ring, bytes_acc, &job_error);
+        }
         if (e != cudaSuccess) {
             error = absl::StrCat("layer_", l, ": ", job_error);
             pw.Free();
@@ -672,6 +711,13 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
             if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "mlp_hyper_connection.input_mix_weight_down.weight"), lw.mlp_hc_down, stream, ring, bytes_acc, &job_error);
             if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "mlp_hyper_connection.input_mix_weight_up.weight"), lw.mlp_hc_up, stream, ring, bytes_acc, &job_error);
             if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "mlp_hyper_connection.block_inject_weight.weight"), lw.mlp_hc_inject, stream, ring, bytes_acc, &job_error);
+            // Residual planes for the mixes (optional; no-op when absent).
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "attn_hyper_connection.input_mix_weight_down.weight.res"), lw.attn_hc_down_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "attn_hyper_connection.input_mix_weight_up.weight.res"), lw.attn_hc_up_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "attn_hyper_connection.block_inject_weight.weight.res"), lw.attn_hc_inject_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "mlp_hyper_connection.input_mix_weight_down.weight.res"), lw.mlp_hc_down_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "mlp_hyper_connection.input_mix_weight_up.weight.res"), lw.mlp_hc_up_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "mlp_hyper_connection.block_inject_weight.weight.res"), lw.mlp_hc_inject_res, stream, ring, bytes_acc, &job_error);
             if (e != cudaSuccess || !lw.attn_hc_down.d_packed ||
                 !lw.attn_hc_up.d_packed || !lw.attn_hc_inject.d_packed ||
                 !lw.mlp_hc_down.d_packed || !lw.mlp_hc_up.d_packed ||
@@ -688,11 +734,16 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
             auto build_hc = [&](ExpHcDequantCache **slot,
                                 const lsx_nvfp4::LsxNvfp4Weight &dn,
                                 const lsx_nvfp4::LsxNvfp4Weight &up,
-                                const lsx_nvfp4::LsxNvfp4Weight &inj) -> cudaError_t {
+                                const lsx_nvfp4::LsxNvfp4Weight &inj,
+                                const lsx_nvfp4::LsxNvfp4Weight &dn_res,
+                                const lsx_nvfp4::LsxNvfp4Weight &up_res,
+                                const lsx_nvfp4::LsxNvfp4Weight &inj_res)
+                -> cudaError_t {
                 *slot = new (std::nothrow) ExpHcDequantCache();
                 if (!*slot) return cudaErrorMemoryAllocation;
-                cudaError_t bhe =
-                    BuildExpHcDequantCache(stream, dn, up, inj, **slot);
+                cudaError_t bhe = BuildExpHcDequantCache(stream, dn, up, inj,
+                                                         **slot, dn_res, up_res,
+                                                         inj_res);
                 if (bhe != cudaSuccess) {
                     (*slot)->Free();
                     delete *slot;
@@ -701,10 +752,12 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
                 return bhe;
             };
             e = build_hc(&lw.attn_hc_cache, lw.attn_hc_down, lw.attn_hc_up,
-                         lw.attn_hc_inject);
+                         lw.attn_hc_inject, lw.attn_hc_down_res,
+                         lw.attn_hc_up_res, lw.attn_hc_inject_res);
             if (e == cudaSuccess)
                 e = build_hc(&lw.mlp_hc_cache, lw.mlp_hc_down, lw.mlp_hc_up,
-                             lw.mlp_hc_inject);
+                             lw.mlp_hc_inject, lw.mlp_hc_down_res,
+                             lw.mlp_hc_up_res, lw.mlp_hc_inject_res);
             if (e != cudaSuccess) {
                 error = absl::StrCat("layer_", l, ": hc dequant cache build failed");
                 pw.Free();
@@ -756,6 +809,9 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
             e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.gate_proj.weight"), lw.shared_w1, stream, ring, bytes_acc, &job_error);
             if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.down_proj.weight"), lw.shared_w2, stream, ring, bytes_acc, &job_error);
             if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.up_proj.weight"), lw.shared_w3, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.gate_proj.weight.res"), lw.shared_w1_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.down_proj.weight.res"), lw.shared_w2_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.up_proj.weight.res"), lw.shared_w3_res, stream, ring, bytes_acc, &job_error);
             if (e != cudaSuccess || !lw.shared_w1.d_packed ||
                 !lw.shared_w2.d_packed || !lw.shared_w3.d_packed) {
                 error = absl::StrCat("shared/layer_", l, ": weights incomplete");
@@ -809,6 +865,8 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
             }
             e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*pv, "ple.key_proj.weight"), lw.ple_key, stream, ring, bytes_acc, &job_error);
             if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*pv, "ple.value_proj.weight"), lw.ple_value, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*pv, "ple.key_proj.weight.res"), lw.ple_key_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*pv, "ple.value_proj.weight.res"), lw.ple_value_res, stream, ring, bytes_acc, &job_error);
             if (e != cudaSuccess || !lw.ple_key.d_packed ||
                 !lw.ple_value.d_packed) {
                 error = absl::StrCat("ple/layer_", l, ": projections incomplete");

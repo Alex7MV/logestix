@@ -1572,7 +1572,9 @@ cudaError_t RunMoESharedCombine(
     const __half *d_shared_gate, const __half *d_x, int seq, int H, int SI,
     const float *d_routed_acc, __half *d_scratch_i, __half *d_scratch_h,
     float *d_gate_val, __half *d_out, const uint8_t *xq,
-    const uint8_t *xqs)
+    const uint8_t *xqs, const lsx_nvfp4::LsxNvfp4Weight &sw1_res,
+    const lsx_nvfp4::LsxNvfp4Weight &sw2_res,
+    const lsx_nvfp4::LsxNvfp4Weight &sw3_res)
 {
     // Shared expert MLP on all tokens at once. TC path fuses gate+up into
     // one N=2*SI GEMM (cached N-concatenation of the two packed weights,
@@ -1653,6 +1655,18 @@ cudaError_t RunMoESharedCombine(
                                    false) != cudaSuccess)
             return cudaErrorInvalidValue;
     }
+    // Residual planes for the gate/up pair (optional). Placed after both
+    // branches so it does not depend on which encoding route produced the base.
+    if (sw1_res.d_packed &&
+        lsx_nvfp4::RunLsxNvfp4Gemm(stream, d_x, sw1_res.d_packed,
+                                   sw1_res.d_scales, sw1_res.global_scale,
+                                   d_scratch_i, seq, H, SI, true) != cudaSuccess)
+        return cudaErrorInvalidValue;
+    if (sw3_res.d_packed &&
+        lsx_nvfp4::RunLsxNvfp4Gemm(stream, d_x, sw3_res.d_packed,
+                                   sw3_res.d_scales, sw3_res.global_scale,
+                                   d_scratch_h, seq, H, SI, true) != cudaSuccess)
+        return cudaErrorInvalidValue;
     {
         ::lsxcommon::kernels::SwigluKernel<__half,
                                            ::lsxcommon::kernels::ExpFlavor::Precise, false>
@@ -1669,6 +1683,11 @@ cudaError_t RunMoESharedCombine(
     if (lsx_nvfp4::RunLsxNvfp4Gemm(stream, d_scratch_i, sw2.d_packed, sw2.d_scales,
                                sw2.global_scale, d_scratch_h, seq, SI, H,
                                false) != cudaSuccess)
+        return cudaErrorInvalidValue;
+    if (sw2_res.d_packed &&
+        lsx_nvfp4::RunLsxNvfp4Gemm(stream, d_scratch_i, sw2_res.d_packed,
+                                   sw2_res.d_scales, sw2_res.global_scale,
+                                   d_scratch_h, seq, SI, H, true) != cudaSuccess)
         return cudaErrorInvalidValue;
     // Scalar gate per token.
     moe_shared_gate_kernel<<<seq, kEltBlock, kEltBlock * sizeof(float),

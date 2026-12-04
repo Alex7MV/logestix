@@ -394,6 +394,47 @@ bool qwen4_exp_tensor_is_nvfp4(ExpTensorKind kind)
     }
 }
 
+bool qwen4_exp_tensor_has_residual(ExpTensorKind kind)
+{
+    // DENSE ONLY. The routed experts are the one class the plane is kept off:
+    // a second plane doubles their resident bytes, and on qwen4-35b-a3b that is
+    // 17.7 -> 35.4 GiB of device expert cache, i.e. past a 32 GB card. The
+    // gemma-4-26b-a4b MoE precedent uses the same split (attention + dense
+    // MLP carry the plane, routed experts stay 4-bit) and clears its gate.
+    switch (kind) {
+    case ExpTensorKind::Embed:
+    case ExpTensorKind::LmHead:
+    case ExpTensorKind::GlobalMixerDown:
+    case ExpTensorKind::GlobalMixerUp:
+    case ExpTensorKind::GdnQkv:
+    case ExpTensorKind::GdnZ:
+    case ExpTensorKind::GdnB:
+    case ExpTensorKind::GdnA:
+    case ExpTensorKind::GdnOut:
+    case ExpTensorKind::QsaQ:
+    case ExpTensorKind::QsaK:
+    case ExpTensorKind::QsaV:
+    case ExpTensorKind::QsaO:
+    case ExpTensorKind::IndexerQkProj:
+    case ExpTensorKind::AttnHcDown:
+    case ExpTensorKind::AttnHcUp:
+    case ExpTensorKind::AttnHcBlockInject:
+    case ExpTensorKind::MlpHcDown:
+    case ExpTensorKind::MlpHcUp:
+    case ExpTensorKind::MlpHcBlockInject:
+    case ExpTensorKind::SharedGateProj:
+    case ExpTensorKind::SharedUpProj:
+    case ExpTensorKind::SharedDownProj:
+    case ExpTensorKind::PleKeyProj:
+    case ExpTensorKind::PleValueProj:
+        return true;
+    default:
+        // Router gate (BF16), shared-expert scalar gate, norms, conv, A_log,
+        // dt_bias, PLE n-gram shards and the routed experts: no plane.
+        return false;
+    }
+}
+
 void Splitmix64Multipliers(int64_t seed, int ple_layer_index,
                            int64_t unigram_vocab, int ngram_size,
                            int64_t out[3])
@@ -595,6 +636,42 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
         fs::create_directories(d, ec);
     }
 
+    // One NVFP4 emit, optionally followed by its residual plane. Centralised so
+    // the placement decision is made ONCE (the predicate) instead of at four
+    // call sites, and so the source bytes are read for the residual BEFORE
+    // `data` is moved into the base record.
+    const auto push_nvfp4 =
+        [&spec](const ParsedExpTensor &p, const TensorInfo &t,
+                std::vector<uint8_t> &data,
+                std::vector<DenseNvfp4Record> &bucket,
+                arrow::Status &status) -> bool {
+        DenseNvfp4Record r;
+        r.name = t.name;
+        r.shape = t.shape;
+        r.dtype = t.dtype;
+        if (!QuantizeSliceBf16(data.data(), t.numel(), r)) {
+            status = arrow::Status::IOError("GPU quantization failed for ",
+                                            t.name);
+            return false;
+        }
+        std::vector<DenseNvfp4Record> res;
+        if (spec.residual_plane && qwen4_exp_tensor_has_residual(p.kind)) {
+            DenseNvfp4Record rr;
+            rr.name = t.name + ".res";
+            rr.shape = t.shape;
+            rr.dtype = t.dtype;
+            if (!QuantizeSliceBf16Residual(data.data(), t.numel(), r, rr)) {
+                status = arrow::Status::IOError(
+                    "residual quantization failed for ", t.name);
+                return false;
+            }
+            res.push_back(std::move(rr));
+        }
+        bucket.push_back(std::move(r));
+        for (auto &x : res) bucket.push_back(std::move(x));
+        return true;
+    };
+
     // Buckets (etalon: ConvertQwen35MoeModel bucket layout).
     absl::btree_map<int, std::vector<DenseNvfp4Record>> nvfp4_by_layer;
     absl::btree_map<int, std::vector<TensorRecord>> raw_by_layer;
@@ -661,23 +738,15 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
                 break;
             }
             case ExpTensorKind::Embed: {
-                DenseNvfp4Record r;
-                r.name = t.name; r.shape = t.shape; r.dtype = t.dtype;
-                if (!QuantizeSliceBf16(data.data(), t.numel(), r))
-                    return arrow::Status::IOError("GPU quantization failed for ",
-                                                  t.name);
-                global_nvfp4.push_back(std::move(r));
+                arrow::Status st;
+                if (!push_nvfp4(p, t, data, global_nvfp4, st)) return st;
                 ++total_pinned;
                 break;
             }
             case ExpTensorKind::GlobalMixerDown:
             case ExpTensorKind::GlobalMixerUp: {
-                DenseNvfp4Record r;
-                r.name = t.name; r.shape = t.shape; r.dtype = t.dtype;
-                if (!QuantizeSliceBf16(data.data(), t.numel(), r))
-                    return arrow::Status::IOError("GPU quantization failed for ",
-                                                  t.name);
-                global_nvfp4.push_back(std::move(r));
+                arrow::Status st;
+                if (!push_nvfp4(p, t, data, global_nvfp4, st)) return st;
                 ++total_pinned;
                 break;
             }
@@ -723,12 +792,9 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
             case ExpTensorKind::MlpHcDown:
             case ExpTensorKind::MlpHcUp:
             case ExpTensorKind::MlpHcBlockInject: {
-                DenseNvfp4Record r;
-                r.name = t.name; r.shape = t.shape; r.dtype = t.dtype;
-                if (!QuantizeSliceBf16(data.data(), t.numel(), r))
-                    return arrow::Status::IOError("GPU quantization failed for ",
-                                                  t.name);
-                nvfp4_by_layer[p.layer].push_back(std::move(r));
+                arrow::Status st;
+                if (!push_nvfp4(p, t, data, nvfp4_by_layer[p.layer], st))
+                    return st;
                 ++total_pinned;
                 break;
             }
@@ -743,12 +809,9 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
             case ExpTensorKind::SharedGateProj:
             case ExpTensorKind::SharedUpProj:
             case ExpTensorKind::SharedDownProj: {
-                DenseNvfp4Record r;
-                r.name = t.name; r.shape = t.shape; r.dtype = t.dtype;
-                if (!QuantizeSliceBf16(data.data(), t.numel(), r))
-                    return arrow::Status::IOError("GPU quantization failed for ",
-                                                  t.name);
-                shared_nvfp4_by_layer[p.layer].push_back(std::move(r));
+                arrow::Status st;
+                if (!push_nvfp4(p, t, data, shared_nvfp4_by_layer[p.layer], st))
+                    return st;
                 ++total_pinned;
                 break;
             }
@@ -762,12 +825,9 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
             }
             case ExpTensorKind::PleKeyProj:
             case ExpTensorKind::PleValueProj: {
-                DenseNvfp4Record r;
-                r.name = t.name; r.shape = t.shape; r.dtype = t.dtype;
-                if (!QuantizeSliceBf16(data.data(), t.numel(), r))
-                    return arrow::Status::IOError("GPU quantization failed for ",
-                                                  t.name);
-                ple_nvfp4_by_layer[p.layer].push_back(std::move(r));
+                arrow::Status st;
+                if (!push_nvfp4(p, t, data, ple_nvfp4_by_layer[p.layer], st))
+                    return st;
                 ++total_pinned;
                 break;
             }
@@ -1107,7 +1167,8 @@ arrow::Status ConvertQwen38FlashNextModel(const std::string &input_dir,
         "logestix-qwen38flashnext", "Qwen3.8-Flash-Next",
         &check_frozen_geometry, /*ple_seed=*/1234,
         /*make_ngram_divisor=*/frozen::kPleRowDivisor,
-        /*tokenizer_subdir=*/nullptr, /*record_bos=*/false};
+        /*tokenizer_subdir=*/nullptr, /*record_bos=*/false,
+        /*residual_plane=*/false};
     return ConvertQwen4ModelCommon(input_dir, output_root, kSpec);
 }
 

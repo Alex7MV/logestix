@@ -26,11 +26,18 @@ struct ExpHcDequantCache {
 
 // Dequantizes the three hc weights once (on load). The mixer passes an
 // empty inject_w: inject cache stays null. Strict on allocation failure.
+// `*_res` are the residual planes (w - dequant(base)); pass an empty weight to
+// skip one. When present they are folded into the fp16 cache with acc=true, so
+// the cache carries ~8 effective bits at ZERO decode cost — the hc path already
+// consumes these caches instead of the NVFP4 planes.
 cudaError_t BuildExpHcDequantCache(cudaStream_t stream,
                                    const lsx_nvfp4::LsxNvfp4Weight &down,
                                    const lsx_nvfp4::LsxNvfp4Weight &up,
                                    const lsx_nvfp4::LsxNvfp4Weight &inject_w,
-                                   ExpHcDequantCache &out);
+                                   ExpHcDequantCache &out,
+                                   const lsx_nvfp4::LsxNvfp4Weight &down_res = {},
+                                   const lsx_nvfp4::LsxNvfp4Weight &up_res = {},
+                                   const lsx_nvfp4::LsxNvfp4Weight &inject_res = {});
 
 // Per-layer device weights: reused dense attention block + qwen4_exp extras
 // (hyper-connection norms kept BF16 on device; hc down/up/inject NVFP4;
@@ -51,6 +58,15 @@ struct ExpLayerWeights {
     lsx_nvfp4::LsxNvfp4Weight mlp_hc_down;
     lsx_nvfp4::LsxNvfp4Weight mlp_hc_up;
     lsx_nvfp4::LsxNvfp4Weight mlp_hc_inject;
+    // Residual planes (null on a 4-bit-only tree). The hyper-connection mix is
+    // where every branch result re-enters the residual hyper-stream, so its
+    // precision compounds across all 2*num_layers mixes.
+    lsx_nvfp4::LsxNvfp4Weight attn_hc_down_res;
+    lsx_nvfp4::LsxNvfp4Weight attn_hc_up_res;
+    lsx_nvfp4::LsxNvfp4Weight attn_hc_inject_res;
+    lsx_nvfp4::LsxNvfp4Weight mlp_hc_down_res;
+    lsx_nvfp4::LsxNvfp4Weight mlp_hc_up_res;
+    lsx_nvfp4::LsxNvfp4Weight mlp_hc_inject_res;
     // Pre-dequantized fp16 hc weights (built once at load; per-token hc
     // dequant eliminated). Null until BuildExpHcDequantCache runs.
     ExpHcDequantCache *attn_hc_cache = nullptr;
@@ -62,12 +78,17 @@ struct ExpLayerWeights {
     lsx_nvfp4::LsxNvfp4Weight shared_w1;  // gate_proj [SI, H]
     lsx_nvfp4::LsxNvfp4Weight shared_w2;  // down_proj [H, SI]
     lsx_nvfp4::LsxNvfp4Weight shared_w3;  // up_proj    [SI, H]
+    lsx_nvfp4::LsxNvfp4Weight shared_w1_res;
+    lsx_nvfp4::LsxNvfp4Weight shared_w2_res;
+    lsx_nvfp4::LsxNvfp4Weight shared_w3_res;
     __half *d_shared_gate = nullptr;  // [H] fp16
     bool moe_loaded = false;
 
     // PLE (only on the PLE layer, otherwise null).
     lsx_nvfp4::LsxNvfp4Weight ple_key;    // [hc*H, ple_embed]
     lsx_nvfp4::LsxNvfp4Weight ple_value;  // [H, ple_embed]
+    lsx_nvfp4::LsxNvfp4Weight ple_key_res;
+    lsx_nvfp4::LsxNvfp4Weight ple_value_res;
     uint8_t *d_ple_norm_key = nullptr;    // [hc*H] BF16 bits
     uint8_t *d_ple_norm_query = nullptr;  // [hc*H] BF16 bits
     uint8_t *d_ple_norm_conv = nullptr;   // [hc*H] BF16 bits
@@ -124,6 +145,8 @@ struct ExpPinnedWeights {
     int64_t mixer_norm_bytes = 0;
     lsx_nvfp4::LsxNvfp4Weight mixer_down;  // [lowrank, hc*H]
     lsx_nvfp4::LsxNvfp4Weight mixer_up;    // [hc*H, lowrank]
+    lsx_nvfp4::LsxNvfp4Weight mixer_down_res;
+    lsx_nvfp4::LsxNvfp4Weight mixer_up_res;
     ExpHcDequantCache *mixer_hc_cache = nullptr;  // pre-dequant mixer weights
     __half *d_final_norm = nullptr;
     int final_norm_size = 0;

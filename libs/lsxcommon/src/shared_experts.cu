@@ -69,7 +69,8 @@ __global__ void dequant_shared_nvfp4_kernel(
     const uint8_t* __restrict__ scales,
     float                        global_scale,
     __half*       __restrict__ output,
-    int64_t                     num_elements)
+    int64_t                     num_elements,
+    bool                         acc)
 {
     constexpr int ELEMS_PER_THREAD = 32;   // 4 × uint4, 2 scale blocks
     constexpr int ELEMS_PER_BLOCK  = BLOCK_DIM * ELEMS_PER_THREAD;
@@ -93,11 +94,21 @@ __global__ void dequant_shared_nvfp4_kernel(
         unpack_nibbles8(p.z, scl_hi, &w[8]);
         unpack_nibbles8(p.w, scl_hi, &w[12]);
 
-        uint4* out4 = reinterpret_cast<uint4*>(output + base);
-        out4[0] = make_uint4(w[0], w[1], w[2], w[3]);
-        out4[1] = make_uint4(w[4], w[5], w[6], w[7]);
-        out4[2] = make_uint4(w[8], w[9], w[10], w[11]);
-        out4[3] = make_uint4(w[12], w[13], w[14], w[15]);
+        if (!acc) {
+            uint4* out4 = reinterpret_cast<uint4*>(output + base);
+            out4[0] = make_uint4(w[0], w[1], w[2], w[3]);
+            out4[1] = make_uint4(w[4], w[5], w[6], w[7]);
+            out4[2] = make_uint4(w[8], w[9], w[10], w[11]);
+            out4[3] = make_uint4(w[12], w[13], w[14], w[15]);
+            return;
+        }
+        // Accumulate: the residual plane folds into a pre-dequantized fp16
+        // table at load time, and the add rounds once (fp16 -> float -> add ->
+        // fp16), mirroring the decode-side accumulate contract.
+        for (int k = 0; k < 16; ++k) {
+            __half2 *dst = reinterpret_cast<__half2 *>(output + base + 2 * k);
+            *dst = __hadd2(*dst, *reinterpret_cast<const __half2 *>(&w[2 * k]));
+        }
         return;
     }
 
@@ -108,7 +119,8 @@ __global__ void dequant_shared_nvfp4_kernel(
             ? (packed[byte_idx] >> 4)
             : (packed[byte_idx] & 0x0F);
         const float scale = nvfp4::E4M3ScaleToFloat(scales[i >> 4]) * global_scale;
-        output[i] = __float2half(E2M1Value(nibble) * scale);
+        const __half v = __float2half(E2M1Value(nibble) * scale);
+        output[i] = acc ? __hadd(output[i], v) : v;
     }
 }
 
@@ -343,7 +355,7 @@ cudaError_t dequant_shared_nvfp4(
     const uint8_t* d_packed, int64_t packed_bytes,
     const uint8_t* d_scales, int64_t scales_bytes,
     float global_scale,
-    __half* d_output, int64_t num_elements)
+    __half* d_output, int64_t num_elements, bool acc)
 {
     if (!d_packed || !d_scales || !d_output)
         return cudaErrorInvalidValue;
@@ -364,7 +376,7 @@ cudaError_t dequant_shared_nvfp4(
         (num_elements + elems_per_block - 1) / elems_per_block);
 
     dequant_shared_nvfp4_kernel<BLOCK_DIM><<<blocks, BLOCK_DIM, 0, stream>>>(
-        d_packed, d_scales, global_scale, d_output, num_elements);
+        d_packed, d_scales, global_scale, d_output, num_elements, acc);
 
     return cudaGetLastError();
 }

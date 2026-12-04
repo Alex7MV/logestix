@@ -58,6 +58,24 @@ struct LayerWeights {
     int q_norm_size = 0;
     int k_norm_size = 0;
 
+    // ── Residual planes (optional; null on a 4-bit-only tree) ───────────────
+    //
+    // The second NVFP4 plane carrying `w - dequant(base)` for the SAME
+    // projection. The decode runs the base GEMV, then one more into the same
+    // buffer with acc=true, which is ~8 effective bits for 2x the read. A
+    // family opts in by converting these and leaving them null otherwise, so a
+    // tree without them is decoded exactly as before (the null check is the
+    // only cost). See quantize_residual_tensor_gpu.
+    lsx_nvfp4::LsxNvfp4Weight qkv_res;
+    lsx_nvfp4::LsxNvfp4Weight z_res;
+    lsx_nvfp4::LsxNvfp4Weight b_res;
+    lsx_nvfp4::LsxNvfp4Weight a_res;
+    lsx_nvfp4::LsxNvfp4Weight out_res;
+    lsx_nvfp4::LsxNvfp4Weight q_res;
+    lsx_nvfp4::LsxNvfp4Weight k_res;
+    lsx_nvfp4::LsxNvfp4Weight v_res;
+    lsx_nvfp4::LsxNvfp4Weight o_res;
+
     // MLP (SwiGLU).
     lsx_nvfp4::LsxNvfp4Weight mlp_gate; // hidden -> intermediate
     lsx_nvfp4::LsxNvfp4Weight mlp_up;   // hidden -> intermediate

@@ -373,6 +373,9 @@ bool MoETruncateTokensAtEos(std::vector<int32_t> &tokens, int eos_id);
 // d_routed_acc: [seq,H] fp32; scratch_i [seq,SI], scratch_h [seq,H];
 // d_gate_val [seq] fp32 workspace. sw1=gate_proj [SI,H], sw3=up_proj,
 // sw2=down_proj [H,SI].
+// `sw{1,2,3}_res` are the residual planes (w - dequant(base)); empty skips one.
+// They run the same GEMV with acc=true into the same buffer, so a tree without
+// them decodes exactly as before.
 cudaError_t RunMoESharedCombine(
     cudaStream_t stream, const lsxcommon::lsx_nvfp4::LsxNvfp4Weight &sw1,
     const lsxcommon::lsx_nvfp4::LsxNvfp4Weight &sw2,
@@ -380,7 +383,10 @@ cudaError_t RunMoESharedCombine(
     const __half *d_shared_gate, const __half *d_x, int seq, int H, int SI,
     const float *d_routed_acc, __half *d_scratch_i, __half *d_scratch_h,
     float *d_gate_val, __half *d_out, const uint8_t *xq = nullptr,
-    const uint8_t *xqs = nullptr);
+    const uint8_t *xqs = nullptr,
+    const lsxcommon::lsx_nvfp4::LsxNvfp4Weight &sw1_res = {},
+    const lsxcommon::lsx_nvfp4::LsxNvfp4Weight &sw2_res = {},
+    const lsxcommon::lsx_nvfp4::LsxNvfp4Weight &sw3_res = {});
 
 // Ensures expert `eid` of `layer` is resident in the device cache; stages its
 // payload H2D from the pinned slab on miss. Returns slot index, -1 on error

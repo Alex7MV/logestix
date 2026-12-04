@@ -160,7 +160,12 @@ arrow::Status ConvertQwen4MoeModel(const std::string &input_dir,
         "logestix-qwen4moe", "Qwen4-35B-A3B",
         &check_frozen_geometry_v4, /*ple_seed=*/1234,
         /*make_ngram_divisor=*/512,
-        /*tokenizer_subdir=*/kQwen4TokenizerSubdir, /*record_bos=*/true};
+        /*tokenizer_subdir=*/kQwen4TokenizerSubdir, /*record_bos=*/true,
+        // ON: the dense side carries the residual plane. Measured base relL2 of
+        // this artifact is 0.093 (the valid 4-bit band), so the remaining
+        // parity gap is quantization margin, not a codec defect — see
+        // docs/model-reports/2026-12-04-Qwen4-35B-A3B.md.
+        /*residual_plane=*/true};
     return qwen_moe_exp::ConvertQwen4ModelCommon(input_dir, output_root,
                                                 kSpec);
 }

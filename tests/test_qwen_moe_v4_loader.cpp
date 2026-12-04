@@ -8,6 +8,15 @@
 #include "lsxcommon/qwen_moe_exp_load.h"
 #include "lsxcommon/qwen_moe_v4_convert.h"
 #include "qwen_moe_v4_constants.h"
+#include "nvfp4_codec.h"
+#include "lsxcommon/safetensors.h"
+#include "lsxcommon/schema.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <utility>
+#include <vector>
 
 #include <cuda_runtime.h>
 
@@ -166,4 +175,121 @@ TEST_CASE("v4 loader refuses a tree whose index declares another divisor",
     REQUIRE_FALSE(LoadQwen4ExpDenseWeights(t.out.string(), pw, nullptr, err));
     REQUIRE_FALSE(err.empty());
     pw.Free();
+}
+
+// The residual plane must actually buy precision. This is the assertion that
+// makes the remedy a fix rather than a bigger file: `base + res` has to
+// reconstruct the SOURCE tensor at least 2x better than `base` alone, the
+// documented base ~0.09 / base+res ~0.009 pair.
+TEST_CASE("a residual plane reconstructs the source at least 2x better",
+          "[qwen-v4-loader]")
+{
+    Tree t;
+    // The source tensor, straight from the synthetic checkpoint.
+    const std::string target =
+        "model.language_model.layers.0.linear_attn.in_proj_qkv.weight";
+    auto model = lsxcommon::scan_directory(t.in.string());
+    REQUIRE(!model.shards.empty());
+    std::vector<uint8_t> src;
+    std::vector<int64_t> shape;
+    for (const auto &shard : model.shards) {
+        for (const auto &ti : shard.tensors) {
+            if (ti.name != target) continue;
+            src = lsxcommon::ReadTensorData(t.in.string(), shard, ti);
+            shape = ti.shape;
+        }
+    }
+    REQUIRE(!src.empty());
+    REQUIRE(shape.size() == 2);
+    const int64_t rows = shape[0], cols = shape[1];
+
+    // Both planes' records, decoded on the host.
+    auto batch = lsxcommon::ReadRecordBatchFromFile(
+        t.out / "pinned" / "layer_0_nvfp4.arrow");
+    REQUIRE(batch.ok());
+    const auto tbl = batch.ValueOrDie();
+    auto col = [&](const char *n) { return tbl->GetColumnByName(n); };
+    auto find_row = [&](const std::string &name) {
+        auto names = col("name");
+        for (int64_t i = 0; i < names->length(); ++i)
+            if (names->GetScalar(i).ValueOrDie()->ToString() == name) return i;
+        return int64_t{-1};
+    };
+
+    struct Plane {
+        std::vector<uint8_t> packed, scales;
+        float gs = 0.f;
+    };
+    auto plane_of = [&](int64_t row) {
+        Plane p;
+        auto packed = col("packed")->GetScalar(row).ValueOrDie();
+        auto scales = col("scales")->GetScalar(row).ValueOrDie();
+        auto buf = std::static_pointer_cast<arrow::LargeBinaryScalar>(packed)
+                       ->value->ToString();
+        p.packed.assign(buf.begin(), buf.end());
+        auto list = std::static_pointer_cast<arrow::ListScalar>(scales)->value;
+        auto u8 = std::static_pointer_cast<arrow::UInt8Array>(list);
+        p.scales.assign(u8->raw_values(), u8->raw_values() + u8->length());
+        // `global_scale` is an Arrow FLOAT column: casting it to
+        // DoubleScalar is UB and yielded 0, which silently turned the whole
+        // reconstruction into zero. Go through the text form, which is
+        // type-agnostic.
+        p.gs = std::stof(
+            col("global_scale")->GetScalar(row).ValueOrDie()->ToString());
+        return p;
+    };
+
+    const int64_t row_base = find_row(target);
+    const int64_t row_res = find_row(target + ".res");
+    REQUIRE(row_base >= 0);
+    REQUIRE(row_res >= 0);
+    const Plane base = plane_of(row_base);
+    const Plane res = plane_of(row_res);
+
+    // Dequantize both into fp64 accumulators (A + B) and compare with the bf16
+    // source, which is what the converter quantized in the first place.
+    REQUIRE(static_cast<int64_t>(base.packed.size()) == rows * cols / 2);
+    // The CANONICAL codecs, not a local copy of the tables: a hand-copied host
+    // reference is how a family silently diverges from the runtime (see
+    // nvfp4_codec.h, guarded by tests/test_nvfp4_scale.cpp).
+    auto e4m3 = [](uint8_t b) {
+        return static_cast<double>(lsxcommon::nvfp4::E4m3ToFloat(b));
+    };
+    auto e2m1 = [](uint8_t nib) {
+        return static_cast<double>(lsxcommon::gpu::nvfp4::E2M1Value(nib));
+    };
+    double num_base = 0, num_sum = 0, den = 0;
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t c = 0; c < cols; ++c) {
+            const int64_t byte = r * (cols / 2) + (c >> 1);
+            const uint8_t nib = (c & 1) ? (base.packed[static_cast<size_t>(byte)] >> 4)
+                                        : (base.packed[static_cast<size_t>(byte)] & 0x0F);
+            const uint8_t rnib = (c & 1) ? (res.packed[static_cast<size_t>(byte)] >> 4)
+                                         : (res.packed[static_cast<size_t>(byte)] & 0x0F);
+            const int64_t sbyte = r * (cols / 16) + (c >> 4);
+            const double b = e2m1(nib) *
+                             e4m3(base.scales[static_cast<size_t>(sbyte)]) * base.gs;
+            const double rr = e2m1(rnib) *
+                              e4m3(res.scales[static_cast<size_t>(sbyte)]) * res.gs;
+            const uint16_t bits = static_cast<uint16_t>(src[static_cast<size_t>(2 * (r * cols + c))]) |
+                                  (static_cast<uint16_t>(src[static_cast<size_t>(2 * (r * cols + c) + 1)]) << 8);
+            const uint32_t f = static_cast<uint32_t>(bits) << 16;
+            float ref;
+            std::memcpy(&ref, &f, 4);
+            const double d = static_cast<double>(ref);
+            num_base += (d - b) * (d - b);
+            num_sum += (d - (b + rr)) * (d - (b + rr));
+            den += d * d;
+        }
+    }
+    const double rel_base = std::sqrt(num_base / den);
+    const double rel_sum = std::sqrt(num_sum / den);
+    INFO("base relL2 " << rel_base << " base+res relL2 " << rel_sum);
+    // The valid 4-bit band, then the improvement the plane must buy. The
+    // fixture's weights are small synthetic values, so its base error (0.046)
+    // sits below the real checkpoint's measured 0.093; both are "genuinely
+    // quantized" and neither is a codec defect.
+    REQUIRE(rel_base > 0.02);            // genuinely quantized, not a copy
+    REQUIRE(rel_base < 0.15);            // not a broken codec
+    REQUIRE(rel_sum < rel_base * 0.5);   // >= 2x better
 }

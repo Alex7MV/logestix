@@ -81,6 +81,14 @@ ParsedExpTensor classify_qwen4_exp_tensor(const std::string &name);
 // and n-gram shards always stay high precision.
 bool qwen4_exp_tensor_is_nvfp4(ExpTensorKind kind);
 
+// Whether `kind` also carries the residual NVFP4 plane (`w - dequant(base)`,
+// see QuantizeSliceBf16Residual). This is the PLACEMENT, and it is a measured
+// choice rather than a preference: the routed experts are deliberately excluded
+// because a second plane doubles the resident expert set (17.7 -> 35.4 GiB on
+// qwen4-35b-a3b) and would stop fitting a 32 GB card, while the dense side
+// costs a few hundred MB. `test_qwen_moe_v4_convert` pins both halves.
+bool qwen4_exp_tensor_has_residual(ExpTensorKind kind);
+
 struct Qwen4ExpTopology {
     int num_layers = 0, hidden_size = 0, vocab_size = 0;
     int num_attention_heads = 0, num_key_value_heads = 0, head_dim = 0;
@@ -185,6 +193,11 @@ struct Qwen4ConvertSpec {
     // the weights so the artifact is self-sufficient.
     const char *tokenizer_subdir;
     bool record_bos;
+    // Emit the second (residual) NVFP4 plane for every tensor the family's
+    // placement predicate selects. Off for a profile that does not need it: a
+    // tree with no `.res` records loads through the same loader, which leaves
+    // every residual member null.
+    bool residual_plane;
 };
 arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
                                       const std::string &output_root,

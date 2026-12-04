@@ -52,6 +52,18 @@ bool QuantizeSlice(const uint8_t *data, int64_t numel, const std::string &dtype,
 bool QuantizeSliceBf16(const uint8_t *data, int64_t numel,
                        DenseNvfp4Record &out);
 
+// Second NVFP4 plane carrying the residual `w - dequant(base)` of the SAME
+// source slice, so the caller does not have to re-read it. The record comes
+// back with the same shape/dtype (`out.shape` is the source shape) and is
+// stored as `<base name>.res`; the decode accumulates it into the same buffer
+// with acc=true, which is ~8 effective bits for 2x the bytes.
+//
+// `base` must be the record QuantizeSliceBf16 just produced for this slice. A
+// base that is not the same shape is a caller bug and returns false.
+bool QuantizeSliceBf16Residual(const uint8_t *data, int64_t numel,
+                               const DenseNvfp4Record &base,
+                               DenseNvfp4Record &out);
+
 // Reads only the shared-expert tensors (w{1,2,3}.weight + w{1,2,3}.scale)
 // from the source safetensors shards and re-packs them into
 // <output_root>/pinned/shared_experts.arrow. Used to regenerate the shared

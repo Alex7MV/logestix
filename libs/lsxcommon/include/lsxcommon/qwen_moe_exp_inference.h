@@ -155,7 +155,11 @@ cudaError_t RunExpPleInject(cudaStream_t stream, ExpPleState &st,
                             const uint8_t *d_ple_conv_bf16,
                             const int32_t *d_token, const float *d_emb_row,
                             int heads, int head_dim, float eps,
-                            __half *d_hidden /*[hc*H] in/out*/);
+                            __half *d_hidden /*[hc*H] in/out*/,
+                            // Optional residual planes (w - dequant(base)).
+                            // Null skips them; a 4-bit-only tree is unchanged.
+                            const lsx_nvfp4::LsxNvfp4Weight *key_proj_res = nullptr,
+                            const lsx_nvfp4::LsxNvfp4Weight *value_proj_res = nullptr);
 
 // LM head GEMM: logits[v] = head_w[v,:] . hidden[:] (FP16 weights in,
 // FP32 accumulate + output). Device-independent, deterministic GEMV.

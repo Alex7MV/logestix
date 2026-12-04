@@ -5,7 +5,9 @@
 
 #include "test_qwen_moe_v4_fixture.h"
 #include "lsxcommon/qwen_moe_v4_convert.h"
+#include "lsxcommon/schema.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -201,4 +203,90 @@ TEST_CASE("the v4 frozen gate accepts the real checkpoint shape and refuses othe
     wrong_pattern.layer_types[0] = "full_attention";
     REQUIRE_FALSE(CheckFrozenGeometryV4(wrong_pattern, why));
     REQUIRE(why.find("layer_types") != std::string::npos);
+}
+
+// ── Residual plane (stage-2 remedy for the parity gates) ────────────────────
+// The base relL2 of this artifact is 0.093 (the valid 4-bit band), so the
+// remaining gap is quantization margin, not a codec defect: the documented
+// remedy is a second NVFP4 plane carrying `w - dequant(base)`.
+TEST_CASE("the residual plane covers the dense side and skips the experts",
+          "[qwen-v4-convert]")
+{
+    using K = lsxcommon::qwen_moe_exp::ExpTensorKind;
+    using lsxcommon::qwen_moe_exp::qwen4_exp_tensor_has_residual;
+    // Dense projections carry the plane...
+    for (K k : {K::GdnQkv, K::GdnZ, K::GdnOut, K::QsaQ, K::QsaK, K::QsaV,
+                K::QsaO, K::IndexerQkProj, K::AttnHcDown, K::AttnHcUp,
+                K::AttnHcBlockInject, K::MlpHcDown, K::MlpHcUp,
+                K::MlpHcBlockInject, K::SharedGateProj, K::SharedUpProj,
+                K::SharedDownProj, K::PleKeyProj, K::PleValueProj, K::Embed,
+                K::GlobalMixerDown, K::GlobalMixerUp}) {
+        INFO("kind " << static_cast<int>(k));
+        REQUIRE(qwen4_exp_tensor_has_residual(k));
+    }
+    // ...and these must NOT: the routed experts (a second plane doubles the
+    // resident expert set past a 32 GB card) and everything stored at high
+    // precision already.
+    for (K k : {K::FusedExpertsGateUp, K::FusedExpertsDown, K::RouterGate,
+                K::SharedGate, K::GdnConv, K::GdnNorm, K::GdnALog, K::GdnDt,
+                K::PleNgramShard, K::PleMeta, K::Mtp, K::Visual,
+                K::QsaQNorm, K::QsaKNorm, K::IndexerQNorm, K::IndexerKNorm,
+                K::AttnHcNorm, K::MlpHcNorm, K::FinalNorm, K::GlobalMixerNorm,
+                K::PleNormKey, K::PleNormQuery, K::PleNormConv, K::PleConv}) {
+        INFO("kind " << static_cast<int>(k));
+        REQUIRE_FALSE(qwen4_exp_tensor_has_residual(k));
+    }
+}
+
+TEST_CASE("a residual conversion writes .res records for the dense side only",
+          "[qwen-v4-convert]")
+{
+    Env env("residual");
+    const auto st = env.Convert();
+    if (!st.ok()) FAIL(st.ToString());
+    REQUIRE(st.ok());
+
+    // Read one layer's NVFP4 records back and check both halves of the
+    // placement: a dense projection has a `.res` sibling, an expert does not.
+    auto names_of = [](const std::filesystem::path &arrow) {
+        std::vector<std::string> out;
+        auto batch = lsxcommon::ReadRecordBatchFromFile(arrow);
+        REQUIRE(batch.ok());
+        auto column = batch.ValueOrDie()->GetColumnByName("name");
+        REQUIRE(column != nullptr);
+        for (int64_t i = 0; i < column->length(); ++i)
+            out.push_back(column->GetScalar(i).ValueOrDie()->ToString());
+        return out;
+    };
+    const auto dense = names_of(env.out / "pinned" / "layer_0_nvfp4.arrow");
+    int base = 0, res = 0;
+    for (const auto &n : dense) {
+        const bool is_res = n.size() > 4 && n.compare(n.size() - 4, 4, ".res") == 0;
+        if (is_res) ++res; else ++base;
+        // A residual record names its base.
+        if (is_res) {
+            const std::string base_name = n.substr(0, n.size() - 4);
+            INFO(n);
+            REQUIRE(std::find(dense.begin(), dense.end(), base_name) !=
+                    dense.end());
+        }
+    }
+    REQUIRE(base > 0);
+    REQUIRE(res == base);   // every dense record has exactly one plane here
+
+    // The expert store carries no residual plane at all. Its schema is the
+    // packed w1/w2/w3 triple — there is no name column and no `.res` slot, so
+    // "no residual on an expert" is a property of the SCHEMA; assert the width
+    // so a future converter cannot quietly widen it.
+    auto expert_batch =
+        lsxcommon::ReadRecordBatchFromFile(env.out / "experts" / "layer_0" /
+                                          "exp_0.arrow");
+    REQUIRE(expert_batch.ok());
+    REQUIRE(expert_batch.ValueOrDie()->num_columns() == 10);
+    for (const char *col : {"w1_weight", "w2_weight", "w3_weight"}) {
+        INFO(col);
+        REQUIRE(expert_batch.ValueOrDie()->GetColumnByName(col) != nullptr);
+    }
+    REQUIRE(expert_batch.ValueOrDie()->GetColumnByName("w1_weight_res") ==
+            nullptr);
 }

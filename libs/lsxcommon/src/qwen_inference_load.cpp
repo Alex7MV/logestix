@@ -51,6 +51,12 @@ void lsxcommon::attn::LayerWeights::Free() {
         d_q_norm = nullptr; d_k_norm = nullptr;
         qkv.Free(); z.Free(); b.Free(); a.Free(); out.Free();
         q.Free(); k.Free(); v.Free(); o.Free();
+        // Residual planes: every plane the loader uploaded must be released
+        // here too. A plane left behind is invisible on one model load and
+        // surfaces as an out-of-memory on the NEXT one.
+        qkv_res.Free(); z_res.Free(); b_res.Free(); a_res.Free();
+        out_res.Free();
+        q_res.Free(); k_res.Free(); v_res.Free(); o_res.Free();
         mlp_gate.Free(); mlp_up.Free(); mlp_down.Free(); mlp_gate_up.Free();
         norm_size = attn_norm_size = 0;
         conv_dim = conv_kernel = 0;
@@ -61,11 +67,14 @@ void lsxcommon::attn::LayerWeights::Free() {
     cudaFree(d_input_norm); d_input_norm = nullptr;
     cudaFree(d_post_norm);  d_post_norm = nullptr;
     qkv.Free(); z.Free(); b.Free(); a.Free(); out.Free();
+    qkv_res.Free(); z_res.Free(); b_res.Free(); a_res.Free();
+    out_res.Free();
     cudaFree(d_conv1d);    d_conv1d = nullptr;
     cudaFree(d_A_log);     d_A_log = nullptr;
     cudaFree(d_dt_bias);   d_dt_bias = nullptr;
     cudaFree(d_attn_norm); d_attn_norm = nullptr;
     q.Free(); k.Free(); v.Free(); o.Free();
+    q_res.Free(); k_res.Free(); v_res.Free(); o_res.Free();
     cudaFree(d_q_norm); d_q_norm = nullptr;
     cudaFree(d_k_norm); d_k_norm = nullptr;
     mlp_gate.Free(); mlp_up.Free(); mlp_down.Free(); mlp_gate_up.Free();

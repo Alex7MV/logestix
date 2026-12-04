@@ -772,6 +772,16 @@ bool QuantizeSliceBf16(const uint8_t *data, int64_t numel,
     return QuantizeSlice(data, numel, "BF16", out);
 }
 
+bool QuantizeSliceBf16Residual(const uint8_t *data, int64_t numel,
+                               const DenseNvfp4Record &base,
+                               DenseNvfp4Record &out)
+{
+    if (base.shape != out.shape) return false;
+    return gpu::quantize_residual_tensor_gpu(
+        data, numel, "BF16", out.shape, base.packed, base.scales,
+        base.global_scale, out.packed, out.scales, out.global_scale);
+}
+
 // ── Save single expert to Arrow IPC file ────────────────────────────────────
 
 arrow::Status SaveExpertToArrow(

@@ -604,6 +604,22 @@ inline cudaError_t ProjGemm(cudaStream_t stream, const __half *x,
     return RunWeightGemm(stream, x, nv, dense, y, {seq, k, n}, acc);
 }
 
+// Residual-plane companion of ProjGemm: the base projection, then one more GEMV
+// of `w - dequant(base)` accumulating into the SAME buffer (acc=true). A tree
+// converted without the plane leaves `res` null and this is byte-identical to a
+// plain ProjGemm, so no existing family's decode changes.
+inline cudaError_t ProjGemmRes(cudaStream_t stream, const __half *x,
+                               const lsx_nvfp4::LsxNvfp4Weight &nv,
+                               const gemv::DenseWeight &dense,
+                               const lsx_nvfp4::LsxNvfp4Weight &res,
+                               __half *y, int seq, int k, int n,
+                               bool acc = false)
+{
+    const cudaError_t e = ProjGemm(stream, x, nv, dense, y, seq, k, n, acc);
+    if (e != cudaSuccess || res.d_packed == nullptr) return e;
+    return ProjGemm(stream, x, res, gemv::DenseWeight{}, y, seq, k, n, true);
+}
+
 } // namespace
 
 cudaError_t RunAttnEmbed(cudaStream_t stream, const __half *embed,
@@ -1602,6 +1618,19 @@ cudaError_t RunAttnFusedLinearAttnKernel(
                 if ((e = cudaGetLastError()) != cudaSuccess) return e;
             }
         }
+        // Residual plane for qkv, accumulated into the SAME row before the conv
+        // stage reads it. Placed after the whole projection block so it does not
+        // depend on which encoding route (stored / TC / bit-exact / warpdot)
+        // produced the base. Null on a tree converted without the plane.
+        if (lw.qkv_res.d_packed) {
+            // Recompute the row pointer: `qkv_row` is scoped to the projection
+            // block above, and re-deriving it is cheaper than widening a scope.
+            __half *qkv_tail =
+                d_qkv + static_cast<int64_t>(kv_base) * S;
+            e = ProjGemm(stream, d_normed, lw.qkv_res, gemv::DenseWeight{},
+                         qkv_tail, 1, H, S, true);
+            if (e != cudaSuccess) return e;
+        }
         // conv1d+silu+l2norm(q,k): column/head-parallel decode split
         // (bit-exact tree order; fills the SM array at seq==1).
         conv_silu_cols_kernel<<<(S + 255) / 256, 256, 0, stream>>>(
@@ -1646,6 +1675,22 @@ cudaError_t RunAttnFusedLinearAttnKernel(
                     lw.b.global_scale, H, nv, b_buf);
                 if ((e = cudaGetLastError()) != cudaSuccess) return e;
             }
+            // Residual planes for z/a/b (optional).
+            if (lw.z_res.d_packed) {
+                e = ProjGemm(stream, xrow, lw.z_res, gemv::DenseWeight{}, d_z,
+                             1, H, VD, true);
+                if (e != cudaSuccess) return e;
+            }
+            if (lw.a_res.d_packed) {
+                e = ProjGemm(stream, xrow, lw.a_res, gemv::DenseWeight{},
+                             a_buf, 1, H, nv, true);
+                if (e != cudaSuccess) return e;
+            }
+            if (lw.b_res.d_packed) {
+                e = ProjGemm(stream, xrow, lw.b_res, gemv::DenseWeight{},
+                             b_buf, 1, H, nv, true);
+                if (e != cudaSuccess) return e;
+            }
             gating_prep_kernel<<<(nv + 255) / 256, 256, 0, stream>>>(
                 d_ab, d_ab + static_cast<int64_t>(seq) * nv,
                 lw.d_A_log, lw.d_dt_bias, d_g, d_beta, nv);
@@ -1688,7 +1733,8 @@ cudaError_t RunAttnFusedLinearAttnKernel(
             geo.rms_norm_eps, use_sigmoid_gate);
         e = cudaGetLastError(); if (e) return e;
     }
-    return ProjGemm(stream, d_gated, lw.out, lw.out_bf16, d_out, seq, VD, H);
+    return ProjGemmRes(stream, d_gated, lw.out, lw.out_bf16, lw.out_res,
+                       d_out, seq, VD, H);
 }
 
 cudaError_t RunAttnMLP(cudaStream_t stream,
@@ -1880,12 +1926,12 @@ cudaError_t RunAttnFullAttention(cudaStream_t stream,
 
     cudaError_t e;
     // 1. q_proj: [seq, H] -> [seq, NH*HD*2].
-    e = ProjGemm(stream, d_normed, lw.q, lw.q_bf16, d_qc, seq, H, NH * HD * 2);
+    e = ProjGemmRes(stream, d_normed, lw.q, lw.q_bf16, lw.q_res, d_qc, seq, H, NH * HD * 2);
     if (e) return e;
     // 2. k,v projections.
-    e = ProjGemm(stream, d_normed, lw.k, lw.k_bf16, k_row0, seq, H, NKV * HD);
+    e = ProjGemmRes(stream, d_normed, lw.k, lw.k_bf16, lw.k_res, k_row0, seq, H, NKV * HD);
     if (e) return e;
-    e = ProjGemm(stream, d_normed, lw.v, lw.v_bf16, v_row0, seq, H, NKV * HD);
+    e = ProjGemmRes(stream, d_normed, lw.v, lw.v_bf16, lw.v_res, v_row0, seq, H, NKV * HD);
     if (e) return e;
 
     // 3. Split query + gate, reshape to [seq, NH, HD], per-head RMSNorm(q).
@@ -1950,7 +1996,7 @@ cudaError_t RunAttnFullAttention(cudaStream_t stream,
     }
 
     // 8. o_proj: [seq, NH*HD] -> [seq, H].
-    return ProjGemm(stream, d_attn, lw.o, lw.o_bf16, d_out, seq, NH * HD, H);
+    return ProjGemmRes(stream, d_attn, lw.o, lw.o_bf16, lw.o_res, d_out, seq, NH * HD, H);
 }
 
 // ── Linear attention (GatedDeltaNet) layer ─────────────────────────────────

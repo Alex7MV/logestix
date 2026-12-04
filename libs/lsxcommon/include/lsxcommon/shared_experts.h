@@ -76,7 +76,13 @@ cudaError_t dequant_shared_nvfp4(
     const uint8_t* d_packed, int64_t packed_bytes,
     const uint8_t* d_scales, int64_t scales_bytes,
     float global_scale,
-    __half* d_output, int64_t num_elements);
+    __half* d_output, int64_t num_elements,
+    // `acc`: accumulate into d_output instead of overwriting it. This is what
+    // folds a residual NVFP4 plane (w - dequant(base)) into a pre-dequantized
+    // fp16 table at LOAD time, so the decode path costs nothing extra. The add
+    // rounds once, after the second dot — the same contract the decode-side
+    // accumulate has.
+    bool acc = false);
 
 // FP32-output variant of the above. NOT currently wired into any live
 // dequant path — verified against the real DeepSeek-V4-Flash safetensors
