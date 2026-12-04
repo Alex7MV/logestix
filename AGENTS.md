@@ -23,34 +23,60 @@ below GA10x. The accepted set, its suffix rule and its machine-checked proof liv
 in `cmake/LsxArch.cmake` + `tests/test_infrastructure_guard.cpp`; when this file
 and that module disagree, the module wins.
 
-**Toolkit/driver: matched since 2026-12-02.** CUDA Toolkit 13.5 (nvcc V13.5.37;
-minimum 13.2+) on driver **13.5** (`620.73.04`, driver API 13050), so the runtime
-is **no longer** in minor-version-compatibility mode — every `cu*` the 13.5
-headers declare is exported by `libcuda.so` (498/498 `CUresult CUDAAPI`
-declarations, measured 2026-12-02). Between 2026-11-05 and 2026-12-02 the pair
-was skewed (runtime 13.5 on the 13.4 driver `615.71.09`), which is why old notes
-and reports say "13.5 headers on a 13.4 driver"; the two APIs that closed with
-this update are `cuTensorMapSetAllocationClass` (TMA large class) and
-`cuFabricCpyBatchAsync`. `test_cuda_toolkit_guard` still WARNs if a future
-update skews them and fails only on a major mismatch.
+**Toolkit/driver: CUDA 12.6 floor, two validated families.** The library floor is
+**CUDA 12.6** (`kMinCudaRuntime = 12060`) — JetPack 6.2.1 on Orin, and below it the
+tree does not build. There is deliberately **no upper bound and no major pin**: the
+same tree is validated on two families, and pinning the major is what once made the
+toolkit guard fail on JetPack.
 
-**NCCL is installed, not linked.** `libnccl2` / `libnccl-dev` 2.32.6 (Debian
-build for `+cuda13.5`) sit in `/usr/lib/x86_64-linux-gnu`
-(`libnccl.so.2.32.6` + `libnccl_static.a` + the device-API `libnccl_device.bc` /
-`.ltoir`). Nothing in the tree includes `nccl.h` or links it — same story as
-cuBLAS, and there is no collective to run on a single-GPU box. Do not assume an
-upgrade needs code work: it is a package to keep in step with the toolkit, not a
-build dependency. Measured 2026-11-11 on the 2.32.6 upgrade — a 1-rank
-`ncclAllReduce` compiled by nvcc 13.5 for `sm_120` (GCC 15 *and* AOCC clang 17
-host compilers, `nccl.h` clean under `-Wall -Wextra -Wpedantic -Werror`) runs
-correctly on the 13.4 driver, so minor-version compatibility covers NCCL too.
-Two facts for whoever wires it later: the package exports **no**
-`nccl-config.cmake` / `nccl.pc`, so it is a `find_library` in `lsx_dep_includes`;
-and `nccl.h` pulls in `cuda_runtime.h` / `cuda_fp16.h` / `cuda_bf16.h` /
-`cuda_fp8.h`, so any TU that includes it needs the CUDA include path. Older
-copies exist inside Python environments (vllm 2.28.9, `~/.local` 2.29.7) but are
-not on `ldconfig` or `LD_LIBRARY_PATH`, so `libnccl.so.2` resolves to the system
-2.32.6 — do not "fix" a future mismatch by putting one of those on the path.
+| | this board (Jetson Orin NX, aarch64) | the x86 workstation |
+|---|---|---|
+| toolkit | CUDA **12.6** (nvcc V12.6.68, `/usr/local/cuda-12.6`) | CUDA **13.5** (nvcc V13.5.37) |
+| driver | **540.4.0**, open kernel module aarch64 | **620.73.04**, driver API 13050 |
+| pair | matched (12.6 runtime on a 12.6 driver) | matched since **2026-12-02** |
+
+Both pairs are matched, so **neither host is in minor-version-compatibility mode
+today**. Where it does apply, the rule is the driver's major must equal the
+runtime's major (`DriverCompatibility` in `test_cuda_toolkit_guard.cu`); a minor
+skew is allowed and a major mismatch is not. That is why the 13.5-on-13.4 era
+(2026-11-05 → 2026-12-02, `615.71.09`) worked, and why old notes say "13.5 headers
+on a 13.4 driver". The two APIs that closed with that update are
+`cuTensorMapSetAllocationClass` (TMA large class) and `cuFabricCpyBatchAsync`, and
+the 13.5 measurement behind "matched" is 498/498 `CUresult CUDAAPI` declarations
+exported by that `libcuda.so` — **those three facts are 13.5-only**; a 12.6 board
+never had the gap. `test_cuda_toolkit_guard` WARNs if a future update skews the
+pair and fails only on a major mismatch.
+
+**CCCL band: `[2.5.0, 3.6.0)`.** `LSX_CCCL_BAND_MIN/MAX` in the root
+`CMakeLists.txt`, mirrored in `tests/test_cuda_toolkit_rules.h`, and a guard case
+fails the moment the two halves diverge. The floor is 2.5.0 because that is what
+JetPack 6.2.1's CUDA 12.6 bundles (measured here: `THRUST_VERSION 200500`,
+`CUB_VERSION 200500`, shipped as standalone `<include>/thrust` + `<include>/cub`
+rather than the 13.x `<include>/cccl` layout); the ceiling is the first
+unvalidated minor, so a toolkit past it needs a deliberate re-validation before the
+band widens.
+
+**NCCL is not a dependency, and is not present on this board.** Nothing in the tree
+includes `nccl.h` or links `libnccl` — same story as cuBLAS, and there is no
+collective to run on a single-GPU box. Measured 2026-12-04 on the Orin: **no
+`libnccl*`, no `nccl.h`, no package** (a `grep -i nccl` hit there is
+`libvncclient`, which is a VNC client, not a collective library). The x86
+workstation carries `libnccl2` / `libnccl-dev` 2.32.6 in
+`/usr/lib/x86_64-linux-gnu` (`libnccl.so.2.32.6`, `libnccl_static.a`, plus the
+device-API `libnccl_device.bc` / `.ltoir`) — installed, still not linked. An
+upgrade is a package to keep in step with the toolkit, never code work.
+
+Two facts for whoever wires a collective later, both confirmed on the x86 box
+(2026-11-11): the package exports **no** `nccl-config.cmake` / `nccl.pc`, so it
+becomes a `find_library` attached to `lsx_dep_includes` (the `INTERFACE` library at
+`CMakeLists.txt:642`); and `nccl.h` pulls in `cuda_runtime.h` / `cuda_fp16.h` /
+`cuda_bf16.h` / `cuda_fp8.h`, so any TU including it needs the CUDA include path.
+A 1-rank `ncclAllReduce` built by nvcc 13.5 for `sm_120` (GCC 15 and AOCC clang 17,
+`nccl.h` clean under `-Wall -Wextra -Wpedantic -Werror`) ran correctly on the 13.4
+driver, so minor-version compatibility covers NCCL too. Older copies inside Python
+environments (vllm 2.28.9, `~/.local` 2.29.7) are x86 conveniences and are not on
+`ldconfig` or `LD_LIBRARY_PATH` there; on this board nothing is on the path at all,
+so do not "fix" a future mismatch by putting one of those on it.
 
 ## Where things are
 
