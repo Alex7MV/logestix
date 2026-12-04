@@ -133,6 +133,32 @@ void Splitmix64Multipliers(int64_t seed, int ple_layer_index,
 // `start`. Verified against the checkpoint's ngram_heads_vocab_sizes.
 int64_t FindNthPrimeAfter(int64_t start, int64_t count);
 
+// Where a flat padded-row index of the PLE table lives. The table is
+// `padded_vocab` rows split into `split_parts` CONTIGUOUS shards, so
+// rows_per_shard = padded_vocab / split_parts. Returns shard == -1 when the
+// geometry is impossible (non-positive parts, or a table that is not evenly
+// divisible) — never a silently wrong row, because the lookup would then read
+// another head's embedding.
+struct PleShardLocation {
+    int shard = -1;
+    int row = -1;
+};
+PleShardLocation PleLocateRow(int64_t flat, int64_t padded_vocab,
+                              int split_parts);
+
+// PLE n-gram head -> flat padded row. Bigram heads are [0, heads_per_ngram)
+// and hash (t0,t1); the rest are trigram and hash (t0,t1,t2). t0 is the
+// current token, t1/t2 older history (eos-padded by the caller). Both this and
+// the decode loop must use the same arithmetic, which is why it lives here.
+int64_t PleFlatRowForHead(int head, int heads_per_ngram, int64_t t0, int64_t t1,
+                          int64_t t2, const int64_t multipliers[3],
+                          const int64_t *head_vocab_sizes,
+                          const int64_t *head_offsets);
+
+// Floats a single token's gather occupies: heads * head_dim. Equal to the
+// config's ple_embed_dim, which is a passport static_assert.
+int PleEmbedFloats(const Qwen4ExpTopology &exp);
+
 // Converts a Qwen3.8-Flash-Next model directory (safetensors shards +
 // config.json) into the unified <output_root>/logestix arrow layout (vault
 // convention). Format tag: logestix-qwen38flashnext.

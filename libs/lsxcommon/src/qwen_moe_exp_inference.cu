@@ -902,7 +902,8 @@ __global__ void ple_inject_kernel(
 
 } // namespace
 
-cudaError_t ExpPleStateAlloc(ExpPleState &st, int H, int hc, int state_len)
+cudaError_t ExpPleStateAlloc(ExpPleState &st, int H, int hc, int state_len,
+                             int ple_embed_floats)
 {
     st = ExpPleState{};
     st.state_len = state_len;
@@ -913,11 +914,15 @@ cudaError_t ExpPleStateAlloc(ExpPleState &st, int H, int hc, int state_len)
     if (cudaMalloc(reinterpret_cast<void **>(&st.d_window), bytes) !=
         cudaSuccess)
         return cudaGetLastError();
-    // Kernel workspace: key[3*H] wait — key[n] + query[n] + gated[n] + normed[n]
-    // + value[H] + row[E] live in global memory (shared-memory opt-in limit
-    // on sm_120 is 99KB/block — far below the 5*hc*H-float footprint).
+    // Kernel workspace: key[n] + query[n] + gated[n] + normed[n] + value[H]
+    // + one token's gathered PLE row live in global memory (shared-memory
+    // opt-in limit on sm_120 is 99KB/block — far below the 5*hc*H-float
+    // footprint). `ple_embed_floats` is heads*head_dim: 2560 on qwen4_exp,
+    // 2048 on qwen4_moe.
     const size_t scratch_floats =
-        4u * static_cast<size_t>(H) * hc + H + 2560 + 32;
+        4u * static_cast<size_t>(H) * hc + H + ple_embed_floats + 32;
+    if (scratch_floats <= static_cast<size_t>(ple_embed_floats))
+        return cudaErrorInvalidValue;
     if (cudaMalloc(reinterpret_cast<void **>(&st.d_scratch),
                    scratch_floats * sizeof(float)) != cudaSuccess)
         return cudaGetLastError();
@@ -1171,7 +1176,7 @@ cudaError_t EnsureScratch(const lsx_nvfp4::LsxNvfp4Weight &down,
 }
 
 cudaError_t EnsureScratchScratchOnly(int x32_floats, int lowrank,
-                                     cudaStream_t stream)
+                                     int hc_tail, cudaStream_t stream)
 {
     HcScratch &s = HcScratchInstance();
     const auto reclaim = [stream] {
@@ -1208,12 +1213,14 @@ cudaError_t EnsureScratchScratchOnly(int x32_floats, int lowrank,
         s.dn_bytes = need_dn;
     }
     // mixed[H] then inj[hc] in one allocation; x32_floats == H*hc >= H covers
-    // the mixed part and kHcCount floats size the inject tail. Both are plain
+    // the mixed part and `hc_tail` floats size the inject tail. Both are plain
     // float buffers (scalar access in hc_epilogue_kernel), so no alignment
-    // padding is needed between them. The `hc` passed by the mixer entry is
-    // checked against frozen::kHcCount there, so the two stay equal.
+    // padding is needed between them. The tail is the CALLER's hc_count, not a
+    // passport constant: qwen4_exp and qwen4_moe both happen to be 4, and a
+    // third member would otherwise size its scratch from a sibling's geometry.
     const size_t need_mixer =
-        (static_cast<size_t>(x32_floats) + frozen::kHcCount) * sizeof(float);
+        (static_cast<size_t>(x32_floats) + static_cast<size_t>(hc_tail)) *
+        sizeof(float);
     if (s.mixer_bytes < need_mixer) {
         reclaim();
         // d_mixer_inj aliases d_mixer_mixed + offset: free only the real
@@ -1411,7 +1418,7 @@ cudaError_t RunExpHcGatedResidualCached(
     // (the single-block kernel is bandwidth-bound to one SM). Bit-exact
     // reduction orders are preserved in each kernel.
     HcScratch &s = HcScratchInstance();
-    cudaError_t e = EnsureScratchScratchOnly(n, lowrank, stream);
+    cudaError_t e = EnsureScratchScratchOnly(n, lowrank, hc, stream);
     if (e != cudaSuccess) return e;
     half_to_float_rows_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
         d_hyper_input, s.d_x32, n);
@@ -1464,16 +1471,14 @@ cudaError_t RunExpHcMixerCached(cudaStream_t stream, const __half *d_hidden,
                                 int hc, int lowrank, __half *d_out)
 {
     if (seq != 1) return cudaErrorInvalidValue;
-    // EnsureScratchScratchOnly sizes the mixer's inject tail from the frozen
-    // passport (frozen::kHcCount), so a runtime `hc` that disagrees with it
-    // would run against a mismatched scratch. hc_count is cross-checked
-    // against the passport at model load; assert the same contract here so the
-    // entry is safe on its own.
-    if (hc != frozen::kHcCount) return cudaErrorInvalidValue;
+    // The mixer's inject tail is sized from this call's `hc`, so any hc_count
+    // is safe on its own; the load path still cross-checks hc_count against the
+    // passport. Refuse only a value that cannot describe a stream set.
+    if (hc <= 0) return cudaErrorInvalidValue;
     // Mixer output rides persistent scratch (per-call cudaMalloc/cudaFree
     // showed up as measurable host stalls in the decode loop); no inject.
     HcScratch &s = HcScratchInstance();
-    cudaError_t e = EnsureScratchScratchOnly(H * hc, lowrank, stream);
+    cudaError_t e = EnsureScratchScratchOnly(H * hc, lowrank, hc, stream);
     if (e != cudaSuccess) return e;
     float *d_mixed = s.d_mixer_mixed, *d_inj = s.d_mixer_inj;
     if (!d_mixed || !d_inj) return cudaErrorInvalidValue;
@@ -1939,7 +1944,12 @@ cudaError_t RunExpGeneration(
             // hashed with splitmix64 multipliers, per-head prime mod.
             const auto &meta = pw.ple_meta;
             const int ctx_len = meta.context_len;              // 2
-            const int64_t eos = lsxcommon::qwen_moe_exp::frozen::kEosSecondary;
+            // The n-gram context pad is THIS checkpoint's pad/eos id, not the
+            // sibling's: 248044 on both qwen4 members but a constant here would
+            // be one more thing a new member has to remember.
+            const int64_t eos = pw.exp_top.eos_token_id >= 0
+                                    ? pw.exp_top.eos_token_id
+                                    : lsxcommon::qwen_moe_exp::frozen::kEosSecondary;
             auto tok_at = [&](int back) {
                 const int64_t total = static_cast<int64_t>(token_history.size());
                 const int64_t idx = total - 1 - back;
@@ -1947,8 +1957,8 @@ cudaError_t RunExpGeneration(
             };
             const int32_t t0 = tok_at(0), t1 = tok_at(1), t2 = tok_at(2);
             const int heads_per = meta.num_heads / ctx_len;    // 8
-            // head_dim 160; each head contributes head_dim floats; gather
-            // heads*head_dim floats total into d_emb_rows.
+            // Each head contributes head_dim floats; gather heads*head_dim
+            // floats total into d_emb_rows (2560 for qwen4_exp, 2048 here).
             const int emb_count = meta.num_heads * meta.head_dim;
             std::vector<float> emb_rows_fallback;
             float *emb_rows = h_emb_rows;
@@ -1957,40 +1967,21 @@ cudaError_t RunExpGeneration(
                 emb_rows = emb_rows_fallback.data();
             }
             for (int h = 0; h < meta.num_heads; ++h) {
-                int64_t mixed;
-                if (h < heads_per) {
-                    // bigram heads: shifted[0]*m0 xor shifted[1]*m1
-                    mixed = (static_cast<int64_t>(t0) * meta.multipliers[0]) ^
-                            (static_cast<int64_t>(t1) * meta.multipliers[1]);
-                } else {
-                    // trigram heads
-                    mixed = (static_cast<int64_t>(t0) * meta.multipliers[0]) ^
-                            (static_cast<int64_t>(t1) * meta.multipliers[1]) ^
-                            (static_cast<int64_t>(t2) * meta.multipliers[2]);
-                }
-                const int64_t idx = (mixed % meta.head_vocab_sizes[h] +
-                                     meta.head_vocab_sizes[h]) %
-                                        meta.head_vocab_sizes[h];
-                const int64_t flat = meta.head_offsets[h] + idx;
-                // shard s holds contiguous rows of the padded vocab:
-                // rows_per_shard = padded_vocab / split_parts
-                const int rows_per = static_cast<int>(
-                    ple_shards.empty() ? 0 : 1);
-                (void)rows_per;
-                // Locate the shard containing this flat row (round-robin by
-                // the converter's shard partitioning: shard = flat % parts
-                // would be wrong; the converter stored shards sequentially —
-                // row r of shard s corresponds to flat = s*rows_per + r).
-                // HF splits the padded vocab column-wise across
-                // split_ngram_parts shards: shard s holds rows [s*rows_per,
-                // (s+1)*rows_per).
-                const int64_t padded = meta.padded_vocab;
-                const int64_t rows_per_shard = padded / 128;
-                const int shard = static_cast<int>(flat / rows_per_shard);
-                const int64_t row = flat % rows_per_shard;
-                if (shard < static_cast<int>(ple_shards.size())) {
-                    const uint8_t *base = ple_shards[static_cast<size_t>(shard)]
+                const int64_t flat = PleFlatRowForHead(
+                    h, heads_per, t0, t1, t2, meta.multipliers,
+                    meta.head_vocab_sizes, meta.head_offsets);
+                // Shard s holds rows [s*rows_per, (s+1)*rows_per) of the padded
+                // vocab; rows_per = padded_vocab / split_parts (1250028 on this
+                // model, NOT padded_vocab / 128 by coincidence).
+                const PleShardLocation loc =
+                    PleLocateRow(flat, meta.padded_vocab, meta.split_parts);
+                if (loc.shard >= 0 &&
+                    loc.shard < static_cast<int>(ple_shards.size())) {
+                    const uint8_t *base = ple_shards[static_cast<size_t>(loc.shard)]
                                               .data;
+                    // Each shard file embeds one BF16 [rows, head_dim] tensor
+                    // inside the Arrow container; the view data points at the
+                    const int64_t row = loc.row;
                     // Each shard file embeds one BF16 [rows, head_dim] tensor
                     // inside the Arrow container; the view data points at the
                     // record payload.
@@ -2031,7 +2022,8 @@ cudaError_t RunExpGeneration(
                 e = RunExpPleInject(stream, ple, lw.ple_key, lw.ple_value,
                                     lw.d_ple_norm_key, lw.d_ple_norm_query,
                                     lw.d_ple_norm_conv, lw.d_ple_conv_bf16,
-                                    d_ids, d_emb_rows, 16, 160, (float)eps,
+                                    d_ids, d_emb_rows, pw.ple_meta.num_heads,
+                                    pw.ple_meta.head_dim, (float)eps,
                                     d_hyper);
                 if (e != cudaSuccess) { result.error_msg = "ple"; break; }
             }

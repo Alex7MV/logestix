@@ -380,3 +380,66 @@ TEST_CASE("ParseQwen4ExpConfig reads the n-gram divisor and seed",
     std::error_code ec;
     fs::remove_all(dir, ec);
 }
+
+TEST_CASE("PLE shard location uses split_parts, not a literal 128",
+          "[qwen-exp-convert]")
+{
+    // The real member's numbers, because they are the ones the old
+    // `flat / (padded / 128)` arithmetic got right by coincidence: padded
+    // 160003584 in 128 parts -> 1250028 rows/shard.
+    const int64_t padded = 160003584;
+    auto a = PleLocateRow(0, padded, 128);
+    REQUIRE(a.shard == 0);
+    REQUIRE(a.row == 0);
+    auto b = PleLocateRow(1250028, padded, 128);
+    REQUIRE(b.shard == 1);
+    REQUIRE(b.row == 0);
+    auto last = PleLocateRow(padded - 1, padded, 128);
+    REQUIRE(last.shard == 127);
+    REQUIRE(last.row == 1250027);
+    // A 2-part split of the same table lands elsewhere; the literal-128
+    // arithmetic would put this row in shard 0 as well.
+    auto c = PleLocateRow(1250028, padded, 2);
+    REQUIRE(c.shard == 0);
+    REQUIRE(c.row == 1250028);
+    // An impossible geometry is refused rather than silently mapped.
+    REQUIRE(PleLocateRow(0, padded, 0).shard == -1);
+    REQUIRE(PleLocateRow(0, padded, 5).shard == -1);   // 160003584 % 5 != 0
+    // Out-of-range rows are refused too, not wrapped.
+    REQUIRE(PleLocateRow(padded, padded, 128).shard == -1);
+    REQUIRE(PleLocateRow(-1, padded, 128).shard == -1);
+}
+
+TEST_CASE("PLE head hash splits bigram and trigram heads", "[qwen-exp-convert]")
+{
+    int64_t mult[3];
+    Splitmix64Multipliers(1234, 0, 248320, 3, mult);
+    int64_t sizes[16], offs[16];
+    int64_t total = 0;
+    for (int h = 0; h < 16; ++h) {
+        sizes[h] = FindNthPrimeAfter(10000000 - 1, h + 1);
+        offs[h] = total;
+        total += sizes[h];
+    }
+    // heads 0..7 are bigram: only t0 and t1 participate.
+    REQUIRE(PleFlatRowForHead(0, 8, 11, 22, 33, mult, sizes, offs) ==
+            PleFlatRowForHead(0, 8, 11, 22, 99, mult, sizes, offs));
+    // heads 8..15 are trigram: t2 participates.
+    REQUIRE(PleFlatRowForHead(8, 8, 11, 22, 33, mult, sizes, offs) !=
+            PleFlatRowForHead(8, 8, 11, 22, 99, mult, sizes, offs));
+    // Every result is a row inside its own head's block.
+    for (int h = 0; h < 16; ++h) {
+        const int64_t f = PleFlatRowForHead(h, 8, 7, 8, 9, mult, sizes, offs);
+        INFO("head " << h << " flat " << f);
+        REQUIRE(f >= offs[h]);
+        REQUIRE(f < offs[h] + sizes[h]);
+    }
+}
+
+TEST_CASE("PLE embed floats is the gathered row width", "[qwen-exp-convert]")
+{
+    auto top = qwen_moe_exp_test::ToTopology();
+    REQUIRE(PleEmbedFloats(top) == top.ple_embed_dim);
+    top.ple_embed_dim = 2560;                     // the 3.8 sibling
+    REQUIRE(PleEmbedFloats(top) == 2560);
+}

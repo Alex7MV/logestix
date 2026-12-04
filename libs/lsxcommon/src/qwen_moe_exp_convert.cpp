@@ -440,6 +440,40 @@ int64_t FindNthPrimeAfter(int64_t start, int64_t count)
     return p;
 }
 
+PleShardLocation PleLocateRow(int64_t flat, int64_t padded_vocab,
+                              int split_parts)
+{
+    PleShardLocation loc;
+    if (split_parts <= 0 || padded_vocab <= 0) return loc;
+    if (padded_vocab % split_parts != 0) return loc;  // impossible geometry
+    if (flat < 0 || flat >= padded_vocab) return loc;
+    const int64_t rows = padded_vocab / split_parts;
+    loc.shard = static_cast<int>(flat / rows);
+    loc.row = static_cast<int>(flat % rows);
+    return loc;
+}
+
+int64_t PleFlatRowForHead(int head, int heads_per_ngram, int64_t t0, int64_t t1,
+                          int64_t t2, const int64_t multipliers[3],
+                          const int64_t *head_vocab_sizes,
+                          const int64_t *head_offsets)
+{
+    int64_t mixed;
+    if (head < heads_per_ngram) {
+        // bigram head: shifted[0] * m0 xor shifted[1] * m1
+        mixed = (t0 * multipliers[0]) ^ (t1 * multipliers[1]);
+    } else {
+        mixed = (t0 * multipliers[0]) ^ (t1 * multipliers[1]) ^
+                (t2 * multipliers[2]);
+    }
+    const int64_t size = head_vocab_sizes[head];
+    if (size <= 0) return head_offsets[head];
+    const int64_t idx = ((mixed % size) + size) % size;
+    return head_offsets[head] + idx;
+}
+
+int PleEmbedFloats(const Qwen4ExpTopology &exp) { return exp.ple_embed_dim; }
+
 arrow::Status ConvertQwen38FlashNextModel(const std::string &input_dir,
                                           const std::string &output_root)
 {

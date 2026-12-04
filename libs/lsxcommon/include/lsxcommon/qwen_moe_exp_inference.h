@@ -120,7 +120,11 @@ struct ExpPleState {
     int hc = 0;
 };
 
-cudaError_t ExpPleStateAlloc(ExpPleState &st, int H, int hc, int state_len);
+// `ple_embed_floats` is one token's gathered row width (heads * head_dim, i.e.
+// the config's ple_embed_dim). It sizes the kernel workspace; it was a literal
+// 2560 until 2026-12-04, which is the qwen4_exp member's width only.
+cudaError_t ExpPleStateAlloc(ExpPleState &st, int H, int hc, int state_len,
+                             int ple_embed_floats);
 void ExpPleStateFree(ExpPleState &st);
 
 // Single-token PLE inject (decode path):

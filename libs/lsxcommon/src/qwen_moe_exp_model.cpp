@@ -220,9 +220,9 @@ bool Qwen38FlashNextModel::Load()
         }
     }
     if (qwen_moe_exp::ExpPleStateAlloc(
-            ple_state_, qwen_moe_exp::frozen::kHidden,
-            qwen_moe_exp::frozen::kHcCount,
-            qwen_moe_exp::frozen::kPleConvStateLen) != cudaSuccess) {
+            ple_state_, pw_.exp_top.hidden_size, pw_.exp_top.hc_count,
+            (pw_.exp_top.ple_conv_kernel_size - 1) * pw_.exp_top.ngram_size,
+            qwen_moe_exp::PleEmbedFloats(pw_.exp_top)) != cudaSuccess) {
         log::error("[qwen38-model] PLE state alloc failed");
         return AbortLoad();
     }

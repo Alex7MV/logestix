@@ -279,7 +279,7 @@ TEST_CASE("PLE inject kernel end-to-end parity vs host replica",
     constexpr int H = 16, hc = 2, E = 8, HEADS = 4, HDIM = 4;
     const int n = H * hc;
     lsxcommon::qwen_moe_exp::ExpPleState st;
-    REQUIRE(lsxcommon::qwen_moe_exp::ExpPleStateAlloc(st, H, hc, 6) ==
+    REQUIRE(lsxcommon::qwen_moe_exp::ExpPleStateAlloc(st, H, hc, 6, HEADS * HDIM) ==
             cudaSuccess);
 
     std::mt19937 rng(9);
@@ -362,7 +362,7 @@ TEST_CASE("PLE dilated short-conv tap order matches HF conv1d",
     const int n = H * hc;
     const int state_len = 9;  // (4-1)*3
     lsxcommon::qwen_moe_exp::ExpPleState st;
-    REQUIRE(lsxcommon::qwen_moe_exp::ExpPleStateAlloc(st, H, hc, state_len) ==
+    REQUIRE(lsxcommon::qwen_moe_exp::ExpPleStateAlloc(st, H, hc, state_len, HEADS * HDIM) ==
             cudaSuccess);
 
     // Prefill the rolling window with known rows: window[s] = s + 1
@@ -446,7 +446,8 @@ TEST_CASE("PLE inject kernel executes at real-model shared-memory scale",
     const int n = H * hc;
     const int state_len = 9;
     lsxcommon::qwen_moe_exp::ExpPleState st;
-    REQUIRE(lsxcommon::qwen_moe_exp::ExpPleStateAlloc(st, H, hc, state_len) ==
+    // The gathered row width is the qwen4_exp member's 16 heads x 160 dims.
+    REQUIRE(lsxcommon::qwen_moe_exp::ExpPleStateAlloc(st, H, hc, state_len, 2560) ==
             cudaSuccess);
 
     const int packed = (n * E) / 2, scales = (n * E) / 16;
@@ -516,7 +517,7 @@ TEST_CASE("PLE inject real-scale decode latency budget", "[qwen-exp-kernels]")
     const int n = H * hc;
     const int state_len = 9;
     lsxcommon::qwen_moe_exp::ExpPleState st;
-    REQUIRE(lsxcommon::qwen_moe_exp::ExpPleStateAlloc(st, H, hc, state_len) ==
+    REQUIRE(lsxcommon::qwen_moe_exp::ExpPleStateAlloc(st, H, hc, state_len, HEADS * HDIM) ==
             cudaSuccess);
     const int key_packed = (n * E) / 2, key_scales = (n * E) / 16;
     const int val_packed = (H * E) / 2, val_scales = (H * E) / 16;
@@ -785,15 +786,16 @@ TEST_CASE("hc cached scratch is isolated across host threads",
     CHECK(wrong.load() == 0);
 }
 
-TEST_CASE("hc mixer rejects a gate count that disagrees with the frozen passport",
+TEST_CASE("hc mixer sizes its scratch from the caller's gate count",
           "[qwen-exp-kernels]")
 {
-    // EnsureScratchScratchOnly sizes the mixer's inject tail from
-    // frozen::kHcCount, while RunExpHcMixerCached receives `hc` at runtime. A
-    // checkpoint whose hc_count differs from the passport would otherwise be
-    // accepted with a mismatched scratch, and the equality would rest on a
-    // cross-file validation that this entry does not state. The entry must
-    // reject it up front instead.
+    // Until 2026-12-04 the mixer's inject tail was sized from
+    // frozen::kHcCount (the qwen4_exp member's 4) while RunExpHcMixerCached
+    // received `hc` at runtime, so any other member's hc_count was either
+    // rejected or ran against a mismatched scratch. The scratch is now sized
+    // from THIS call's hc, which makes the entry safe on its own for every
+    // member; only a value that cannot describe a stream set is refused. The
+    // load path still cross-checks hc_count against the member's passport.
     constexpr int H = 64, lowrank = 32;
     // NB: the alias must not be spelled `frozen` -- that would shadow the
     // namespace name inside its own declaration.
@@ -818,12 +820,16 @@ TEST_CASE("hc mixer rejects a gate count that disagrees with the frozen passport
             lowrank, out.as<__half>());
     };
 
-    // Positive control: the passport value is accepted.
+    // Every positive gate count is accepted, sized for that count: the
+    // passport's own value and its neighbours alike.
     CHECK(run_with_hc(fp::kHcCount) == cudaSuccess);
     CHECK(cudaGetLastError() == cudaSuccess);
+    CHECK(run_with_hc(fp::kHcCount + 1) == cudaSuccess);
+    CHECK(cudaGetLastError() == cudaSuccess);
+    CHECK(run_with_hc(fp::kHcCount - 1) == cudaSuccess);
+    CHECK(cudaGetLastError() == cudaSuccess);
 
-    // Anything else is rejected before any device work.
-    CHECK(run_with_hc(fp::kHcCount + 1) == cudaErrorInvalidValue);
-    CHECK(run_with_hc(fp::kHcCount - 1) == cudaErrorInvalidValue);
+    // A gate count that cannot describe a stream set is rejected up front.
+    CHECK(run_with_hc(0) == cudaErrorInvalidValue);
     CHECK(cudaGetLastError() == cudaSuccess);
 }
