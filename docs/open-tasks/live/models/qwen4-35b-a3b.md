@@ -91,11 +91,46 @@ top 5**. So this is not drift: given identical history the source holds a
 confident preference the engine loses. A >38-logit flip is outside what a
 validated 4-bit body produces (this artifact's measured base relL2 is 0.093).
 
-Open, not explained. The next step is localising WHERE the logits diverge along
-that exact 21-token prefix (per-layer hidden-state comparison against the source,
-the same procedure the ingestion's stage-2 used), starting with the positions the
-dense plane touched: the LM head is BF16 and untouched, so fsi/attention is where
-to look. Until then this entry stays red and no gate claims otherwise.
+**Localised on the 17th step (2026-12-04), and the shape is not what was
+suspected.** `LSX_EXP_DUMP_LAYERS` traces four taps per layer; the oracle
+(`tools/qwen4_layer_dump.py`) produces the same taps from the bf16 checkpoint and
+`tools/qwen4_trace_diff.py` compares them. Per-tap relL2 between the engine and
+the source at the first generated position:
+
+| tap | layer 0 | layer 1 | layer 39 | mean over layers |
+|---|---|---|---|---|
+| residual entering the layer | 0.0084 | 0.0565 | 0.463 | 0.246 |
+| attention branch | 0.0461 | 0.0505 | 0.528 | 0.295 |
+| MoE branch | 0.0814 | 0.159 | 0.433 | 0.426 |
+
+1. **PLE is clean.** The n-gram inject is the one component a special token could
+   have broken (the table is hashed from the token history, `ngram_size` 3), so it
+   was the prime suspect. Measured on the inject's own DELTA: relL2 **0.0049**,
+   cosine 0.999988, RMS ratio 0.9993 — the best agreement at single-digit percent
+   anywhere in the layer. The first measurement said 3.26 only because the engine
+   dumps the post-inject SUM while HF's `forward` returns the DELTA; comparing
+   like with like resolves it.
+2. **Nothing is structurally broken.** No tap shows an order-of-magnitude defect,
+   a sign flip or an all-zero output. Errors are smooth and monotone in depth
+   (0.008 -> 0.46), which is what accumulated 4-bit weight error looks like.
+3. **The growth is in the MoE branch, not attention.** Amplification (branch error
+   / incoming error): GDN attention 1.38 mean, QSA 1.11 mean, MoE **2.14 mean**.
+   That is consistent with this model's design: attention is a delta rule and HG
+   is gated, MoE top-8 out of 256 accumulates over 40 layers, and each new token
+   picks a different expert subset.
+4. **A 0.46 residual error has never been shown to preserve a 38-logit
+   preference.** The BF16 oracle's fork margin of 18.5 logits is 0.7 % of that
+   distance, so "quantization cannot cause this" was an assumption on my part, not
+   a measurement.
+
+The specific hypothesis this leaves, and the one worth testing next: the source
+keeps a +38.25 preference for `=get` at this position, so a random 0.46-relative
+perturbation should NOT flip it. Candidate mechanisms that would, all measurable
+with the same probe: per-token expert-cache **misses** (this run had 6731 misses
+over the prompt, and a mis-staged slot at the 17th step would perturb that step
+only), and the hc injection weights at that layer. Both are step-local, unlike
+weight quantization, which is uniform.
+
 
 ## R3 — the declared 1 048 576-token window is not shipped
 
