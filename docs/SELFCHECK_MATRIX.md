@@ -139,6 +139,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | qwen3.6-35b-a3b | PASS | 3/3 | 3/3 | 3/3 | — |
 | qwen3.8-27b | PASS | 3/3 | 3/3 | 3/3 | — |
 | qwen3.8-flash-next | PASS (+ eos) | 3/3 | 3/3 | 3/3 | — |
+| **qwen4-35b-a3b** | PASS (x3, `10972152d52d82f0`) | **2/3** (FSI-02) | 3/3 | 3/3 | 3/3 |
 | xing4.0-29b-a4b | PASS | 3/3 | 3/3 | 3/3 | — |
 | **mistral-large-4-1t** | PASS (x3, `747bf131f1ac557f`) | 3/3 (template) | 3/3 (template) | 3/3 | **debt** (§2) |
 | deepseek-v4-pro-0813 | PASS | **2/3** (FSI-02) | 3/3 | 3/3 | — |
