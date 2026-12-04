@@ -192,7 +192,12 @@ def load(model_path, device_map=None, wrapper="causal_lm"):
                         ngram.data[off:off + rows].copy_(tensor)
                     continue
                 name = key.replace("model.language_model.", "model.")
-                target = params.get(name) or bufs.get(name)
+                # NOT `params.get(name) or bufs.get(name)`: a Tensor's truth
+                # value is ambiguous, so that spelling raises as soon as the
+                # first weight matches.
+                target = params.get(name)
+                if target is None:
+                    target = bufs.get(name)
                 if target is not None:
                     with torch.no_grad():
                         target.data.copy_(tensor)
