@@ -660,6 +660,56 @@ TEST_CASE("qwen4 framing: system turn and generation prompt are unconditional",
     CHECK_FALSE(Contains(out, "xhigh"));
 }
 
+TEST_CASE("qwen4 framing: a system message is its own turn, after the preamble",
+          "[qwen][tool_framing]")
+{
+    // THE case the round-trip caught. The 4.x template does NOT fold the first
+    // system message into the preamble turn (the 3.8 template did): it emits the
+    // effort+tools turn, then the system message as a separate turn. Rendering
+    // the 3.8 shape here made the model answer with a foreign tool format,
+    // because it saw the tools block with the instruction glued onto it and no
+    // system turn at all.
+    ChatConversation conv;
+    conv.messages.push_back({"system", "You are a helpful assistant.", "", {}});
+    conv.messages.push_back({"user", "Weather in Paris?", "", {}});
+    ToolSpec t;
+    t.name = "get_weather";
+    t.description = "Get the weather";
+    t.parameters_json =
+        R"({"type":"object","properties":{"city":{"type":"string"}}})";
+    conv.tools.push_back(t);
+
+    std::string out;
+    REQUIRE(lsxcommon::RenderQwenConversation(conv, out,
+                                              lsxcommon::kQwen4RenderPolicy));
+    REQUIRE(out ==
+            std::string(kQ4ToolsPreamble) +
+                "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+                "<|im_start|>user\nWeather in Paris?<|im_end|>\n" +
+                kQ4GenPrompt);
+
+    // Without tools the preamble turn is the effort line alone, and the system
+    // message is still its own turn.
+    ChatConversation plain;
+    plain.messages.push_back({"system", "You are a helper.", "", {}});
+    plain.messages.push_back({"user", "hi", "", {}});
+    std::string out2;
+    REQUIRE(lsxcommon::RenderQwenConversation(plain, out2,
+                                              lsxcommon::kQwen4RenderPolicy));
+    REQUIRE(out2 == std::string(kQ4SysHigh) +
+                        "<|im_start|>system\nYou are a helper.<|im_end|>\n"
+                        "<|im_start|>user\nhi<|im_end|>\n" + kQ4GenPrompt);
+
+    // `developer` maps to `system`.
+    ChatConversation dev;
+    dev.messages.push_back({"developer", "Be brief.", "", {}});
+    dev.messages.push_back({"user", "hi", "", {}});
+    std::string out3;
+    REQUIRE(lsxcommon::RenderQwenConversation(dev, out3,
+                                              lsxcommon::kQwen4RenderPolicy));
+    CHECK(Contains(out3, "<|im_start|>system\nBe brief.<|im_end|>\n"));
+}
+
 TEST_CASE("qwen4 framing: tools preamble is the 4.x text", "[qwen][tool_framing]")
 {
     ChatConversation conv = ToolConversation();

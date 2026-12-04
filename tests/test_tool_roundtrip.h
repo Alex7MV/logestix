@@ -13,6 +13,7 @@
 
 #include <lsxcommon/model.h>
 
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -45,6 +46,21 @@ inline std::vector<lsxcommon::ToolCall> RunToolRoundTrip(
     std::vector<int32_t> ids;
     REQUIRE(model.BuildConversationInputIds(model.Tokenizer(), conv, ids));
     REQUIRE(!ids.empty());
+    if (std::getenv("LSX_DUMP_TOOL_PROMPT") != nullptr) {
+        // Diagnostic: the exact ids the model sees, decoded. A model that
+        // hallucinates a different tool format looks identical in the answer;
+        // the prompt is what tells "the wire is wrong" from "the model is".
+        std::string text(262144, '\0');
+        std::size_t cap = text.size();
+        const int n = lsxcommon::arrow_tokenizer_decode(
+            model.Tokenizer(), ids.data(), ids.size(), text.data(), &cap);
+        if (n <= 0) {
+            spdlog::info("[tool-roundtrip] decode failed rc={} cap={}", n, cap);
+        }
+        text.resize(n > 0 ? static_cast<std::size_t>(n) : 0);
+        spdlog::info("[tool-roundtrip] prompt ids={} text='{}'", ids.size(),
+                     text);
+    }
     ModelRequest req;
     req.input_ids = ids;
     req.max_gen_tokens = max_gen_tokens;

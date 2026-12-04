@@ -437,14 +437,11 @@ bool RenderQwen4Conversation(const ChatConversation &conv, std::string &out,
                "<parameter={parameter-name}>\n{parameter-value}\n"
                "</parameter>\n</function>\n</tool_call>";
     }
-    // The template appends messages[0]'s content after the preamble when the
-    // first message is a system turn.
-    const bool first_system =
-        !conv.messages.empty() && conv.messages[0].role == "system";
-    if (first_system) {
-        const std::string content = Q4Content(conv.messages[0].content);
-        if (!content.empty()) out += "\n\n" + content;
-    }
+    // The 4.x template does NOT fold the first system message into this
+    // preamble turn: the preamble is the effort line plus the tools block, and
+    // the system message is then rendered as its OWN turn by the message loop
+    // (the 3.8 template did fold it in — that delta is why this is a separate
+    // wire rather than a policy flag).
     out += "<|im_end|>\n";
 
     // ── messages, with the tool-result run ordering ──
@@ -456,8 +453,12 @@ bool RenderQwen4Conversation(const ChatConversation &conv, std::string &out,
     size_t mi = 0;
     while (mi < conv.messages.size()) {
         const ChatMessage &m = conv.messages[mi];
-        if (m.role == "system") {
-            if (mi != 0) return false;  // the template only allows a leading one
+        if (m.role == "system" || m.role == "developer") {
+            // `role = 'system' if message.role == 'developer' else role`.
+            const char *role = "system";
+            out += "<|im_start|>" + std::string(role) + "\n" +
+                   Q4Content(m.content) + "<|im_end|>\n";
+            call_ids.clear();
             ++mi;
             continue;
         }

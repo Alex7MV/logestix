@@ -118,8 +118,16 @@ def _tokenizer(model, opts):
     if opts.get("tokenizer") == "fast":
         tok = fsi_capture._load_dory_tokenizer(model)
     else:
-        tok = AutoTokenizer.from_pretrained(
-            model, trust_remote_code=opts["trust_remote_code"])
+        # Git-style checkpoints may keep the byte-level BPE in a subdirectory
+        # while the root carries a reference encoder that AutoTokenizer would
+        # pick up instead (Qwen4-35B-A3B: tokenizer-compat/ + tiktoken.model).
+        # The subdirectory comes from fsi_capture's per-model table, so one gate
+        # cannot frame with a different tokenizer than another.
+        subfolder = opts.get("tokenizer_subdir")
+        kwargs = {"trust_remote_code": opts["trust_remote_code"]}
+        if subfolder:
+            kwargs["subfolder"] = subfolder
+        tok = AutoTokenizer.from_pretrained(model, **kwargs)
     if not getattr(tok, "chat_template", None):
         jinja = os.path.join(model, "chat_template.jinja")
         if os.path.exists(jinja):

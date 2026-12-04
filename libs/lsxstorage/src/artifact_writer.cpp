@@ -71,6 +71,17 @@ bool CopyFileOverwrite(const fs::path &from, const fs::path &to, std::string *er
 {
     std::error_code ec;
     fs::create_directories(to.parent_path(), ec);
+    // The source may already BE the destination: a converter that writes the
+    // tokenizer/template into its own artifact (qwen4-35b-a3b does, because its
+    // checkpoint keeps them in a subdirectory) hands the emitter the same path
+    // twice, and `copy_file` answers "File exists" for that. The file is
+    // already where it belongs, so this is a no-op, not a failure.
+    const auto canon = [](const fs::path &p) {
+        std::error_code inner;
+        const fs::path c = fs::weakly_canonical(p, inner);
+        return inner ? p.lexically_normal() : c;
+    };
+    if (canon(from) == canon(to)) return true;
     fs::copy_file(from, to, fs::copy_options::overwrite_existing, ec);
     if (ec) {
         if (error != nullptr)

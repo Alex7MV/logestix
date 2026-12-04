@@ -71,7 +71,8 @@ OVERRIDES = {
     # allowlist, exactly as the sibling's loader did), and the PLE n-gram table
     # ships as 128 shards of 1250028 rows rather than one fused tensor — the
     # oracle reads rows-per-shard from the shard, never from a constant.
-    "qwen4-35b-a3b": {"loader": "qwen4_moe"},
+    "qwen4-35b-a3b": {"loader": "qwen4_moe",
+                      "tokenizer_subdir": "tokenizer-compat"},
     # granite-4.2 is a reasoning model whose non-thinking mode gets FSI-02
     # wrong; low-effort thinking answers all three correctly. Its chat template
     # lives in chat_template.jinja (not tokenizer_config).

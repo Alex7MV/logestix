@@ -172,6 +172,35 @@ TEST_CASE("emit copies the chat template in and digests it", "[storage_writer]")
     CHECK(ReadArtifact(d.path()).info.chat_template == "chat_template.jinja");
 }
 
+TEST_CASE("a sidecar already inside the artifact is not copied onto itself",
+          "[storage_writer]")
+{
+    // A converter that writes the template / tokenizer into the artifact itself
+    // (qwen4-35b-a3b does: its checkpoint keeps them in tokenizer-compat/, and
+    // the artifact must be self-sufficient) makes the emitter's source and
+    // destination the SAME path. `fs::copy_file` refuses that with "File
+    // exists", so the whole emission failed AFTER a 58 GB conversion had
+    // already been written, and the artifact was left without artifact.fb.
+    TempDir d;
+    WriteFile(d.path() / "chat_template.jinja", "{{ messages }}");
+    WriteFile(d.path() / "tokenizer.json", "{}");
+    auto spec = MinimalSpec(d.path());
+    spec.chat_template_src = (d.path() / "chat_template.jinja").string();
+    spec.tokenizer_json_src = (d.path() / "tokenizer.json").string();
+
+    std::string err;
+    REQUIRE(EmitArtifact(spec, d.path(), &err) != 0);
+    INFO(err);
+    const auto info = ReadArtifact(d.path()).info;
+    CHECK(info.chat_template == "chat_template.jinja");
+    CHECK(fs::exists(d.path() / "artifact.fb"));
+    // The bytes are untouched.
+    std::ifstream in(d.path() / "chat_template.jinja");
+    const std::string got((std::istreambuf_iterator<char>(in)),
+                          std::istreambuf_iterator<char>());
+    CHECK(got == "{{ messages }}");
+}
+
 TEST_CASE("a template supplied as inline text is written and digested like a "
           "copied one",
           "[storage_writer]") {
