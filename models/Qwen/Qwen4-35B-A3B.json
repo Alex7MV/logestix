@@ -103,6 +103,6 @@
     "model_type": "qwen4_moe",
     "architectures": "Qwen4MoeForConditionalGeneration"
   },
-  "report": "",
+  "report": "docs/model-reports/2026-12-04-Qwen4-35B-A3B.md",
   "notes": "qwen4_moe sibling of qwen3.8-flash-next; nvfp4 profile"
 }
