@@ -187,12 +187,16 @@ bool Qwen4ModelBase::Load()
                 free_bytes, per_expert, total_experts, kSizingMaxSeq,
                 perf::CurrentKnobs().expert_slots_pct, resident,
                 &pw_.exp_top);
-            if (slots > 0 && slots < total_experts)
-                log::info(absl::StrCat(
-                    "[qwen38-model] free=", free_bytes >> 20, "MiB, resident ",
-                    resident >> 20, "MiB of gen context, ", slots, "/",
-                    total_experts,
-                    " experts resident; LRU covers the rest"));
+            // Always state the sizing inputs. A `slots <= 0` result silently
+            // degrades to the 4-slot floor below, and a 4-slot cache then OOMs
+            // inside the first decode with a message that names a KV layer and
+            // not the sizing — which is how a real capacity bug looks like a
+            // kernel bug.
+            log::info(absl::StrCat(
+                "[qwen38-model] sizing: free=", free_bytes >> 20,
+                "MiB, resident ", resident >> 20, "MiB of gen context, "
+                "per_expert=", per_expert >> 10, "KiB -> ", slots, "/",
+                total_experts, " slots"));
         }
     }
     if (slots <= 0) slots = 4;

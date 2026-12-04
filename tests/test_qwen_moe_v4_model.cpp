@@ -3,7 +3,12 @@
 // the tree builds on.
 #include <catch2/catch_test_macros.hpp>
 
+#include <memory>
+#include <shared_mutex>
+#include <stdexcept>
+
 #include "qwen_moe_v4_constants.h"
+#include "test_loaded_model.h"
 
 namespace F = lsxcommon::qwen_moe_v4::frozen;
 
@@ -62,4 +67,61 @@ TEST_CASE("qwen4 passport is a distinct identity from the 3.8 sibling",
     REQUIRE(F::kPleHeadDim != 160);
     REQUIRE(F::kPleRowDivisor != 128);
     REQUIRE(F::kPleNgramVocabBase != 20000000);
+}
+
+// The selfcheck driver's RAII handle, pinned.
+//
+// A test case that asserts BEFORE calling `Unload()` used to leak the whole
+// model: `REQUIRE` throws, the trailing `model->Unload()` never runs, and for a
+// family whose expert set is device-resident that is 17.7 GiB (10 240 slots x
+// 1 728 KiB) still held when the NEXT case loads. The next Load then sizes from
+// free VRAM, collapses to the 4-slot floor and OOMs inside the decode with a
+// message that names a KV layer — i.e. a test-ordering leak that reads exactly
+// like a kernel bug. Measured 2026-12-04 on qwen4-35b-a3b.
+//
+// This case holds the contract, not the number: a throwing body must still run
+// the handle's destructor. It uses a counting stub rather than a real model so
+// it is host-only and runs in the fast suite.
+namespace {
+
+// Minimal IModel whose only interesting behaviour is counting Unload calls.
+struct CountingModel : lsxcommon::IModel {
+    int *unloads = nullptr;
+    explicit CountingModel(int *n) : unloads(n) {}
+    bool Load() override { return true; }
+    void Unload() override { ++*unloads; }
+    lsxcommon::gpu::InferenceResult Infer(
+        const lsxcommon::ModelRequest &) override
+    {
+        return {};
+    }
+    lsxcommon::gpu::InferenceResult SelfCheck(
+        const lsxcommon::ModelRequest &) override
+    {
+        return {};
+    }
+    lsxcommon::SafetensorsModel Inspect() override { return {}; }
+    const std::string &Type() const override { return type_; }
+    lsxcommon::ArrowTokenizerDb &Tokenizer() override { return tok_; }
+    std::shared_mutex &ResidencyMutex() override { return mutex_; }
+
+    const std::string type_ = "counting-stub";
+    lsxcommon::ArrowTokenizerDb tok_{};
+    std::shared_mutex mutex_{};
+};
+
+} // namespace
+
+TEST_CASE("a failing assertion cannot leak a loaded model", "[qwen-v4][lifecycle]")
+{
+    int unloads = 0;
+    try {
+        lsxcommon_test::LoadedModel model{
+            std::make_unique<CountingModel>(&unloads)};
+        // Stand in for any REQUIRE that fails mid-case.
+        throw std::runtime_error("assertion failed");
+    } catch (const std::runtime_error &) {
+        // swallowed, as Catch2 does for a REQUIRE
+    }
+    REQUIRE(unloads == 1);
 }

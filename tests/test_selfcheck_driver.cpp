@@ -53,6 +53,7 @@
 
 #include "test_manifest_query.h"
 #include "test_manifest_query_root.h"
+#include "test_loaded_model.h"
 #include "test_streaming_assert.h"
 #include "test_tool_roundtrip.h"
 
@@ -81,9 +82,9 @@ int Cycles(const lsxmanifest::ModelRow &row)
     return std::max(3, v ? std::atoi(v) : 3);
 }
 
-std::unique_ptr<lsxcommon::IModel> Load(const lsxmanifest::ModelRow &row,
-                                        const std::filesystem::path &root,
-                                        lsxcommon::FastMathMode mode)
+lsxcommon_test::LoadedModel Load(const lsxmanifest::ModelRow &row,
+                 const std::filesystem::path &root,
+                 lsxcommon::FastMathMode mode)
 {
     lsxcommon::ModelInitConfig cfg;
     cfg.model_path = root.string();
@@ -93,7 +94,7 @@ std::unique_ptr<lsxcommon::IModel> Load(const lsxmanifest::ModelRow &row,
     REQUIRE(model != nullptr);
     if (!model->Load())
         FAIL(std::string(row.model_type) + " Load failed");
-    return model;
+    return lsxcommon_test::LoadedModel(std::move(model));
 }
 
 void RequireVault(const lsxmanifest::ModelRow &row,
