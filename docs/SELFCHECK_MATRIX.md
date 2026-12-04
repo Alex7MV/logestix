@@ -123,6 +123,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 |---|---|---|---|---|---|
 | alice-foundation-80b-a3b | PASS | 3/3 | 3/3 | 3/3 | — |
 | granite-switch-4.1-8b | PASS (x3, `930dd592ea5f5834`) | 3/3 | 3/3 | **2/3** (DET-02) | — |
+| granite-switch-4.1-8b **`int8-w8a16`** (Orin NX) | PASS (x3, `91791741df6796cf`) | 3/3 | 3/3 | **2/3** (DET-02) | 3/3 |
 | glm-5.3-flash | PASS | 3/3 | 3/3 | 3/3 | — |
 | **gemma-4-26b-a4b-it** | PASS | 3/3 | 3/3 | 3/3 | — |
 | **gemma-4-31b-it** | PASS | **2/3** (FSI-01) | 3/3 | 3/3 | — |

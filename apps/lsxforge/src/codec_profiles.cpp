@@ -144,7 +144,7 @@ PipelineKind PipelineKindOf(Pipeline p)
 
 bool PipelineConsumesProfile(Pipeline p)
 {
-    // Exactly the four converters whose signature takes a `lsxcommon::CodecProfile`.
+    // Exactly the converters whose signature takes a `lsxcommon::CodecProfile`.
     // A family that starts honouring the flag adds itself here in the same commit
     // that teaches its converter — the two must never disagree.
     switch (p) {
@@ -152,10 +152,24 @@ bool PipelineConsumesProfile(Pipeline p)
     case Pipeline::kDory:
     case Pipeline::kCosmos:
     case Pipeline::kQwenDense:
+    case Pipeline::kGraniteSwitch:
         return true;
     default:
         return false;
     }
+}
+
+bool PipelineImplementsProfile(Pipeline p, CodecProfile resolved)
+{
+    // One family so far implements a strict subset. granite-switch learned
+    // `int8-w8a16` (the densest encoding GA10x executes, i.e. the only one an
+    // Orin NX's unified pool can hold this checkpoint in) and keeps its
+    // historical nvfp4 layout, but it has no bf16 artifact contract: a bf16 tree
+    // of this checkpoint is ~17 GB, larger than the 10.55 GiB allocatable pool of
+    // the board that profile exists for, so writing one would publish an artifact
+    // nobody can gate.
+    if (p == Pipeline::kGraniteSwitch) return resolved != CodecProfile::kBf16;
+    return true;
 }
 
 bool PipelineKeepsFp8(Pipeline p)
@@ -182,6 +196,14 @@ std::string ProfileRefusal(Pipeline pipeline, CodecProfile profile)
             "converter writes the historical nvfp4 layout and does not read a "
             "codec profile; nothing was converted",
             CodecProfileName(resolved), PipelineLabel(pipeline));
+    }
+    if (!PipelineImplementsProfile(pipeline, resolved)) {
+        return absl::StrFormat(
+            "--codec-profile %s is not implemented for the %s pipeline: it "
+            "writes nvfp4 and int8-w8a16, and a %s tree of this family is not a "
+            "product this converter can measure; nothing was converted",
+            CodecProfileName(resolved), PipelineLabel(pipeline),
+            CodecProfileName(resolved));
     }
     if (DeclaredPlanes(resolved, PipelineKindOf(pipeline), 1).empty()) {
         return absl::StrFormat(

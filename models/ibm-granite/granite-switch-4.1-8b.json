@@ -15,10 +15,52 @@
     "dir": "granite-switch-4.1-8b",
     "env": "LSX_TEST_GRANITE_SWITCH_4_1_8B_ROOT"
   },
-  "preferred_profile": "nvfp4",
+  "preferred_profile": "int8-w8a16",
   "profiles": {
     "nvfp4": {
       "status": "not-built"
+    },
+    "int8-w8a16": {
+      "status": "built",
+      "artifact": {
+        "sha256": "d0a007143e94f93b7470f6b54aef6d1973eb1169b1bb13517aa389483ce69908",
+        "bytes": 10920,
+        "tree_bytes": 9239725731,
+        "planes": 83,
+        "store": "ibm-granite/granite-switch-4.1-8b/int8-w8a16",
+        "target": "nvidia:sm_87"
+      },
+      "codecs": [
+        "f32",
+        "bf16",
+        "int8"
+      ],
+      "codec_mask": 11,
+      "target": "nvidia:sm_87",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 12366,
+          "text": "Paris",
+          "logits_hash": "91791741df6796cf",
+          "date": "2026-12-04",
+          "device": "Jetson Orin NX 16 GB (sm_87), JetPack 6.2.1 / CUDA 12.6, 15 W",
+          "note": "converted and gated ON the target board. The nvfp4 row's hash 930dd592ea5f5834 belongs to a different profile on a different device."
+        },
+        "fsi": {"result": "pass", "cases": "3/3", "date": "2026-12-04"},
+        "code": {"result": "pass", "cases": "3/3", "date": "2026-12-04"},
+        "det": {
+          "result": "fail",
+          "cases": "2/3",
+          "deterministic": true,
+          "date": "2026-12-04",
+          "failing_case": "DET-TEST-02",
+          "reason": "expected CATASTROPHIC, answered CRITICAL, deterministic across 3 runs. NOT a profile or small-board defect: this family answers CRITICAL on both members and every profile — the nvfp4 30B and 8B rows already recorded the same cell, and docs/SELFCHECK_MATRIX.md §1 records it as the SOURCE's own answer (the checkpoint prefers CRITICAL where the prompt template says CATASTROPHIC). The golden was captured from the source on nvfp4 and is read here through the historical un-suffixed file."
+        },
+        "mcp": {"result": "pass", "cases": "3/3", "exact": true, "date": "2026-12-04"}
+      },
+      "notes": "The profile GA10x executes natively: per-channel symmetric INT8 weights with one f32 scale per output row and BF16 activations (sm_86/sm_87 have no FP4 and no FP8 tensor core). The tied embedding stays a BF16 plane because it is also the LM head and the gather table; no residual plane is written — 8-bit codes do not need one. Perf rows are in tests/perf/perf_baselines.json under gpu_key 'orin': 2.47 t/s at the canonical 2048-token protocol, TTFT 2688 ms. Power is not reported: this board's NVML exposes no power sample (power_samples 0 means not measured, not zero watts)."
     }
   },
   "lifecycle_tu": [
@@ -120,8 +162,8 @@
   "tool_roundtrip": false,
   "auto_path_determinism": false,
   "golden_debt": {},
-  "report": "docs/model-reports/2026-11-07-Granite-Switch-4.1-8B.md",
-  "notes": "Sibling of the 30B: 40 layers, FFN 12800, theta 1e7, residual 0.22",
+  "report": "docs/model-reports/2026-12-04-Granite-Switch-4.1-8B-orin-int8-w8a16.md",
+  "notes": "Sibling of the 30B: 40 layers, FFN 12800, theta 1e7, residual 0.22. The int8-w8a16 profile is measured on a Jetson Orin NX 16 GB; the nvfp4 profile keeps its own sm_120 history.",
   "cooperative_cancel": true,
   "selfcheck_max_gen": 2,
   "selfcheck_bit_exact": true,

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "lsxcommon/granite_dense_switch_constants.h"
+#include "lsxcommon/codec_profile.h"
 
 namespace lsxcommon {
 namespace granite_switch {
@@ -59,8 +60,22 @@ arrow::Status WriteGraniteSwitchModelIndex(
 
 // Converts a Granite-Switch source directory (config.json + safetensors) into
 // the logestix-granite-switch Arrow layout under output_root.
-arrow::Status ConvertGraniteSwitchModel(const std::string &input_path,
-                                        const std::string &output_root);
+//
+// `profile` selects the weight encoding (codec-profile design §2.6):
+//   * kDefault / kNvFp4 — the historical layout: E2M1 nibbles + per-16 E4M3
+//     block scales, with the residual plane on the measured placement. Every
+//     artifact and gate of this family predates the profile flag, so the
+//     default MUST keep producing exactly this.
+//   * kInt8W8A16 — per-output-channel symmetric INT8 codes plus one FP32 scale
+//     per row (`lsxcommon/int8_quant.h`). This is the densest encoding GA10x
+//     executes natively: sm_86/sm_87 have no FP4 and no FP8 tensor core. The
+//     tied embedding stays a BF16 plane (it is also the LM head and the gather
+//     table), and no residual plane is written — 8 bits do not need one.
+//   * kBf16 — rejected here: this family has no bf16 artifact contract, and
+//     `DeclaredPlanes` refuses it for the pipeline before any work starts.
+arrow::Status ConvertGraniteSwitchModel(
+    const std::string &input_path, const std::string &output_root,
+    lsxcommon::CodecProfile profile = lsxcommon::CodecProfile::kDefault);
 
 } // namespace granite_switch
 } // namespace lsxcommon

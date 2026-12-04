@@ -47,7 +47,8 @@ using namespace lsxcommon;
 
 namespace {
 
-std::filesystem::path BuildConvertedFixture()
+std::filesystem::path BuildConvertedFixture(
+    lsxcommon::CodecProfile profile = lsxcommon::CodecProfile::kDefault)
 {
     using namespace std::filesystem;
     // The converter takes the model's identity from the checkpoint directory
@@ -55,7 +56,10 @@ std::filesystem::path BuildConvertedFixture()
     // (`granite-switch-4.1-30b`). A generic temp dir name would make the emitted
     // index claim a model that does not exist — the same failure a mis-named
     // vault copy would produce.
-    auto root = temp_directory_path() / "granite_switch_model_test";
+    auto root = temp_directory_path() /
+                (profile == lsxcommon::CodecProfile::kInt8W8A16
+                     ? "granite_switch_model_int8_test"
+                     : "granite_switch_model_test");
     auto tmp = root / kModelType;
     remove_all(root);
     create_directories(tmp);
@@ -63,7 +67,7 @@ std::filesystem::path BuildConvertedFixture()
     copy_file(TOKENIZER_TEST_DATA_DIR "/synthetic_tok.json",
               tmp / "tokenizer.json");
     REQUIRE(lsxcommon::granite_switch::ConvertGraniteSwitchModel(
-                tmp.string(), tmp.string())
+                tmp.string(), tmp.string(), profile)
                 .ok());
     return tmp;
 }
@@ -248,6 +252,54 @@ TEST_CASE("granite-switch continuation matches a fresh prefill",
     auto b = model2->Infer(fresh);
     REQUIRE(b.ok);
     CHECK(a.gen_tokens == b.gen_tokens);
+
+    model2->Unload();
+    model->Unload();
+    std::filesystem::remove_all(tmp);
+}
+
+TEST_CASE("granite-switch runs an int8-w8a16 tree end to end",
+          "[granite_switch][model]")
+{
+    // The profile is a STORAGE change, so the lifecycle contract is unchanged —
+    // but every call site that used to assume nibbles (embed gather, logits
+    // projection, the four projections per layer) now takes the dispatcher, and a
+    // missed one only shows up as a wrong token. This case runs the same body on
+    // an int8 tree: load, decode, determinism, and the streaming contract.
+    auto tmp = BuildConvertedFixture(lsxcommon::CodecProfile::kInt8W8A16);
+
+    ModelInitConfig cfg;
+    cfg.model_path = tmp.string();
+    cfg.synthetic = true;
+    cfg.model_type = kModelType;
+
+    auto model = LsxModelFactory::Create(cfg);
+    REQUIRE(model != nullptr);
+    REQUIRE(model->Load());
+
+    ModelRequest req;
+    req.input_ids = {10, 11, 12, 13, 14};
+    req.max_gen_tokens = 3;
+
+    auto r1 = model->Infer(req);
+    REQUIRE(r1.ok);
+    CHECK(!r1.gen_tokens.empty());
+    CHECK(r1.num_layers == gswtest::Cfg().num_layers);
+
+    // A second, independently loaded instance must produce the same bits: the
+    // int8 path dequantizes inside the epilogue, so a nondeterministic reduction
+    // would show here.
+    auto model2 = LsxModelFactory::Create(cfg);
+    REQUIRE(model2 != nullptr);
+    REQUIRE(model2->Load());
+    auto r2 = model2->Infer(req);
+    REQUIRE(r2.ok);
+    CHECK(r1.gen_tokens == r2.gen_tokens);
+    REQUIRE(r1.final_logits.size() == r2.final_logits.size());
+    for (size_t i = 0; i < r1.final_logits.size(); ++i)
+        REQUIRE(r1.final_logits[i] == r2.final_logits[i]);
+
+    ExpectStreamMatchesTokens(*model, req);
 
     model2->Unload();
     model->Unload();

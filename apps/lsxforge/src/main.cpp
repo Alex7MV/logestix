@@ -1144,7 +1144,7 @@ int main(int argc, char* argv[]) {
         lsxcommon::log::info(
             "Granite-Switch 4.1 pipeline (logestix-granite-switch layout)");
         auto st = lsxcommon::granite_switch::ConvertGraniteSwitchModel(
-            input_path, output_path);
+            input_path, output_path, codec_profile);
         if (!st.ok()) {
             lsxcommon::log::error(
                 absl::StrFormat("Granite-Switch conversion failed: %s",

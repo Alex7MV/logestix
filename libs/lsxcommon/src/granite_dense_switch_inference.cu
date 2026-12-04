@@ -21,6 +21,7 @@
 #include "lsxcommon/lsx_dense_inference.h"
 #include "lsxcommon/log.h"
 #include "lsxcommon/lsx_inference_nvfp4.h"
+#include "lsxcommon/lsx_weight_gemm.h"
 #include "lsxcommon/shared_experts.h"
 
 #include "lsx_kernels_act.cuh"
@@ -366,7 +367,8 @@ struct SwitchWorkspace {
     float *attn_part = nullptr;
     int max_seq = 0;
 
-    cudaError_t Alloc(const GraniteSwitchTopology &top, int max_seq_);
+    cudaError_t Alloc(const GraniteSwitchTopology &top, int max_seq_,
+                      bool dense_embedding);
     void Free();
 };
 
@@ -381,7 +383,7 @@ void SwitchWorkspace::Free()
 }
 
 cudaError_t SwitchWorkspace::Alloc(const GraniteSwitchTopology &top,
-                                   int max_seq_)
+                                   int max_seq_, bool dense_embedding)
 {
     max_seq = max_seq_;
     const int H = top.hidden_size;
@@ -410,8 +412,16 @@ cudaError_t SwitchWorkspace::Alloc(const GraniteSwitchTopology &top,
     if ((e = alloc(reinterpret_cast<void **>(&down), S * H * 2))) return e;
     if ((e = alloc(reinterpret_cast<void **>(&logits),
                    static_cast<int64_t>(V) * 2))) return e;
-    if ((e = alloc(reinterpret_cast<void **>(&embed_h),
-                   static_cast<int64_t>(V) * H * 2))) return e;
+    // `embed_h` is the FP16 copy an NVFP4 tree dequantizes its embedding table
+    // into. A tree whose embedding is already a dense (BF16) plane — every
+    // `int8-w8a16` artifact — gathers straight from the resident weight, so this
+    // buffer would be 822 MB of dead allocation on a 100k-vocabulary model. It is
+    // allocated only when it will be written; `GatherEmbedding` and the dequant
+    // guard both key off `embed_dense`, so the two can never disagree.
+    if (!dense_embedding) {
+        if ((e = alloc(reinterpret_cast<void **>(&embed_h),
+                       static_cast<int64_t>(V) * H * 2))) return e;
+    }
     if ((e = alloc(reinterpret_cast<void **>(&lora_y),
                    S * 64 * sizeof(__half)))) return e;
     if ((e = alloc(reinterpret_cast<void **>(&ids), S * sizeof(int32_t)))) return e;
@@ -447,16 +457,58 @@ cudaError_t ApplyLoraSlice(cudaStream_t stream, const __half *x,
 // accumulated into the same buffer. The arithmetic is "base rounds to FP16, then
 // the residual dot adds and rounds once more" — the phi/gemma residual path —
 // and it is skipped entirely on a legacy 4-bit-only tree (res.d_packed == null).
+//
+// The base call goes through the model-neutral `RunWeightGemm` dispatcher, so a
+// projection stored as NVFP4 nibbles or as `int8-w8a16` codes reaches the same
+// arithmetic from one call site. The residual plane belongs to the NVFP4
+// arithmetic only: an int8 tree has none (8-bit codes do not need one) and the
+// pass is skipped when the handle is empty.
 static inline cudaError_t GemmWithResidual(cudaStream_t stream, const __half *x,
-                                           const lsx_nvfp4::LsxNvfp4Weight &base,
-                                           const lsx_nvfp4::LsxNvfp4Weight &res,
+                                           const GraniteSwitchProjection &proj,
                                            __half *y, int seq, int K, int N)
 {
-    cudaError_t e = RunLsxNvfp4Gemm(stream, x, base.d_packed, base.d_scales,
-                                    base.global_scale, y, seq, K, N);
-    if (e != cudaSuccess || res.d_packed == nullptr) return e;
+    cudaError_t e = RunWeightGemm(stream, x, proj.base, proj.dense, y,
+                                  {seq, K, N});
+    if (e != cudaSuccess) return e;
+    const auto &res = proj.res;
+    if (res.d_packed == nullptr) return cudaSuccess;
     return RunLsxNvfp4Gemm(stream, x, res.d_packed, res.d_scales,
                            res.global_scale, y, seq, K, N, /*acc=*/true);
+}
+
+// Token embedding lookup from whichever table the tree keeps resident: the
+// dequantized FP16 copy an nvfp4 tree builds in the workspace, or the dense
+// (BF16) plane an int8-w8a16 tree holds. The mixed-dtype gather reads the BF16
+// table in place, which is what keeps the profile from paying for a second copy
+// of the vocabulary matrix.
+static inline cudaError_t GatherEmbedding(cudaStream_t stream,
+                                          const GraniteSwitchPinnedWeights &pw,
+                                          const SwitchWorkspace &ws,
+                                          const int32_t *ids, __half *out,
+                                          int seq, int hidden)
+{
+    const int blocks =
+        static_cast<int>((static_cast<int64_t>(seq) * hidden + kThreads - 1) /
+                         kThreads);
+    if (pw.embed_dense.valid()) {
+        if (pw.embed_dense.dtype == gemv::LxDtype::kBF16) {
+            kernels::EmbedGatherMixedKernel<__half, __nv_bfloat16>
+                <<<blocks, kThreads, 0, stream>>>(
+                    static_cast<const __nv_bfloat16 *>(pw.embed_dense.d_data),
+                    ids, out, seq, hidden);
+        } else if (pw.embed_dense.dtype == gemv::LxDtype::kF16) {
+            kernels::EmbedGatherMixedKernel<__half, __half>
+                <<<blocks, kThreads, 0, stream>>>(
+                    static_cast<const __half *>(pw.embed_dense.d_data), ids,
+                    out, seq, hidden);
+        } else {
+            return cudaErrorInvalidValue;
+        }
+        return cudaGetLastError();
+    }
+    kernels::EmbedGatherKernel<__half>
+        <<<blocks, kThreads, 0, stream>>>(ws.embed_h, ids, out, seq, hidden);
+    return cudaGetLastError();
 }
 
 cudaError_t RunLayerSwitch(cudaStream_t stream,
@@ -481,8 +533,8 @@ cudaError_t RunLayerSwitch(cudaStream_t stream,
                                          static_cast<float>(top.rms_norm_eps));
     if (e != cudaSuccess) return e;
 
-    e = GemmWithResidual(stream, ws.norm, lw.qkv.base, lw.qkv.res, ws.qkv,
-                         seq, H, qn + 2 * kn);
+    e = GemmWithResidual(stream, ws.norm, lw.qkv, ws.qkv, seq, H,
+                         qn + 2 * kn);
     if (e != cudaSuccess) return e;
 
     {
@@ -520,8 +572,7 @@ cudaError_t RunLayerSwitch(cudaStream_t stream,
                                kv_base);
     if (e != cudaSuccess) return e;
 
-    e = GemmWithResidual(stream, ws.attn, lw.o.base, lw.o.res, ws.proj, seq,
-                     qn, H);
+    e = GemmWithResidual(stream, ws.attn, lw.o, ws.proj, seq, qn, H);
     if (e != cudaSuccess) return e;
     for (int a = 0; a < num_adapters; ++a)
         if (!lw.o.lora[a].empty()) {
@@ -538,8 +589,8 @@ cudaError_t RunLayerSwitch(cudaStream_t stream,
                              static_cast<float>(top.rms_norm_eps));
     if (e != cudaSuccess) return e;
 
-    e = GemmWithResidual(stream, ws.norm, lw.gate_up.base, lw.gate_up.res,
-                         ws.gate_up, seq, H, 2 * I);
+    e = GemmWithResidual(stream, ws.norm, lw.gate_up, ws.gate_up, seq, H,
+                         2 * I);
     if (e != cudaSuccess) return e;
     for (int a = 0; a < num_adapters; ++a)
         for (int sl = 0;
@@ -554,8 +605,7 @@ cudaError_t RunLayerSwitch(cudaStream_t stream,
                             static_cast<int64_t>(seq) * I);
     if (e != cudaSuccess) return e;
 
-    e = GemmWithResidual(stream, ws.act, lw.down.base, lw.down.res, ws.down,
-                     seq, I, H);
+    e = GemmWithResidual(stream, ws.act, lw.down, ws.down, seq, I, H);
     if (e != cudaSuccess) return e;
     for (int a = 0; a < num_adapters; ++a)
         if (!lw.down.lora[a].empty()) {
@@ -580,9 +630,24 @@ cudaError_t SampleNextSwitch(cudaStream_t stream, SwitchWorkspace &ws,
         static_cast<float>(pw.top.rms_norm_eps));
     if (e != cudaSuccess) return e;
     const __half *last = ws.norm + static_cast<int64_t>(seq - 1) * H;
-    e = RunLsxNvfp4Gemm(stream, last, pw.head.d_packed, pw.head.d_scales,
-                        pw.head.global_scale, ws.logits, 1, H, V);
-    if (e != cudaSuccess) return e;
+    if (pw.head_dense.valid()) {
+        // Dense tied table: the projection is a plain GEMM over the resident BF16
+        // plane, and `logits_scaling` is applied to the row afterwards. It cannot
+        // be folded into a global scale here because an int8/BF16 plane has none,
+        // and dividing the FP16 logits by a power of two is exact — so the result
+        // is the same arithmetic the nvfp4 fold performed.
+        e = RunWeightGemm(stream, last, pw.head, pw.head_dense, ws.logits,
+                          {1, H, V});
+        if (e != cudaSuccess) return e;
+        e = RunGraniteSwitchScale(
+            stream, ws.logits, static_cast<int64_t>(V),
+            static_cast<float>(1.0 / pw.top.logits_scaling));
+        if (e != cudaSuccess) return e;
+    } else {
+        e = RunLsxNvfp4Gemm(stream, last, pw.head.d_packed, pw.head.d_scales,
+                            pw.head.global_scale, ws.logits, 1, H, V);
+        if (e != cudaSuccess) return e;
+    }
     e = sampler.Sample(stream, ws.logits, V,
                        lsxcommon::sample::LogitType::kF16, ws.tok, ws.maxv);
     if (e != cudaSuccess) return e;
@@ -638,28 +703,35 @@ cudaError_t RunGraniteSwitchGeneration(
         result.error_msg = "model has no loaded layers";
         return cudaErrorInvalidValue;
     }
-    if (!pw.embed.d_packed || !pw.head.d_packed || !pw.d_final_norm) {
+    if ((!pw.embed.d_packed && !pw.embed_dense.valid()) ||
+        (!pw.head.d_packed && !pw.head_dense.valid()) || !pw.d_final_norm) {
         result.error_msg = "embed/head/final-norm missing";
         return cudaErrorInvalidValue;
     }
 
     SwitchWorkspace ws;
     int work_seq = P + std::max(max_new, 1);
-    cudaError_t e = ws.Alloc(top, work_seq);
+    cudaError_t e = ws.Alloc(top, work_seq, pw.embed_dense.valid());
     if (e != cudaSuccess) {
         ws.Free();
         result.error_msg = "workspace alloc";
         return e;
     }
 
-    e = lsxcommon::gpu::dequant_shared_nvfp4(
-        stream, pw.embed.d_packed, pw.embed.packed_bytes, pw.embed.d_scales,
-        pw.embed.scale_bytes, pw.embed.global_scale, ws.embed_h,
-        static_cast<int64_t>(V) * H);
-    if (e != cudaSuccess) {
-        ws.Free();
-        result.error_msg = "dequant embed";
-        return e;
+    // The embedding table is resident in whichever encoding the tree holds. An
+    // nvfp4 tree dequantizes it once into the FP16 workspace copy; an int8/BF16
+    // tree reads the resident plane directly through the mixed-dtype gather, so
+    // no copy of a 100k x 4096 table (822 MB here) is ever made.
+    if (!pw.embed_dense.valid()) {
+        e = lsxcommon::gpu::dequant_shared_nvfp4(
+            stream, pw.embed.d_packed, pw.embed.packed_bytes, pw.embed.d_scales,
+            pw.embed.scale_bytes, pw.embed.global_scale, ws.embed_h,
+            static_cast<int64_t>(V) * H);
+        if (e != cudaSuccess) {
+            ws.Free();
+            result.error_msg = "dequant embed";
+            return e;
+        }
     }
 
     GraniteSwitchKvCache local_kv;
@@ -693,10 +765,7 @@ cudaError_t RunGraniteSwitchGeneration(
         auto prep = PrepareGraniteSwitchTokens(top, prompt, carry);
         e = UploadTokens(stream, ws, prep.embed_ids, prep.adapter_ids, pos0);
         if (e == cudaSuccess)
-            kernels::EmbedGatherKernel<__half>
-                <<<(seq * H + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-                    ws.embed_h, ws.ids, ws.x, seq, H);
-        if (e == cudaSuccess) e = cudaGetLastError();
+            e = GatherEmbedding(stream, pw, ws, ws.ids, ws.x, seq, H);
         if (e == cudaSuccess)
             e = RunGraniteSwitchScale(stream, ws.x,
                                       static_cast<int64_t>(seq) * H,
@@ -751,10 +820,7 @@ cudaError_t RunGraniteSwitchGeneration(
         e = UploadTokens(stream, ws, prep.embed_ids, prep.adapter_ids,
                          cache->kv_rows);
         if (e == cudaSuccess)
-            kernels::EmbedGatherKernel<__half>
-                <<<(H + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-                    ws.embed_h, ws.ids, ws.x, 1, H);
-        if (e == cudaSuccess) e = cudaGetLastError();
+            e = GatherEmbedding(stream, pw, ws, ws.ids, ws.x, 1, H);
         if (e == cudaSuccess)
             e = RunGraniteSwitchScale(stream, ws.x, H,
                                       static_cast<float>(top.embedding_multiplier));

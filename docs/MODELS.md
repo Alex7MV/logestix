@@ -271,12 +271,12 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - class `GraniteSwitch41_8BModel`, namespace `lsxcommon::granite_switch_8b::frozen`
 - geometry: `libs/lsxcommon/include/lsxcommon/granite_dense_switch_8b_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-granite-switch`, forge `--granite_switch`
-- store `ibm-granite/granite-switch-4.1-8b` (env `LSX_TEST_GRANITE_SWITCH_4_1_8B_ROOT`); `nvfp4` (preferred) — not built
+- store `ibm-granite/granite-switch-4.1-8b` (env `LSX_TEST_GRANITE_SWITCH_4_1_8B_ROOT`); `nvfp4` — not built; `int8-w8a16` (preferred) — built for `nvidia:sm_87`, codecs f32|bf16|int8, sha256 `d0a007143e94…`, selfcheck pass, fsi pass, code pass, det fail, mcp pass
 - lifecycle TUs: `granite_dense_switch_model.cpp`, `granite_dense_switch_inference.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
-- perf: 153.85 t/s (r3, 2026-11-07)
-- report: `docs/model-reports/2026-11-07-Granite-Switch-4.1-8B.md`
-- notes: Sibling of the 30B: 40 layers, FFN 12800, theta 1e7, residual 0.22
+- perf: 2.47 t/s (r3, 2026-12-04)
+- report: `docs/model-reports/2026-12-04-Granite-Switch-4.1-8B-orin-int8-w8a16.md`
+- notes: Sibling of the 30B: 40 layers, FFN 12800, theta 1e7, residual 0.22. The int8-w8a16 profile is measured on a Jetson Orin NX 16 GB; the nvfp4 profile keeps its own sm_120 history.
 
 ## hy-memory-30b-a3b
 

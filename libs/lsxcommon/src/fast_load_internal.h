@@ -345,8 +345,17 @@ inline cudaError_t RunUploadJobs(std::vector<UploadJob> jobs,
     if (total > 0) {
         cudaError_t e = cudaMalloc(&arena, total);
         if (e != cudaSuccess) {
+            // The size and the pool belong in the message: "out of memory" from a
+            // 190 MiB request while the device reports 12 GiB free is a different
+            // bug from a request that is simply too large, and without both
+            // numbers they read identically.
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
             set_err(std::string("arena alloc failed: ") +
-                    cudaGetErrorString(e));
+                    cudaGetErrorString(e) + " requesting " +
+                    std::to_string(total) + " B with " +
+                    std::to_string(free_b) + " B free of " +
+                    std::to_string(total_b));
             return e;
         }
     }

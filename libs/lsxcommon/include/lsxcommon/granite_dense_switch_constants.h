@@ -60,6 +60,15 @@ struct GraniteSwitchTopology {
 
     int total_pinned_tensors = 0;
     VramProfile vram;      // conversion-time VRAM requirements (mandatory)
+    // Human-readable name of the weight encoding the tree holds, so a reader can
+    // tell an artifact apart without decoding a weight (the codec-profile
+    // contract). "nvfp4" is the historical layout; "int8-w8a16" carries int8
+    // codes plus a f32 scale per output row and NO residual plane.
+    std::string codec_profile = "nvfp4";
+    // Where the residual plane sits ("none" / "attn" / "mlp" / "attn+mlp"), as
+    // written by the converter that built THIS tree. An int8 tree has none, and a
+    // tag left at its historical default would describe planes it does not hold.
+    std::string residual = "attn";
     // Identity written by the converter (the checkpoint directory name) and read
     // back by the factory. ONE converter serves every family member, so this is
     // the only field that tells a 30B tree from an 8B tree without guessing from
