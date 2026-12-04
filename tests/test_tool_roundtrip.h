@@ -50,16 +50,12 @@ inline std::vector<lsxcommon::ToolCall> RunToolRoundTrip(
         // Diagnostic: the exact ids the model sees, decoded. A model that
         // hallucinates a different tool format looks identical in the answer;
         // the prompt is what tells "the wire is wrong" from "the model is".
-        std::string text(262144, '\0');
-        std::size_t cap = text.size();
-        const int n = lsxcommon::arrow_tokenizer_decode(
-            model.Tokenizer(), ids.data(), ids.size(), text.data(), &cap);
-        if (n <= 0) {
-            spdlog::info("[tool-roundtrip] decode failed rc={} cap={}", n, cap);
+        std::string dump;
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (i) dump += ",";
+            dump += std::to_string(ids[i]);
         }
-        text.resize(n > 0 ? static_cast<std::size_t>(n) : 0);
-        spdlog::info("[tool-roundtrip] prompt ids={} text='{}'", ids.size(),
-                     text);
+        spdlog::info("[tool-roundtrip] prompt ids={} [{}]", ids.size(), dump);
     }
     ModelRequest req;
     req.input_ids = ids;
