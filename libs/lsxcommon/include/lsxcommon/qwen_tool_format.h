@@ -51,6 +51,24 @@ struct QwenRenderPolicy {
     /// `<|im_start|>system\n<|im_end|>\n` unconditionally. A tool preamble is
     /// always emitted either way -- only the bare system turn is affected.
     bool suppress_empty_system = false;
+    /// Select the Qwen4 (`qwen4_moe`) wire, which is a different transcript
+    /// shape rather than a set of deltas on the 3.5/3.6/3.8 one:
+    ///   * the system turn is UNCONDITIONAL and carries
+    ///     `Reasoning effort is set to {effort}.`;
+    ///   * the tools preamble is a different sentence, without the 3.8
+    ///     `<IMPORTANT>` block;
+    ///   * every assistant turn opens `<think>` inline right after
+    ///     `assistant\n`, and an empty trace renders `<think></think>` with no
+    ///     surrounding newlines;
+    ///   * a tool result is its own `<|im_start|>tool\n…\n<|im_end|>` turn, not
+    ///     a `<tool_response>` user turn;
+    ///   * text-only tool-result runs are ordered by the assistant's call ids.
+    /// Verified against the checkpoint's tokenizer-compat/chat_template.jinja
+    /// rendered by transformers 5.15.1 (see test_qwen_tool_framing).
+    bool qwen4_wire = false;
+    /// `reasoning_effort` for the Qwen4 wire ("high" is the template's default;
+    /// "off" closes the generation prompt's think block). Ignored otherwise.
+    const char *reasoning_effort = "high";
 };
 
 /// The policy the qwen4_exp (Qwen3.8-Flash-Next) model frames with: thinking
@@ -63,6 +81,19 @@ inline constexpr QwenRenderPolicy kQwen38RenderPolicy{
                                // native tool round-trip are captured in
     .history_think_block = true,
     .suppress_empty_system = true,
+};
+
+/// The policy the qwen4_moe (Qwen4-35B-A3B) model frames with. Every field is
+/// the template's own default with thinking ENABLED (`reasoning_effort` "high"),
+/// which is where its parity goldens and tool round-trip are captured.
+/// `think_opens_inline` semantics live in the wire itself: the 4.x template has
+/// no newline between `assistant\n` and `<think>`.
+inline constexpr QwenRenderPolicy kQwen4RenderPolicy{
+    .enable_thinking = true,
+    .history_think_block = false,   // the 4.x wire carries the block itself
+    .suppress_empty_system = false, // the effort line always emits the turn
+    .qwen4_wire = true,
+    .reasoning_effort = "high",
 };
 
 // Renders a conversation as the Qwen ChatML/XML transcript text. The

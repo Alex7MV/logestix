@@ -3,6 +3,7 @@
 
 #include <simdjson.h>
 
+#include <algorithm>
 #include <charconv>
 #include <cstdio>
 #include <cstring>
@@ -154,6 +155,11 @@ void AppendJinjaJson(std::string &out, simdjson::dom::element e)
 
 } // namespace
 
+namespace {
+bool RenderQwen4Conversation(const ChatConversation &conv, std::string &out,
+                             const QwenRenderPolicy &policy);
+} // namespace
+
 bool RenderQwenConversation(const ChatConversation &conv, std::string &out,
                             bool enable_thinking)
 {
@@ -164,6 +170,7 @@ bool RenderQwenConversation(const ChatConversation &conv, std::string &out,
 bool RenderQwenConversation(const ChatConversation &conv, std::string &out,
                             const QwenRenderPolicy &policy)
 {
+    if (policy.qwen4_wire) return RenderQwen4Conversation(conv, out, policy);
     out.clear();
     const bool enable_thinking = policy.enable_thinking;
     const bool has_tools = !conv.tools.empty();
@@ -327,6 +334,204 @@ bool RenderQwenConversation(const ChatConversation &conv, std::string &out,
     out += enable_thinking ? "\n" : "\n\n</think>\n\n";
     return true;
 }
+
+namespace {
+
+// ── Qwen4 (qwen4_moe) wire ───────────────────────────────────────────────────
+// Byte-exact port of the checkpoint's tokenizer-compat/chat_template.jinja. It
+// shares the escaping, marker neutralisation and tojson serialisation with the
+// 3.x wire; what differs is the transcript shape (see QwenRenderPolicy).
+std::string_view Q4Trim(std::string_view s) { return TrimAscii(s); }
+
+const std::vector<std::string_view> &Q4Markers()
+{
+    static const std::vector<std::string_view> m = [] {
+        std::vector<std::string_view> v;
+        for (const char *s : kQwenSentinels) v.emplace_back(s);
+        return v;
+    }();
+    return m;
+}
+
+std::string Q4Content(std::string_view s)
+{
+    // `render_content(message.content)|trim`, with control markers broken.
+    return tools::NeutralizeControlMarkers(Q4Trim(s), Q4Markers());
+}
+
+std::string Q4Verbatim(std::string_view s)
+{
+    // Tool names, parameter names and argument values are rendered verbatim.
+    return tools::NeutralizeControlMarkers(s, Q4Markers());
+}
+
+// One tool definition, as the template's `tool | tojson` renders it:
+// {"type": "function", "function": {...}} with json.dumps default separators.
+void Q4AppendTool(std::string &out, const ToolSpec &t, simdjson::dom::parser &p)
+{
+    out += "{\"type\": \"function\", \"function\": {\"name\": ";
+    AppendJinjaString(out, Q4Verbatim(t.name));
+    out += ", \"description\": ";
+    AppendJinjaString(out, Q4Verbatim(t.description));
+    out += ", \"parameters\": ";
+    simdjson::dom::element params;
+    const simdjson::padded_string padded(Q4Verbatim(t.parameters_json));
+    if (t.parameters_json.empty() ||
+        p.parse(padded).get(params) != simdjson::SUCCESS)
+        out += "{}";
+    else
+        AppendJinjaJson(out, params);
+    out += "}}";
+}
+
+// One `<tool_call>` block. The 4.x template emits no separator before the
+// first call and no newline between `</tool_call>` and the next `<tool_call>`.
+void Q4AppendCall(std::string &out, const ToolCall &c, simdjson::dom::parser &p)
+{
+    out += "<tool_call>\n<function=";
+    out += Q4Verbatim(c.name);
+    out += ">\n";
+    if (!c.arguments_json.empty()) {
+        simdjson::dom::element args;
+        simdjson::padded_string padded(c.arguments_json);
+        if (p.parse(padded).get(args) == simdjson::SUCCESS &&
+            args.type() == simdjson::dom::element_type::OBJECT) {
+            for (auto [k, v] : args.get_object()) {
+                out += "<parameter=";
+                out += Q4Verbatim(k);
+                out += ">\n";
+                if (v.type() == simdjson::dom::element_type::STRING)
+                    out += Q4Verbatim(v.get_string().value_unsafe());
+                else
+                    AppendJinjaJson(out, v);
+                out += "\n</parameter>\n";
+            }
+        }
+    }
+    out += "</function>\n</tool_call>";
+}
+
+bool RenderQwen4Conversation(const ChatConversation &conv, std::string &out,
+                             const QwenRenderPolicy &policy)
+{
+    out.clear();
+    const std::string effort =
+        policy.reasoning_effort ? policy.reasoning_effort : "high";
+    const bool thinking_off = effort == "off";
+    simdjson::dom::parser parser;
+
+    // ── the unconditional system turn ──
+    out += "<|im_start|>system\nReasoning effort is set to " + effort + ".";
+    if (!conv.tools.empty()) {
+        out += "\n\n# Tools\n\nYou may call one or more functions to "
+               "assist with the user query.\n\nYou are provided with "
+               "function signatures within <tools></tools> XML tags:\n"
+               "<tools>\n";
+        for (const ToolSpec &t : conv.tools) {
+            Q4AppendTool(out, t, parser);
+            out += "\n";
+        }
+        out += "</tools>\n\nIf you choose to call a function, use exactly "
+               "this format:\n"
+               "<tool_call>\n<function={function-name}>\n"
+               "<parameter={parameter-name}>\n{parameter-value}\n"
+               "</parameter>\n</function>\n</tool_call>";
+    }
+    // The template appends messages[0]'s content after the preamble when the
+    // first message is a system turn.
+    const bool first_system =
+        !conv.messages.empty() && conv.messages[0].role == "system";
+    if (first_system) {
+        const std::string content = Q4Content(conv.messages[0].content);
+        if (!content.empty()) out += "\n\n" + content;
+    }
+    out += "<|im_end|>\n";
+
+    // ── messages, with the tool-result run ordering ──
+    // The template collects a run of consecutive `tool` messages and sorts it
+    // by the preceding assistant's call ids -- but only when EVERY result in
+    // the run resolves. One missing/unknown id and the whole run keeps input
+    // order.
+    std::vector<std::string> call_ids;  // the most recent assistant's ids
+    size_t mi = 0;
+    while (mi < conv.messages.size()) {
+        const ChatMessage &m = conv.messages[mi];
+        if (m.role == "system") {
+            if (mi != 0) return false;  // the template only allows a leading one
+            ++mi;
+            continue;
+        }
+        if (m.role == "user") {
+            out += "<|im_start|>user\n" + Q4Content(m.content) +
+                   "<|im_end|>\n";
+            call_ids.clear();
+            ++mi;
+            continue;
+        }
+        if (m.role == "assistant") {
+            const std::string content = Q4Content(m.content);
+            out += "<|im_start|>assistant\n<think>";
+            // The engine receives no history reasoning trace, so the empty form
+            // is the one rendered: `<think></think>{content}`.
+            out += "</think>";
+            out += content;
+            for (const ToolCall &c : m.tool_calls) Q4AppendCall(out, c, parser);
+            out += "<|im_end|>\n";
+            call_ids.clear();
+            for (const ToolCall &c : m.tool_calls) call_ids.push_back(c.id);
+            ++mi;
+            continue;
+        }
+        if (m.role == "tool") {
+            // Gather the run.
+            size_t end = mi;
+            while (end < conv.messages.size() &&
+                   conv.messages[end].role == "tool")
+                ++end;
+            std::vector<size_t> order;
+            order.reserve(end - mi);
+            bool resolved = !call_ids.empty();
+            std::vector<std::pair<size_t, size_t>> keyed;  // (position, index)
+            for (size_t k = mi; k < end; ++k) {
+                const std::string &cid = conv.messages[k].tool_call_id;
+                size_t pos = call_ids.size();
+                for (size_t j = 0; j < call_ids.size(); ++j)
+                    if (!cid.empty() && call_ids[j] == cid) {
+                        pos = j;
+                        break;
+                    }
+                if (pos == call_ids.size()) {
+                    resolved = false;
+                    break;
+                }
+                keyed.emplace_back(pos, k);
+            }
+            if (resolved) {
+                std::sort(keyed.begin(), keyed.end(),
+                          [](const auto &a, const auto &b) {
+                              return a.first < b.first;
+                          });
+                for (const auto &kv : keyed) order.push_back(kv.second);
+            } else {
+                for (size_t k = mi; k < end; ++k) order.push_back(k);
+            }
+            for (size_t k : order) {
+                out += "<|im_start|>tool\n" +
+                       Q4Content(conv.messages[k].content) + "\n<|im_end|>\n";
+            }
+            mi = end;
+            continue;
+        }
+        return false;
+    }
+
+    // ── generation prompt ──
+    out += "<|im_start|>assistant\n<think>";
+    if (thinking_off) out += "</think>";
+    return true;
+}
+
+} // namespace
 
 std::vector<ToolCall> ParseQwenToolCallText(std::string_view text)
 {

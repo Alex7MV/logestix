@@ -107,6 +107,15 @@ cudaError_t RunExpQsaAttention(cudaStream_t stream, const __half *d_q,
 // ── PLE n-gram inject state + kernel (Task 6) ────────────────────────────
 
 // Incremental state for the dilated depthwise short-conv over the gated
+// ── Runtime policy (NOT geometry) ─────────────────────────────────────────
+// Largest supported generation context. It is the same for every qwen4 member,
+// which is why it lives here rather than in either frozen passport: it is the
+// contract the resource governor and the QSA indexer state are sized for.
+// The checkpoints themselves declare more (262144 on qwen4_exp, 1048576 on
+// qwen4_moe); shipping a window this card cannot hold would be a promise, not
+// a capability.
+inline constexpr int kMaxContext = 262144;
+
 // PLE values: rolling window of the last (k-1)*dilation gated rows.
 struct ExpPleState {
     float *d_window = nullptr;   // [state_len, hc*H] fp32 gated+normed rows

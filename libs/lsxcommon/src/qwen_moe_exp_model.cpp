@@ -21,8 +21,6 @@ const std::string Qwen38FlashNextModel::kType = "qwen3.8-flash-next";
 
 namespace {
 
-constexpr int kQsaLayerCount = 12;  // frozen: layers 3,7,...,47
-
 std::uint64_t MsSince(std::chrono::steady_clock::time_point t0)
 {
     return static_cast<std::uint64_t>(
@@ -33,7 +31,7 @@ std::uint64_t MsSince(std::chrono::steady_clock::time_point t0)
 
 } // namespace
 
-Qwen38FlashNextModel::Qwen38FlashNextModel(ModelInitConfig cfg)
+Qwen4ModelBase::Qwen4ModelBase(ModelInitConfig cfg)
     : ModelBase(std::move(cfg))
 {
     const FastMathMode fm = EffectiveFastMathMode(cfg_);
@@ -41,6 +39,13 @@ Qwen38FlashNextModel::Qwen38FlashNextModel(ModelInitConfig cfg)
         qwen::SetQwenTcFastMath(fm == FastMathMode::kOn);
         qwen::SetQwenSeq1Gemv(fm == FastMathMode::kOn);
     }
+}
+
+Qwen4ModelBase::~Qwen4ModelBase() = default;
+
+Qwen38FlashNextModel::Qwen38FlashNextModel(ModelInitConfig cfg)
+    : Qwen4ModelBase(std::move(cfg))
+{
 }
 
 Qwen38FlashNextModel::~Qwen38FlashNextModel() = default;
@@ -86,7 +91,7 @@ bool Qwen38FlashNextModel::ValidateGeometry(
     return true;
 }
 
-void Qwen38FlashNextModel::TeardownWeights()
+void Qwen4ModelBase::TeardownWeights()
 {
     qwen_moe_exp::FreeQwen4ExpPinnedWeights(pw_);
     qwen_moe_exp::FreeQwen4ExpExpertCache(cache_);
@@ -100,7 +105,7 @@ void Qwen38FlashNextModel::TeardownWeights()
     TeardownContext();
 }
 
-bool Qwen38FlashNextModel::Load()
+bool Qwen4ModelBase::Load()
 {
     Unload();
     if (!BeginLoad(cfg_.model_path)) return false;
@@ -166,7 +171,8 @@ bool Qwen38FlashNextModel::Load()
     // Largest supported generation context: the indexer budget caps retrieval
     // at 2048 tokens; +64 slack for prompt/decode overhead. The LRU reserve
     // must cover the context-scaled arena + KV (max-gen-2048 OOM root cause).
-    const int kSizingMaxSeq = qwen_moe_exp::frozen::kIndexerBudget + 64;
+    const int kSizingMaxSeq =
+        pw_.exp_top.indexer_budget > 0 ? pw_.exp_top.indexer_budget + 64 : 2688;
     if (!explicit_slots) {
         size_t free_bytes = 0, total_bytes = 0;
         if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
@@ -212,10 +218,25 @@ bool Qwen38FlashNextModel::Load()
         log::error("[qwen38-model] PLE shard load failed: " + err);
         return AbortLoad();
     }
-    qsa_.resize(kQsaLayerCount);
+    // Full-attention layers are the QSA layers; the count is the member's own
+    // geometry (12 of 48 on qwen4_exp, 10 of 40 on qwen4_moe), not a constant.
+    const int kQsaLayerCount = pw_.exp_top.num_layers > 0 &&
+                                       pw_.exp_top.num_layers %
+                                               qwen_moe_exp::frozen::kFullAttnInterval ==
+                                           0
+                                   ? pw_.exp_top.num_layers /
+                                         qwen_moe_exp::frozen::kFullAttnInterval
+                                   : 0;
+    if (kQsaLayerCount <= 0) {
+        log::error("[qwen4-model] num_layers is not a multiple of the full "
+                   "attention interval");
+        return AbortLoad();
+    }
+    qsa_.resize(static_cast<size_t>(kQsaLayerCount));
     for (auto &st : qsa_) {
-        if (qwen_moe_exp::ExpQsaIndexerAlloc(st, 262144, 128) !=
-            cudaSuccess) {
+        if (qwen_moe_exp::ExpQsaIndexerAlloc(
+                st, qwen_moe_exp::kMaxContext,
+                pw_.exp_top.indexer_head_dim) != cudaSuccess) {
             log::error("[qwen38-model] QSA indexer state alloc failed");
             return AbortLoad();
         }
@@ -235,7 +256,7 @@ bool Qwen38FlashNextModel::Load()
     return true;
 }
 
-gpu::InferenceResult Qwen38FlashNextModel::Infer(const ModelRequest &req)
+gpu::InferenceResult Qwen4ModelBase::Infer(const ModelRequest &req)
 {
     gpu::InferenceResult r;
     if (!ValidateInferRequest(req, r)) return r;
@@ -316,30 +337,26 @@ gpu::InferenceResult Qwen38FlashNextModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult Qwen38FlashNextModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult Qwen4ModelBase::SelfCheck(const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);
 }
 
-bool Qwen38FlashNextModel::BuildConversationInputIds(
+bool Qwen4ModelBase::BuildConversationInputIds(
     const ArrowTokenizerDb &tok, const ChatConversation &conv,
     std::vector<int32_t> &out_ids) const
 {
     std::string text;
-    // The checkpoint's own chat_template.jinja differs from the Qwen3.5/3.6 one
-    // in three byte-level ways (verified against the template rendered by
-    // transformers 5.15.1): every assistant history turn carries the closed
-    // think block, the tool definitions are serialised like jinja's `tojson`,
-    // and message bodies are trimmed. Framing a 3.8 model with the 3.5 wire is
-    // a distribution shift it never saw in training, so the deltas are carried
-    // explicitly by the named policy (see kQwen38RenderPolicy).
-    if (!RenderQwenConversation(conv, text, kQwen38RenderPolicy)) return false;
+    // The member's own wire (see the class comment): the 3.8 template and the
+    // Qwen4 template differ structurally, and framing either with the other's
+    // transcript is a distribution shift it never trained on.
+    if (!RenderQwenConversation(conv, text, RenderPolicy())) return false;
     if (!AppendQwenChatIds(tok, text, out_ids))
         return BuildPromptInputIds(tok, text, out_ids);
     return true;
 }
 
-bool Qwen38FlashNextModel::ParseToolCalls(
+bool Qwen4ModelBase::ParseToolCalls(
     const ArrowTokenizerDb &tok, const std::vector<int32_t> &gen_tokens,
     std::vector<ToolCall> &out_calls) const
 {
