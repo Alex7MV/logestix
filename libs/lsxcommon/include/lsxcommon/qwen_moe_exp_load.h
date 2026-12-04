@@ -133,6 +133,11 @@ struct ExpPinnedWeights {
     qwen::QwenTopology top;    // dense view for kernel reuse
     Qwen4ExpTopology exp_top;  // full topology incl. qwen4_exp fields
     lsx_nvfp4::LsxNvfp4Weight embed;
+    // Residual plane of the embedding table. The table is dequantized ONCE into
+    // an fp16 gather source at load, so folding the plane here costs no decode
+    // time and lifts the precision of the one tensor every token passes
+    // through.
+    lsx_nvfp4::LsxNvfp4Weight embed_res;
     lsx_nvfp4::LsxNvfp4Weight head;   // legacy NVFP4 view (unused for qwen38)
     // LM head as a persistent FP16 table ([V, H], from BF16 raw global.arrow)
     // for the FP16 head GEMV: NVFP4 logit noise exceeds the top-1/top-2

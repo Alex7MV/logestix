@@ -16,6 +16,8 @@
 #include "test_kernel_budget.h"
 
 #include "qwen_moe_exp_device_math.h"
+#include "lsxcommon/safetensors_gpu.h"
+#include "lsxcommon/shared_experts.h"
 #include "lsxcommon/qwen_moe_exp_inference.h"
 #include "qwen_moe_v4_constants.h"
 
@@ -201,4 +203,92 @@ TEST_CASE("v4 passport geometry is internally consistent", "[qwen-v4-kernels]")
     REQUIRE(F::kPlePaddedRows / F::kPleSplitParts == F::kPleRowsPerShard);
     REQUIRE(F::kHcCount * F::kHidden == F::kHcHidden);
     REQUIRE(F::kLayers / F::kFullAttnInterval == 10);
+}
+
+// ── The residual-plane accumulate contract, at a length that reaches the
+//    vectorized body ─────────────────────────────────────────────────────────
+//
+// `dequant_shared_nvfp4(acc=true)` folds a residual plane into a table that
+// already holds the base plane. The only existing coverage for this kernel used
+// ONE 16-element block, which is shorter than a thread's 32-element chunk, so it
+// ran the scalar tail only. The vectorized body — the one the real 256x8192 hc
+// tables take — was never exercised, and a defect there is invisible to every
+// fixture test while poisoning the whole decode. This case drives four full
+// chunks, so both bodies are compared against the same reference.
+TEST_CASE("dequant_shared_nvfp4 accumulates the residual plane over the "
+          "vectorized body", "[qwen-v4-kernels][nvfp4][residual]")
+{
+    const int64_t n = 128;   // four 32-element chunks: the fast path, not the tail
+    std::vector<float> res_src(n);
+    for (int64_t i = 0; i < n; ++i)
+        res_src[i] = 0.125f * static_cast<float>(static_cast<int>(i % 5) - 2);
+    std::vector<float> base_src(n);
+    for (int64_t i = 0; i < n; ++i)
+        base_src[i] = 1.0f + 0.25f * static_cast<float>(i % 7);
+
+    auto to_raw = [](const std::vector<float> &v) {
+        std::vector<uint8_t> raw(v.size() * sizeof(float));
+        std::memcpy(raw.data(), v.data(), raw.size());
+        return raw;
+    };
+    const auto raw_base = to_raw(base_src);
+    const auto raw_res = to_raw(res_src);
+    std::vector<uint8_t> p_base, s_base, p_res, s_res;
+    float gs_base = 0.f, gs_res = 0.f;
+    REQUIRE(lsxcommon::gpu::quantize_tensor_gpu(
+        raw_base.data(), n, "F32", nullptr, {}, {}, p_base, s_base, gs_base));
+    REQUIRE(lsxcommon::gpu::quantize_tensor_gpu(
+        raw_res.data(), n, "F32", nullptr, {}, {}, p_res, s_res, gs_res));
+
+    struct Buf {
+        uint8_t *p = nullptr, *s = nullptr;
+        explicit Buf(const std::vector<uint8_t> &packed,
+                     const std::vector<uint8_t> &scales)
+        {
+            REQUIRE(cudaMalloc(&p, packed.size()) == cudaSuccess);
+            REQUIRE(cudaMalloc(&s, scales.size()) == cudaSuccess);
+            cudaMemcpy(p, packed.data(), packed.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(s, scales.data(), scales.size(), cudaMemcpyHostToDevice);
+        }
+        ~Buf() { cudaFree(p); cudaFree(s); }
+    };
+    Buf base(p_base, s_base), res(p_res, s_res);
+
+    auto dequant = [&](const Buf &b, float gs, __half *dst, bool acc) {
+        return lsxcommon::gpu::dequant_shared_nvfp4(
+            nullptr, b.p, static_cast<int64_t>(p_base.size()), b.s,
+            static_cast<int64_t>(s_base.size()), gs, dst, n, acc);
+    };
+
+    __half *d_base = nullptr, *d_sum = nullptr, *d_res = nullptr;
+    REQUIRE(cudaMalloc(&d_base, n * sizeof(__half)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_sum, n * sizeof(__half)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_res, n * sizeof(__half)) == cudaSuccess);
+    // The reference planes come from the OVERWRITE path (acc=false), which the
+    // existing tests already prove; the accumulate path must then agree with
+    // base+res computed on the host. Building the reference with acc=true would
+    // make the check circular — a wrong-but-consistent mapping would pass.
+    REQUIRE(dequant(base, gs_base, d_base, false) == cudaSuccess);
+    REQUIRE(dequant(res, gs_res, d_res, false) == cudaSuccess);
+    REQUIRE(dequant(base, gs_base, d_sum, false) == cudaSuccess);
+    REQUIRE(dequant(res, gs_res, d_sum, true) == cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+
+    std::vector<__half> base_h(n), sum_h(n), res_h(n);
+    cudaMemcpy(base_h.data(), d_base, n * sizeof(__half), cudaMemcpyDeviceToHost);
+    cudaMemcpy(sum_h.data(), d_sum, n * sizeof(__half), cudaMemcpyDeviceToHost);
+    cudaMemcpy(res_h.data(), d_res, n * sizeof(__half), cudaMemcpyDeviceToHost);
+    cudaFree(d_base); cudaFree(d_sum); cudaFree(d_res);
+
+    // Contract: the accumulated table is exactly the fp16 sum of the two
+    // dequantized planes — every element written once, none left stale.
+    int mismatches = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const __half want = __hadd(base_h[i], res_h[i]);
+        INFO("i=" << i << " base=" << __half2float(base_h[i])
+                  << " res=" << __half2float(res_h[i])
+                  << " sum=" << __half2float(sum_h[i]));
+        if (__half_as_ushort(want) != __half_as_ushort(sum_h[i])) ++mismatches;
+    }
+    CHECK(mismatches == 0);
 }

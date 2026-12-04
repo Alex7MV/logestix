@@ -4942,8 +4942,12 @@ target_link_libraries(test_qwen_moe_v4_convert PRIVATE
     lsxcommon Catch2::Catch2WithMain)
 target_include_directories(test_qwen_moe_v4_convert PRIVATE
     ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+# The residual-plane reader guard below scans the loader source for the suffix
+# each emitted `.res` record is looked up by, so it needs the repo root.
+file(TO_CMAKE_PATH "${PROJECT_SOURCE_DIR}" LSX_SRC_DIR_FWD_QWEN4)
 target_compile_definitions(test_qwen_moe_v4_convert PRIVATE
-    LSX_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+    LSX_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+    "LSX_SOURCE_DIR=\"${LSX_SRC_DIR_FWD_QWEN4}\"")
 lsx_copy_arrow_dlls(test_qwen_moe_v4_convert)
 
 add_executable(test_qwen_moe_v4_loader test_qwen_moe_v4_loader.cpp)

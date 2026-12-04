@@ -306,6 +306,7 @@ void ExpLayerWeightsFree(ExpLayerWeights &lw)
 void ExpPinnedWeights::Free()
 {
     embed.Free();
+    embed_res.Free();
     head.Free();
     if (d_head_f16) { cudaFree(d_head_f16); d_head_f16 = nullptr; }
     head_elems = 0;
@@ -428,6 +429,10 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
         std::string dummy;
         cudaError_t e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv_res, "embed_tokens.weight"),
                                           pw.embed, stream, ring, bytes_acc, &dummy);
+        if (e == cudaSuccess)
+            e = UploadNvfp4Weight(
+                fastload::FindNvfp4Suffix(*nv_res, "embed_tokens.weight.res"),
+                pw.embed_res, stream, ring, bytes_acc, &dummy);
         if (e != cudaSuccess || !pw.embed.d_packed) {
             error = "embed missing or upload failed";
             pw.Free();

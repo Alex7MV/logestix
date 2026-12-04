@@ -1693,7 +1693,19 @@ cudaError_t RunExpGeneration(
                                       pw.embed.packed_bytes,
                                       pw.embed.d_scales, pw.embed.scale_bytes,
                                       pw.embed.global_scale, d_embed_h,
-                                      embed_elems) != cudaSuccess)
+                                      embed_elems, /*acc=*/false) !=
+            cudaSuccess)
+            return cudaGetLastError();
+        // The embedding residual plane folds into the same fp16 table. Null on
+        // a tree converted without planes, which keeps the 4-bit-only path
+        // byte-identical.
+        if (pw.embed_res.d_packed &&
+            gpu::dequant_shared_nvfp4(stream, pw.embed_res.d_packed,
+                                      pw.embed_res.packed_bytes,
+                                      pw.embed_res.d_scales,
+                                      pw.embed_res.scale_bytes,
+                                      pw.embed_res.global_scale, d_embed_h,
+                                      embed_elems, /*acc=*/true) != cudaSuccess)
             return cudaGetLastError();
         if (cudaStreamSynchronize(stream) != cudaSuccess)
             return cudaGetLastError();

@@ -105,9 +105,18 @@ __global__ void dequant_shared_nvfp4_kernel(
         // Accumulate: the residual plane folds into a pre-dequantized fp16
         // table at load time, and the add rounds once (fp16 -> float -> add ->
         // fp16), mirroring the decode-side accumulate contract.
+        //
+        // `w[k]` is one packed uint32 holding elements [2k, 2k+1] — exactly the
+        // pair that lands at `output + base + 2k`. Indexing `w[2k]` here (the
+        // shape the overwrite path above uses, where a uint4 carries FOUR
+        // pairs) walks off w[16] after k == 7 and pairs element [2k] with the
+        // residual of element [4k]. That reads uninitialized local memory and
+        // adds it to the hc / shared / embed tables, which then feed NaN into
+        // the router and get every gate failing at once with
+        // "router returned out-of-range expert".
         for (int k = 0; k < 16; ++k) {
             __half2 *dst = reinterpret_cast<__half2 *>(output + base + 2 * k);
-            *dst = __hadd2(*dst, *reinterpret_cast<const __half2 *>(&w[2 * k]));
+            *dst = __hadd2(*dst, *reinterpret_cast<const __half2 *>(&w[k]));
         }
         return;
     }

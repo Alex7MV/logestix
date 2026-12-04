@@ -55,6 +55,27 @@ plane that R1 needs is what would move it; there is nothing else to fix, and the
 prompt is byte-identical to the source's (verified against the checkpoint's own
 jinja template and against the vendor's `encoding_qwen4.py`).
 
+## R4 — the QSA indexer is loaded but never consumed, and its residual plane is dead bytes
+
+`IndexerQkProj` is in `qwen4_exp_tensor_has_residual`, so the converter emits a
+`self_attn.indexer.index_qk_proj.weight.res` record per QSA layer (10 of 40
+layers, `[640, 2048]` -> ~7.4 MB per plane, ~7.4 MB total), but **nothing reads
+it**: `qwen_moe_exp_load.h` has `indexer_qk` with no `indexer_qk_res`, and
+`qwen_moe_exp_inference.cu` never references `indexer_qk` at all. The indexer
+projection is uploaded (`qwen_moe_exp_load.cpp:643`) and then unused, so QSA runs
+as dense attention rather than block-selected — inherited from the
+qwen3.8-flash-next sibling, not introduced by this ingestion.
+
+Cost today: ~7.4 MB of dead plane bytes on disk plus the resident base weight.
+Not worth a 25-minute re-conversion on its own. The honest fix is one of two, and
+whichever lands should be pinned by a guard that every emitted `.res` record has a
+reader:
+
+- implement the indexer block-selection path (the real feature, with its own
+  perf row), or
+- drop `IndexerQkProj` from `qwen4_exp_tensor_has_residual` and stop loading
+  `indexer_qk` until something consumes it.
+
 ## R3 — the declared 1 048 576-token window is not shipped
 
 The checkpoint declares `max_position_embeddings: 1048576`. We ship and verify

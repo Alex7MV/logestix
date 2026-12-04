@@ -10,7 +10,11 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <regex>
+#include <set>
 #include <string>
+#include <vector>
 
 namespace fs = std::filesystem;
 using namespace lsxcommon::qwen_moe_v4;
@@ -289,4 +293,95 @@ TEST_CASE("a residual conversion writes .res records for the dense side only",
     }
     REQUIRE(expert_batch.ValueOrDie()->GetColumnByName("w1_weight_res") ==
             nullptr);
+}
+
+// ── Every plane the converter writes must have a reader ─────────────────────
+//
+// A `.res` record is a full second NVFP4 plane, so a plane nobody loads is not
+// a harmless extra: it is bytes on disk and, worse, a silent divergence between
+// what the converter believes the decode uses and what it actually uses. The
+// loader looks each plane up by the SAME suffix the converter named it with
+// (`FindNvfp4Suffix`), which makes the invariant checkable by string: for every
+// `.res` record in the artifact, the loader must name it.
+//
+// The one allowlisted entry is declared debt, not a waiver: the QSA indexer is
+// uploaded (base only) and consumed by nothing yet, so its plane has nowhere to
+// go. `docs/open-tasks/live/models/qwen4-35b-a3b.md` R4 carries the decision
+// (implement the indexer, or drop the plane). Removing the entry is what closes
+// it — the guard then keeps it closed.
+TEST_CASE("every emitted residual plane is read by the loader",
+          "[qwen-v4-convert]")
+{
+    Env env("residual-readers");
+    const auto st = env.Convert();
+    if (!st.ok()) FAIL(st.ToString());
+    REQUIRE(st.ok());
+
+    // Declared debt: the plane exists so the placement stays uniform, but the
+    // indexer projection is not consumed by any kernel yet (R4).
+    static const std::set<std::string> kDeclaredDebt = {
+        "self_attn.indexer.index_qk_proj.weight.res",
+    };
+
+    std::ifstream loader(fs::path(LSX_SOURCE_DIR) /
+                         "libs/lsxcommon/src/qwen_moe_exp_load.cpp");
+    REQUIRE(loader.good());
+    const std::string loader_text((std::istreambuf_iterator<char>(loader)),
+                                 std::istreambuf_iterator<char>());
+
+    std::vector<std::string> planes;
+    for (const auto &dir : {"pinned", "shared"}) {
+        const fs::path bucket = env.out / dir;
+        if (!fs::exists(bucket)) continue;
+        for (const auto &e : fs::directory_iterator(bucket)) {
+            if (e.path().extension() != ".arrow") continue;
+            auto batch = lsxcommon::ReadRecordBatchFromFile(e.path());
+            REQUIRE(batch.ok());
+            const auto tbl = batch.ValueOrDie();
+            if (tbl->GetColumnByName("name") == nullptr) continue;
+            auto names = tbl->GetColumnByName("name");
+            for (int64_t i = 0; i < names->length(); ++i) {
+                std::string n = names->GetScalar(i).ValueOrDie()->ToString();
+                if (n.size() < 4 || n.compare(n.size() - 4, 4, ".res") != 0)
+                    continue;
+                // Strip the layer prefix the loader's suffix omits.
+                const std::string kLayers = "layers.";
+                const auto at = n.find(kLayers);
+                if (at != std::string::npos) {
+                    const auto dot = n.find('.', at + kLayers.size());
+                    if (dot != std::string::npos) n = n.substr(dot + 1);
+                } else if (n.rfind("model.language_model.", 0) == 0) {
+                    n = n.substr(std::string("model.language_model.").size());
+                }
+                planes.push_back(n);
+            }
+        }
+    }
+    REQUIRE(!planes.empty());
+
+    // `FindNvfp4Suffix` matches by ENDSWITH, not equality: the loader names the
+    // shortest suffix that identifies the record (it omits both the layer index
+    // and the `mlp.` / `model.language_model.` scopes). Mirror that contract
+    // here, or the guard reports a plane as unread that the loader does read.
+    std::vector<std::string> reader_suffixes;
+    const std::regex quoted(R"RE("([^"]*\.res)")RE");
+    for (auto it = std::sregex_iterator(loader_text.begin(), loader_text.end(),
+                                        quoted);
+         it != std::sregex_iterator(); ++it)
+        reader_suffixes.push_back((*it)[1]);
+
+    std::vector<std::string> unread;
+    for (const auto &p : planes) {
+        if (kDeclaredDebt.count(p)) continue;
+        const bool read = std::any_of(
+            reader_suffixes.begin(), reader_suffixes.end(),
+            [&p](const std::string &sfx) {
+                return p.size() >= sfx.size() &&
+                       p.compare(p.size() - sfx.size(), sfx.size(), sfx) == 0;
+            });
+        if (!read) unread.push_back(p);
+    }
+    for (const auto &p : unread)
+        WARN("residual plane with no reader: " << p);
+    CHECK(unread.empty());
 }
