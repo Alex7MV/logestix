@@ -72,3 +72,4 @@ cites live in the pilots' open-tasks files.
 | Cosmos3-Edge (text tower) | `2026-11-29-Cosmos3-Edge.md` |
 | Mellum2-12B-A2.5B-Thinking | `2026-11-29-Mellum2-12B-A2.5B-Thinking.md` |
 | Qwen4-35B-A3B | `2026-12-04-Qwen4-35B-A3B.md` |
+| Qwen 35B-A3B, three generations (comparison) | `2026-12-04-Qwen-3.5-vs-3.6-vs-4-35B-A3B-Comparison.md` |
