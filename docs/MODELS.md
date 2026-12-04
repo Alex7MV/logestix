@@ -663,9 +663,8 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - tokenizer kind 7
 - store `Qwen/Qwen4-35B-A3B` (env `LSX_TEST_QWEN4_35B_A3B_ROOT`); `nvfp4` (preferred) — not built
 - lifecycle TUs: `qwen_moe_exp_model.cpp`, `qwen_moe_exp_inference.cu`
-- gates: selfcheck: yes; fsi: debt; code: debt; det: debt; mcp: debt
+- gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
 - perf: not seeded
-- debt: code — see fsi; det — see fsi; fsi — capture is plan stage 11 (source oracle unavailable on this host: transformers does not register qwen4_exp); mcp — capture is plan stage 11 (protocol-defined; needs no forward pass)
 - report: **not written** (stage-9 debt)
 - notes: qwen4_moe sibling of qwen3.8-flash-next; nvfp4 profile
 

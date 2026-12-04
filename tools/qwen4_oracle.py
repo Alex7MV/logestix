@@ -215,6 +215,9 @@ def capture_opts():
     effort frames a prompt the model was never trained on, so the golden would
     describe a different wire than the engine renders.
     """
+    # The template's own default. A caller whose gate is a single-line
+    # extraction task overrides this (see fsi_capture's per-model table) — the
+    # oracle states the checkpoint default, it does not impose it.
     return {"template_kwargs": {"enable_thinking": True,
                                 "reasoning_effort": "high"}}
 

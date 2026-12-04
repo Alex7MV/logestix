@@ -51,17 +51,62 @@ def framed_ids(tok):
     return tok(text, add_special_tokens=False, return_tensors="pt").input_ids, text
 
 
+def probe_golden(args, tok):
+    """For every case in a parity golden: the source's top-5 and top1-top2
+    margin at the FIRST generated position.
+
+    This is the stage-2 question in one number. A margin near zero means the
+    engine's divergence is the near-tie class (accumulated 4-bit body error on a
+    coin-flip); a large margin means a bug, and the stage-2 bug checklist
+    applies before any precision work.
+    """
+    import torch
+
+    with open(args.golden, encoding="utf-8") as fh:
+        doc = json.load(fh)
+    cases = doc["prompts"]
+    if args.only:
+        cases = [c for c in cases if c["id"] == args.only]
+    lm = qwen4_oracle.load(args.model)
+    lm.eval()
+    rows = []
+    for c in cases:
+        ids = torch.tensor([c["input_ids"]], dtype=torch.long)
+        with torch.no_grad():
+            logits = lm(ids).logits[0, -1].float()
+        top = torch.topk(logits, 5)
+        vals = top.values.tolist()
+        idxs = top.indices.tolist()
+        margin = vals[0] - vals[1]
+        print(f"\n=== {c['id']} ({len(c['input_ids'])} prompt tokens) ===")
+        for v, i in zip(vals, idxs):
+            print(f"  {i:>7} {v:+.6f}  {tok.decode([i])!r}")
+        print(f"  margin top1-top2: {margin:.6f}")
+        rows.append({"id": c["id"], "top5_ids": idxs, "top5_logits": vals,
+                     "margin": margin})
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as fh:
+            json.dump(rows, fh)
+        print("\nwrote", args.json)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["source"])
     ap.add_argument("model")
     ap.add_argument("--json")
+    ap.add_argument("--golden", help="fsi/code/det golden JSON: probe its cases")
+    ap.add_argument("--only", help="restrict --golden to one case id")
     args = ap.parse_args()
 
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(
-        os.path.join(args.model, "tokenizer-compat"), trust_remote_code=True)
+        os.path.join(args.model, "tokenizer-compat"),
+        trust_remote_code=False)
+    if args.golden:
+        probe_golden(args, tok)
+        return
     ids, text = framed_ids(tok)
     print("prompt tokens:", ids.shape[1])
 

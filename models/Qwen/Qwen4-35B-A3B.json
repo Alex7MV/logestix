@@ -95,12 +95,7 @@
   "selfcheck_frame_prompt": false,
   "selfcheck_max_gen": 2,
   "selfcheck_bit_exact": false,
-  "golden_debt": {
-    "fsi": "capture is plan stage 11 (source oracle unavailable on this host: transformers does not register qwen4_exp)",
-    "code": "see fsi",
-    "det": "see fsi",
-    "mcp": "capture is plan stage 11 (protocol-defined; needs no forward pass)"
-  },
+  "golden_debt": {},
   "aliases": [
     "qwen4-35b-a3b"
   ],

@@ -71,8 +71,25 @@ OVERRIDES = {
     # allowlist, exactly as the sibling's loader did), and the PLE n-gram table
     # ships as 128 shards of 1250028 rows rather than one fused tensor — the
     # oracle reads rows-per-shard from the shard, never from a constant.
+    # trust_remote_code must stay OFF: this release's root ships
+    # tokenization_qwen4.py, which imports xgrammar, while tokenizer-compat/
+    # holds the plain byte-level BPE this engine reads. The engine and the
+    # golden therefore use the SAME tokenizer, which is the point.
     "qwen4-35b-a3b": {"loader": "qwen4_moe",
-                      "tokenizer_subdir": "tokenizer-compat"},
+                      "tokenizer_subdir": "tokenizer-compat",
+                      "trust_remote_code": False,
+                      # FSI/CODE/DET are single-line extraction tasks. With the
+                      # template's default (effort=high) this model reasons for
+                      # ~500 tokens and the answer is cut off before the
+                      # formula, which is a budget artefact rather than a
+                      # wrong answer: measured on 2026-12-04 the source's
+                      # FSI-01 raw opened "We need to output a single-line…"
+                      # and never reached the expression. effort=off closes the
+                      # think block and the answer is the direct continuation,
+                      # exactly as the 3.8 sibling is captured.
+                      "template_kwargs": {"enable_thinking": False,
+                                          "reasoning_effort": "off"},
+                      "enable_thinking": False},
     # granite-4.2 is a reasoning model whose non-thinking mode gets FSI-02
     # wrong; low-effort thinking answers all three correctly. Its chat template
     # lives in chat_template.jinja (not tokenizer_config).
@@ -714,6 +731,13 @@ def capture(model, model_type, out, max_new_tokens, device_map=None,
 
     if opts.get("tokenizer") == "fast":
         tok = _load_dory_tokenizer(model)
+    elif opts.get("tokenizer_subdir"):
+        # A checkpoint whose grammar lives in a subdirectory (Qwen4-35B-A3B:
+        # tokenizer-compat/) while the root carries a reference encoder that
+        # AutoTokenizer would prefer. Same subdirectory the engine reads.
+        tok = AutoTokenizer.from_pretrained(
+            model, subfolder=opts["tokenizer_subdir"],
+            trust_remote_code=opts["trust_remote_code"])
     else:
         tok = AutoTokenizer.from_pretrained(
             model, trust_remote_code=opts["trust_remote_code"])
@@ -799,8 +823,14 @@ def capture(model, model_type, out, max_new_tokens, device_map=None,
                 "refusing to capture a golden from a model whose module graph "
                 "does not match the checkpoint")
         lm = qwen4_oracle.load(model)
-        opts.update(qwen4_oracle.capture_opts())
-        print("device:", next(lm.parameters()).device)
+        # The per-model table owns the framing decision, NOT the oracle: an
+        # oracle-supplied default silently overwrote this row's effort=off and
+        # the first re-capture still reasoned for 297 tokens. Only fill a value
+        # the table did not set.
+        for key, value in qwen4_oracle.capture_opts().items():
+            opts.setdefault(key, value)
+        print("device:", next(lm.parameters()).device,
+              "template_kwargs:", opts.get("template_kwargs"))
     else:
         load_kwargs = {"trust_remote_code": opts["trust_remote_code"]}
         if opts.get("dtype"):

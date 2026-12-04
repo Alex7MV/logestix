@@ -75,7 +75,12 @@ OVERRIDES = {
     "qwen3.8-flash-next": {"loader": "qwen4_exp"},
     # qwen4-35b-a3b: qwen4_moe member; tools/qwen4_oracle registers the config
     # class and fuses the 128 PLE shards (see its module docstring).
-    "qwen4-35b-a3b": {"loader": "qwen4_moe"},
+    "qwen4-35b-a3b": {"loader": "qwen4_moe",
+                      "tokenizer_subdir": "tokenizer-compat",
+                      "trust_remote_code": False,
+                      "template_kwargs": {"enable_thinking": False,
+                                          "reasoning_effort": "off"},
+                      "enable_thinking": False},
     # qwen3.8-27b is a Qwen3_5 VLM checkpoint; the text language model is
     # loaded directly (loader remaps the model.language_model prefix) and
     # sharded GPU+CPU because 27B bf16 does not fit 32 GiB VRAM.
@@ -447,6 +452,12 @@ def _load_tokenizer(model, opts):
 
     if opts.get("tokenizer") == "fast":
         tok = _load_dory_tokenizer(model)
+    elif opts.get("tokenizer_subdir"):
+        # Same subdirectory the engine reads: the root of this release carries a
+        # tokenization_qwen4.py that needs xgrammar, plus a tiktoken encoder.
+        tok = AutoTokenizer.from_pretrained(
+            model, subfolder=opts["tokenizer_subdir"],
+            trust_remote_code=opts["trust_remote_code"])
     else:
         tok = AutoTokenizer.from_pretrained(
             model, trust_remote_code=opts["trust_remote_code"])
