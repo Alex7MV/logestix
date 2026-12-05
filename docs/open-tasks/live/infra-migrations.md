@@ -272,3 +272,42 @@ This is a general defect, not a qwen one: the other 88 missing targets belong to
 other rows and are not fixed here (the operator scoped this session to one model).
 The check that would catch it is cheap — walk `ctest -N`, and for every test whose
 `COMMAND` resolves under `<build>/tests/`, assert the file exists.
+
+## `M1` gemma-4 MoE artifacts cannot be published (rule D1 / field naming)
+
+Measured 2026-12-05 while verifying the CUDA 13.5 adoption's pilot family.
+
+`lsxforge --gemma4` converts `google/gemma-4-26B-A4B-it` completely (15 GiB of
+`pinned/` + `experts/` on disk) and then the artifact scan refuses to publish:
+
+```
+artifact scan: converter wrote pinned/layer_0.arrow with dtype U8 for
+'model.language_model.layers.0.mlp.down_proj.weight.packed';
+rule D1 requires the codec to be named (NVFP4/F8_E4M3/I8/BF16/F32)
+```
+
+Cause: `gemma_moe_convert.cpp` writes NVFP4 weights as `<name>.packed` /
+`<name>.scales` in a **four-column** `(name, shape, dtype, data)` layout, while
+`lsxstorage/src/verify.cpp::ClassifyShapeNames` only recognises the six-column
+`(name, shape, dtype, packed, scales, global_scale)` shape (`kDenseNvfp4`, which
+names the codec and returns early) or a `dtype` column carrying a codec name. The
+four-column form falls into the generic branch, where every `U8` dtype is reported
+by name. `--codec_profile nvfp4` does not help: it takes the same path and fails the
+same way, so neither the historical layout nor the profile route publishes.
+
+Consequence: the row stays `status: not-built` (which is why the manifest already
+said so), and the whole real-weight lifecycle — SelfCheck/FSI/CODE/DET/MCP, tool
+round-trip, perf — is unmeasurable for this model. The CUDA 13.5 router change is
+therefore verified at kernel level and by bit-exact parity between its two arms, not
+by a `logits_hash` on real weights.
+
+Not a regression, and not fixed by weakening the verifier: `A3.13`'s lesson is that
+a tree nobody can classify must not be admitted. The fix is either the six-column
+NVFP4 shape in the MoE converter (the dense gemma converters already emit it) or a
+`.packed`/`.scales` companion rule in the verifier that derives the codec from the
+field names. The first is the smaller change.
+
+Related: the four gemma MoE kernel targets (`norm`, `rotary`, `attn`, `moe`) were
+registered by the manifest with **no build rules**, so ctest ran binaries compiled on
+2026-11-06 while the sources moved on. Restored 2026-12-05; see `M` above for the
+remaining 98.

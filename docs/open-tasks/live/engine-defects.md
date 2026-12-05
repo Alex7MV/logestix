@@ -376,3 +376,19 @@ from the fused path. **Next step:** print the guard that fired (or assert on
 not satisfy the kernel's precondition, or a guard that rejects a shape the fused
 kernel can handle. Not fixed here: the row's real-weight gates are green and this
 is a synthetic-fixture defect in a target that only just started running.
+
+## `A3.15` test_gemma_moe_model — synthetic fixture vs the frozen geometry
+
+Measured 2026-12-05, and confirmed identical with the CUDA 13.5 branch stashed, so it
+is not a regression from that work.
+
+```
+[gemma4-26b-a4b] geometry mismatch: hidden_size: expected 2816, got 64
+[gemma-model] geometry validation failed for /tmp/gemma4_model_test/out
+```
+
+Three of the four cases fail at `model->Load()`. The test builds a synthetic
+converted tree at `hidden 64` and the class now validates against its frozen passport
+(2816), which is the `test_model_independence_guard` geometry freeze doing its job —
+so the fix belongs in the fixture (use the passport's geometry, or declare the row a
+geometry probe), not in the validator.

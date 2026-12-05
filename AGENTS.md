@@ -47,6 +47,32 @@ exported by that `libcuda.so` — **those three facts are 13.5-only**; a 12.6 bo
 never had the gap. `test_cuda_toolkit_guard` WARNs if a future update skews the
 pair and fails only on a major mismatch.
 
+**The driver-gated list is now partly open — measured 2026-12-05, and one item
+closed as a negative.** With 620.73.04 / UMD 13.5 the driver checks are gone, so
+two capabilities were re-examined on merit
+(`docs/model-reports/2026-12-05-cuda-13.5-driver-unlock.md`):
+
+- **Batched 1-D copies** (`cudaMemcpyBatchAsync`) are available, byte-identical and
+  **not adopted for speed**: 6 × 1 MiB pageable H2D is 0.53–0.56 ms batched vs
+  0.32–0.35 ms sequential on the RTX 5090. `lsxcommon/batch_copy.h` is the only call
+  site, it refuses the documented UB (dependent copies, `Any`, `DuringApiCall` under
+  capture, a NULL stream), and the expert-slot staging path stays sequential.
+- **`cub::DeviceBatchedTopK`** is present in CCCL 3.5.0 and **cannot express this
+  tree's contract**: the deterministic + `prefer_smaller_index` + `sorted` environment
+  is `static_assert`-rejected and the only implemented mode changed the selected
+  **set** at a tie (`{0,2}` where the frozen contract is `{0,1}`). `sm_86`/`sm_87`
+  take the legacy arm by contract (CC < 9.0); on CCCL 3.5.0 so does `sm_120`.
+  **One gate, two layers:** `#if CUDART_VERSION >= 13050` for compilability,
+  `TopKBackendEligible()` (`lsxcommon/topk_backend.h`) for dispatch — never a third
+  notion of "capable". When a CCCL implements the mode, move
+  `kFirstCcclWithDeterministicBatchedTopK` and add a table row in
+  `test_topk_backend.cpp`; the parity harness and the canonicalization are already
+  in place.
+- Second measured corollary, so nobody re-derives it: the **runtime**
+  `cudaMemcpyBatchAsync` is still **8 parameters with no `failIdx`** in 13.5.37 —
+  `failIdx` exists only in the driver API — and a NULL stream is always rejected
+  (even for `count == 0`, so that is not an availability probe).
+
 **CCCL band: `[2.5.0, 3.6.0)`.** `LSX_CCCL_BAND_MIN/MAX` in the root
 `CMakeLists.txt`, mirrored in `tests/test_cuda_toolkit_rules.h`, and a guard case
 fails the moment the two halves diverge. The floor is 2.5.0 because that is what
