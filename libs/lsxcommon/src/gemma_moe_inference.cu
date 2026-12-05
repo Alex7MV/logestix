@@ -15,20 +15,25 @@
 #include "lsxcommon/topk_backend.h"
 #include "lsx_topk_canonicalize.cuh"
 
-// The gate takes the CCCL version as a value, not from a macro, so the caller has
-// to supply it. Ask the headers the way the toolkit guard does, with CUB's own
-// macro as the fallback for JetPack's CCCL 2.5 (which predates CCCL_VERSION).
+// The gate takes the CCCL version as a value, so the caller has to supply it.
+// Asked ONCE into a constant, never by defining the third-party macro: a TU that
+// invents `CCCL_VERSION` changes what every header included after it believes
+// about the toolkit.
 #if __has_include(<cub/version.cuh>)
 #include <cub/version.cuh>
 #endif
-#if !defined(CCCL_VERSION) && defined(CUB_VERSION)
-#define CCCL_VERSION CUB_VERSION
-#endif
-#if !defined(CCCL_VERSION)
+namespace {
+#if defined(CCCL_VERSION)
+constexpr int kCcclVersion = CCCL_VERSION;
+#elif defined(CUB_VERSION)
+// JetPack's CCCL 2.5 predates CCCL_VERSION and reports CUB's own.
+constexpr int kCcclVersion = CUB_VERSION;
+#else
 // No CUB header in reach: nothing in CCCL can implement the deterministic
 // top-k, so the gate must answer legacy. 0 is the honest "unknown, oldest".
-#define CCCL_VERSION 0
+constexpr int kCcclVersion = 0;
 #endif
+} // namespace
 #include "lsxcommon/lsx_moe_inference.h"
 #include "lsxcommon/cuda_event_wait.h"
 #include "lsx_reduce.cuh"
@@ -1047,7 +1052,7 @@ cudaError_t RunGemmaRouterTopKWithBackend(
     // used with that backend, which is how the tests make the two IMPLEMENTATIONS
     // comparable. Production passes nullopt and takes the gate's answer.
     const TopKBackend gated =
-        TopKBackendEligible(hw::ActiveTarget(), CUDART_VERSION, CCCL_VERSION);
+        TopKBackendEligible(hw::ActiveTarget(), CUDART_VERSION, kCcclVersion);
     const bool use_dispatcher = backend_override.has_value() ||
                                 gated == TopKBackend::kCubBatched;
     const TopKBackend backend = backend_override.value_or(gated);

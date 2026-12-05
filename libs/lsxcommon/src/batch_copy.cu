@@ -26,16 +26,20 @@ cudaError_t RunBatchCopy(cudaStream_t stream, const BatchCopyOp *ops, size_t n,
 
     if (n == 0) return cudaSuccess;
 
-#if CUDART_VERSION >= 13050
-    // ── CUDA 13.5+: one batched call ────────────────────────────────────────
+#if CUDART_VERSION >= 13010
+    // ── the batched call ────────────────────────────────────────────────────
     //
-    // MEASURED 2026-12-05 on 13.5.37: the runtime declaration is EIGHT
-    // parameters and has no `failIdx`:
+    // MEASURED 2026-12-05 across 13.1, 13.2, 13.3 and 13.5: the runtime
+    // declaration is EIGHT parameters in every one of them and has no `failIdx`:
     //     (dsts, srcs, sizes, count, attrs, attrsIdxs, numAttrs, stream)
-    // `failIdx` is a driver-API parameter only. The 13.4 declaration has the
-    // same eight, so this boundary is about the SURFACE's availability (the
-    // header and the family), not about a re-shaped call — do not add a ninth
-    // argument, and do not assume the corpus's 9-parameter example compiles.
+    // `failIdx` exists in the DRIVER API only, and its history is the opposite of
+    // what the docs corpus says: `PFN_cuMemcpyBatchAsync_v12080` carries it (9
+    // parameters) and `_v13000` does not (8). So a 9-argument call has not
+    // compiled since 13.0 — do not add one.
+    //
+    // The floor is 13010 because that is the oldest toolkit whose headers are
+    // MEASURED to declare the symbol. Anything older (the Orin's 12.6) takes the
+    // loop below, which moves the same bytes.
     //
     // `numAttrs == 1` with `attrsIdxs[0] == 0` applies one attribute set to
     // every copy, which is the only shape a call site in this tree needs (one

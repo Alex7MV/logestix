@@ -96,28 +96,37 @@ inline std::string CcclBandProblem(int ccclVersion)
 //     lsxcommon/topk_backend.h. A fact about the silicon AND the measured
 //     implementation, and NOT implied by the answer here.
 //
-// Both surfaces first ship in CUDA 13.5. Measured on the execution machine
-// 2026-12-05 (CUDA 13.5.37 / CCCL 3.5.0):
-//   - `<cuda>/include/cccl/cub/device/device_batched_topk.cuh` exists there and
-//     does not exist in 13.4, so the top-k symbol's introduction is a fact about
-//     the headers, not a release note.
-//   - the batched-copy family (`cudaMemcpyBatchAsync` and the attribute types)
-//     is documented for the same release; note the measured corollary that the
-//     *runtime* declaration is still 8 parameters with no `failIdx` (only the
-//     driver API carries `failIdx`), so a 9-argument call does not compile.
+// Why this is a separate question from TopKBackendEligible at all: "the toolkit
+// ships the symbol" and "this device may use it with our semantics" are facts about
+// different things, and the second is the one that can fault.
 //
-// Neither has an upper bound: this rule answers "is the toolkit new enough",
-// which is exactly what RuntimeFloorProblem does for the floor.
-inline constexpr int kFirstBatchedSurfaceRuntime = 13050;
+// Neither rule has an upper bound: this answers "is the toolkit new enough", which
+// is exactly what RuntimeFloorProblem does for the floor.
+// MEASURED 2026-12-05 across every toolkit installed here (13.1, 13.2, 13.3,
+// 13.5), and the two surfaces do NOT arrive together — a first draft of this rule
+// asserted that they did and was wrong:
+//
+//   cudaMemcpyBatchAsync   present in 13.1, 13.2, 13.3 and 13.5, always EIGHT
+//                          parameters. Below 13.1 there is no installed header to
+//                          measure, so 13010 is the lowest MEASURED presence and
+//                          anything older (the Orin's 12.6) takes the fallback.
+//                          The driver-API typedef `PFN_cuMemcpyBatchAsync_v12080`
+//                          says the family dates to 12.8, and `_v13000` shows the
+//                          form that removed `failIdx` — i.e. the docs corpus's
+//                          "13.5 inserts failIdx" is backwards.
+//   device_batched_topk    ABSENT in 13.1, 13.2, 13.3 and PRESENT in 13.5, which
+//                          matches its CCCL 3.5.0 introduction exactly.
+inline constexpr int kFirstBatchedCopyRuntime = 13010;
+inline constexpr int kFirstBatchedTopKSurfaceRuntime = 13050;
 
 inline constexpr bool RuntimeSupportsBatchedCopies(int cudartVersion)
 {
-    return cudartVersion >= kFirstBatchedSurfaceRuntime;
+    return cudartVersion >= kFirstBatchedCopyRuntime;
 }
 
 inline constexpr bool RuntimeSupportsBatchedTopK(int cudartVersion)
 {
-    return cudartVersion >= kFirstBatchedSurfaceRuntime;
+    return cudartVersion >= kFirstBatchedTopKSurfaceRuntime;
 }
 
 } // namespace cuda_toolkit

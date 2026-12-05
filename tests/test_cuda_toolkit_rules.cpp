@@ -155,32 +155,45 @@ TEST_CASE("toolkit rules: the 13.5 batched-copy and top-k surfaces appear at 13.
     // compile-surface half. They do not answer "may this TARGET run it" — that
     // is TopKBackendEligible (lsxcommon/topk_backend.h), and the separation is
     // the design's "one gate, two layers".
-    using cuda_toolkit::kFirstBatchedSurfaceRuntime;
+    using cuda_toolkit::kFirstBatchedCopyRuntime;
+    using cuda_toolkit::kFirstBatchedTopKSurfaceRuntime;
     using cuda_toolkit::RuntimeSupportsBatchedCopies;
     using cuda_toolkit::RuntimeSupportsBatchedTopK;
 
-    CHECK(kFirstBatchedSurfaceRuntime == 13050);
+    // MEASURED across every toolkit installed here on 2026-12-05. The two
+    // surfaces do NOT arrive together: the copy family is declared in 13.1
+    // already (8 parameters, which is why a 9-argument call never compiled), while
+    // `device_batched_topk.cuh` is absent in 13.1/13.2/13.3 and present in 13.5.
+    CHECK(kFirstBatchedCopyRuntime == 13010);
+    CHECK(kFirstBatchedTopKSurfaceRuntime == 13050);
 
-    // Below 13.5: no `cub/device/device_batched_topk.cuh` in the headers, and
-    // the batched-copy family is a 13.5+ runtime surface. Measured P5 on
-    // 2026-12-05 for the top-k header; the copy entry points are documented for
-    // the same release.
+    // Copies: present from 13.1 up. Below that nothing here can be measured, so
+    // the Orin's 12.6 takes the fallback rather than a guess.
     CHECK_FALSE(RuntimeSupportsBatchedCopies(12060)); // Orin / JetPack 6.2.1
-    CHECK_FALSE(RuntimeSupportsBatchedCopies(13040)); // 13.4 authoring host
-    CHECK_FALSE(RuntimeSupportsBatchedCopies(13049));
+    CHECK_FALSE(RuntimeSupportsBatchedCopies(13000));
+    CHECK(RuntimeSupportsBatchedCopies(13010));       // 13.1 headers measured
+    CHECK(RuntimeSupportsBatchedCopies(13020));
+    CHECK(RuntimeSupportsBatchedCopies(13030));
+    CHECK(RuntimeSupportsBatchedCopies(13040));       // the 13.4 authoring host
     CHECK(RuntimeSupportsBatchedCopies(13050));       // this host
     CHECK(RuntimeSupportsBatchedCopies(14000));       // forward, no upper bound
 
+    // Top-k: 13.5 is the first toolkit with the header, and it is absent in the
+    // three releases before it.
     CHECK_FALSE(RuntimeSupportsBatchedTopK(12060));
+    CHECK_FALSE(RuntimeSupportsBatchedTopK(13010));
+    CHECK_FALSE(RuntimeSupportsBatchedTopK(13020));
+    CHECK_FALSE(RuntimeSupportsBatchedTopK(13030));
     CHECK_FALSE(RuntimeSupportsBatchedTopK(13040));
     CHECK_FALSE(RuntimeSupportsBatchedTopK(13049));
     CHECK(RuntimeSupportsBatchedTopK(13050));
     CHECK(RuntimeSupportsBatchedTopK(14000));
 
-    // The two surfaces arrive together, so a single boundary keeps them from
-    // drifting apart in a future edit.
-    for (int v : {12060, 13040, 13049, 13050, 13300, 14000})
-        CHECK(RuntimeSupportsBatchedCopies(v) == RuntimeSupportsBatchedTopK(v));
+    // The asymmetry is the point, and it is pinned so a future edit cannot
+    // "simplify" the two constants back into one: a host can ship batched copies
+    // without shipping any batched top-k (13.1 through 13.4 all do).
+    CHECK(RuntimeSupportsBatchedCopies(13040));
+    CHECK_FALSE(RuntimeSupportsBatchedTopK(13040));
 }
 
 TEST_CASE("toolkit rules: the guard proves the 13.5 surfaces without a device",

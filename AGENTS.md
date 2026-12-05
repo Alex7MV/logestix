@@ -56,7 +56,12 @@ two capabilities were re-examined on merit
   **not adopted for speed**: 6 × 1 MiB pageable H2D is 0.53–0.56 ms batched vs
   0.32–0.35 ms sequential on the RTX 5090. `lsxcommon/batch_copy.h` is the only call
   site, it refuses the documented UB (dependent copies, `Any`, `DuringApiCall` under
-  capture, a NULL stream), and the expert-slot staging path stays sequential.
+  capture, a NULL stream), and the expert-slot staging path stays sequential. Note
+  what the 13.5 driver actually reopened here: the **declaration** is much older
+  (measured present in 13.1–13.5, and the driver-API typedef
+  `PFN_cuMemcpyBatchAsync_v12080` dates the family to 12.8); what the 13.2-era
+  driver lacked was the **implementation**, and the facade's compile floor is
+  therefore `CUDART_VERSION >= 13010`, not 13050.
 - **`cub::DeviceBatchedTopK`** is present in CCCL 3.5.0 and **cannot express this
   tree's contract**: the deterministic + `prefer_smaller_index` + `sorted` environment
   is `static_assert`-rejected and the only implemented mode changed the selected
@@ -69,9 +74,12 @@ two capabilities were re-examined on merit
   `test_topk_backend.cpp`; the parity harness and the canonicalization are already
   in place.
 - Second measured corollary, so nobody re-derives it: the **runtime**
-  `cudaMemcpyBatchAsync` is still **8 parameters with no `failIdx`** in 13.5.37 —
-  `failIdx` exists only in the driver API — and a NULL stream is always rejected
-  (even for `count == 0`, so that is not an availability probe).
+  `cudaMemcpyBatchAsync` is **8 parameters with no `failIdx`** in every toolkit from
+  13.1 to 13.5 — `failIdx` lives in the driver API and was **removed** there at 13.0
+  (`PFN_cuMemcpyBatchAsync_v13000`), the opposite of what the docs corpus said — and
+  a NULL stream is always rejected (even for `count == 0`, so that is not an
+  availability probe). The two 13.5 surfaces do **not** arrive together:
+  `device_batched_topk.cuh` is absent in 13.1/13.2/13.3 and present in 13.5.
 
 **CCCL band: `[2.5.0, 3.6.0)`.** `LSX_CCCL_BAND_MIN/MAX` in the root
 `CMakeLists.txt`, mirrored in `tests/test_cuda_toolkit_rules.h`, and a guard case
