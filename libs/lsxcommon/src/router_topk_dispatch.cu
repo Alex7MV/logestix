@@ -1,0 +1,114 @@
+// RunRouterTopKSelection — the legacy arm as the oracle.
+//
+// NO BEHAVIOUR CHANGE. The kernel below is alice_moe_kernels.cu's
+// `router_topk_kernel` lifted into a shared unit with its arithmetic and its tie
+// test unchanged, because this task's entire product is an oracle that a later
+// backend can be compared against. Rewriting it "more cleanly" would destroy the
+// only property it has: it is the implementation that shipped.
+//
+// The one adaptation: alice's kernel reads its selection scores from shared
+// memory it fills from `sel[]`; here the segment's scores arrive already
+// contiguous, so the fill reads the segment row instead. Nothing else moved — the
+// same `>` compare, the same `== && sidx smaller` tie test, the same -INFINITY
+// masking, the same per-round tree reduction.
+#include "lsxcommon/router_topk_dispatch.h"
+
+#include <math_constants.h>
+
+namespace lsxcommon {
+namespace {
+
+constexpr int kBlock = 256;
+
+// One block per segment. Repeated max-extraction, descending; an exact tie keeps
+// the smaller index (matches the legacy single-thread first-max scan).
+//
+// `ssel` is the remaining-score scratch: a winner is invalidated with -INFINITY
+// so the next round cannot reselect it. Scores are only ever compared, never
+// summed, so this stage introduces no floating-point drift of its own.
+__global__ void router_topk_legacy_kernel(const float *__restrict__ scores,
+                                          int n, int k,
+                                          int32_t *__restrict__ out_idx)
+{
+    extern __shared__ float smem[];
+    float *ssel = smem;                                      // [n]
+    float *sval = smem + n;                                  // [blockDim.x]
+    int *sidx = reinterpret_cast<int *>(sval + blockDim.x);  // [blockDim.x]
+
+    const int seg = blockIdx.x;
+    const float *row = scores + static_cast<size_t>(seg) * n;
+    for (int e = threadIdx.x; e < n; e += blockDim.x) ssel[e] = row[e];
+    __syncthreads();
+
+    for (int ki = 0; ki < k; ++ki) {
+        // Each thread's local max over its strided slice, then a tree reduction.
+        // The strided form is what lets n exceed blockDim.x, which the single-
+        // thread scan this replaces could not do.
+        float lmax = -CUDART_INF_F;
+        int lidx = -1;
+        for (int e = threadIdx.x; e < n; e += blockDim.x)
+            if (ssel[e] > lmax) { lmax = ssel[e]; lidx = e; }
+        sval[threadIdx.x] = lmax;
+        sidx[threadIdx.x] = lidx;
+        __syncthreads();
+        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+            if (threadIdx.x < s) {
+                // Greater value wins; ties keep the smaller index (matches the
+                // legacy single-thread first-max scan).
+                if (sval[threadIdx.x + s] > sval[threadIdx.x] ||
+                    (sval[threadIdx.x + s] == sval[threadIdx.x] &&
+                     sidx[threadIdx.x + s] < sidx[threadIdx.x])) {
+                    sval[threadIdx.x] = sval[threadIdx.x + s];
+                    sidx[threadIdx.x] = sidx[threadIdx.x + s];
+                }
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            const int best = sidx[0];
+            out_idx[static_cast<size_t>(seg) * k + ki] = best;
+            if (best >= 0) ssel[best] = -CUDART_INF_F; // exclude from later rounds
+        }
+        __syncthreads();
+    }
+}
+
+} // namespace
+
+cudaError_t RunRouterTopKSelection(cudaStream_t stream, const float *d_scores,
+                                   int num_segments, int n, int k,
+                                   int32_t *d_idx, TopKBackend backend)
+{
+    // Preconditions, so a caller cannot read past a segment or write past its
+    // output row. Named rather than left to the kernel to fault.
+    if (stream == nullptr || d_scores == nullptr || d_idx == nullptr)
+        return cudaErrorInvalidValue;
+    if (num_segments <= 0 || n <= 0 || k <= 0 || k > n)
+        return cudaErrorInvalidValue;
+
+    switch (backend) {
+    case TopKBackend::kLegacyKernel:
+        break;
+    case TopKBackend::kCubBatched:
+        // The CUB arm does not exist yet on this toolkit: measured 2026-12-05,
+        // CCCL 3.5.0 implements only (not_guaranteed, unspecified, unsorted), so
+        // there is no environment that gives this tree its tie-break contract.
+        // `TopKBackendEligible` therefore answers kLegacyKernel even on sm_120,
+        // and a caller that asks for the CUB arm here is asking for a capability
+        // the toolchain cannot provide — a programming error, not a device
+        // limitation.
+        return cudaErrorNotSupported;
+    default:
+        return cudaErrorInvalidValue;
+    }
+
+    const size_t smem = static_cast<size_t>(n) * sizeof(float) +
+                        static_cast<size_t>(kBlock) * (sizeof(float) +
+                                                      sizeof(int));
+    router_topk_legacy_kernel<<<static_cast<unsigned>(num_segments), kBlock,
+                                smem, stream>>>(
+        d_scores, n, k, d_idx);
+    return cudaGetLastError();
+}
+
+} // namespace lsxcommon

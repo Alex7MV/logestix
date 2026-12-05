@@ -1204,6 +1204,12 @@ set_tests_properties(test_kernels_common PROPERTIES RESOURCE_LOCK "gpu")
 lsx_add_cuda_test(NAME test_batch_copy LABEL convert)
 set_tests_properties(test_batch_copy PROPERTIES RESOURCE_LOCK "gpu")
 
+# ── CUDA 13.5 top-k selection: the legacy arm as the oracle ────────────────
+# Selection only (no softmax, no weights), so the frozen tie-break contract can be
+# compared sequence-for-sequence against any later backend.
+lsx_add_cuda_test(NAME test_router_topk_dispatch LABEL kernels)
+set_tests_properties(test_router_topk_dispatch PROPERTIES RESOURCE_LOCK "gpu")
+
 # ── Neutral AttnRes depth mixer (shared by alice / kimi-k3, dedup Ф3) ───
 # FMAD_OFF mirrors the family TUs; the kernel itself uses explicit *_rn so
 # the result is flag-independent (pinned by the CPU-reference cases).

@@ -289,6 +289,9 @@ add_library(lsxcommon_cu OBJECT
     # object library rather than in any family's (test_model_independence_guard
     # forbids cross-family borrowing). No numeric contract, so no -fmad flag.
     src/batch_copy.cu
+    # Router top-k selection: the legacy arm, kept as the oracle a later backend
+    # is compared against. Shared, so it sits here rather than in a family set.
+    src/router_topk_dispatch.cu
 )
 set_target_properties(lsxcommon_cu PROPERTIES
     CUDA_ARCHITECTURES OFF
