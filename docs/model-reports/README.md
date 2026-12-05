@@ -33,7 +33,15 @@ What goes in (mandatory):
 Keep the publishable section free of repository-internal file paths; move those
 to Evidence. Do not rewrite a gate result: a SKIP is a gap, never a pass.
 
-Two entries here are not models. `2026-12-01-host-cpu-moe-backend.md` reports a
+Three entries here are not models, and one is not a model at all but a
+**toolchain capability**. `2026-12-05-cuda-13.5-driver-unlock.md` reports what the
+13.5 driver opened, what was measured against the frozen gates, and what was
+rejected on the evidence — its subject is the toolkit, and its model-level evidence
+lives in the gemma rows' open-tasks files. Its shape follows
+`2026-11-30-ampere-int8-w8a16.md`: a capability is accepted or rejected as a whole,
+so one report covers every checkpoint it touched.
+
+Two older entries are not models. `2026-12-01-host-cpu-moe-backend.md` reports a
 **layer** (the host CPU routed-expert backend, stage 1) measured across three
 pilots, because the design's acceptance asks for one report for the layer rather
 than one per model; the per-model measurements it cites live in the pilots'
@@ -86,3 +94,4 @@ only thing the row could tell you.
 | Granite-Switch-4.1-8B (Orin NX, `int8-w8a16`) | `2026-12-04-Granite-Switch-4.1-8B-orin-int8-w8a16.md` |
 | Qwen4-35B-A3B | `2026-12-04-Qwen4-35B-A3B.md` |
 | Qwen 35B-A3B, three generations (comparison) | `2026-12-04-Qwen-3.5-vs-3.6-vs-4-35B-A3B-Comparison.md` |
+| CUDA 13.5 driver-unlock (capability, not a model) | `2026-12-05-cuda-13.5-driver-unlock.md` |
