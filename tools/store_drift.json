@@ -18,12 +18,6 @@
       "path": "JetBrains/Mellum2.1-12B-A2.5B-Instruct",
       "reason": "22.6 GiB, 5 shards: downloaded but never catalogued. Manifest it (its unquantized sibling IS ingested as mellum2-12b-a2.5b-thinking) or delete it - an operator decision, see docs/OPEN_TASKS.md I4",
       "owner": "operator"
-    },
-    {
-      "kind": "source",
-      "path": "baidu/ERNIE-5.5-Flash-Base-BF16",
-      "reason": "533.6 GiB, 128 shards: downloaded but never catalogued (docs/OPEN_TASKS.md §W). Manifest it or delete it - an operator decision",
-      "owner": "operator"
     }
   ]
 }

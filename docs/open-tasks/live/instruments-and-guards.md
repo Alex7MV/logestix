@@ -524,7 +524,10 @@ EMPTY 9 rows (minimax-m3, flint, mimo-v2.6-flash-rl, ling, mistral-large-4-1t,
       kimi-k3, beam, step-5-preview, glm-5.2)
 ```
 
-Those four are now **declared** in `tools/store_drift.json`, so the guard is green
+Those four were **declared** in `tools/store_drift.json` at the time (the listing
+above is the dated measurement, left as evidence); the ERNIE download was evicted
+on 2026-12-05 by operator decision — `§W` closed, its waiver removed, 534 GB
+reclaimed — so three remain declared today. The guard is green
 while printing them as `WAIVED` on every run; fixing one (landing the Ergo row,
 manifesting or deleting a download) makes its declaration **stale**, which is a
 FAIL, so the entry is forced out rather than left behind. `built_with_nothing` is
