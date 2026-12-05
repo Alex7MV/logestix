@@ -1,0 +1,118 @@
+// RunBatchCopy — the single call site of the batched-copy family.
+//
+// Why this is a .cu and the validator is a .cpp: the call below is the thing the
+// compiler proves (arity against the shipped declaration), and it is device-facing
+// in the sense that it needs the runtime headers' full surface. The arithmetic
+// that decides WHETHER to call it is host-only and lives in batch_copy.cpp, so it
+// can be tested with no device.
+#include "lsxcommon/batch_copy.h"
+
+#include <cstddef>
+
+namespace lsxcommon {
+
+cudaError_t RunBatchCopy(cudaStream_t stream, const BatchCopyOp *ops, size_t n,
+                         cudaMemcpySrcAccessOrder order, bool in_capture)
+{
+    // Preconditions first, in BOTH arms. The fallback loop below is equally
+    // forbidden from carrying a dependent batch: it would happen to work in
+    // issue order today and break the day the copies are split across engines.
+    if (!ValidateBatch(ops, n, order, in_capture).empty())
+        return cudaErrorInvalidValue;
+
+    // Measured (P6): the API rejects the legacy NULL stream, and a caller who
+    // passes it would get cudaErrorInvalidValue from the call with no clue why.
+    if (stream == nullptr) return cudaErrorInvalidValue;
+
+    if (n == 0) return cudaSuccess;
+
+#if CUDART_VERSION >= 13050
+    // ── CUDA 13.5+: one batched call ────────────────────────────────────────
+    //
+    // MEASURED 2026-12-05 on 13.5.37: the runtime declaration is EIGHT
+    // parameters and has no `failIdx`:
+    //     (dsts, srcs, sizes, count, attrs, attrsIdxs, numAttrs, stream)
+    // `failIdx` is a driver-API parameter only. The 13.4 declaration has the
+    // same eight, so this boundary is about the SURFACE's availability (the
+    // header and the family), not about a re-shaped call — do not add a ninth
+    // argument, and do not assume the corpus's 9-parameter example compiles.
+    //
+    // `numAttrs == 1` with `attrsIdxs[0] == 0` applies one attribute set to
+    // every copy, which is the only shape a call site in this tree needs (one
+    // access order per batch, no per-copy location hints yet). Keeping the
+    // grouping here rather than at each caller is what makes "all ops share one
+    // attribute set" a single statement instead of a convention.
+    cudaMemcpyAttributes attr{};
+    attr.srcAccessOrder = order;
+    // flags = cudaMemcpyFlagDefault: the overlap-with-compute hint is a platform
+    // decision this facade does not take on the caller's behalf. Tegra is where
+    // SM-vs-copy-engine matters; a caller that wants it can ask for a dedicated
+    // entry point later, with a measurement to justify it.
+    size_t attrs_idxs[1] = {0};
+
+    // The API takes the parallel-array form. The op list is the caller's, so the
+    // arrays are built here — n is small (one slot's blocks), and this is far
+    // cheaper than the per-transfer setup the batch exists to remove.
+    //
+    // A stack array would need a bound; a VLA is not C++. n is bounded by the
+    // call sites (six blocks per slot), so a fixed small buffer with a heap
+    // fallback keeps the hot path allocation-free without inventing a limit that
+    // silently truncates.
+    void *inline_dsts[16];
+    const void *inline_srcs[16];
+    size_t inline_sizes[16];
+    void **dsts = inline_dsts;
+    const void **srcs = inline_srcs;
+    size_t *sizes = inline_sizes;
+    void **heap_dsts = nullptr;
+    const void **heap_srcs = nullptr;
+    size_t *heap_sizes = nullptr;
+    if (n > 16) {
+        heap_dsts = new (std::nothrow) void *[n];
+        heap_srcs = new (std::nothrow) const void *[n];
+        heap_sizes = new (std::nothrow) size_t[n];
+        if (heap_dsts == nullptr || heap_srcs == nullptr ||
+            heap_sizes == nullptr) {
+            delete[] heap_dsts;
+            delete[] heap_srcs;
+            delete[] heap_sizes;
+            return cudaErrorMemoryAllocation;
+        }
+        dsts = heap_dsts;
+        srcs = heap_srcs;
+        sizes = heap_sizes;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        dsts[i] = ops[i].dst;
+        srcs[i] = ops[i].src;
+        sizes[i] = ops[i].bytes;
+    }
+
+    const cudaError_t e = cudaMemcpyBatchAsync(
+        dsts, srcs, sizes, n, &attr, attrs_idxs, 1, stream);
+
+    delete[] heap_dsts;
+    delete[] heap_srcs;
+    delete[] heap_sizes;
+    return e;
+#else
+    // ── below 13.5: the same byte ranges, one call at a time ────────────────
+    //
+    // No attributes to honour (there is no batched call to carry them), so the
+    // access-order argument is only a precondition here: `Stream` and
+    // `DuringApiCall` both degrade to a stream-ordered cudaMemcpyAsync, which is
+    // what each of them means for a single copy. Nothing about the destination
+    // bytes differs between arms — that is the byte-identity test's claim.
+    (void)order;
+    for (size_t i = 0; i < n; ++i) {
+        if (ops[i].bytes == 0) continue;
+        const cudaError_t e = cudaMemcpyAsync(ops[i].dst, ops[i].src,
+                                              ops[i].bytes,
+                                              cudaMemcpyDefault, stream);
+        if (e != cudaSuccess) return e;
+    }
+    return cudaSuccess;
+#endif
+}
+
+} // namespace lsxcommon

@@ -1198,6 +1198,12 @@ lsx_add_cuda_test(NAME test_kernels_common LABEL inference)
 # helper does not add the lock, so a neighbour sampling free VRAM sees it.
 set_tests_properties(test_kernels_common PROPERTIES RESOURCE_LOCK "gpu")
 
+# ── CUDA 13.5 batched copies: byte identity against the sequential loop ────
+# Memory plumbing, not inference, so `convert`. Holds the gpu lock like every
+# device-labelled target (test_ctest_labels_guard enforces it).
+lsx_add_cuda_test(NAME test_batch_copy LABEL convert)
+set_tests_properties(test_batch_copy PROPERTIES RESOURCE_LOCK "gpu")
+
 # ── Neutral AttnRes depth mixer (shared by alice / kimi-k3, dedup Ф3) ───
 # FMAD_OFF mirrors the family TUs; the kernel itself uses explicit *_rn so
 # the result is flag-independent (pinned by the CPU-reference cases).
@@ -3338,6 +3344,12 @@ lsx_add_test(NAME test_hardware_target LABEL fast LINK lsxcommon)
 # Pure host, no device and no CUDA headers, so it runs on both toolchain
 # families without a GPU — same reason test_hardware_target is `fast`.
 lsx_add_test(NAME test_topk_backend LABEL fast LINK lsxcommon)
+
+# ── CUDA 13.5 batched copies: the facade's preconditions, as a host unit
+# ValidateBatch is a pure function over the batch description, so the whole rule
+# matrix (overlap rejection, Any rejection, capture restriction) runs with no
+# device. The guarded call is device code in lsxcommon/src/batch_copy.cu.
+lsx_add_test(NAME test_batch_copy_rules LABEL fast LINK lsxcommon)
 
 # ── Storage roots: source vs artifact split (invariant I5) ─────────────────
 # Links lsxcommon as well as lsxstorage because it also proves the old

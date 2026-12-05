@@ -3,6 +3,10 @@ set(CUDA_INCLUDE_DIR     "${CUDAToolkit_INCLUDE_DIRS}")
 set(CUDA_CUDART_LIBRARY  "${CUDAToolkit_CUDART_LIBRARY}")
 add_library(lsxcommon STATIC
     src/converter.cpp
+    # Batched-copy preconditions: pure pointer arithmetic over the batch
+    # description, so it is host code (testable with no device) while the guarded
+    # call is in the CUDA object library.
+    src/batch_copy.cpp
     src/core.cpp
     src/exec_dispatch.cpp
     src/golden_profile.cpp
@@ -280,6 +284,11 @@ add_library(lsxcommon_cu OBJECT
     src/hy_moe_flash_inference_pipeline.cu
     src/shared_experts.cu
     src/sampling.cu
+    # CUDA 13.5 batched-copy facade: the single call site of
+    # cudaMemcpyBatchAsync. Shared infrastructure, so it lives in the general
+    # object library rather than in any family's (test_model_independence_guard
+    # forbids cross-family borrowing). No numeric contract, so no -fmad flag.
+    src/batch_copy.cu
 )
 set_target_properties(lsxcommon_cu PROPERTIES
     CUDA_ARCHITECTURES OFF
