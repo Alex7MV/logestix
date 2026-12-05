@@ -3334,6 +3334,11 @@ add_test(NAME test_path_registry COMMAND test_path_registry)
 # Host-only; no device needed, so these stay in the parallel `fast` sweep.
 lsx_add_test(NAME test_hardware_target LABEL fast LINK lsxcommon)
 
+# ── CUDA 13.5 top-k gate: TopKBackendEligible over (target, cudart, cccl)
+# Pure host, no device and no CUDA headers, so it runs on both toolchain
+# families without a GPU — same reason test_hardware_target is `fast`.
+lsx_add_test(NAME test_topk_backend LABEL fast LINK lsxcommon)
+
 # ── Storage roots: source vs artifact split (invariant I5) ─────────────────
 # Links lsxcommon as well as lsxstorage because it also proves the old
 # path_registry entry points still forward correctly — that is the property

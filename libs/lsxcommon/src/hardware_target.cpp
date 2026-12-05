@@ -131,6 +131,21 @@ HardwareTarget TargetFromComputeCapability(int major, int minor)
     return t;
 }
 
+bool IsHopperOrNewer(const HardwareTarget &t)
+{
+    if (t.vendor != Vendor::kNvidia) return false;
+    // Major*100+minor. These are exactly the rows TargetFromComputeCapability
+    // can produce (both live in this file, so they cannot drift silently), plus
+    // nothing else: a hand-built or parsed target naming a refused arch answers
+    // false, which is the fail-closed direction.
+    int cc = 0;
+    if (t.arch == "sm_86") cc = 806;
+    else if (t.arch == "sm_87") cc = 807;
+    else if (t.arch == "sm_120") cc = 1200;
+    else if (t.arch == "sm_121") cc = 1201;
+    return cc >= 900;
+}
+
 HardwareTarget TargetFromCpuFeatures(bool avx512, bool bf16, bool fp16,
                                      bool vnni, bool neon, bool dotprod)
 {

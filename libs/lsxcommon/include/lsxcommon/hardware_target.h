@@ -89,6 +89,17 @@ CodecMask SupportedCodecs(const HardwareTarget &t);
 // load gate closed instead of open.
 HardwareTarget TargetFromComputeCapability(int major, int minor);
 
+// TRUE when `t` is an NVIDIA target whose compute capability is Hopper or newer
+// (CC >= 9.0, in the terms the capability table itself uses). This is
+// deliberately the ONLY place in the tree that knows that threshold: a caller
+// that needs "may this device run the deterministic CUDA 13.5 surfaces?" asks
+// here instead of re-deriving it from arch strings, so the hardware table and
+// the CUDA 13.5 gate cannot drift apart.
+//
+// Unknown, CPU and AMD targets answer false — a capability question with no
+// nvidia row must fail closed, never open.
+bool IsHopperOrNewer(const HardwareTarget &t);
+
 // Builds a cpu: target from CPUID-derived feature flags. Feature order in the
 // id is fixed (avx512, then +bf16, +fp16, +vnni; or neon, +dotprod) so the id
 // is stable for profile selection.
