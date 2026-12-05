@@ -34,6 +34,25 @@
 // the day a target is added.
 #include "lsxcommon/hardware_target.h"
 
+// ── CUDA 13.5 surfaces ──────────────────────────────────────────────────────
+//
+// Same pattern as cuda_fp4.h above: the header is included through
+// __has_include so a 12.6 / 13.4 build is a SKIP rather than a compile error.
+// Measured 2026-12-05: it exists in CCCL 3.5.0 (CUDA 13.5) at
+// <cccl/cub/device/device_batched_topk.cuh> and nowhere in 13.4.
+#if __has_include(<cub/device/device_batched_topk.cuh>)
+#include <cub/device/device_batched_topk.cuh>
+#define LSX_HAS_BATCHED_TOPK 1
+#else
+#define LSX_HAS_BATCHED_TOPK 0
+#endif
+
+// "May this target run the CUB arm?" — asked of the one gate, never re-derived
+// from prop.major here.
+#if LSX_HAS_BATCHED_TOPK
+#include "lsxcommon/topk_backend.h"
+#endif
+
 namespace {
 
 // "toolkit=13.5 cudart=13050 nvcc=13.5" -> "13.5"
@@ -237,4 +256,129 @@ TEST_CASE("cuda_toolkit_guard: the driver can run this runtime",
     const std::string problem = DriverCompatibility(driver, CUDART_VERSION);
     INFO(problem);
     REQUIRE(problem.empty());
+}
+
+// ── CUDA 13.5: the batched-copy surface ────────────────────────────────────
+//
+// SKIPs with a reason below 13.5 rather than passing silently: a guard that
+// goes green because it never ran is the "SKIP is not a pass" failure the
+// lifecycle rules forbid. The `>= 13050` branch is what makes the 13.5 build
+// prove something, and the CALL ITSELF is the assertion — its arity must match
+// the shipped declaration, so a future toolkit that changes the signature
+// breaks this compile rather than mis-binding an ABI.
+TEST_CASE("cuda_toolkit_guard: the 13.5 batched-copy surface is usable",
+          "[cuda_toolkit_guard]") {
+    if (!cuda_toolkit::RuntimeSupportsBatchedCopies(CUDART_VERSION)) {
+        SKIP("CUDART_VERSION " << CUDART_VERSION
+             << " is below the batched-copy surface (13.5 / 13050): "
+                "cudaMemcpyBatchAsync is a 13.5 runtime entry point");
+    }
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0)
+        SKIP("no CUDA device to drive a batched copy");
+
+    // MEASURED (P4, 2026-12-05): the RUNTIME declaration is 8 parameters —
+    //   (dsts, srcs, sizes, count, attrs, attrsIdxs, numAttrs, stream)
+    // `failIdx` exists in the DRIVER API (cuMemcpyBatchAsync) only, despite the
+    // corpus describing a 9-parameter runtime call. Do not add a failIdx
+    // argument here: on 13.5.37 that is a compile error, and THIS CALL is the
+    // assertion that the arity is what the facade assumes.
+    //
+    // The stream must not be the legacy NULL stream (measured: NULL returns
+    // cudaErrorInvalidValue even for count == 0).
+    cudaStream_t stream = nullptr;
+    REQUIRE(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) ==
+            cudaSuccess);
+
+    void *a = nullptr, *b = nullptr;
+    REQUIRE(cudaMalloc(&a, 4096) == cudaSuccess);
+    REQUIRE(cudaMalloc(&b, 4096) == cudaSuccess);
+    REQUIRE(cudaMemsetAsync(a, 0xAA, 4096, stream) == cudaSuccess);
+
+    void *dsts[1] = {b};
+    const void *srcs[1] = {a};
+    size_t sizes[1] = {4096};
+    cudaMemcpyAttributes attr{};
+    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    size_t attrsIdxs[1] = {0};
+
+    const cudaError_t e = cudaMemcpyBatchAsync(dsts, srcs, sizes, 1, &attr,
+                                               attrsIdxs, 1, stream);
+    INFO("cudaMemcpyBatchAsync -> " << cudaGetErrorName(e));
+    REQUIRE(e == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+
+    // The bytes really moved, so this is not a "the call returned 0" check.
+    unsigned char got[8] = {0};
+    REQUIRE(cudaMemcpy(got, b, sizeof(got), cudaMemcpyDeviceToHost) ==
+            cudaSuccess);
+    for (unsigned char v : got) REQUIRE(v == 0xAA);
+
+    // DuringApiCall is rejected INSIDE capture (measured P6). Pinned here so the
+    // facade's "Stream only in capture" precondition rests on a live fact.
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    REQUIRE(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) ==
+            cudaSuccess);
+    cudaMemcpyAttributes capture_attr{};
+    capture_attr.srcAccessOrder = cudaMemcpySrcAccessOrderDuringApiCall;
+    const cudaError_t cap =
+        cudaMemcpyBatchAsync(dsts, srcs, sizes, 1, &capture_attr, attrsIdxs, 1,
+                             stream);
+    INFO("DuringApiCall in capture -> " << cudaGetErrorName(cap));
+    REQUIRE(cap == cudaErrorInvalidValue);
+    cudaGraph_t graph = nullptr;
+    REQUIRE(cudaStreamEndCapture(stream, &graph) == cudaSuccess);
+    if (graph != nullptr) REQUIRE(cudaGraphDestroy(graph) == cudaSuccess);
+
+    REQUIRE(cudaFree(a) == cudaSuccess);
+    REQUIRE(cudaFree(b) == cudaSuccess);
+    REQUIRE(cudaStreamDestroy(stream) == cudaSuccess);
+}
+
+// ── CUDA 13.5: the top-k surface, and what the gate says about it ──────────
+TEST_CASE("cuda_toolkit_guard: the 13.5 top-k header exists where the gate says",
+          "[cuda_toolkit_guard]") {
+    if (!cuda_toolkit::RuntimeSupportsBatchedTopK(CUDART_VERSION)) {
+        SKIP("CUDART_VERSION " << CUDART_VERSION
+             << " is below the top-k surface (13.5 / 13050): "
+                "cub/device/device_batched_topk.cuh does not exist there");
+    }
+#if !LSX_HAS_BATCHED_TOPK
+    FAIL("runtime claims the 13.5 top-k surface but "
+         "cub/device/device_batched_topk.cuh is not includable — the header "
+         "path moved or the CCCL layout changed");
+#else
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0)
+        SKIP("no CUDA device to ask the eligibility gate about");
+
+    cudaDeviceProp prop{};
+    REQUIRE(cudaGetDeviceProperties(&prop, 0) == cudaSuccess);
+    const auto target =
+        lsxcommon::hw::TargetFromComputeCapability(prop.major, prop.minor);
+    const auto backend = lsxcommon::TopKBackendEligible(
+        target, CUDART_VERSION, CCCL_VERSION);
+    INFO("device 0: " << prop.name << " CC " << prop.major << "." << prop.minor
+                      << " -> target '" << target.Id() << "', CCCL "
+                      << CCCL_VERSION << ", backend "
+                      << (backend == lsxcommon::TopKBackend::kCubBatched
+                              ? "kCubBatched"
+                              : "kLegacyKernel"));
+
+    if (prop.major < 9) {
+        // CC 8.x: the deterministic mode is unsupported by contract, not slow.
+        REQUIRE(backend == lsxcommon::TopKBackend::kLegacyKernel);
+    } else {
+        // MEASURED FACT (P7, 2026-12-05): CCCL 3.5.0 implements only
+        // (not_guaranteed, unspecified, unsorted). The deterministic + sorted
+        // configuration is static_assert-rejected and the implemented mode
+        // picks a different SET at a tie. So on Hopper-or-newer with CCCL
+        // 3.5.0 the gate must still answer legacy; a build that drops the
+        // constant without re-measuring turns this into a red that says so.
+        if (CCCL_VERSION < lsxcommon::kFirstCcclWithDeterministicBatchedTopK)
+            REQUIRE(backend == lsxcommon::TopKBackend::kLegacyKernel);
+        else
+            REQUIRE(backend == lsxcommon::TopKBackend::kCubBatched);
+    }
+#endif
 }

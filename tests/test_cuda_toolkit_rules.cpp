@@ -147,6 +147,65 @@ TEST_CASE("toolkit rules: the fp4 header threshold is a fact about the header",
     CHECK(cuda_toolkit::kFp4HeaderExpectedAt(13050));
 }
 
+// ── CUDA 13.5 surfaces: availability vs eligibility ────────────────────────
+
+TEST_CASE("toolkit rules: the 13.5 batched-copy and top-k surfaces appear at 13.5",
+          "[cuda_toolkit_rules]") {
+    // These two rules answer "does this RUNTIME ship the surface", which is the
+    // compile-surface half. They do not answer "may this TARGET run it" — that
+    // is TopKBackendEligible (lsxcommon/topk_backend.h), and the separation is
+    // the design's "one gate, two layers".
+    using cuda_toolkit::kFirstBatchedSurfaceRuntime;
+    using cuda_toolkit::RuntimeSupportsBatchedCopies;
+    using cuda_toolkit::RuntimeSupportsBatchedTopK;
+
+    CHECK(kFirstBatchedSurfaceRuntime == 13050);
+
+    // Below 13.5: no `cub/device/device_batched_topk.cuh` in the headers, and
+    // the batched-copy family is a 13.5+ runtime surface. Measured P5 on
+    // 2026-12-05 for the top-k header; the copy entry points are documented for
+    // the same release.
+    CHECK_FALSE(RuntimeSupportsBatchedCopies(12060)); // Orin / JetPack 6.2.1
+    CHECK_FALSE(RuntimeSupportsBatchedCopies(13040)); // 13.4 authoring host
+    CHECK_FALSE(RuntimeSupportsBatchedCopies(13049));
+    CHECK(RuntimeSupportsBatchedCopies(13050));       // this host
+    CHECK(RuntimeSupportsBatchedCopies(14000));       // forward, no upper bound
+
+    CHECK_FALSE(RuntimeSupportsBatchedTopK(12060));
+    CHECK_FALSE(RuntimeSupportsBatchedTopK(13040));
+    CHECK_FALSE(RuntimeSupportsBatchedTopK(13049));
+    CHECK(RuntimeSupportsBatchedTopK(13050));
+    CHECK(RuntimeSupportsBatchedTopK(14000));
+
+    // The two surfaces arrive together, so a single boundary keeps them from
+    // drifting apart in a future edit.
+    for (int v : {12060, 13040, 13049, 13050, 13300, 14000})
+        CHECK(RuntimeSupportsBatchedCopies(v) == RuntimeSupportsBatchedTopK(v));
+}
+
+TEST_CASE("toolkit rules: the guard proves the 13.5 surfaces without a device",
+          "[cuda_toolkit_rules]") {
+    // The >= 13050 branches must be exercised by SOMETHING on every host, or
+    // they rot unnoticed until the day a 13.5 toolkit is the only one left.
+    // `test_cuda_toolkit_guard` is the device-side proof (it includes the real
+    // headers); this asserts that proof is still there and still guarded.
+    const std::string text = StripLineComments(ReadFile(GuardFile()));
+    REQUIRE_FALSE(text.empty());
+
+    // The copy call site: the arity AND the requirement are the assertion.
+    CHECK(text.find("cudaMemcpyBatchAsync") != std::string::npos);
+    // Measured P4: 8 parameters, no failIdx. A `failIdx` argument here would be
+    // a 9-parameter call that does not compile on 13.5.37 — and the corpus said
+    // otherwise, which is why it is pinned in text.
+    CHECK(text.find("failIdx") == std::string::npos);
+    // The top-k header is included through __has_include, so a 12.6/13.4 build
+    // is a SKIP rather than a compile error.
+    CHECK(text.find("__has_include(<cub/device/device_batched_topk.cuh>)") !=
+          std::string::npos);
+    // And the eligibility gate is asked, not re-derived.
+    CHECK(text.find("TopKBackendEligible") != std::string::npos);
+}
+
 // ── The structural half: no Blackwell/toolkit assumption in the guard ─────
 
 TEST_CASE("toolkit rules: cuda_fp4.h is included through __has_include",

@@ -86,4 +86,38 @@ inline std::string CcclBandProblem(int ccclVersion)
            "before widening it";
 }
 
+// ── CUDA 13.5 surfaces: availability, which is NOT eligibility ─────────────
+//
+// Two separate questions, deliberately kept in two places:
+//
+//   * "does this runtime ship the surface?"  — the functions below. A fact
+//     about the toolkit, answerable without a device.
+//   * "may this target run it with our semantics?" — TopKBackendEligible in
+//     lsxcommon/topk_backend.h. A fact about the silicon AND the measured
+//     implementation, and NOT implied by the answer here.
+//
+// Both surfaces first ship in CUDA 13.5. Measured on the execution machine
+// 2026-12-05 (CUDA 13.5.37 / CCCL 3.5.0):
+//   - `<cuda>/include/cccl/cub/device/device_batched_topk.cuh` exists there and
+//     does not exist in 13.4, so the top-k symbol's introduction is a fact about
+//     the headers, not a release note.
+//   - the batched-copy family (`cudaMemcpyBatchAsync` and the attribute types)
+//     is documented for the same release; note the measured corollary that the
+//     *runtime* declaration is still 8 parameters with no `failIdx` (only the
+//     driver API carries `failIdx`), so a 9-argument call does not compile.
+//
+// Neither has an upper bound: this rule answers "is the toolkit new enough",
+// which is exactly what RuntimeFloorProblem does for the floor.
+inline constexpr int kFirstBatchedSurfaceRuntime = 13050;
+
+inline constexpr bool RuntimeSupportsBatchedCopies(int cudartVersion)
+{
+    return cudartVersion >= kFirstBatchedSurfaceRuntime;
+}
+
+inline constexpr bool RuntimeSupportsBatchedTopK(int cudartVersion)
+{
+    return cudartVersion >= kFirstBatchedSurfaceRuntime;
+}
+
 } // namespace cuda_toolkit
