@@ -8,6 +8,7 @@
 #include "lsxcommon/batch_copy.h"
 
 #include <cstddef>
+#include <vector>
 
 namespace lsxcommon {
 
@@ -54,37 +55,28 @@ cudaError_t RunBatchCopy(cudaStream_t stream, const BatchCopyOp *ops, size_t n,
     // entry point later, with a measurement to justify it.
     size_t attrs_idxs[1] = {0};
 
-    // The API takes the parallel-array form. The op list is the caller's, so the
-    // arrays are built here — n is small (one slot's blocks), and this is far
-    // cheaper than the per-transfer setup the batch exists to remove.
-    //
-    // A stack array would need a bound; a VLA is not C++. n is bounded by the
-    // call sites (six blocks per slot), so a fixed small buffer with a heap
-    // fallback keeps the hot path allocation-free without inventing a limit that
-    // silently truncates.
-    void *inline_dsts[16];
-    const void *inline_srcs[16];
-    size_t inline_sizes[16];
+    // The API takes the parallel-array form, so the caller's op list is
+    // transposed into three arrays. Every call site in this tree is six ops (one
+    // expert slot's blocks), so a fixed inline buffer keeps the hot path
+    // allocation-free; the vector is the fallback for a larger batch, never a
+    // limit that silently truncates.
+    constexpr size_t kInlineOps = 16;
+    void *inline_dsts[kInlineOps];
+    const void *inline_srcs[kInlineOps];
+    size_t inline_sizes[kInlineOps];
+    std::vector<void *> heap_dsts;
+    std::vector<const void *> heap_srcs;
+    std::vector<size_t> heap_sizes;
     void **dsts = inline_dsts;
     const void **srcs = inline_srcs;
     size_t *sizes = inline_sizes;
-    void **heap_dsts = nullptr;
-    const void **heap_srcs = nullptr;
-    size_t *heap_sizes = nullptr;
-    if (n > 16) {
-        heap_dsts = new (std::nothrow) void *[n];
-        heap_srcs = new (std::nothrow) const void *[n];
-        heap_sizes = new (std::nothrow) size_t[n];
-        if (heap_dsts == nullptr || heap_srcs == nullptr ||
-            heap_sizes == nullptr) {
-            delete[] heap_dsts;
-            delete[] heap_srcs;
-            delete[] heap_sizes;
-            return cudaErrorMemoryAllocation;
-        }
-        dsts = heap_dsts;
-        srcs = heap_srcs;
-        sizes = heap_sizes;
+    if (n > kInlineOps) {
+        heap_dsts.resize(n);
+        heap_srcs.resize(n);
+        heap_sizes.resize(n);
+        dsts = heap_dsts.data();
+        srcs = heap_srcs.data();
+        sizes = heap_sizes.data();
     }
     for (size_t i = 0; i < n; ++i) {
         dsts[i] = ops[i].dst;
@@ -92,13 +84,8 @@ cudaError_t RunBatchCopy(cudaStream_t stream, const BatchCopyOp *ops, size_t n,
         sizes[i] = ops[i].bytes;
     }
 
-    const cudaError_t e = cudaMemcpyBatchAsync(
-        dsts, srcs, sizes, n, &attr, attrs_idxs, 1, stream);
-
-    delete[] heap_dsts;
-    delete[] heap_srcs;
-    delete[] heap_sizes;
-    return e;
+    return cudaMemcpyBatchAsync(dsts, srcs, sizes, n, &attr, attrs_idxs, 1,
+                                stream);
 #else
     // ── below 13.5: the same byte ranges, one call at a time ────────────────
     //

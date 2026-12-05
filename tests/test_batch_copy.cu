@@ -257,6 +257,51 @@ TEST_CASE("batch_copy: host-to-device batches are byte-identical too",
     REQUIRE(cudaStreamDestroy(stream) == cudaSuccess);
 }
 
+TEST_CASE("batch_copy: a batch larger than the inline buffer is still exact",
+          "[batch_copy][device]") {
+    // The facade transposes the op list into three parallel arrays and keeps them
+    // in a fixed 16-slot inline buffer for the hot path (every call site in the
+    // tree is six ops). A larger batch takes the fallback, so this proves that
+    // arm rather than leaving it dead code that a future caller trips over.
+    constexpr int n_ops = 40;
+    constexpr size_t bytes = 1024;
+    std::vector<void *> src(n_ops, nullptr), dst(n_ops, nullptr);
+    std::vector<lsxcommon::BatchCopyOp> ops(n_ops);
+    cudaStream_t stream = nullptr;
+    REQUIRE(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) ==
+            cudaSuccess);
+    for (int i = 0; i < n_ops; ++i) {
+        REQUIRE(cudaMalloc(&src[i], bytes) == cudaSuccess);
+        REQUIRE(cudaMalloc(&dst[i], bytes) == cudaSuccess);
+        REQUIRE(cudaMemset(src[i], i * 5 + 7, bytes) == cudaSuccess);
+        REQUIRE(cudaMemset(dst[i], 0x5A, bytes) == cudaSuccess);
+        ops[i] = lsxcommon::BatchCopyOp{dst[i], src[i], bytes};
+    }
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    REQUIRE(lsxcommon::ValidateBatch(ops.data(), n_ops,
+                                     cudaMemcpySrcAccessOrderStream, false)
+                .empty());
+    REQUIRE(RunBatchCopy(stream, ops.data(), n_ops,
+                         cudaMemcpySrcAccessOrderStream) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+
+    for (int i = 0; i < n_ops; ++i) {
+        std::vector<uint8_t> got(bytes);
+        REQUIRE(cudaMemcpy(got.data(), dst[i], bytes, cudaMemcpyDeviceToHost) ==
+                cudaSuccess);
+        INFO("op " << i);
+        // Every op must have received ITS OWN source, so an off-by-one in the
+        // transpose cannot hide behind "something copied".
+        REQUIRE(got[0] == static_cast<uint8_t>(i * 5 + 7));
+        REQUIRE(got[bytes - 1] == static_cast<uint8_t>(i * 5 + 7));
+    }
+    for (int i = 0; i < n_ops; ++i) {
+        REQUIRE(cudaFree(src[i]) == cudaSuccess);
+        REQUIRE(cudaFree(dst[i]) == cudaSuccess);
+    }
+    REQUIRE(cudaStreamDestroy(stream) == cudaSuccess);
+}
+
 TEST_CASE("batch_copy: a batch is not slower than the sequential loop it replaces",
           "[batch_copy][device]") {
     // One timing line, not a gate: Task 10 needs the number and this is the only
