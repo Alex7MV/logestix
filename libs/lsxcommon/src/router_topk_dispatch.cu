@@ -13,6 +13,8 @@
 // masking, the same per-round tree reduction.
 #include "lsxcommon/router_topk_dispatch.h"
 
+#include "lsx_topk_canonicalize.cuh"
+
 #include <math_constants.h>
 
 namespace lsxcommon {
@@ -108,6 +110,35 @@ cudaError_t RunRouterTopKSelection(cudaStream_t stream, const float *d_scores,
     router_topk_legacy_kernel<<<static_cast<unsigned>(num_segments), kBlock,
                                 smem, stream>>>(
         d_scores, n, k, d_idx);
+    return cudaGetLastError();
+}
+
+// ── CanonicalizeTopK ────────────────────────────────────────────────────────
+//
+// One block, one lane: a K <= 16 insertion sort with no cross-thread ordering to
+// reason about. The other 31 lanes of the block exist only so the launch shape is
+// the conventional warp; they return immediately.
+__global__ void canonicalize_topk_kernel(TopKPair *__restrict__ pairs, int k)
+{
+    if (threadIdx.x != 0) return;
+    // K <= 16, so a register array covers the whole list and the global round trip
+    // happens once on the way in and once on the way out.
+    TopKPair local[topk_detail::kMaxCanonicalizeK];
+    for (int i = 0; i < topk_detail::kMaxCanonicalizeK; ++i)
+        local[i] = (i < k) ? pairs[i] : TopKPair{};
+    topk_detail::CanonicalizeSerial(local, k);
+    for (int i = 0; i < topk_detail::kMaxCanonicalizeK; ++i) {
+        if (i >= k) break;
+        pairs[i] = local[i];
+    }
+}
+
+cudaError_t CanonicalizeTopK(cudaStream_t stream, TopKPair *d_pairs, int k)
+{
+    if (stream == nullptr || d_pairs == nullptr) return cudaErrorInvalidValue;
+    if (k < 0 || k > topk_detail::kMaxCanonicalizeK) return cudaErrorInvalidValue;
+    if (k <= 1) return cudaSuccess; // nothing can be out of order
+    canonicalize_topk_kernel<<<1, 32, 0, stream>>>(d_pairs, k);
     return cudaGetLastError();
 }
 

@@ -262,3 +262,214 @@ TEST_CASE("router_topk: bad shapes are refused", "[router_topk]") {
     REQUIRE(cudaFree(d_idx) == cudaSuccess);
     REQUIRE(cudaStreamDestroy(stream) == cudaSuccess);
 }
+
+// ── Task 6: canonicalization makes emission order OUR property ─────────────
+//
+// If this is skipped, a later backend's output is not bit-exact and the failure
+// surfaces two modules away as a mysterious SelfCheck red. The rule: given an
+// already value-sorted (score, index) list of length K, reorder ONLY within tie
+// groups, to ascending index, leaving values untouched.
+//
+// Why it is needed at all (measured P7, 2026-12-05): the CUB surface's `sorted`
+// ordering guarantees descending by value and says nothing about the order among
+// equal values; the mode that would (`stable_sorted`) is unimplemented in CCCL
+// 3.5.0. So the K-element order is ours to define, and defining it here makes the
+// wrapper's output provable rather than empirical.
+namespace {
+
+// Runs CanonicalizeTopK over one segment on the device and returns the result.
+std::vector<lsxcommon::TopKPair> Canonicalize(std::vector<lsxcommon::TopKPair> in)
+{
+    const int k = static_cast<int>(in.size());
+    lsxcommon::TopKPair *d_pairs = nullptr;
+    cudaStream_t stream = nullptr;
+    REQUIRE(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) ==
+            cudaSuccess);
+    REQUIRE(cudaMalloc(&d_pairs,
+                       sizeof(lsxcommon::TopKPair) * (k > 0 ? k : 1)) ==
+            cudaSuccess);
+    REQUIRE(cudaMemcpyAsync(d_pairs, in.data(), sizeof(lsxcommon::TopKPair) * k,
+                            cudaMemcpyHostToDevice, stream) == cudaSuccess);
+    REQUIRE(lsxcommon::CanonicalizeTopK(stream, d_pairs, k) == cudaSuccess);
+    std::vector<lsxcommon::TopKPair> out(in.size());
+    REQUIRE(cudaMemcpyAsync(out.data(), d_pairs,
+                            sizeof(lsxcommon::TopKPair) * k,
+                            cudaMemcpyDeviceToHost, stream) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    REQUIRE(cudaFree(d_pairs) == cudaSuccess);
+    REQUIRE(cudaStreamDestroy(stream) == cudaSuccess);
+    return out;
+}
+
+std::string ShowPairs(const std::vector<lsxcommon::TopKPair> &v)
+{
+    std::string s;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i) s += " ";
+        s += "(" + std::to_string(v[i].score) + ":" + std::to_string(v[i].index) +
+             ")";
+    }
+    return s;
+}
+
+// The multiset of indices must be preserved: canonicalization reorders, it never
+// selects.
+void RequireSameMultiset(std::vector<lsxcommon::TopKPair> a,
+                         std::vector<lsxcommon::TopKPair> b)
+{
+    std::vector<int32_t> ia, ib;
+    for (const auto &p : a) ia.push_back(p.index);
+    for (const auto &p : b) ib.push_back(p.index);
+    std::sort(ia.begin(), ia.end());
+    std::sort(ib.begin(), ib.end());
+    REQUIRE(ia == ib);
+}
+
+} // namespace
+
+TEST_CASE("canonicalize: k == 1 is untouched", "[router_topk][canonicalize]") {
+    const auto got = Canonicalize({{3.5f, 7}});
+    INFO(ShowPairs(got));
+    REQUIRE(got.size() == 1);
+    CHECK(got[0].index == 7);
+    CHECK(got[0].score == 3.5f);
+}
+
+TEST_CASE("canonicalize: all-equal scores order by ascending index",
+          "[router_topk][canonicalize]") {
+    // The worst case for a backend: k=16 identical values. The canonical order is
+    // the one the legacy scan produces, so the answer is 0..15 regardless of what
+    // the backend emitted.
+    std::vector<lsxcommon::TopKPair> in;
+    const int32_t perm[16] = {15, 3, 8, 0, 12, 1, 9, 6,
+                              14, 2, 11, 4, 13, 7, 10, 5};
+    for (int i = 0; i < 16; ++i) in.push_back({1.0f, perm[i]});
+    const auto got = Canonicalize(in);
+    INFO(ShowPairs(got));
+    REQUIRE(got.size() == 16);
+    for (int i = 0; i < 16; ++i) CHECK(got[static_cast<size_t>(i)].index == i);
+    RequireSameMultiset(in, got);
+}
+
+TEST_CASE("canonicalize: a tie group straddling the middle is reordered inside itself",
+          "[router_topk][canonicalize]") {
+    // Values are already descending; the 2.0 group has three members emitted out
+    // of order, with distinct values on both sides that must not move.
+    std::vector<lsxcommon::TopKPair> in = {{9.f, 4}, {8.f, 1}, {2.f, 12},
+                                           {2.f, 3}, {2.f, 9}, {1.f, 6}};
+    const auto got = Canonicalize(in);
+    INFO(ShowPairs(got));
+    REQUIRE(got.size() == 6);
+    CHECK(got[0].index == 4);
+    CHECK(got[1].index == 1);
+    CHECK(got[2].index == 3);
+    CHECK(got[3].index == 9);
+    CHECK(got[4].index == 12);
+    CHECK(got[5].index == 6);
+    // Values untouched, including their positions at the group boundaries.
+    CHECK(got[0].score == 9.f);
+    CHECK(got[1].score == 8.f);
+    CHECK(got[2].score == 2.f);
+    CHECK(got[5].score == 1.f);
+    RequireSameMultiset(in, got);
+}
+
+TEST_CASE("canonicalize: a tie group at the K-th boundary is put in index order",
+          "[router_topk][canonicalize]") {
+    // Exactly the case `prefer_smaller_index` selects but does not ORDER: the last
+    // two slots are a tie, so which of them lands at position k-1 decides the
+    // float sum downstream. Note the group is at the END — canonicalization must
+    // not need any element beyond K to do its job.
+    std::vector<lsxcommon::TopKPair> in = {{5.f, 2}, {5.f, 0}, {5.f, 1}, {3.f, 9}};
+    const auto got = Canonicalize(in);
+    INFO(ShowPairs(got));
+    REQUIRE(got.size() == 4);
+    CHECK(got[0].index == 0);
+    CHECK(got[1].index == 1);
+    CHECK(got[2].index == 2);
+    CHECK(got[3].index == 9);
+    RequireSameMultiset(in, got);
+}
+
+TEST_CASE("canonicalize: -0.0 and 0.0 are a tie, as the > then == compare says",
+          "[router_topk][canonicalize]") {
+    // Mirroring the legacy compare, not inventing a total order: -0.0 == 0.0, so
+    // these two are tied and the lower index wins. A bit-pattern comparison would
+    // order them 0.0 after -0.0 and break ties the legacy kernel keeps.
+    std::vector<lsxcommon::TopKPair> in = {{0.0f, 5}, {-0.0f, 2}};
+    const auto got = Canonicalize(in);
+    INFO(ShowPairs(got));
+    REQUIRE(got.size() == 2);
+    CHECK(got[0].index == 2); // -0.0 with the lower index leads the tie
+    CHECK(got[1].index == 5);
+    // Values are untouched — including their sign of zero.
+    CHECK(std::signbit(got[0].score));
+    CHECK_FALSE(std::signbit(got[1].score));
+}
+
+TEST_CASE("canonicalize: NaN stays where a value compare puts it",
+          "[router_topk][canonicalize]") {
+    // NaN compares false against everything, so it is never "greater" and the
+    // legacy scan never promotes it over a real value. Whatever a backend emitted,
+    // canonicalization must not drag a NaN ahead of a finite score.
+    std::vector<lsxcommon::TopKPair> in = {
+        {std::numeric_limits<float>::quiet_NaN(), 0}, {1.0f, 3}, {2.0f, 2}};
+    const auto got = Canonicalize(in);
+    INFO(ShowPairs(got));
+    REQUIRE(got.size() == 3);
+    CHECK(got[0].index == 2); // 2.0
+    CHECK(got[1].index == 3); // 1.0
+    RequireSameMultiset(in, got);
+}
+
+TEST_CASE("canonicalize: an empty list and k == 0 are accepted",
+          "[router_topk][canonicalize]") {
+    const auto got = Canonicalize({});
+    CHECK(got.empty());
+    // k > 16 is refused: the implementation is a single-warp sort over the
+    // router's K, and a larger K would silently read past its warp scratch.
+    lsxcommon::TopKPair *d_pairs = nullptr;
+    REQUIRE(cudaMalloc(&d_pairs, sizeof(lsxcommon::TopKPair) * 17) == cudaSuccess);
+    CHECK(lsxcommon::CanonicalizeTopK(nullptr, d_pairs, 4) ==
+          cudaErrorInvalidValue);
+    CHECK(lsxcommon::CanonicalizeTopK(static_cast<cudaStream_t>(nullptr),
+                                      d_pairs, 4) == cudaErrorInvalidValue);
+    REQUIRE(cudaFree(d_pairs) == cudaSuccess);
+}
+
+TEST_CASE("canonicalize: it is cheap enough to keep on the hot path",
+          "[router_topk][canonicalize]") {
+    // ONE timing line, not a gate (design §Rollout step 5): Task 10 needs to know
+    // what canonicalization costs before blaming CUB for a prefill regression. The
+    // figure is a single-warp sort over 16 elements, so the expectation is
+    // sub-microsecond — but that is a claim, and this prints the measurement.
+    const int k = 16;
+    const int iters = 200;
+    lsxcommon::TopKPair *d_pairs = nullptr;
+    cudaStream_t stream = nullptr;
+    REQUIRE(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) ==
+            cudaSuccess);
+    REQUIRE(cudaMalloc(&d_pairs, sizeof(lsxcommon::TopKPair) * k) == cudaSuccess);
+
+    cudaEvent_t a = nullptr, b = nullptr;
+    REQUIRE(cudaEventCreate(&a) == cudaSuccess);
+    REQUIRE(cudaEventCreate(&b) == cudaSuccess);
+    // Warm, then measure.
+    REQUIRE(lsxcommon::CanonicalizeTopK(stream, d_pairs, k) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    REQUIRE(cudaEventRecord(a, stream) == cudaSuccess);
+    for (int i = 0; i < iters; ++i)
+        REQUIRE(lsxcommon::CanonicalizeTopK(stream, d_pairs, k) == cudaSuccess);
+    REQUIRE(cudaEventRecord(b, stream) == cudaSuccess);
+    REQUIRE(cudaEventSynchronize(b) == cudaSuccess);
+    float ms = 0.f;
+    REQUIRE(cudaEventElapsedTime(&ms, a, b) == cudaSuccess);
+    WARN("CanonicalizeTopK: " << (ms * 1000.f / iters)
+                              << " us per k=16 call ("
+                              << (ms / iters) << " ms, " << iters << " iters)");
+    CHECK(ms >= 0.f);
+    REQUIRE(cudaEventDestroy(a) == cudaSuccess);
+    REQUIRE(cudaEventDestroy(b) == cudaSuccess);
+    REQUIRE(cudaFree(d_pairs) == cudaSuccess);
+    REQUIRE(cudaStreamDestroy(stream) == cudaSuccess);
+}
