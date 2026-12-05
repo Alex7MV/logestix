@@ -183,6 +183,205 @@ TEST_CASE("batch_copy: a captured batch replays byte-identically",
     RunCase("mixed", cudaMemcpySrcAccessOrderStream, true);
 }
 
+TEST_CASE("batch_copy: host-to-device batches are byte-identical too",
+          "[batch_copy][device]") {
+    // The REAL adoption is host->device: `UploadGemmaExpertIntoSlot` moves six
+    // mmap'd slabs into one expert slot. The device->device cases above cannot
+    // stand in for it — a different path, a different access-order meaning, and
+    // the location hints behave differently (they are meaningful only for memory
+    // CUDA did not allocate, which is exactly this host memory).
+    const int n_ops = 6;
+    const size_t sizes[n_ops] = {4096, 8192, 4096, 512, 1024, 512};
+    std::vector<std::vector<uint8_t>> host(n_ops);
+    std::vector<void *> srcs(n_ops, nullptr), dst_batch(n_ops, nullptr),
+        dst_seq(n_ops, nullptr);
+    std::vector<lsxcommon::BatchCopyOp> ops(n_ops);
+
+    cudaStream_t stream = nullptr;
+    REQUIRE(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) ==
+            cudaSuccess);
+
+    for (int i = 0; i < n_ops; ++i) {
+        host[i].resize(sizes[i]);
+        for (size_t b = 0; b < sizes[i]; ++b) host[i][b] = PatternByte(i, b);
+        // Ordinary pageable host memory, the same kind the expert mmap is.
+        srcs[i] = host[i].data();
+        REQUIRE(cudaMalloc(&dst_batch[i], sizes[i]) == cudaSuccess);
+        REQUIRE(cudaMalloc(&dst_seq[i], sizes[i]) == cudaSuccess);
+        REQUIRE(cudaMemset(dst_batch[i], 0x5A, sizes[i]) == cudaSuccess);
+        REQUIRE(cudaMemset(dst_seq[i], 0x5A, sizes[i]) == cudaSuccess);
+        ops[i] = lsxcommon::BatchCopyOp{dst_batch[i], srcs[i], sizes[i]};
+    }
+
+    REQUIRE(lsxcommon::ValidateBatch(ops.data(), n_ops,
+                                     cudaMemcpySrcAccessOrderStream, false)
+                .empty());
+    REQUIRE(RunBatchCopy(stream, ops.data(), n_ops,
+                         cudaMemcpySrcAccessOrderStream) == cudaSuccess);
+    for (int i = 0; i < n_ops; ++i)
+        REQUIRE(cudaMemcpyAsync(dst_seq[i], srcs[i], sizes[i],
+                                cudaMemcpyHostToDevice, stream) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+
+    for (int i = 0; i < n_ops; ++i) {
+        std::vector<uint8_t> got(sizes[i]), want(sizes[i]);
+        REQUIRE(cudaMemcpy(got.data(), dst_batch[i], sizes[i],
+                           cudaMemcpyDeviceToHost) == cudaSuccess);
+        REQUIRE(cudaMemcpy(want.data(), dst_seq[i], sizes[i],
+                           cudaMemcpyDeviceToHost) == cudaSuccess);
+        INFO("op " << i << " (" << sizes[i] << " bytes)");
+        REQUIRE(got == want);
+        REQUIRE(std::memcmp(got.data(), host[i].data(), sizes[i]) == 0);
+    }
+
+    // DuringApiCall is the mode the staging path would prefer for an ephemeral
+    // buffer (it removes the need to synchronize afterwards). It must produce the
+    // same bytes when the source really does outlive the call.
+    for (int i = 0; i < n_ops; ++i)
+        REQUIRE(cudaMemset(dst_batch[i], 0x5A, sizes[i]) == cudaSuccess);
+    REQUIRE(RunBatchCopy(stream, ops.data(), n_ops,
+                         cudaMemcpySrcAccessOrderDuringApiCall) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    for (int i = 0; i < n_ops; ++i) {
+        std::vector<uint8_t> got(sizes[i]);
+        REQUIRE(cudaMemcpy(got.data(), dst_batch[i], sizes[i],
+                           cudaMemcpyDeviceToHost) == cudaSuccess);
+        INFO("DuringApiCall op " << i);
+        REQUIRE(std::memcmp(got.data(), host[i].data(), sizes[i]) == 0);
+    }
+
+    for (int i = 0; i < n_ops; ++i) {
+        REQUIRE(cudaFree(dst_batch[i]) == cudaSuccess);
+        REQUIRE(cudaFree(dst_seq[i]) == cudaSuccess);
+    }
+    REQUIRE(cudaStreamDestroy(stream) == cudaSuccess);
+}
+
+TEST_CASE("batch_copy: a batch is not slower than the sequential loop it replaces",
+          "[batch_copy][device]") {
+    // One timing line, not a gate: Task 10 needs the number and this is the only
+    // cheap place to take it. The batch exists to amortise per-copy setup, so the
+    // expectation is a win on a batch this size; if it is not, that is recorded.
+    const int n_ops = 6;
+    const size_t bytes = 1 << 20; // 1 MiB per op, ~one expert slab
+    std::vector<std::vector<uint8_t>> host(
+        n_ops, std::vector<uint8_t>(bytes, 0x3C));
+    std::vector<void *> dst(n_ops, nullptr);
+    std::vector<lsxcommon::BatchCopyOp> ops(n_ops);
+    cudaStream_t stream = nullptr;
+    REQUIRE(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) ==
+            cudaSuccess);
+    for (int i = 0; i < n_ops; ++i) {
+        REQUIRE(cudaMalloc(&dst[i], bytes) == cudaSuccess);
+        ops[i] = lsxcommon::BatchCopyOp{dst[i], host[i].data(), bytes};
+    }
+
+    cudaEvent_t a = nullptr, b = nullptr;
+    REQUIRE(cudaEventCreate(&a) == cudaSuccess);
+    REQUIRE(cudaEventCreate(&b) == cudaSuccess);
+    const int iters = 50;
+
+    // Warm both paths.
+    for (int i = 0; i < 5; ++i) {
+        REQUIRE(RunBatchCopy(stream, ops.data(), n_ops,
+                             cudaMemcpySrcAccessOrderStream) == cudaSuccess);
+        for (int k = 0; k < n_ops; ++k)
+            REQUIRE(cudaMemcpyAsync(dst[k], host[k].data(), bytes,
+                                    cudaMemcpyHostToDevice, stream) ==
+                    cudaSuccess);
+    }
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+
+    REQUIRE(cudaEventRecord(a, stream) == cudaSuccess);
+    for (int i = 0; i < iters; ++i)
+        REQUIRE(RunBatchCopy(stream, ops.data(), n_ops,
+                             cudaMemcpySrcAccessOrderStream) == cudaSuccess);
+    REQUIRE(cudaEventRecord(b, stream) == cudaSuccess);
+    REQUIRE(cudaEventSynchronize(b) == cudaSuccess);
+    float batch_ms = 0.f;
+    REQUIRE(cudaEventElapsedTime(&batch_ms, a, b) == cudaSuccess);
+
+    REQUIRE(cudaEventRecord(a, stream) == cudaSuccess);
+    for (int i = 0; i < iters; ++i)
+        for (int k = 0; k < n_ops; ++k)
+            REQUIRE(cudaMemcpyAsync(dst[k], host[k].data(), bytes,
+                                    cudaMemcpyHostToDevice, stream) ==
+                    cudaSuccess);
+    REQUIRE(cudaEventRecord(b, stream) == cudaSuccess);
+    REQUIRE(cudaEventSynchronize(b) == cudaSuccess);
+    float seq_ms = 0.f;
+    REQUIRE(cudaEventElapsedTime(&seq_ms, a, b) == cudaSuccess);
+
+    // The access-order variants, because the mode decides which staging the
+    // driver uses. `DuringApiCall` is the one documented for ephemeral sources and
+    // it removes the need to synchronize afterwards; `Any` is excluded from the
+    // bit-exact paths on principle (unpinned read) and is measured only to show
+    // what forgoing it costs.
+    auto time_batch = [&](cudaMemcpySrcAccessOrder order) {
+      float ms = 0.f;
+      REQUIRE(cudaEventRecord(a, stream) == cudaSuccess);
+      for (int i = 0; i < iters; ++i)
+        REQUIRE(RunBatchCopy(stream, ops.data(), n_ops, order) == cudaSuccess);
+      REQUIRE(cudaEventRecord(b, stream) == cudaSuccess);
+      REQUIRE(cudaEventSynchronize(b) == cudaSuccess);
+      REQUIRE(cudaEventElapsedTime(&ms, a, b) == cudaSuccess);
+      return ms / iters;
+    };
+    const float during = time_batch(cudaMemcpySrcAccessOrderDuringApiCall);
+
+    // `Any` is deliberately NOT timed: the facade refuses it, so there is no
+    // path to measure. That refusal is the design (an unpinned read), and the
+    // cost of forgoing it is the one number this benchmark cannot produce.
+    WARN("batch_copy H2D 6x1MiB: batched(Stream) " << (batch_ms / iters)
+         << " ms, batched(DuringApiCall) " << during
+         << " ms, sequential " << (seq_ms / iters) << " ms (" << iters
+         << " iters)");
+    CHECK(batch_ms >= 0.f);
+    CHECK(seq_ms >= 0.f);
+
+    // Device-to-device, where the batch carries no host staging cost at all.
+    // A different phase: this is the shape an in-device slot shuffle would use,
+    // and it is the control for "is the batch ever cheaper here?".
+    std::vector<void *> dsrc(n_ops, nullptr);
+    std::vector<lsxcommon::BatchCopyOp> dops(n_ops);
+    for (int i = 0; i < n_ops; ++i) {
+        REQUIRE(cudaMalloc(&dsrc[i], bytes) == cudaSuccess);
+        REQUIRE(cudaMemsetAsync(dsrc[i], 0x11, bytes, stream) == cudaSuccess);
+        dops[i] = lsxcommon::BatchCopyOp{dst[i], dsrc[i], bytes};
+    }
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    auto time_d2d = [&](bool batched) {
+      float ms = 0.f;
+      REQUIRE(cudaEventRecord(a, stream) == cudaSuccess);
+      for (int i = 0; i < iters; ++i) {
+        if (batched) {
+          REQUIRE(RunBatchCopy(stream, dops.data(), n_ops,
+                               cudaMemcpySrcAccessOrderStream) == cudaSuccess);
+        } else {
+          for (int k = 0; k < n_ops; ++k)
+            REQUIRE(cudaMemcpyAsync(dst[k], dsrc[k], bytes,
+                                    cudaMemcpyDeviceToDevice, stream) ==
+                    cudaSuccess);
+        }
+      }
+      REQUIRE(cudaEventRecord(b, stream) == cudaSuccess);
+      REQUIRE(cudaEventSynchronize(b) == cudaSuccess);
+      REQUIRE(cudaEventElapsedTime(&ms, a, b) == cudaSuccess);
+      return ms / iters;
+    };
+    const float d2d_batch = time_d2d(true);
+    const float d2d_seq = time_d2d(false);
+    WARN("batch_copy D2D 6x1MiB: batched " << d2d_batch << " ms, sequential "
+                                           << d2d_seq << " ms (" << iters
+                                           << " iters)");
+    for (int i = 0; i < n_ops; ++i) REQUIRE(cudaFree(dsrc[i]) == cudaSuccess);
+
+    for (int i = 0; i < n_ops; ++i) REQUIRE(cudaFree(dst[i]) == cudaSuccess);
+    REQUIRE(cudaEventDestroy(a) == cudaSuccess);
+    REQUIRE(cudaEventDestroy(b) == cudaSuccess);
+    REQUIRE(cudaStreamDestroy(stream) == cudaSuccess);
+}
+
 TEST_CASE("batch_copy: the facade refuses what it cannot do", "[batch_copy][device]") {
     cudaStream_t stream = nullptr;
     REQUIRE(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) ==

@@ -1079,6 +1079,98 @@ TEST_CASE("gemma router: an unavailable arm is refused, not silently substituted
     }
 }
 
+// ── Task 10 arms: what the dispatcher costs, in the family's own units ─────
+//
+// Three timing lines, not gates. The control is the shipping in-block tail on the
+// same fixture, in the same process, alternating runs, because the two arms differ
+// by exactly one thing: whether the probabilities take a device round trip.
+//
+// Shapes: decode is seq=1 (one segment; a device-wide algorithm cannot beat one
+// block here, which is why decode is expected to stay in-block), prefill is
+// seq=512 (512 real segments, the case the dispatcher exists for).
+TEST_CASE("gemma router: dispatcher vs in-block, measured", "[gemma][moe][router_perf]") {
+    constexpr int E = 128, H = 512, K = 8;
+
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0.f, 0.05f);
+    std::vector<float> proj(static_cast<size_t>(E) * H);
+    for (auto &v : proj) v = nd(rng);
+
+    cudaStream_t stream = nullptr;
+    REQUIRE(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) ==
+            cudaSuccess);
+    auto hp = router_char::ToHalf(proj);
+
+    __nv_bfloat16 *dp = nullptr;
+    REQUIRE(cudaMalloc(&dp, hp.size() * 2) == cudaSuccess);
+    REQUIRE(cudaMemcpy(dp, hp.data(), hp.size() * 2, cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+
+    cudaEvent_t a = nullptr, b = nullptr;
+    REQUIRE(cudaEventCreate(&a) == cudaSuccess);
+    REQUIRE(cudaEventCreate(&b) == cudaSuccess);
+
+    for (int seq : {1, 512}) {
+        std::vector<float> xf(static_cast<size_t>(seq) * H);
+        for (auto &v : xf) v = 1.f;
+        auto hx = router_char::ToHalf(xf);
+        __nv_bfloat16 *dx = nullptr;
+        int32_t *dsel = nullptr;
+        float *dw = nullptr;
+        REQUIRE(cudaMalloc(&dx, hx.size() * 2) == cudaSuccess);
+        REQUIRE(cudaMemcpy(dx, hx.data(), hx.size() * 2,
+                           cudaMemcpyHostToDevice) == cudaSuccess);
+        REQUIRE(cudaMalloc(&dsel, sizeof(int32_t) * seq * K) == cudaSuccess);
+        REQUIRE(cudaMalloc(&dw, sizeof(float) * seq * K) == cudaSuccess);
+
+        const int iters = seq == 1 ? 200 : 20;
+        auto time_arm = [&](std::optional<lsxcommon::TopKBackend> arm) {
+            // Warm.
+            for (int i = 0; i < 3; ++i)
+                REQUIRE(lsxcommon::gemma::RunGemmaRouterTopKWithBackend(
+                            dp, nullptr, dx, E, H, K, dsel, dw, seq, stream,
+                            arm) == cudaSuccess);
+            REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+            REQUIRE(cudaEventRecord(a, stream) == cudaSuccess);
+            for (int i = 0; i < iters; ++i)
+                REQUIRE(lsxcommon::gemma::RunGemmaRouterTopKWithBackend(
+                            dp, nullptr, dx, E, H, K, dsel, dw, seq, stream,
+                            arm) == cudaSuccess);
+            REQUIRE(cudaEventRecord(b, stream) == cudaSuccess);
+            REQUIRE(cudaEventSynchronize(b) == cudaSuccess);
+            float ms = 0.f;
+            REQUIRE(cudaEventElapsedTime(&ms, a, b) == cudaSuccess);
+            return ms * 1000.f / static_cast<float>(iters);
+        };
+
+        // Alternate twice so a clock ramp cannot favour whichever ran first.
+        const float d1 = time_arm(lsxcommon::TopKBackend::kLegacyKernel);
+        const float i1 = time_arm(std::nullopt);
+        const float d2 = time_arm(lsxcommon::TopKBackend::kLegacyKernel);
+        const float i2 = time_arm(std::nullopt);
+        const float dispatcher_us = (d1 + d2) / 2.f;
+        const float inblock_us = (i1 + i2) / 2.f;
+        WARN("gemma router seq=" << seq << " E=" << E << " K=" << K
+             << ": in-block " << inblock_us << " us/call, dispatcher "
+             << dispatcher_us << " us/call, delta "
+             << (dispatcher_us - inblock_us) << " us ("
+             << (100.f * (dispatcher_us - inblock_us) /
+                 (inblock_us > 0.f ? inblock_us : 1.f))
+             << "%)");
+        // Not a gate: the number is the product. A loss here is a result.
+        CHECK(dispatcher_us >= 0.f);
+
+        REQUIRE(cudaFree(dx) == cudaSuccess);
+        REQUIRE(cudaFree(dsel) == cudaSuccess);
+        REQUIRE(cudaFree(dw) == cudaSuccess);
+    }
+
+    REQUIRE(cudaFree(dp) == cudaSuccess);
+    REQUIRE(cudaEventDestroy(a) == cudaSuccess);
+    REQUIRE(cudaEventDestroy(b) == cudaSuccess);
+    REQUIRE(cudaStreamDestroy(stream) == cudaSuccess);
+}
+
 TEST_CASE("gemma router: the gate says which arm this toolchain uses",
           "[gemma][moe][router_characterisation]") {
     // The rewiring is behind TopKBackendEligible, so this test records what that
