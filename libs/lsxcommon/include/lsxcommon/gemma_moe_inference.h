@@ -4,12 +4,14 @@
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "lsxcommon/gemma_moe_load.h"
 #include "lsxcommon/expert_device_cache.h"
 #include "lsxcommon/lsx_moe_inference.h"
+#include "lsxcommon/topk_backend.h"
 
 namespace lsxcommon {
 namespace gemma {
@@ -87,6 +89,29 @@ cudaError_t RunGemmaRouterTopK(const __nv_bfloat16 *d_router_proj,
                                int top_k, int32_t *d_sel_experts,
                                float *d_sel_weights, int seq,
                                cudaStream_t stream);
+
+// The same router with the DISPATCHER arm named explicitly, instead of asking
+// `TopKBackendEligible(ActiveTarget(), CUDART_VERSION, CCCL_VERSION)`.
+//
+// Note the two orthogonal choices this makes explicit. Production has one
+// implementation (the family's in-block tail) until the gate says the CUB arm is
+// usable; a caller passing a backend here asks for the OTHER implementation — the
+// shared dispatcher — running that backend. So `kLegacyKernel` here means "the
+// dispatcher with the oracle", which is exactly what the family's parity test
+// compares against the in-block tail, and what the measurement arm times.
+//
+// Two callers need it and no production path does. Passing `std::nullopt` is
+// exactly `RunGemmaRouterTopK`, so a caller cannot accidentally get a different
+// policy.
+//
+// Semantics are otherwise identical — the logits kernel, the family's weight rule
+// and the emitted k-order are the same in both arms, which is what makes the
+// comparison meaningful rather than tautological.
+cudaError_t RunGemmaRouterTopKWithBackend(
+    const __nv_bfloat16 *d_router_proj, const float *d_per_expert_scale,
+    const __nv_bfloat16 *d_normed, int E, int H, int top_k,
+    int32_t *d_sel_experts, float *d_sel_weights, int seq, cudaStream_t stream,
+    std::optional<TopKBackend> backend);
 
 // Round 21: batched weight-streaming NVFP4 GEMV for the gemma routed-expert
 // chain at seq==1. Replaces the dequant-to-BF16 + cuBLAS detour with direct

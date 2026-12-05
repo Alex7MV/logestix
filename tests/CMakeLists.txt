@@ -2739,6 +2739,30 @@ target_link_libraries(test_gemma_moe_model PRIVATE lsxcommon Catch2::Catch2WithM
 
 lsx_copy_arrow_dlls(test_gemma_moe_model)
 
+# ── Gemma-4 MoE numeric kernels (norm / rotary / attn / MoE + router) ──────
+# These four are registered in models/google/gemma-4-26B-A4B-it.json's `kernels`
+# and `model` stages, so the ctest side (label, gpu lock, SKIP code) is emitted
+# from the manifest — but the BUILD half had gone missing from this file, which
+# left ctest running binaries compiled on 2026-11-06 while the sources had moved
+# on. That is a green gate measuring a stale tree, so the rules are restored here
+# where the file's own contract says build reality belongs.
+add_executable(test_gemma_moe_norm test_gemma_moe_norm.cpp)
+target_link_libraries(test_gemma_moe_norm PRIVATE lsxcommon Catch2::Catch2WithMain)
+
+add_executable(test_gemma_moe_rotary test_gemma_moe_rotary.cpp)
+target_link_libraries(test_gemma_moe_rotary PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+add_executable(test_gemma_moe_attn test_gemma_moe_attn.cpp)
+target_link_libraries(test_gemma_moe_attn PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+add_executable(test_gemma_moe_moe test_gemma_moe_moe.cpp)
+target_include_directories(test_gemma_moe_moe PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_link_libraries(test_gemma_moe_moe PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
 
 # ── Gemma-4 SelfCheck test (protocol step 8): incremental 1→2-token
 #    selfcheck on the real model, at least 3 stress cycles (overridable with

@@ -10,6 +10,25 @@
 #include <vector>
 
 #include "lsxcommon/gemma_moe_inference.h"
+
+#include "lsxcommon/router_topk_dispatch.h"
+#include "lsxcommon/topk_backend.h"
+#include "lsx_topk_canonicalize.cuh"
+
+// The gate takes the CCCL version as a value, not from a macro, so the caller has
+// to supply it. Ask the headers the way the toolkit guard does, with CUB's own
+// macro as the fallback for JetPack's CCCL 2.5 (which predates CCCL_VERSION).
+#if __has_include(<cub/version.cuh>)
+#include <cub/version.cuh>
+#endif
+#if !defined(CCCL_VERSION) && defined(CUB_VERSION)
+#define CCCL_VERSION CUB_VERSION
+#endif
+#if !defined(CCCL_VERSION)
+// No CUB header in reach: nothing in CCCL can implement the deterministic
+// top-k, so the gate must answer legacy. 0 is the honest "unknown, oldest".
+#define CCCL_VERSION 0
+#endif
 #include "lsxcommon/lsx_moe_inference.h"
 #include "lsxcommon/cuda_event_wait.h"
 #include "lsx_reduce.cuh"
@@ -794,6 +813,97 @@ __global__ void gemma_router_logits_kernel(
         logits[static_cast<int64_t>(t) * E + e] = part;
 }
 
+// ── The dispatcher-backed tail (CUDA 13.5 top-k gate) ──────────────────────
+//
+// `RunGemmaRouterTopK` has two shapes of the same tail. Which one runs is decided
+// by `TopKBackendEligible` — never by a flag, an env var or a CLI switch (AGENTS:
+// "the engine always runs a per-GPU auto policy").
+//
+//   kLegacyKernel  the in-block softmax+scan below: probabilities never leave
+//                  shared memory, K rounds run in-block. This is the shipping
+//                  path and the bits every golden in this tree was captured from.
+//
+//   kCubBatched    the shared selection dispatcher: softmax writes the
+//                  probabilities into the SAME [seq][E] logits scratch (each
+//                  block owns its own row, so overwriting the now-dead logits row
+//                  is safe and needs no new allocation), the dispatcher selects,
+//                  canonicalization restores the k-order, and the family's weight
+//                  rule runs afterwards. The cost of that extra device-visible
+//                  round trip is the honest reason this arm may lose on prefill;
+//                  the measurement task is allowed to conclude exactly that.
+//
+// Both shapes keep the family's weight rule (divide by the selected-probability
+// sum, then multiply by per_expert_scale) and both emit the same k-order, which is
+// what makes `test_gemma_moe_moe`'s characterisation case pass on either.
+
+// Softmax only: writes the probabilities of one token into `probs` (which may be
+// the logits row it reads, since every block owns its row and the read completes
+// before the write). Identical arithmetic to the in-block form above — same max
+// reduction, same tree sum, same NaN hardening — so the dispatcher arm sees
+// bit-identical probabilities.
+__global__ void gemma_router_softmax_kernel(
+    const float *__restrict__ logits,   // [seq][E] in
+    float *__restrict__ probs,          // [seq][E] out (may alias logits)
+    int E)
+{
+    const int t = blockIdx.x;
+    const int e = threadIdx.x;
+    const bool active = e < E;
+
+    __shared__ float s_lg[256];
+    __shared__ float s_red[256];
+    const float *lg = logits + static_cast<int64_t>(t) * E;
+    const float v = active ? lg[e] : -1e30f;
+    s_lg[e] = v;
+    s_red[e] = v;
+    __syncthreads();
+    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (e < off) s_red[e] = fmaxf(s_red[e], s_red[e + off]);
+        __syncthreads();
+    }
+    const float m = s_red[0];
+    float pexp = active ? expf(v - m) : 0.f;
+    s_red[e] = pexp;
+    __syncthreads();
+    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (e < off) s_red[e] += s_red[e + off];
+        __syncthreads();
+    }
+    const float z = s_red[0];
+    float prob = -1.f;
+    if (active) {
+        if (!(pexp == pexp)) pexp = 0.f;
+        prob = (z > 0.f && z == z) ? pexp / z : 1.f / static_cast<float>(E);
+    }
+    if (active) probs[static_cast<int64_t>(t) * E + e] = prob;
+}
+
+// The family's weight rule, applied to a selection produced elsewhere: normalise
+// over the selected probabilities in k-order, then the per-expert scale.
+//
+// Deliberately the same statements as the in-block tail's final loop, in the same
+// order, so a selection delivered by the dispatcher produces bit-identical
+// weights. Selection and weighting stay separate: this kernel computes no
+// selection and the dispatcher computes no weights.
+__global__ void gemma_router_weights_kernel(
+    const float *__restrict__ probs,           // [seq][E]
+    const float *__restrict__ per_expert_scale,
+    const int32_t *__restrict__ sel,           // [seq][K], k-order from the gate
+    int E, int K, float *__restrict__ weights)
+{
+    const int t = blockIdx.x;
+    if (threadIdx.x != 0) return;
+    const float *prow = probs + static_cast<int64_t>(t) * E;
+    const int32_t *srow = sel + static_cast<int64_t>(t) * K;
+    float s = 0.f;
+    for (int i = 0; i < K; ++i) s += prow[srow[i]];
+    for (int i = 0; i < K; ++i) {
+        float w = prow[srow[i]] / s;
+        if (per_expert_scale && srow[i] >= 0) w *= per_expert_scale[srow[i]];
+        weights[static_cast<int64_t>(t) * K + i] = w;
+    }
+}
+
 // One thread per expert: the per-expert softmax/top-k kernel covers exactly
 // this many experts, so num_experts must not exceed it.
 constexpr int kGemmaRouterTopKThreads = 128;
@@ -874,6 +984,34 @@ __global__ void gemma_router_softmax_topk_kernel(
     }
 }
 
+// Gather → canonicalize → scatter, one block per segment: rebuilds the k-order
+// from the probabilities the selection was made on, using the SAME comparator the
+// shared canonicalization unit is tested with (src/lsx_topk_canonicalize.cuh).
+//
+// Sorting by probability is exactly sorting by score: the in-block legacy scan
+// compares probabilities (`s_lg` holds probs), and softmax is monotone, so equal
+// probs ↔ the tie the legacy scan would keep. With the canonical order defined as
+// (score desc, index asc), a selection delivered in ANY tie order comes out in the
+// order the shipping path would have produced.
+__global__ void gemma_router_canonicalize_kernel(
+    const float *__restrict__ probs,   // [seq][E]
+    int32_t *__restrict__ sel,         // [seq][K], in/out
+    int E, int K)
+{
+    const int t = blockIdx.x;
+    if (threadIdx.x != 0) return;
+    const float *prow = probs + static_cast<int64_t>(t) * E;
+    int32_t *srow = sel + static_cast<int64_t>(t) * K;
+    TopKPair local[topk_detail::kMaxCanonicalizeK];
+    for (int i = 0; i < topk_detail::kMaxCanonicalizeK; ++i) {
+        const bool in = i < K;
+        const int32_t idx = in ? srow[i] : -1;
+        local[i] = TopKPair{in && idx >= 0 ? prow[idx] : -1e30f, idx};
+    }
+    topk_detail::CanonicalizeSerial(local, K);
+    for (int i = 0; i < K; ++i) srow[i] = local[i].index;
+}
+
 cudaError_t RunGemmaRouterTopK(const __nv_bfloat16 *d_router_proj,
                                const float *d_per_expert_scale,
                                const __nv_bfloat16 *d_x, int num_experts,
@@ -881,13 +1019,42 @@ cudaError_t RunGemmaRouterTopK(const __nv_bfloat16 *d_router_proj,
                                float *d_sel_weights, int seq,
                                cudaStream_t stream)
 {
+    return RunGemmaRouterTopKWithBackend(
+        d_router_proj, d_per_expert_scale, d_x, num_experts, hidden, top_k,
+        d_sel_experts, d_sel_weights, seq, stream, std::nullopt);
+}
+
+cudaError_t RunGemmaRouterTopKWithBackend(
+    const __nv_bfloat16 *d_router_proj, const float *d_per_expert_scale,
+    const __nv_bfloat16 *d_x, int num_experts, int hidden, int top_k,
+    int32_t *d_sel_experts, float *d_sel_weights, int seq, cudaStream_t stream,
+    std::optional<TopKBackend> backend_override)
+{
     if (!d_router_proj || !d_x || !d_sel_experts || !d_sel_weights ||
         num_experts <= 0 || num_experts > kGemmaRouterTopKThreads ||
         hidden <= 0 || top_k <= 0 || top_k > 16 || seq <= 0)
         return cudaErrorInvalidValue;
-    // Phase 1: warp-per-expert logits (E/8 blocks x seq), phase 2: one
-    // block per token softmax/top-k. Tiny [seq][E] fp32 scratch from the
-    // stream-ordered pool (vs the old [seq][E][H] product round trip).
+
+    // Two orthogonal decisions, kept apart on purpose:
+    //
+    //   WHICH IMPLEMENTATION  the family's in-block tail, or the shared dispatcher;
+    //   WHICH BACKEND         inside the dispatcher, the legacy oracle or CUB.
+    //
+    // The gate answers the production question ("is the CUB arm usable here?") and
+    // its legacy answer means "keep the in-block tail", not "run the dispatcher
+    // with the oracle" — those have very different costs. `backend_override` names
+    // an arm for the tests and the measurement; when it is set the dispatcher is
+    // used with that backend, which is how the tests make the two IMPLEMENTATIONS
+    // comparable. Production passes nullopt and takes the gate's answer.
+    const TopKBackend gated =
+        TopKBackendEligible(hw::ActiveTarget(), CUDART_VERSION, CCCL_VERSION);
+    const bool use_dispatcher = backend_override.has_value() ||
+                                gated == TopKBackend::kCubBatched;
+    const TopKBackend backend = backend_override.value_or(gated);
+
+    // Phase 1: warp-per-expert logits (E/8 blocks x seq). Tiny [seq][E] fp32
+    // scratch from the stream-ordered pool (vs the old [seq][E][H] product round
+    // trip).
     float *d_logits = nullptr;
     const size_t logits_bytes = static_cast<size_t>(seq) * num_experts *
                                 sizeof(float);
@@ -899,14 +1066,43 @@ cudaError_t RunGemmaRouterTopK(const __nv_bfloat16 *d_router_proj,
     gemma_router_logits_kernel<<<lgrid, 256, 0, stream>>>(
         d_router_proj, d_x, d_logits, num_experts, hidden);
     cudaError_t e = cudaGetLastError();
-    if (e == cudaSuccess)
+
+    if (e == cudaSuccess && !use_dispatcher) {
+        // Shipping path: probabilities never leave shared memory.
         gemma_router_softmax_topk_kernel<<<static_cast<unsigned>(seq),
                                            kGemmaRouterTopKThreads, 0,
                                            stream>>>(
             d_logits, d_per_expert_scale, num_experts, top_k, d_sel_experts,
             d_sel_weights);
-    if (e == cudaSuccess)
-        e = cudaGetLastError();
+        if (e == cudaSuccess) e = cudaGetLastError();
+    } else if (e == cudaSuccess) {
+        // Dispatcher path. The probabilities overwrite the logits row that
+        // produced them: each block owns its own row and the read completes
+        // before the write, so this needs no extra allocation.
+        gemma_router_softmax_kernel<<<static_cast<unsigned>(seq),
+                                      kGemmaRouterTopKThreads, 0, stream>>>(
+            d_logits, d_logits, num_experts);
+        if (e == cudaSuccess) e = cudaGetLastError();
+        if (e == cudaSuccess)
+            e = RunRouterTopKSelection(stream, d_logits, seq, num_experts,
+                                       top_k, d_sel_experts, backend);
+        if (e == cudaSuccess) {
+            // Canonicalize in place, from the probabilities the selection was
+            // made on. K <= 16 is the shared canonicalization's contract.
+            gemma_router_canonicalize_kernel<<<static_cast<unsigned>(seq), 32,
+                                              0, stream>>>(
+                d_logits, d_sel_experts, num_experts, top_k);
+            e = cudaGetLastError();
+        }
+        if (e == cudaSuccess) {
+            gemma_router_weights_kernel<<<static_cast<unsigned>(seq), 32, 0,
+                                          stream>>>(
+                d_logits, d_per_expert_scale, d_sel_experts, num_experts,
+                top_k, d_sel_weights);
+            e = cudaGetLastError();
+        }
+    }
+
     cudaFreeAsync(d_logits, stream);
     return e == cudaSuccess ? cudaGetLastError() : e;
 }

@@ -265,9 +265,11 @@ TEST_CASE("router_topk: bad shapes are refused", "[router_topk]") {
     CHECK(RunRouterTopKSelection(stream, d_scores, 0, 8, 1, d_idx,
                                  TopKBackend::kLegacyKernel) ==
           cudaErrorInvalidValue);
+    // The legacy default stream is legal here: this is a launch. (The copy facade
+    // rejects it because the COPY API does; the rule is not transitive.)
     CHECK(RunRouterTopKSelection(nullptr, d_scores, 1, 8, 1, d_idx,
-                                 TopKBackend::kLegacyKernel) ==
-          cudaErrorInvalidValue);
+                                 TopKBackend::kLegacyKernel) == cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
     CHECK(RunRouterTopKSelection(stream, nullptr, 1, 8, 1, d_idx,
                                  TopKBackend::kLegacyKernel) ==
           cudaErrorInvalidValue);
@@ -447,10 +449,12 @@ TEST_CASE("canonicalize: an empty list and k == 0 are accepted",
     // router's K, and a larger K would silently read past its warp scratch.
     lsxcommon::TopKPair *d_pairs = nullptr;
     REQUIRE(cudaMalloc(&d_pairs, sizeof(lsxcommon::TopKPair) * 17) == cudaSuccess);
-    CHECK(lsxcommon::CanonicalizeTopK(nullptr, d_pairs, 4) ==
-          cudaErrorInvalidValue);
+    // Same reasoning: a null stream is the default stream, and a launch on it is
+    // legal.
+    CHECK(lsxcommon::CanonicalizeTopK(nullptr, d_pairs, 4) == cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
     CHECK(lsxcommon::CanonicalizeTopK(static_cast<cudaStream_t>(nullptr),
-                                      d_pairs, 4) == cudaErrorInvalidValue);
+                                      d_pairs, 4) == cudaSuccess);
     REQUIRE(cudaFree(d_pairs) == cudaSuccess);
 }
 

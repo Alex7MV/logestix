@@ -7,6 +7,7 @@
 #include <cuda_bf16.h>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <random>
 #include <vector>
 
@@ -14,6 +15,24 @@
 #include "lsxcommon/lsx_inference_nvfp4.h"
 #include "lsxcommon/safetensors_gpu.h"
 #include "lsxcommon/schema.h"
+// ── Router characterisation across the CUDA 13.5 top-k rewiring ─────────────
+// The router's output is two things at once: which experts were selected (the
+// shared dispatcher's job after the rewiring) and the weights (the family's job,
+// forever). A rewiring that leaves the selection identical can still change the
+// weights if the k-order moves, because the renormalisation sums in k-order. So
+// this asserts the EXACT BYTES of both arrays, captured from the code that
+// shipped — a before/after witness, not a re-derivation. A changed hash here is
+// a defect; re-capturing the golden would hide it.
+#include "lsxcommon/topk_backend.h"
+#include <cstring>
+#include <cstdio>
+#if __has_include(<cub/version.cuh>)
+#include <cub/version.cuh>
+#endif
+#if !defined(CCCL_VERSION) && defined(CUB_VERSION)
+#define CCCL_VERSION CUB_VERSION
+#endif
+
 
 namespace {
 
@@ -759,3 +778,333 @@ TEST_CASE("gemma NVFP4 logits decode latency budget",
     cudaFree(d_blkbest); cudaFree(d_blkidx); cudaFree(d_max); cudaFree(d_argmax);
 #endif
 }
+
+// ══ borrowed: tests/test_gemma_router_characterisation.cpp (merged here) ══
+namespace router_char {
+
+
+std::vector<__nv_bfloat16> ToHalf(const std::vector<float> &v)
+{
+    std::vector<__nv_bfloat16> h(v.size());
+    for (size_t i = 0; i < v.size(); ++i) h[i] = __float2bfloat16(v[i]);
+    return h;
+}
+
+// The fixture: E=8 experts, H=8 hidden. Logits are router_proj · x with x = 1.
+//   expert 3 -> 4.0   expert 5 -> 4.0   (tie at the TOP, indices 3 and 5)
+//   expert 1 -> 0.8   expert 6 -> 0.8   (tie below them)
+//   expert 0 -> 0.4, expert 2 -> 0.0, expert 4 -> -0.8, expert 7 -> -0.4
+//
+// K=3 makes the K-th boundary fall exactly between the two 0.8s, so the choice of
+// WHICH tied expert is selected (not merely the order) is exercised, and the
+// weights below then sum in a k-order that the rewiring must preserve.
+struct Fixture {
+    static constexpr int E = 8;
+    static constexpr int H = 8;
+    static constexpr int K = 3;
+    static constexpr int kSeq = 2;
+
+    std::vector<float> proj;
+    std::vector<float> x;
+    std::vector<float> per_expert_scale;
+
+    Fixture()
+    {
+        proj.assign(static_cast<size_t>(E) * H, 0.f);
+        const float row_value[E] = {0.4f, 0.8f, 0.0f, 4.0f,
+                                    -0.8f, 4.0f, 0.8f, -0.4f};
+        for (int e = 0; e < E; ++e)
+            for (int c = 0; c < H; ++c)
+                proj[static_cast<size_t>(e) * H + c] = row_value[e];
+        // Two tokens: the second repeats the first, so a stateful kernel (shared
+        // scratch leaking between launches) would still look deterministic. The
+        // point of seq=2 is that the k-order must be identical per row.
+        x.assign(static_cast<size_t>(kSeq) * H, 1.f);
+        per_expert_scale.assign(E, 1.f);
+        per_expert_scale[3] = 2.f; // a scale on a selected expert, so the weight
+                                   // rule is exercised rather than skipped
+    }
+};
+
+struct Result {
+    std::vector<int32_t> sel;
+    std::vector<float> weights;
+};
+
+std::string Show(const std::vector<int32_t> &v)
+{
+    std::string out;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i) out += ",";
+        out += std::to_string(v[i]);
+    }
+    return out;
+}
+
+// One run at an explicit sequence length. `backend` empty means "ask the gate",
+// which is what production does.
+Result RunRouterSeq(const Fixture &f, bool with_scale, int seq,
+                    std::optional<lsxcommon::TopKBackend> backend = std::nullopt)
+{
+    auto hp = ToHalf(f.proj);
+    auto hx = ToHalf(f.x);
+    const int E = Fixture::E, H = Fixture::H, K = Fixture::K;
+    // The fixture holds kSeq tokens; a shorter run reads the first `seq`.
+    std::vector<__nv_bfloat16> xshort(hx.begin(),
+                                      hx.begin() + static_cast<size_t>(seq) * H);
+
+    __nv_bfloat16 *dp = nullptr, *dx = nullptr;
+    float *dscale = nullptr;
+    int32_t *dsel = nullptr;
+    float *dw = nullptr;
+    REQUIRE(cudaMalloc(&dp, hp.size() * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dx, hx.size() * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dscale, sizeof(float) * E) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dsel, sizeof(int32_t) * K * seq) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dw, sizeof(float) * K * seq) == cudaSuccess);
+    REQUIRE(cudaMemcpy(dp, hp.data(), hp.size() * 2, cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+    REQUIRE(cudaMemcpy(dx, xshort.data(), xshort.size() * 2,
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(dscale, f.per_expert_scale.data(), sizeof(float) * E,
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+
+    if (backend.has_value()) {
+        REQUIRE(lsxcommon::gemma::RunGemmaRouterTopKWithBackend(
+                    dp, with_scale ? dscale : nullptr, dx, E, H, K, dsel, dw,
+                    seq, nullptr, backend) == cudaSuccess);
+    } else {
+        REQUIRE(lsxcommon::gemma::RunGemmaRouterTopK(
+                    dp, with_scale ? dscale : nullptr, dx, E, H, K, dsel, dw,
+                    seq, nullptr) == cudaSuccess);
+    }
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+
+    Result r;
+    r.sel.resize(static_cast<size_t>(K) * seq);
+    r.weights.resize(static_cast<size_t>(K) * seq);
+    REQUIRE(cudaMemcpy(r.sel.data(), dsel, sizeof(int32_t) * r.sel.size(),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(cudaMemcpy(r.weights.data(), dw, sizeof(float) * r.weights.size(),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+
+    REQUIRE(cudaFree(dp) == cudaSuccess);
+    REQUIRE(cudaFree(dx) == cudaSuccess);
+    REQUIRE(cudaFree(dscale) == cudaSuccess);
+    REQUIRE(cudaFree(dsel) == cudaSuccess);
+    REQUIRE(cudaFree(dw) == cudaSuccess);
+    return r;
+}
+
+Result RunRouter(const Fixture &f, bool with_scale)
+{
+    return RunRouterSeq(f, with_scale, Fixture::kSeq);
+}
+
+Result RunRouterWithBackend(const Fixture &f, bool with_scale,
+                            lsxcommon::TopKBackend backend, int seq = Fixture::kSeq)
+{
+    return RunRouterSeq(f, with_scale, seq, backend);
+}
+
+// Bit-for-bit equality of the float arrays, so a last-ulp change in the weight
+// sum fails. `memcmp` on floats is the right tool here: this is the numeric
+// contract the MoE combine depends on, not a tolerance.
+bool SameBits(const std::vector<float> &a, const std::vector<float> &b)
+{
+    if (a.size() != b.size()) return false;
+    return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+TEST_CASE("gemma router: selection and weights are unchanged by the rewiring",
+          "[gemma][moe][router_characterisation]") {
+    const Fixture f;
+
+    // ── Golden, captured from the pre-change kernel on 2026-12-05 ──────────
+    // Both tokens select experts {3, 5, 1}: the top tie (4.0) resolves to the
+    // lower index 3 first, then 5; the 0.8 tie at the K-th boundary resolves to
+    // expert 1 over expert 6.
+    const std::vector<int32_t> golden_sel = {3, 5, 1, 3, 5, 1};
+    // Without a scale, captured (not predicted): experts 3 and 5 split the mass
+    // evenly at 0.5 each and the third selection is far below them. The exact
+    // bits matter — this is the numeric contract the MoE combine sees.
+    const std::vector<float> golden_weights = {0.5f, 0.5f, 0x1.0dda12p-38f,
+                                              0.5f, 0.5f, 0x1.0dda12p-38f};
+
+    const Result no_scale = RunRouter(f, false);
+    INFO("sel: " << no_scale.sel[0] << "," << no_scale.sel[1] << ","
+                 << no_scale.sel[2]);
+    INFO("w0: " << no_scale.weights[0] << " w1: " << no_scale.weights[1]
+                << " w2: " << no_scale.weights[2]);
+    REQUIRE(no_scale.sel == golden_sel);
+    REQUIRE(SameBits(no_scale.weights, golden_weights));
+
+    // With a per-expert scale on expert 3 (2.0): the selected set and the k-order
+    // are unchanged, and the scale multiplies that expert's weight before the
+    // family renormalises. Selection and weighting stay separate — this asserts
+    // the scale reaches the WEIGHT and nothing else.
+    const Result scaled = RunRouter(f, true);
+    REQUIRE(scaled.sel == golden_sel);
+    REQUIRE(scaled.weights.size() == golden_weights.size());
+    // Expert 3 carries the only non-unit scale (2.0), so exactly one weight per
+    // token moves — doubled — and the others keep their bits. That is the
+    // separation this test exists to protect: the scale reaches the WEIGHT and
+    // the selection (and its order) is untouched.
+    const std::vector<float> scaled_golden = {1.0f, 0.5f, 0x1.0dda12p-38f,
+                                              1.0f, 0.5f, 0x1.0dda12p-38f};
+    INFO("scaled w0 " << scaled.weights[0] << " w1 " << scaled.weights[1]
+                      << " w2 " << scaled.weights[2]);
+    REQUIRE(SameBits(scaled.weights, scaled_golden));
+
+    // And the whole thing is bit-stable across runs — three cycles, because the
+    // lifecycle gate that follows this change is also three.
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        const Result again = RunRouter(f, true);
+        INFO("cycle " << cycle);
+        REQUIRE(again.sel == scaled.sel);
+        REQUIRE(SameBits(again.weights, scaled.weights));
+    }
+}
+
+// ── Both arms agree, bit for bit ───────────────────────────────────────────
+//
+// The dispatcher arm is a DIFFERENT implementation of the same tail: the
+// probabilities take a device round trip (written into the logits scratch the
+// logits kernel produced), the selection is made by the shared dispatcher, the
+// k-order is rebuilt by the shared canonicalization, and the weights are applied
+// by a separate kernel. If any of those steps disagreed with the shipping in-block
+// path by one ulp or one position, the MoE combine would sum differently — so this
+// compares the BYTES of both arrays across four fixtures, including one where the
+// tie sits exactly at the K-th boundary.
+TEST_CASE("gemma router: the dispatcher arm is bit-identical to the in-block arm",
+          "[gemma][moe][router_characterisation]") {
+    // Fixture A: the tie-at-K fixture used by the characterisation case above.
+    {
+        const router_char::Fixture f;
+        const auto in_block = router_char::RunRouter(f, true);
+        const auto via_dispatch = router_char::RunRouterWithBackend(
+            f, true, lsxcommon::TopKBackend::kLegacyKernel);
+        INFO("sel in-block " << router_char::Show(in_block.sel));
+        INFO("sel dispatch " << router_char::Show(via_dispatch.sel));
+        REQUIRE(via_dispatch.sel == in_block.sel);
+        REQUIRE(router_char::SameBits(via_dispatch.weights, in_block.weights));
+    }
+
+    // Fixture B: all 8 experts tied exactly. The whole selection is one tie group,
+    // so the emitted order is the tie rule and nothing else — with K=3 the answer
+    // must be {0,1,2} on both arms.
+    {
+        auto f = router_char::Fixture{};
+        for (auto &v : f.proj) v = 1.0f; // every expert identical
+        const auto in_block = router_char::RunRouter(f, false);
+        const auto via_dispatch = router_char::RunRouterWithBackend(
+            f, false, lsxcommon::TopKBackend::kLegacyKernel);
+        INFO("all-equal sel in-block " << router_char::Show(in_block.sel));
+        REQUIRE(in_block.sel == std::vector<int32_t>({0, 1, 2, 0, 1, 2}));
+        REQUIRE(via_dispatch.sel == in_block.sel);
+        REQUIRE(router_char::SameBits(via_dispatch.weights, in_block.weights));
+    }
+
+    // Fixture C: strictly separated scores, so no tie is involved and the arms can
+    // only differ if the ordering logic itself is wrong.
+    {
+        auto f = router_char::Fixture{};
+        const float row_value[8] = {3.0f, 1.0f, 7.0f, 0.5f,
+                                    2.0f, 5.0f, 6.0f, 4.0f};
+        for (int e = 0; e < 8; ++e)
+            for (int c = 0; c < 8; ++c) f.proj[e * 8 + c] = row_value[e];
+        const auto in_block = router_char::RunRouter(f, true);
+        const auto via_dispatch = router_char::RunRouterWithBackend(
+            f, true, lsxcommon::TopKBackend::kLegacyKernel);
+        INFO("distinct sel in-block " << router_char::Show(in_block.sel));
+        REQUIRE(in_block.sel == std::vector<int32_t>({2, 6, 5, 2, 6, 5}));
+        REQUIRE(via_dispatch.sel == in_block.sel);
+        REQUIRE(router_char::SameBits(via_dispatch.weights, in_block.weights));
+    }
+
+    // Fixture D: seq=1 (the decode shape), so a per-segment bug that only shows
+    // with several tokens cannot hide.
+    {
+        auto f = router_char::Fixture{};
+        const auto in_block = router_char::RunRouterSeq(f, true, 1);
+        const auto via_dispatch = router_char::RunRouterWithBackend(
+            f, true, lsxcommon::TopKBackend::kLegacyKernel, 1);
+        REQUIRE(via_dispatch.sel == in_block.sel);
+        REQUIRE(router_char::SameBits(via_dispatch.weights, in_block.weights));
+    }
+}
+
+TEST_CASE("gemma router: an unavailable arm is refused, not silently substituted",
+          "[gemma][moe][router_characterisation]") {
+    // Asking for the CUB arm on a toolchain that cannot provide it must fail the
+    // call. A silent substitution would make the parity case above compare the
+    // in-block path with itself and pass.
+    const router_char::Fixture f;
+    const auto gate = lsxcommon::TopKBackendEligible(
+        lsxcommon::hw::ActiveTarget(), CUDART_VERSION, CCCL_VERSION);
+    if (gate == lsxcommon::TopKBackend::kCubBatched) {
+        // Eligible here: the arm must work.
+        const auto r = router_char::RunRouterWithBackend(
+            f, false, lsxcommon::TopKBackend::kCubBatched);
+        const auto in_block = router_char::RunRouter(f, false);
+        REQUIRE(r.sel == in_block.sel);
+        REQUIRE(router_char::SameBits(r.weights, in_block.weights));
+    } else {
+        // Not eligible: the call reports it rather than quietly taking the other
+        // arm.
+        cudaStream_t stream = nullptr;
+        REQUIRE(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) ==
+                cudaSuccess);
+        auto hp = router_char::ToHalf(f.proj);
+        auto hx = router_char::ToHalf(f.x);
+        __nv_bfloat16 *dp = nullptr, *dx = nullptr;
+        int32_t *dsel = nullptr;
+        float *dw = nullptr;
+        REQUIRE(cudaMalloc(&dp, hp.size() * 2) == cudaSuccess);
+        REQUIRE(cudaMalloc(&dx, hx.size() * 2) == cudaSuccess);
+        REQUIRE(cudaMalloc(&dsel, sizeof(int32_t) * router_char::Fixture::K) ==
+                cudaSuccess);
+        REQUIRE(cudaMalloc(&dw, sizeof(float) * router_char::Fixture::K) ==
+                cudaSuccess);
+        CHECK(lsxcommon::gemma::RunGemmaRouterTopKWithBackend(
+                  dp, nullptr, dx, router_char::Fixture::E,
+                  router_char::Fixture::H, router_char::Fixture::K, dsel, dw, 1,
+                  stream, lsxcommon::TopKBackend::kCubBatched) ==
+              cudaErrorNotSupported);
+        REQUIRE(cudaFree(dp) == cudaSuccess);
+        REQUIRE(cudaFree(dx) == cudaSuccess);
+        REQUIRE(cudaFree(dsel) == cudaSuccess);
+        REQUIRE(cudaFree(dw) == cudaSuccess);
+        REQUIRE(cudaStreamDestroy(stream) == cudaSuccess);
+    }
+}
+
+TEST_CASE("gemma router: the gate says which arm this toolchain uses",
+          "[gemma][moe][router_characterisation]") {
+    // The rewiring is behind TopKBackendEligible, so this test records what that
+    // gate answers HERE — and fails the day the answer changes without this file
+    // being revisited. On CUDA 13.5.37 / CCCL 3.5.0 it must be the legacy arm:
+    // the deterministic batched-top-k mode is not implemented.
+    const auto backend = lsxcommon::TopKBackendEligible(
+        lsxcommon::hw::ActiveTarget(), CUDART_VERSION,
+#if defined(CCCL_VERSION)
+        CCCL_VERSION
+#else
+        0
+#endif
+    );
+    INFO("active target " << lsxcommon::hw::ActiveTarget().Id()
+                          << ", cudart " << CUDART_VERSION);
+
+    // The selection/golden assertions above hold EITHER way (that is the point of
+    // the characterisation test); this case only records which arm ran, and pins
+    // that a future toolkit cannot silently switch arms without this test being
+    // read.
+#if defined(CCCL_VERSION) && CCCL_VERSION < 3006000
+    CHECK(backend == lsxcommon::TopKBackend::kLegacyKernel);
+#else
+    CHECK(backend == lsxcommon::TopKBackend::kCubBatched);
+#endif
+}
+
+} // namespace router_char

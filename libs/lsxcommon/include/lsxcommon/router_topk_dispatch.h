@@ -58,9 +58,11 @@ namespace lsxcommon {
 // no padding); `d_idx` receives `[num_segments][k]`, each row descending by score
 // with ties by ascending index. No weights are computed.
 //
-// `k <= n`, `n > 0`, `num_segments > 0`, non-null pointers and a non-null stream
-// are preconditions; a violation returns cudaErrorInvalidValue without launching,
-// so a caller cannot silently read past a segment.
+// `k <= n`, `n > 0`, `num_segments > 0` and non-null pointers are preconditions; a
+// violation returns cudaErrorInvalidValue without launching, so a caller cannot
+// silently read past a segment. The stream may be the legacy default stream.
+// Deliberately NOT inherited from the batched-copy facade: `cudaMemcpyBatchAsync`
+// rejects a null stream (measured), a kernel launch does not.
 cudaError_t RunRouterTopKSelection(cudaStream_t stream, const float *d_scores,
                                    int num_segments, int n, int k,
                                    int32_t *d_idx, TopKBackend backend);
@@ -79,8 +81,8 @@ struct TopKPair {
 // emitted the right set in some order" into "the MoE combine sees the same k-order
 // it sees today".
 //
-// `k <= 16`; each violation (null stream, null list, k < 0 or k > 16) returns
-// cudaErrorInvalidValue without launching. `k == 0` is a legal no-op. Implemented
+// `k <= 16`; each violation (null list, k < 0 or k > 16) returns
+// cudaErrorInvalidValue without launching. A null stream is the default stream. `k == 0` is a legal no-op. Implemented
 // by a single-lane insertion sort whose determinism needs no argument — see
 // src/lsx_topk_canonicalize.cuh for the comparison rule and why it is mirrored
 // from the family kernels rather than invented.

@@ -83,7 +83,12 @@ cudaError_t RunRouterTopKSelection(cudaStream_t stream, const float *d_scores,
 {
     // Preconditions, so a caller cannot read past a segment or write past its
     // output row. Named rather than left to the kernel to fault.
-    if (stream == nullptr || d_scores == nullptr || d_idx == nullptr)
+    //
+    // A null `stream` is the legacy default stream and is LEGAL here: these are
+    // kernel launches. The batched-COPY facade is the one place that rejects a
+    // null stream (`cudaMemcpyBatchAsync` does, measured), and inheriting that
+    // restriction here would refuse callers for a rule that does not apply.
+    if (d_scores == nullptr || d_idx == nullptr)
         return cudaErrorInvalidValue;
     if (num_segments <= 0 || n <= 0 || k <= 0 || k > n)
         return cudaErrorInvalidValue;
@@ -135,7 +140,8 @@ __global__ void canonicalize_topk_kernel(TopKPair *__restrict__ pairs, int k)
 
 cudaError_t CanonicalizeTopK(cudaStream_t stream, TopKPair *d_pairs, int k)
 {
-    if (stream == nullptr || d_pairs == nullptr) return cudaErrorInvalidValue;
+    // A null stream is the legacy default stream: legal for a launch.
+    if (d_pairs == nullptr) return cudaErrorInvalidValue;
     if (k < 0 || k > topk_detail::kMaxCanonicalizeK) return cudaErrorInvalidValue;
     if (k <= 1) return cudaSuccess; // nothing can be out of order
     canonicalize_topk_kernel<<<1, 32, 0, stream>>>(d_pairs, k);
