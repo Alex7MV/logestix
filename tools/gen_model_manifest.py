@@ -1191,6 +1191,7 @@ _NON_MODEL_TESTS = frozenset({
     "test_index_codec_rule", "test_storage_select_profile", "test_explain_artifact",
     "test_governor_unified_memory", "test_cuda_toolkit_rules",
     "test_topk_backend", "test_batch_copy_rules", "test_router_topk_dispatch",
+    "test_batch_copy",
     "test_cuda_toolkit_guard_nofp4",
     "test_arch_support_guard", "test_codec_profile_convert", "test_dense_bf16_load", "test_attnres_kernels", "test_blackwell_micro_gemm", "test_blackwell_perf_deepseek",
     "test_blackwell_perf_dense", "test_blackwell_perf_glm", "test_blackwell_perf_kimi", "test_blackwell_perf_moe",

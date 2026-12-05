@@ -1202,13 +1202,21 @@ set_tests_properties(test_kernels_common PROPERTIES RESOURCE_LOCK "gpu")
 # Memory plumbing, not inference, so `convert`. Holds the gpu lock like every
 # device-labelled target (test_ctest_labels_guard enforces it).
 lsx_add_cuda_test(NAME test_batch_copy LABEL convert)
-set_tests_properties(test_batch_copy PROPERTIES RESOURCE_LOCK "gpu")
+# TIMEOUT is set through the literal properties call rather than the helper's
+# argument because test_ctest_labels_guard greps this text for a bounded timeout
+# on every `convert` target and does not parse the helper's keyword list.
+set_tests_properties(test_batch_copy PROPERTIES TIMEOUT 300 RESOURCE_LOCK "gpu")
 
 # ── CUDA 13.5 top-k selection: the legacy arm as the oracle ────────────────
 # Selection only (no softmax, no weights), so the frozen tie-break contract can be
 # compared sequence-for-sequence against any later backend.
-lsx_add_cuda_test(NAME test_router_topk_dispatch LABEL kernels)
-set_tests_properties(test_router_topk_dispatch PROPERTIES RESOURCE_LOCK "gpu")
+# `inference`, not `kernels`: kernels/model/load/... are MODEL-stage labels that
+# the manifest generator emits per family, while a hand-written target carries one
+# of fast|convert|inference|perf (AGENTS.md). The CUB case SKIPs with a reason on
+# a toolchain without the deterministic mode, so it declares the skip code.
+lsx_add_cuda_test(NAME test_router_topk_dispatch LABEL inference TIMEOUT 300)
+set_tests_properties(test_router_topk_dispatch PROPERTIES
+    RESOURCE_LOCK "gpu" SKIP_RETURN_CODE 4)
 
 # ── Neutral AttnRes depth mixer (shared by alice / kimi-k3, dedup Ф3) ───
 # FMAD_OFF mirrors the family TUs; the kernel itself uses explicit *_rn so
@@ -1738,6 +1746,10 @@ foreach(qt test_cuda_toolkit_guard)
     lsx_copy_arrow_dlls(${qt})
     add_test(NAME ${qt} COMMAND ${qt})
     set_tests_properties(${qt} PROPERTIES SKIP_RETURN_CODE 4)
+    # The 13.5 cases allocate a few KiB to prove the batched-copy surface is
+    # usable, so this target is an allocator and takes the gpu lock — `fast` is a
+    # label, not an exemption (test_ctest_labels_guard).
+    set_tests_properties(${qt} PROPERTIES RESOURCE_LOCK "gpu")
 endforeach()
 
 # ── The same guard, compiled as if cuda_fp4.h did not exist ───────────────

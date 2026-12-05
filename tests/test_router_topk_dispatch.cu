@@ -34,6 +34,23 @@
 
 #include <cuda_runtime.h>
 
+// Which CCCL is this TU compiled against? Needed by the eligibility cases below,
+// and deliberately NOT baked into lsxcommon/topk_backend.h: that header's whole
+// value is that it includes no CUDA header, so it can be tested where no toolkit
+// exists. Asking "what CCCL is installed" is a question for a test that already
+// links the runtime.
+#if __has_include(<cub/version.cuh>)
+#include <cub/version.cuh>
+#endif
+#if defined(CCCL_VERSION)
+#define LSX_TEST_CCCL_VERSION CCCL_VERSION
+#elif defined(CUB_VERSION)
+// CCCL 2.5 (JetPack 6.2.1) predates the CCCL_VERSION macro and reports CUB's own.
+#define LSX_TEST_CCCL_VERSION CUB_VERSION
+#else
+#define LSX_TEST_CCCL_VERSION 0
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -472,4 +489,231 @@ TEST_CASE("canonicalize: it is cheap enough to keep on the hot path",
     REQUIRE(cudaEventDestroy(b) == cudaSuccess);
     REQUIRE(cudaFree(d_pairs) == cudaSuccess);
     REQUIRE(cudaStreamDestroy(stream) == cudaSuccess);
+}
+
+// ── Task 7: the CUB arm, compared against the oracle ───────────────────────
+//
+// This case is a PARITY test in the same binary as the oracle, and it carries a
+// skip that explains itself: on a toolchain whose CCCL does not implement the
+// deterministic, tie-broken, sorted mode there is nothing to compare, and that
+// skip names the conjunct that failed rather than passing silently.
+//
+// MEASURED 2026-12-05 (probe P7) on this box — CUDA 13.5.37, CCCL 3.5.0,
+// RTX 5090 (sm_120): the deterministic environment is `static_assert`-rejected by
+// the shipped `device_batched_topk.cuh`, and the one mode it does implement
+// (not_guaranteed / unspecified / unsorted) selected {0,2} for a three-way tie
+// with k=2 where the frozen contract is {0,1}. That is a different SET, which no
+// canonicalization can repair. So `TopKBackendEligible` answers kLegacyKernel
+// here, this case skips with that reason, and `RunRouterTopKSelection` returns
+// cudaErrorNotSupported for a CUB request instead of silently calling legacy
+// (a silent fallback would make this very test compare legacy with itself and
+// pass — the "gate that cannot fail").
+TEST_CASE("router_topk: the CUB arm is sequence-identical to the oracle",
+          "[router_topk][cub]") {
+    const auto sm120 = lsxcommon::hw::TargetFromComputeCapability(12, 0);
+    const auto backend = lsxcommon::TopKBackendEligible(
+        sm120, CUDART_VERSION, LSX_TEST_CCCL_VERSION);
+
+    if (backend != TopKBackend::kCubBatched) {
+        // Name the conjunct that failed, so the log says what to change.
+        std::string why = "kCubBatched is not eligible on (sm_120, cudart " +
+                          std::to_string(CUDART_VERSION) + ", cccl " +
+                          std::to_string(LSX_TEST_CCCL_VERSION) + "): ";
+        if (CUDART_VERSION < 13050)
+            why += "cudart < 13050 (no cub/device/device_batched_topk.cuh)";
+        else if (LSX_TEST_CCCL_VERSION <
+                 lsxcommon::kFirstCcclWithDeterministicBatchedTopK)
+            why += "cccl < " +
+                   std::to_string(
+                       lsxcommon::kFirstCcclWithDeterministicBatchedTopK) +
+                   " (CCCL 3.5.0 implements only not_guaranteed/unspecified/"
+                   "unsorted; measured: a tie selects a different SET)";
+        else
+            why += "target is not Hopper-or-newer";
+        SKIP(why);
+    }
+
+    // Shape matrix x input class. Only reached on a toolchain that claims the
+    // capability, which is why it can assume it.
+    struct Shape {
+        int segments;
+        int n;
+        int k;
+    };
+    const Shape shapes[] = {{1, 64, 2},  {2, 128, 8}, {64, 256, 2},
+                            {1, 256, 8}, {64, 64, 2}, {2, 256, 8}};
+
+    enum class InputClass { kRandom, kAllEqual, kTieStraddlingK, kDescending,
+                            kAscending };
+    const char *class_name[] = {"random", "all-equal", "tie-straddling-k",
+                                "descending", "ascending"};
+
+    std::mt19937 rng(424242);
+    std::uniform_real_distribution<float> d(-8.f, 8.f);
+
+    for (const auto &shape : shapes) {
+        for (int cls = 0; cls < 5; ++cls) {
+            std::vector<std::vector<float>> scores(
+                static_cast<size_t>(shape.segments),
+                std::vector<float>(static_cast<size_t>(shape.n), 0.f));
+            for (auto &row : scores) {
+                for (int e = 0; e < shape.n; ++e) {
+                    switch (static_cast<InputClass>(cls)) {
+                    case InputClass::kRandom: row[e] = d(rng); break;
+                    case InputClass::kAllEqual: row[e] = 1.f; break;
+                    case InputClass::kTieStraddlingK:
+                        // A tie group that straddles the K-th boundary: the
+                        // "same set, different order" trap, in its inescapable
+                        // form (which members of the group are selected at all).
+                        row[e] = (e >= shape.k - 2 && e < shape.k + 2) ? 5.f
+                                                                       : 0.5f;
+                        break;
+                    case InputClass::kDescending:
+                        row[e] = static_cast<float>(shape.n - e);
+                        break;
+                    case InputClass::kAscending:
+                        row[e] = static_cast<float>(e);
+                        break;
+                    }
+                }
+            }
+            INFO("shape " << shape.segments << "x" << shape.n << ", k "
+                          << shape.k << ", class " << class_name[cls]);
+            const auto oracle =
+                Select(scores, shape.k, TopKBackend::kLegacyKernel);
+            const auto cub = Select(scores, shape.k, TopKBackend::kCubBatched);
+            INFO("oracle " << Show(oracle));
+            INFO("cub    " << Show(cub));
+            // SEQUENCE, not set: the combine sums in k-order.
+            REQUIRE(cub == oracle);
+        }
+    }
+}
+
+TEST_CASE("router_topk: a CUB request is refused, not silently downgraded",
+          "[router_topk][cub]") {
+    // A silent fallback is the failure mode this guards: it would let the parity
+    // test above compare legacy against itself and pass on a toolchain that
+    // cannot do the job. On a toolchain that CAN, this case asserts the opposite
+    // — that the request is honoured.
+    cudaStream_t stream = nullptr;
+    REQUIRE(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) ==
+            cudaSuccess);
+    float *d_scores = nullptr;
+    int32_t *d_idx = nullptr;
+    REQUIRE(cudaMalloc(&d_scores, 8 * sizeof(float)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_idx, 2 * sizeof(int32_t)) == cudaSuccess);
+
+    const auto sm120 = lsxcommon::hw::TargetFromComputeCapability(12, 0);
+    const auto backend = lsxcommon::TopKBackendEligible(
+        sm120, CUDART_VERSION, LSX_TEST_CCCL_VERSION);
+    const cudaError_t got = RunRouterTopKSelection(
+        stream, d_scores, 1, 8, 2, d_idx, TopKBackend::kCubBatched);
+    if (backend == TopKBackend::kCubBatched) {
+        CHECK(got == cudaSuccess);
+    } else {
+        INFO("backend kCubBatched is ineligible on this toolchain");
+        CHECK(got == cudaErrorNotSupported);
+    }
+
+    REQUIRE(cudaFree(d_scores) == cudaSuccess);
+    REQUIRE(cudaFree(d_idx) == cudaSuccess);
+    REQUIRE(cudaStreamDestroy(stream) == cudaSuccess);
+}
+
+// ── The parity harness, exercised: oracle vs an INDEPENDENT host reference ───
+//
+// The CUB case above skips on this toolchain, which means its comparison code
+// never runs here — an unexercised harness proves nothing. This case runs the same
+// shape matrix and input classes against a host implementation written from the
+// CONTRACT rather than from the kernel (repeated max-extraction, `>` then `==`,
+// lower index wins), so:
+//
+//   * the oracle is verified against something that is not itself, today;
+//   * the tie-straddling-K class really executes, so a reversed tie test or an
+//     unstable k-order fails here;
+//   * when a toolkit arrives that can do the CUB arm, the comparison in the case
+//     above has already been shown to have teeth.
+namespace {
+
+// The frozen contract, written down once, on the host. Deliberately the simplest
+// possible transcription: if this and the kernel disagree, one of them is wrong
+// and the test says so.
+std::vector<int32_t> HostReferenceTopK(const std::vector<float> &row, int k)
+{
+    std::vector<int32_t> order;
+    std::vector<char> taken(row.size(), 0);
+    for (int ki = 0; ki < k; ++ki) {
+        int best = -1;
+        float bestv = 0.f;
+        for (size_t e = 0; e < row.size(); ++e) {
+            if (taken[e]) continue;
+            // Strictly greater: an exact tie keeps the FIRST (lowest) index, and
+            // NaN never wins because every comparison against it is false.
+            if (best < 0 || row[e] > bestv) {
+                best = static_cast<int>(e);
+                bestv = row[e];
+            }
+        }
+        if (best < 0) break;
+        taken[static_cast<size_t>(best)] = 1;
+        order.push_back(best);
+    }
+    return order;
+}
+
+} // namespace
+
+TEST_CASE("router_topk: the oracle matches a host reference on every class",
+          "[router_topk]") {
+    struct Shape {
+        int segments;
+        int n;
+        int k;
+    };
+    const Shape shapes[] = {{1, 64, 2},  {2, 128, 8}, {64, 256, 2},
+                            {1, 256, 8}, {64, 64, 2}, {2, 256, 8}};
+    const char *class_name[] = {"random", "all-equal", "tie-straddling-k",
+                                "descending", "ascending"};
+
+    std::mt19937 rng(424242);
+    std::uniform_real_distribution<float> d(-8.f, 8.f);
+
+    for (const auto &shape : shapes) {
+        for (int cls = 0; cls < 5; ++cls) {
+            std::vector<std::vector<float>> scores(
+                static_cast<size_t>(shape.segments),
+                std::vector<float>(static_cast<size_t>(shape.n), 0.f));
+            for (auto &row : scores) {
+                for (int e = 0; e < shape.n; ++e) {
+                    switch (cls) {
+                    case 0: row[e] = d(rng); break;
+                    case 1: row[e] = 1.f; break;
+                    case 2:
+                        // The trap in its inescapable form: a tie group that
+                        // STRADDLES the K-th boundary, so which members of the
+                        // group are selected at all is what differs between
+                        // backends that disagree.
+                        row[e] = (e >= shape.k - 2 && e < shape.k + 2) ? 5.f
+                                                                      : 0.5f;
+                        break;
+                    case 3: row[e] = static_cast<float>(shape.n - e); break;
+                    default: row[e] = static_cast<float>(e); break;
+                    }
+                }
+            }
+            INFO("shape " << shape.segments << "x" << shape.n << ", k "
+                          << shape.k << ", class " << class_name[cls]);
+
+            std::vector<int32_t> want;
+            for (const auto &row : scores) {
+                const auto one = HostReferenceTopK(row, shape.k);
+                want.insert(want.end(), one.begin(), one.end());
+            }
+            const auto got = Select(scores, shape.k, TopKBackend::kLegacyKernel);
+            INFO("reference " << Show(want));
+            INFO("legacy    " << Show(got));
+            REQUIRE(got == want);
+        }
+    }
 }
