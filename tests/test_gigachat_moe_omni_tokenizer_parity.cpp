@@ -81,6 +81,7 @@ TEST_CASE("GigaChat-Omni o200k tokenizer reproduces the checkpoint ids exactly",
     const std::filesystem::path golden =
         std::filesystem::path(LSX_GIGACHAT_OMNI_FIXTURE_DIR) /
         "tokenizer_parity_omni.jsonl";
+    manifest_query::RequireSourceRoot();
     if (!std::filesystem::exists(golden))
         SKIP("omni tokenizer golden absent: " << golden.string());
 
