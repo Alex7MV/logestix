@@ -1231,6 +1231,13 @@ lsx_add_cuda_test(NAME test_expert_store_stage)
 set_tests_properties(test_expert_store_stage PROPERTIES LABELS fast)
 
 # ── Shared ExpertStore test (LRU loader for MoE experts) ──────────────
+# ── Host routed-expert pool sizing (host-only, no CUDA) ───────────────────
+add_executable(test_cpu_moe_hybrid_threads test_cpu_moe_hybrid_threads.cpp)
+target_link_libraries(test_cpu_moe_hybrid_threads PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+add_test(NAME test_cpu_moe_hybrid_threads COMMAND test_cpu_moe_hybrid_threads)
+set_tests_properties(test_cpu_moe_hybrid_threads PROPERTIES LABELS fast)
+
 add_executable(test_expert_store test_expert_store.cpp)
 target_link_libraries(test_expert_store PRIVATE lsxcommon Catch2::Catch2WithMain)
 

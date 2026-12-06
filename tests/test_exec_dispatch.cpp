@@ -15,6 +15,7 @@
 
 #include <string>
 
+#include "lsxcommon/cpu_thread_pool.h"
 #include "lsxcommon/exec_dispatch.h"
 #include "lsxcommon/hardware_target.h"
 
@@ -166,4 +167,12 @@ TEST_CASE("exec plan: the host CPU FFN capability does not depend on the GPU")
     CHECK_FALSE(unsupported.cpu_moe_hybrid);
 
     CHECK(nv120.cpu_threads_default >= 1);
+    // The hybrid pool is sized to the HOST MEMORY CEILING, not to the core
+    // count: it streams expert planes, so on a box with more cores than the
+    // measured saturation point the extra participants only add contention.
+    // Pinned through the shared planner so this cannot drift from the pool.
+    CHECK(nv120.cpu_threads_default ==
+          lsxcommon::cpu::HybridThreadTarget(lsxcommon::cpu::PhysicalCoreCount(),
+                                             lsxcommon::cpu::kHostStreamGbs));
+    CHECK(nv120.cpu_threads_default <= lsxcommon::cpu::kHybridMaxThreads);
 }
