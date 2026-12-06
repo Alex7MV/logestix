@@ -38,17 +38,18 @@
           "result": "pass",
           "cycles": 3,
           "date": "2026-12-06",
-          "logits_hash": "e8fa6d8fe13eab1e",
+          "logits_hash": "88558c52b20bf065",
           "top1_token": 19904,
-          "text": "Paris"
+          "text": "Paris",
+          "note": "device placement (LSX_CPU_MOE=off), which is what the target pins. The hash is PLACEMENT-pinned: the same probe in the automatic/host placement (host FFN experts) is e8fa6d8fe13eab1e, because the expert FFN then runs AVX-512 on the host instead of the NVFP4 tensor-core path. The first capture was taken in that automatic placement by mistake and went red against the cross-placement reference"
         },
         "fsi": {
           "result": "fail",
-          "case": "FSI-02",
-          "passed": 2,
+          "case": "FSI-01, FSI-02",
+          "passed": 1,
           "total": 3,
           "date": "2026-12-06",
-          "note": "numeric substitution where the template golden is the symbolic equation; the model substituted the provided values into the right expression, i.e. a form/instruction miss, not a quantization miss"
+          "note": "FSI-03 passes. FSI-01 emits the golden formula with a spurious *exp(r) factor (annuity-immediate-times-e^r where the prompt asks for annuity-due), so it is arithmetically wrong and not an extractor artefact: the raw generation is one line. FSI-02 substitutes the provided numbers for the variable names, i.e. a form/instruction miss. Goldens left red; an earlier tally in this row said 2/3 and was miscounted (both clean runs, 3/3 cycles each, give 1/3)"
         },
         "code": {
           "result": "pass",
@@ -69,7 +70,7 @@
           "date": "2026-12-06"
         }
       },
-      "notes": "text tower only: vision/audio towers + projectors counted as ballast (1168 tensors), never converted. 4x YaRN factor (the reasoning sibling is 8x). SelfCheck Paris x3 e8fa6d8fe13eab1e; FSI 2/3 (O1 form miss, golden left red), CODE/DET/MCP 3/3. Canonical 2048-token perf: device placement (LSX_CPU_MOE=off) 9.61 t/s TTFT 4554 ms 180 W; host-CPU placement 5.69 t/s TTFT 9261 ms 106 W — i.e. on this card the auto policy's host backend is the SLOWER side (the 708B sibling is the opposite), so both rows are pinned by their target env instead of graded on 'auto'."
+      "notes": "text tower only: vision/audio towers + projectors counted as ballast (1168 tensors), never converted. 4x YaRN factor (the reasoning sibling is 8x). SelfCheck Paris x3 88558c52b20bf065 in the device placement the target pins (the automatic/host placement is e8fa6d8fe13eab1e); FSI 1/3 (O1: FSI-01 adds a spurious *exp(r); FSI-02 substitutes numbers; goldens left red), CODE/DET/MCP 3/3. Canonical 2048-token perf: device placement (LSX_CPU_MOE=off) 9.61 t/s TTFT 4554 ms 180 W; host-CPU placement 4.79 t/s TTFT 10619 ms 101 W at the shipped 64-thread pool (a 1.69x gap when that row was seeded at 80 threads, 5.69 t/s; the cap costs ~16%, see open task G11) — i.e. on this card the auto policy's host backend is the SLOWER side (the 708B sibling is the opposite), so both rows are pinned by their target env instead of graded on 'auto'."
     }
   },
   "lifecycle_tu": [
