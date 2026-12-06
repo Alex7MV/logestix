@@ -182,6 +182,36 @@ ParsedGigaChatTensor classify_gigachat_tensor(const std::string &name)
     return out;
 }
 
+ParsedGigaChatTensor classify_gigachat_tensor_with_spec(
+    const std::string &name, const GigaChatIngestSpec &spec)
+{
+    const std::string_view n(name);
+    for (std::size_t i = 0; i < spec.ballast_roots.size(); ++i)
+    {
+        const std::string_view root(spec.ballast_roots[i]);
+        if (!root.empty() && n.size() >= root.size() &&
+            n.compare(0, root.size(), root) == 0)
+        {
+            ParsedGigaChatTensor out;
+            out.kind = GigaChatTensorKind::Ballast;
+            out.ballast_root = static_cast<int>(i);
+            return out;
+        }
+    }
+    const std::string_view prefix(spec.name_prefix != nullptr ? spec.name_prefix
+                                                              : "");
+    if (!prefix.empty())
+    {
+        // A declared prefix that a name does not carry means the caller pointed
+        // this pipeline at a checkpoint of the wrong shape (the sibling's
+        // Reasoning tree, for instance). Unknown is a hard error downstream, so
+        // that mistake fails instead of converting an empty tower.
+        if (n.size() <= prefix.size() || n.compare(0, prefix.size(), prefix) != 0)
+            return ParsedGigaChatTensor{};
+    }
+    return classify_gigachat_tensor(std::string(n.substr(prefix.size())));
+}
+
 bool gigachat_tensor_is_nvfp4(GigaChatTensorKind kind)
 {
     switch (kind)
@@ -427,15 +457,40 @@ arrow::Status ConvertGigaChatModelWithSpec(const std::string &input_dir,
             refs.insert_or_assign(t.name, TensorRef{&shard, &t});
 
     int mtp_count = 0;
+    int mtp_head_tensors = 0;
+    int ballast_tensors = 0;
+    int64_t ballast_bytes = 0;
+    std::vector<int> ballast_by_root(spec.ballast_roots.size(), 0);
+    int source_tensors = 0;
     std::vector<int> layer_tensor_count(top.layers, 0);
     for (auto &shard : model.shards)
         for (auto &t : shard.tensors)
         {
-            auto p = classify_gigachat_tensor(
-                LogicalName(t.name, spec.name_prefix));
+            ++source_tensors;
+            auto p = classify_gigachat_tensor_with_spec(t.name, spec);
+            if (p.kind == GigaChatTensorKind::Ballast)
+            {
+                // Counted into the index, never written: a plane the load path
+                // cannot reach does not belong in the tree (§1.4).
+                ++ballast_tensors;
+                ballast_bytes += t.byte_size();
+                if (p.ballast_root >= 0 &&
+                    p.ballast_root < static_cast<int>(ballast_by_root.size()))
+                    ++ballast_by_root[static_cast<std::size_t>(p.ballast_root)];
+                continue;
+            }
             if (p.kind == GigaChatTensorKind::Mtp)
             {
                 ++mtp_count;
+                // MTP heads (embed_tokens / shared_head.head) are a per-member
+                // choice: GigaChat3.5-Reasoning ships six of them, the Omni
+                // checkpoint of the same tower ships none. Counting what exists
+                // keeps the index honest for both instead of subtracting from a
+                // hard-coded six.
+                const std::string_view tn(t.name);
+                if (tn.find(".embed_tokens.weight") != std::string_view::npos ||
+                    tn.find(".shared_head.head.weight") != std::string_view::npos)
+                    ++mtp_head_tensors;
                 continue;
             }
             if (p.kind == GigaChatTensorKind::Unknown)
@@ -510,9 +565,11 @@ arrow::Status ConvertGigaChatModelWithSpec(const std::string &input_dir,
         for (auto &t : shard.tensors)
         {
             const std::string logical = LogicalName(t.name, spec.name_prefix);
-            auto p = classify_gigachat_tensor(logical);
+            auto p = classify_gigachat_tensor_with_spec(t.name, spec);
             if (p.kind == GigaChatTensorKind::Mtp)
                 continue;   // counted above; never applied, so never stored
+            if (p.kind == GigaChatTensorKind::Ballast)
+                continue;   // counted above; never written
             constexpr std::string_view kScale = ".weight_scale_inv";
             if (t.name.size() >= kScale.size() &&
                 std::string_view(t.name).substr(t.name.size() -
@@ -567,8 +624,7 @@ arrow::Status ConvertGigaChatModelWithSpec(const std::string &input_dir,
     {
         for (auto &t : shard.tensors)
         {
-            auto p = classify_gigachat_tensor(
-                LogicalName(t.name, spec.name_prefix));
+            auto p = classify_gigachat_tensor_with_spec(t.name, spec);
             if (!gigachat_tensor_is_expert(p.kind)) continue;
             constexpr std::string_view kScale = ".weight_scale_inv";
             if (t.name.size() >= kScale.size() &&
@@ -659,8 +715,16 @@ arrow::Status ConvertGigaChatModelWithSpec(const std::string &input_dir,
     std::vector<VramTensorInfo> inv;
     for (auto &shard : model.shards)
         for (auto &t : shard.tensors)
-            inv.push_back(
-                {LogicalName(t.name, spec.name_prefix), t.numel(), t.byte_size()});
+        {
+            // Ballast never reaches the tree, so it must not reach the VRAM
+            // estimate either: 4.9 GB of encoders would otherwise inflate the
+            // plan for a text-only artifact.
+            if (classify_gigachat_tensor_with_spec(t.name, spec).kind ==
+                GigaChatTensorKind::Ballast)
+                continue;
+            inv.push_back({LogicalName(t.name, spec.name_prefix), t.numel(),
+                           t.byte_size()});
+        }
     const VramProfile vram = EstimateVram(
         inv,
         {+[](const std::string &n) {
@@ -717,8 +781,38 @@ arrow::Status ConvertGigaChatModelWithSpec(const std::string &input_dir,
           << ",\n    \"context_tokens\": " << vram.context_tokens << "\n  }"
           << ",\n  \"tokenizer\": \""
           << (tokenizer_ok ? "arrow-bpe" : "fixture") << "\""
-          << ",\n  \"dropped_mtp_tensors\": " << mtp_count
-          << ",\n  \"total_pinned_tensors\": " << total_pinned
+          << ",\n  \"dropped_mtp_tensors\": " << mtp_count;
+        // What this conversion DROPPED, declared only by a spec that drops
+        // something. A spec that strips nothing must leave the sibling's index
+        // byte-identical: that artifact's digest is recorded in another model
+        // row's manifest, and an index that grows two decorative keys on every
+        // re-conversion is a digest nobody can compare.
+        if (!spec.ballast_roots.empty())
+        {
+            j << ",\n  \"source_tensors\": " << source_tensors
+              << ",\n  \"ballast_tensors\": " << ballast_tensors
+              << ",\n  \"ballast_bytes\": " << ballast_bytes
+              << ",\n  \"mtp_head_tensors\": " << mtp_head_tensors
+              << ",\n  \"ballast_roots\": [";
+            for (std::size_t i = 0; i < spec.ballast_roots.size(); ++i)
+            {
+                if (i) j << ",";
+                j << "\"" << spec.ballast_roots[i] << "\"";
+            }
+            j << "]";
+            // Per-root counts, in the same order, so a reader can tell a vision
+            // tower from an audio one without trusting the total.
+            j << ",\n  \"ballast_per_root\": [";
+            for (std::size_t i = 0; i < ballast_by_root.size(); ++i)
+            {
+                if (i) j << ",";
+                j << ballast_by_root[i];
+            }
+            j << "]";
+        }
+        if (spec.yarn_factor > 0.0)
+            j << ",\n  \"yarn_factor\": " << spec.yarn_factor;
+        j << ",\n  \"total_pinned_tensors\": " << total_pinned
           << ",\n  \"total_experts\": " << total_experts << "\n}";
         std::ofstream out(base / "model.index.json");
         out << j.str();

@@ -141,6 +141,14 @@ arrow::Status ConvertGigaChatModelWithSpec(const std::string &input_path,
                                            const std::string &output_path,
                                            const GigaChatIngestSpec &spec);
 
+// The spec-aware classifier a conversion uses: strips `spec.name_prefix` (a name
+// that does not carry it is Unknown, which is a hard error — that is how a
+// sibling checkpoint pointed at the wrong pipeline is refused), reports
+// `spec.ballast_roots` as Ballast, and otherwise defers to
+// classify_gigachat_tensor.
+ParsedGigaChatTensor classify_gigachat_tensor_with_spec(
+    const std::string &name, const GigaChatIngestSpec &spec);
+
 arrow::Status ConvertGigaChatModel(const std::string &input_path,
                                    const std::string &output_path);
 
