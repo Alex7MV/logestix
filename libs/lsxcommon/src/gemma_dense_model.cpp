@@ -26,8 +26,9 @@ const std::string Gemma4_31BDenseModel::kType = "gemma-4-31b-it";
 // tri-state config and routes eligible dense GEMMs to the TC mxf4nvf4 path.
 
 GemmaDenseModel::GemmaDenseModel(ModelInitConfig cfg,
-                                 gemma_dense::GemmaDenseFrozen frozen)
-    : ModelBase(std::move(cfg)), frozen_(frozen) {}
+                                 gemma_dense::GemmaDenseFrozen frozen,
+                                 const prompt::FramingDescriptor &framing)
+    : ModelBase(std::move(cfg)), frozen_(frozen), framing_(framing) {}
 
 GemmaDenseModel::~GemmaDenseModel() { Unload(); }
 
@@ -211,7 +212,11 @@ bool GemmaDenseModel::BuildConversationInputIds(
     std::vector<int32_t> &out_ids) const
 {
     std::string text;
-    if (!RenderGemmaConversation(conv, text)) return false;
+    // The chat renderer's generation prompt carries the same per-checkpoint
+    // difference as the single-prompt framing: emit the empty thinking channel
+    // only when THIS checkpoint's descriptor asks for one.
+    const bool emit_channel = framing_.trailing_count > 5;
+    if (!RenderGemmaConversation(conv, text, emit_channel)) return false;
     if (!AppendGemmaChatIds(tok, text, out_ids))
         return BuildPromptInputIds(tok, text, out_ids);
     return true;
