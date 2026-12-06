@@ -33,6 +33,14 @@ OVERRIDES = {
     # the checkpoint's own template before any golden is written.
     "medgemma-2-e4b-it": {"loader": "medgemma2", "device_map": "auto"},
 
+    # medgemma-2-26B-A4B-it: the MoE member of the same line. Same wrapper
+    # and same loader (AutoModelForImageTextToText), but its generation prompt
+    # is the FAMILY one — its chat_template.jinja is byte-identical to
+    # gemma-4-26B-A4B-it's, so the empty thinking channel IS part of the frame
+    # the engine serves (gemma::kFraming), unlike the E4B above. The 49.8 GiB
+    # bf16 tree does not fit the 32 GB card, so accelerate offloads to host.
+    "medgemma-2-26b-a4b-it": {"loader": "medgemma2", "device_map": "auto"},
+
     # Muse-Glimmer-30B: the 59.5 GB BF16 multimodal tree does not fit the 32 GB
     # card; tools/muse_golden_oracle.py loads ONLY the text tower (language_model
     # + lm_head, skipping the 809 vision tensors) onto the 750 GB host CPU.
@@ -809,12 +817,14 @@ def capture(model, model_type, out, max_new_tokens, device_map=None,
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import medgemma2_oracle
         # The checkpoint's own template must still render the frame the engine
-        # serves (no default thinking channel); refuse to capture otherwise.
-        rendered = medgemma2_oracle.verify_generation_prompt(model, tok)
+        # serves for THIS member (the E4B has no thinking channel, the 26B has
+        # it); the oracle knows both and refuses to capture otherwise.
+        rendered = medgemma2_oracle.verify_generation_prompt(
+            model, tok, model_type)
         print("generation prompt:", repr(rendered.split("<|turn>model")[-1]),
               file=sys.stderr)
         lm = medgemma2_oracle.load(model, opts.get("device_map"))
-        opts.update(medgemma2_oracle.capture_opts())
+        opts.update(medgemma2_oracle.capture_opts(model_type))
         print("device:", next(lm.parameters()).device, file=sys.stderr)
     elif opts.get("loader") == "muse_text":
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

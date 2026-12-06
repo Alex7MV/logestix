@@ -98,4 +98,5 @@ only thing the row could tell you.
 | GigaChat3.5-Omni-432B-A28B (text tower) | `2026-12-06-GigaChat3.5-Omni-432B-A28B.md` |
 | GigaChat family, four members (comparison) | `2026-12-06-GigaChat-3.5-vs-Omni-vs-4-Comparison.md` |
 | Thinking Machines Inkling family, four members (comparison) | `2026-12-06-ThinkingMachines-Inkling-Family-Comparison.md` |
+| MedGemma-2-26B-A4B-IT | `2026-12-06-MedGemma-2-26B-A4B-IT.md` |
 

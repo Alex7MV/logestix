@@ -13,6 +13,12 @@ be exercised on a real segment count.
 
 ### `R28` the artifact cannot be published — the whole real-weight lifecycle is unmeasured
 
+**The blocker is gone as of 2026-12-06** (`infra-migrations.md` `M1` closed): the
+family converter now names its codecs (`NVFP4` / `F8_E4M3`) instead of `U8`, and
+the medgemma-2-26B sibling — same converter, same layout — publishes and passes
+its real-weight gates. This row is still `not-built` only because nobody has
+re-converted it since; the text below is the state as measured on 2026-12-05.
+
 `lsxforge --gemma4` converts the checkpoint completely (15 GiB of `pinned/` and
 `experts/` on disk) and the artifact scan then refuses:
 

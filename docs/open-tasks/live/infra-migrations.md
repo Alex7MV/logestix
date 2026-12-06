@@ -273,7 +273,21 @@ other rows and are not fixed here (the operator scoped this session to one model
 The check that would catch it is cheap — walk `ctest -N`, and for every test whose
 `COMMAND` resolves under `<build>/tests/`, assert the file exists.
 
-## `M1` gemma-4 MoE artifacts cannot be published (rule D1 / field naming)
+## `M1` gemma-4 MoE artifacts cannot be published (rule D1 / field naming) — FIXED 2026-12-06
+
+**Fixed** while ingesting `medgemma-2-26B-A4B-it`: the MoE converter's
+`append_nvfp4_records` now writes `dtype = "NVFP4"` for the nibble plane and
+`dtype = "F8_E4M3"` for the block-scale companion (the dense gemma converters'
+spelling), so `ScanArtifactTree` classifies the tree instead of refusing it. That
+row's artifact published with `mask=34`, 3874 planes, and verified
+`declared_mask == actual_mask, problems=0`
+(`docs/open-tasks/live/models/medgemma-2-26b-a4b-it.md`). `test_gemma_moe_med2_convert`
+pins the fix from both sides: the scan must accept the synthetic tree AND the
+records must spell the codec, so a revert fails the `convert` label rather than
+only showing up at publish time.
+
+The gemma-4-26b-a4b-it row is still `not-built` for its own reason (nobody has
+re-converted it since), but its blocker is gone.
 
 Measured 2026-12-05 while verifying the CUDA 13.5 adoption's pilot family.
 

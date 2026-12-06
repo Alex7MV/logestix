@@ -125,5 +125,6 @@
   "source_class": {
     "model_type": "gemma4",
     "architectures": "Gemma4ForConditionalGeneration"
-  }
+  },
+  "convert_residual_plane": true
 }

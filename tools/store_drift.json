@@ -21,12 +21,6 @@
     },
     {
       "kind": "source",
-      "path": "google/medgemma-2-26B-A4B-it",
-      "reason": "downloaded 2026-12-06 alongside the E4B checkpoint: the A4B MoE sibling of medgemma-2-e4b-it, queued for its own ingestion and with no manifest row on this branch. It needs its own row (its own passport: 30 layers / 2816 wide / 128 experts) - the E4B row cannot serve it",
-      "owner": "operator"
-    },
-    {
-      "kind": "source",
       "path": "baidu/ERNIE-5.5-Flash-Preview",
       "reason": "155 GiB downloaded for an ERNIE ingestion that has no manifest row on this branch (docs/OPEN_TASKS.md W records the sibling Base-BF16 download being evicted by operator decision; this is the Preview checkpoint, which is the one being ingested)",
       "owner": "feat/ernie-5.5-flash-preview"

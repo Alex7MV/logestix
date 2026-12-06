@@ -2829,6 +2829,17 @@ cudaError_t RunGemmaGeneration(cudaStream_t stream, const GemmaPinnedWeights &pw
     const size_t rot_half_max = static_cast<size_t>(head_dim_max / 2);
     const size_t S = static_cast<size_t>(P);
 
+    // Prompt ids are gather indices too (the prefill embedding lookup), so an id
+    // outside the vocabulary is refused here rather than dereferenced there.
+    for (int32_t id : input_ids) {
+        if (id < 0 || id >= static_cast<int32_t>(V)) {
+            out.error_msg = "input id " + std::to_string(id) +
+                            " outside the vocabulary [0, " + std::to_string(V) +
+                            ")";
+            return cudaErrorInvalidValue;
+        }
+    }
+
     cudaError_t e = EnsureWorkspace(c, H, V, MI, I_max, S, q_rows_max,
                                     kv_rows_max, rot_half_max, K);
     if (e != cudaSuccess) {
@@ -2952,6 +2963,22 @@ cudaError_t RunGemmaGeneration(cudaStream_t stream, const GemmaPinnedWeights &pw
     out.ttft_ms = ttft_ms;
 
     int32_t tok = ws.h_arg[0];
+    // Vocabulary bound (host side, before this id can become a gather index).
+    // The embedding gather computes packed[token * (hidden/2)] and
+    // scales[token * (hidden/4)], so a token of -1 reads one row BEFORE the
+    // plane and token >= V reads past it. Both are out-of-bounds device reads:
+    // the illegal one kills the CUDA context for every later request in the
+    // process, and the negative one silently returns another row's weights.
+    // gemma_embed_nvfp4_kernel has no bound of its own, so the check belongs
+    // here, once, at the two places a token enters the decode.
+    if (tok < 0 || tok >= static_cast<int32_t>(V)) {
+        out.error_msg = "sampled token " + std::to_string(tok) +
+                        " outside the vocabulary [0, " + std::to_string(V) +
+                        ")";
+        g_expert_db = nullptr;
+        g_gen_ctx = nullptr;
+        return cudaErrorInvalidValue;
+    }
     out.tokens.push_back(tok);
     if (gs) gs->Emit(static_cast<std::uint32_t>(tok), 0u);
 
@@ -3026,6 +3053,17 @@ cudaError_t RunGemmaGeneration(cudaStream_t stream, const GemmaPinnedWeights &pw
             if (e != cudaSuccess) break;
         }
         tok = ws.h_arg[0];
+        // Same vocabulary bound as the prefill (see above): the next iteration
+        // gathers this id from the embedding planes, so an out-of-range sample
+        // must stop the decode instead of becoming a device read one row
+        // outside them.
+        if (tok < 0 || tok >= static_cast<int32_t>(V)) {
+            out.error_msg = "sampled token " + std::to_string(tok) +
+                            " outside the vocabulary [0, " + std::to_string(V) +
+                            ")";
+            e = cudaErrorInvalidValue;
+            break;
+        }
         out.tokens.push_back(tok);
         if (gs)
             gs->Emit(static_cast<std::uint32_t>(tok),

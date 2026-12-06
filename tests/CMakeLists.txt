@@ -2467,6 +2467,10 @@ lsx_copy_arrow_dlls(test_glm_moe_prompt_framing)
 
 # ── Gemma-4 prompt framing helper test (host-only, tokenizer.json sentinels) ─────
 add_executable(test_gemma_prompt_framing test_gemma_prompt_framing.cpp)
+target_include_directories(test_gemma_prompt_framing PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+)
 target_compile_definitions(test_gemma_prompt_framing PRIVATE
     TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
 )
@@ -2787,6 +2791,41 @@ target_compile_definitions(test_gemma_moe_model PRIVATE
 target_link_libraries(test_gemma_moe_model PRIVATE lsxcommon Catch2::Catch2WithMain)
 
 lsx_copy_arrow_dlls(test_gemma_moe_model)
+
+# ── medgemma-2-26B-A4B-it converter test ───────────────────────────────────
+# The family converter (one pipeline, two checkpoints). What this target pins is
+# the part that makes its product publishable and self-describing: verifier rule
+# D1 (a weight plane names its codec), the index's provenance/ballast/residual
+# fields, and the refusal of an unclassified tensor.
+add_executable(test_gemma_moe_med2_convert test_gemma_moe_med2_convert.cpp)
+target_include_directories(test_gemma_moe_med2_convert PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_compile_definitions(test_gemma_moe_med2_convert PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+)
+target_link_libraries(test_gemma_moe_med2_convert PRIVATE lsxcommon lsxstorage Catch2::Catch2WithMain)
+
+lsx_copy_arrow_dlls(test_gemma_moe_med2_convert)
+
+
+# ── medgemma-2-26B-A4B-it (Gemma-4 MoE variant) passport/model test ────────
+# The row's `model` stage: the frozen passport against the checkpoint's own
+# config.json, the geometry gate that keeps this tower from accepting a
+# sibling's converted tree, factory registration, and a synthetic
+# convert -> load -> decode round trip through the shared MoE body.
+add_executable(test_gemma_moe_med2_model test_gemma_moe_med2_model.cpp)
+target_include_directories(test_gemma_moe_med2_model PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_compile_definitions(test_gemma_moe_med2_model PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+)
+target_link_libraries(test_gemma_moe_med2_model PRIVATE lsxcommon Catch2::Catch2WithMain)
+
+lsx_copy_arrow_dlls(test_gemma_moe_med2_model)
 
 # ── Gemma-4 MoE numeric kernels (norm / rotary / attn / MoE + router) ──────
 # These four are registered in models/google/gemma-4-26B-A4B-it.json's `kernels`
@@ -5343,6 +5382,18 @@ lsx_add_parity_gate(NAME test_gemma_dense_e4b_code_selfcheck MODEL medgemma-2-e4
     KIND code)
 lsx_add_parity_gate(NAME test_gemma_dense_e4b_det_selfcheck MODEL medgemma-2-e4b-it
     KIND det)
+# medgemma-2-26B-A4B-it: the MoE member of the same medical line. Its chat
+# template is byte-identical to gemma-4-26B-A4B-it's, so the FAMILY frame (with
+# the empty thinking channel) is the one the gates capture — the channel-free
+# E4B frame above is a property of that checkpoint, not of "medgemma".
+lsx_add_parity_gate(NAME test_gemma_moe_med2_fsi_selfcheck MODEL medgemma-2-26b-a4b-it
+    KIND fsi)
+lsx_add_parity_gate(NAME test_gemma_moe_med2_code_selfcheck MODEL medgemma-2-26b-a4b-it
+    KIND code)
+lsx_add_parity_gate(NAME test_gemma_moe_med2_det_selfcheck MODEL medgemma-2-26b-a4b-it
+    KIND det)
+lsx_add_parity_gate(NAME test_gemma_moe_med2_mcp_selfcheck MODEL medgemma-2-26b-a4b-it
+    KIND mcp)
 lsx_add_parity_gate(NAME test_minimax_moe_flash_mcp_selfcheck MODEL minimax-m3.1-flash KIND mcp)
 lsx_add_parity_gate(NAME test_minimax_moe_mcp_selfcheck MODEL minimax-m3 KIND mcp)
 lsx_add_parity_gate(NAME test_qwen_moe_mcp_selfcheck MODEL qwen3.5-35b-a3b KIND mcp)
@@ -6888,6 +6939,10 @@ add_executable(test_gemma_dense_e4b_selfcheck test_selfcheck_driver.cpp)
 target_include_directories(test_gemma_dense_e4b_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_gemma_dense_e4b_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
 target_compile_definitions(test_gemma_dense_e4b_selfcheck PRIVATE "LSX_SELFCHECK_MODEL=\"medgemma-2-e4b-it\"")
+add_executable(test_gemma_moe_med2_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_gemma_moe_med2_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_gemma_moe_med2_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_gemma_moe_med2_selfcheck PRIVATE "LSX_SELFCHECK_MODEL=\"medgemma-2-26b-a4b-it\"")
 add_executable(test_gemma_moe_selfcheck test_selfcheck_driver.cpp)
 target_include_directories(test_gemma_moe_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_gemma_moe_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
