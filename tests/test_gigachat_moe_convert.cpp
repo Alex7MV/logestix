@@ -95,6 +95,23 @@ TEST_CASE("gigachat config parser reads the authoritative fields",
     CHECK_FALSE(bad.error_msg.empty());
 }
 
+TEST_CASE("gigachat converter core is driven by a spec", "[gigachat][convert]")
+{
+    const auto root = gigachattest::MakeTempDir("gc_spec");
+    gigachattest::WriteGigaChatCheckpoint(root);
+    GigaChatIngestSpec spec;   // the 3.5 defaults
+    auto st = ConvertGigaChatModelWithSpec(root.string(), root.string(), spec);
+    INFO("convert status: " << st.ToString());
+    REQUIRE(st.ok());
+    REQUIRE(fs::exists(root / "model.index.json"));
+    // 3.5 must not start reporting ballast or a yarn factor it never had.
+    std::ifstream in(root / "model.index.json");
+    const std::string idx((std::istreambuf_iterator<char>(in)),
+                          std::istreambuf_iterator<char>());
+    CHECK(idx.find("ballast_tensors") == std::string::npos);
+    CHECK(idx.find("yarn_factor") == std::string::npos);
+}
+
 TEST_CASE("gigachat converter emits the logestix-gigachat-nvfp4 layout",
           "[gigachat][convert]")
 {

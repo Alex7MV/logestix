@@ -339,6 +339,17 @@ std::string LayerFile(int layer, const char *suffix)
     return absl::StrFormat("layer_%03d%s", layer, suffix);
 }
 
+// The name a tensor is CLASSIFIED and RECORDED under: the checkpoint's own name
+// with the spec's prefix removed. Reading from disk still uses the physical name
+// (`refs` is keyed by it, and `_scale_inv` companions must be found there).
+std::string LogicalName(std::string_view name, std::string_view prefix)
+{
+    if (!prefix.empty() && name.size() >= prefix.size() &&
+        name.compare(0, prefix.size(), prefix) == 0)
+        return std::string(name.substr(prefix.size()));
+    return std::string(name);
+}
+
 arrow::Status WriteBatchOr(const arrow::Result<std::shared_ptr<arrow::RecordBatch>> &b,
                            const std::filesystem::path &path)
 {
@@ -348,8 +359,9 @@ arrow::Status WriteBatchOr(const arrow::Result<std::shared_ptr<arrow::RecordBatc
 
 } // namespace
 
-arrow::Status ConvertGigaChatModel(const std::string &input_dir,
-                                   const std::string &output_root)
+arrow::Status ConvertGigaChatModelWithSpec(const std::string &input_dir,
+                                           const std::string &output_root,
+                                           const GigaChatIngestSpec &spec)
 {
     namespace fs = std::filesystem;
 
@@ -393,7 +405,8 @@ arrow::Status ConvertGigaChatModel(const std::string &input_dir,
     for (auto &shard : model.shards)
         for (auto &t : shard.tensors)
         {
-            auto p = classify_gigachat_tensor(t.name);
+            auto p = classify_gigachat_tensor(
+                LogicalName(t.name, spec.name_prefix));
             if (p.kind == GigaChatTensorKind::Mtp)
             {
                 ++mtp_count;
@@ -470,7 +483,8 @@ arrow::Status ConvertGigaChatModel(const std::string &input_dir,
     {
         for (auto &t : shard.tensors)
         {
-            auto p = classify_gigachat_tensor(t.name);
+            const std::string logical = LogicalName(t.name, spec.name_prefix);
+            auto p = classify_gigachat_tensor(logical);
             if (p.kind == GigaChatTensorKind::Mtp)
                 continue;   // counted above; never applied, so never stored
             constexpr std::string_view kScale = ".weight_scale_inv";
@@ -489,13 +503,14 @@ arrow::Status ConvertGigaChatModel(const std::string &input_dir,
                 DenseNvfp4Record r;
                 ARROW_RETURN_NOT_OK(
                     QuantizeFp8(input_dir, refs[t.name], it->second, r));
+                r.name = logical;
                 nvfp4_by_layer[p.layer].push_back(std::move(r));
                 ++total_pinned;
             }
             else
             {
                 TensorRecord r;
-                r.name = t.name;
+                r.name = logical;
                 r.dtype = t.dtype;
                 r.shape = t.shape;
                 r.data = ReadTensorData(input_dir, shard, t);
@@ -526,7 +541,8 @@ arrow::Status ConvertGigaChatModel(const std::string &input_dir,
     {
         for (auto &t : shard.tensors)
         {
-            auto p = classify_gigachat_tensor(t.name);
+            auto p = classify_gigachat_tensor(
+                LogicalName(t.name, spec.name_prefix));
             if (!gigachat_tensor_is_expert(p.kind)) continue;
             constexpr std::string_view kScale = ".weight_scale_inv";
             if (t.name.size() >= kScale.size() &&
@@ -617,7 +633,8 @@ arrow::Status ConvertGigaChatModel(const std::string &input_dir,
     std::vector<VramTensorInfo> inv;
     for (auto &shard : model.shards)
         for (auto &t : shard.tensors)
-            inv.push_back({t.name, t.numel(), t.byte_size()});
+            inv.push_back(
+                {LogicalName(t.name, spec.name_prefix), t.numel(), t.byte_size()});
     const VramProfile vram = EstimateVram(
         inv,
         {+[](const std::string &n) {
@@ -636,7 +653,7 @@ arrow::Status ConvertGigaChatModel(const std::string &input_dir,
         std::ostringstream j;
         j << "{\n"
           << "  \"layout\": 2,\n"
-          << "  \"model\": \"GigaChat3.5-432B-A28B-Reasoning\",\n"
+          << "  \"model\": \"" << spec.model_name << "\",\n"
           << "  \"num_layers\": " << top.layers << ",\n"
           << "  \"layer_types\": [";
         for (int i = 0; i < top.layers; ++i)
@@ -700,6 +717,13 @@ arrow::Status ConvertGigaChatModel(const std::string &input_dir,
         "%d pinned tensors",
         top.layers, total_experts, mtp_count, total_pinned));
     return arrow::Status::OK();
+}
+
+arrow::Status ConvertGigaChatModel(const std::string &input_dir,
+                                   const std::string &output_root)
+{
+    return ConvertGigaChatModelWithSpec(input_dir, output_root,
+                                        GigaChatIngestSpec{});
 }
 
 } // namespace lsxcommon::gigachat

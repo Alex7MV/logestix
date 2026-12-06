@@ -106,6 +106,33 @@ arrow::Status DequantFp8Block128ToBf16Gpu(const std::vector<uint8_t> &fp8,
                                           const std::vector<int64_t> &scale_shape,
                                           std::vector<uint8_t> &bf16);
 
+// Conversion knobs shared by the GigaChat3.5 family. The defaults are
+// GigaChat3.5-432B-A28B-Reasoning's own values, so a caller that passes a
+// default-constructed spec converts that checkpoint exactly as before.
+//
+// The knobs exist because the Omni checkpoint of the same architecture ships
+// the same text tower under a `language_model.` prefix, surrounded by vision and
+// audio towers that this engine cannot consume, with a 4x YaRN factor instead of
+// the Reasoning checkpoint's 8x. None of that belongs in the shared pipeline, so
+// it arrives as data — the same shape GigaChat4's Gc4IngestSpec uses.
+struct GigaChatIngestSpec {
+    // Stripped from every tensor name before classification. The logical (that
+    // is, stripped) name is what gets written into the artifact records, so the
+    // family loader — which looks tensors up by their `model.`-rooted suffix —
+    // reads an Omni tree with no knowledge of the prefix.
+    const char *name_prefix = "";
+    // The checkpoint class the artifact declares in model.index.json.
+    const char *model_name = "GigaChat3.5-432B-A28B-Reasoning";
+    // Tensor-name roots that are COUNTED and dropped instead of converted.
+    std::vector<std::string> ballast_roots;
+    // YaRN factor written into the index (0 = do not write the key).
+    double yarn_factor = 0.0;
+};
+
+arrow::Status ConvertGigaChatModelWithSpec(const std::string &input_path,
+                                           const std::string &output_path,
+                                           const GigaChatIngestSpec &spec);
+
 arrow::Status ConvertGigaChatModel(const std::string &input_path,
                                    const std::string &output_path);
 
