@@ -32,21 +32,28 @@ namespace lsxcommon {
 // against the instance's passport instead of against a namespace.
 class GemmaDenseModel : public ModelBase {
 public:
-    GemmaDenseModel(ModelInitConfig cfg, gemma_dense::GemmaDenseFrozen frozen);
+    // @p framing is THIS checkpoint's generation prompt. The family shares one
+    // turn frame but NOT one generation prompt: the canonical template appends
+    // an empty `<|channel>thought\n<channel|>` when thinking is off, and the
+    // medgemma-2 templates do not. Measured, not cosmetic — see kFramingE4B.
+    GemmaDenseModel(ModelInitConfig cfg, gemma_dense::GemmaDenseFrozen frozen,
+                    const prompt::FramingDescriptor &framing =
+                        gemma::kFraming);
     ~GemmaDenseModel() override;
 
     bool Load() override;
     gpu::InferenceResult Infer(const ModelRequest &req) override;
     gpu::InferenceResult SelfCheck(const ModelRequest &req) override;
 
-    // Gemma-4 framing — every member of the family ships a tokenizer.json and
-    // a chat_template.jinja BYTE-IDENTICAL to the others, so the family framing
-    // and the <|tool_call> codec are reused verbatim (stages 4/4b).
+    // Gemma-4 framing — the turn frame and the <|tool_call> codec are shared
+    // by the whole family (stages 4/4b); the GENERATION PROMPT is not, so it
+    // comes from the descriptor this instance was built with.
     bool BuildPromptInputIds(const ArrowTokenizerDb &tok,
                              std::string_view raw_prompt,
                              std::vector<int32_t> &out_ids) const override
     {
-        return gemma::BuildPromptInputIds(tok, raw_prompt, out_ids);
+        return gemma::BuildPromptInputIdsWith(framing_, tok, raw_prompt,
+                                              out_ids);
     }
     bool BuildConversationInputIds(const ArrowTokenizerDb &tok,
                                    const ChatConversation &conv,
@@ -64,6 +71,7 @@ protected:
     void TeardownWeights() override;
 
     gemma_dense::GemmaDenseFrozen frozen_;
+    const prompt::FramingDescriptor &framing_;
     gemma_dense::GemmaDensePinnedWeights pw_;
     bool weights_loaded_ = false;
 

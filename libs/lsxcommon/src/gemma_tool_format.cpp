@@ -257,7 +257,8 @@ std::string ResolveToolName(const ChatMessage &assistant,
 
 } // namespace
 
-bool RenderGemmaConversation(const ChatConversation &conv, std::string &out)
+bool RenderGemmaConversation(const ChatConversation &conv, std::string &out,
+                             bool emit_empty_thought_channel)
 {
     out.clear();
     static const std::vector<std::string_view> kMarkers = [] {
@@ -318,7 +319,14 @@ bool RenderGemmaConversation(const ChatConversation &conv, std::string &out)
         }
     }
 
-    out += "<|turn>model\n<|channel>thought\n<channel|>";
+    // The generation prompt. The canonical Gemma-4 template appends an EMPTY
+    // thinking channel when enable_thinking is false — except in the
+    // medgemma-2 templates, which emit `<|turn>model\n` alone. Measured on the
+    // real tokenizer: with the channel the model answers "The capital of
+    // France.\nFrance.\nIdentify", without it "The capital of France is
+    // **Paris**.". It is therefore a property of the checkpoint, passed in.
+    out += "<|turn>model\n";
+    if (emit_empty_thought_channel) out += "<|channel>thought\n<channel|>";
     return true;
 }
 

@@ -122,6 +122,9 @@ inline constexpr GemmaDenseFrozen kFrozen = {
     static_cast<double>(kFinalLogitSoftcap),
     kAttentionScale,
     kFullLayerPeriod,
+    /*hidden_size_per_layer_input=*/0,  // no PLE on this checkpoint
+    /*num_kv_shared_layers=*/0,         // every layer owns its K/V
+    /*attention_k_eq_v=*/true,          // full layers tie V to K
 };
 
 } // namespace frozen

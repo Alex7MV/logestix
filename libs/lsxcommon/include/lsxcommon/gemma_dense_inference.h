@@ -99,6 +99,34 @@ cudaError_t RunGemmaDenseEmbedGatherNvfp4(cudaStream_t stream,
                                           int seq, int vocab, int hidden,
                                           float embed_scale);
 
+// ── Per-Layer Embeddings (gemma-4 "E4B" variant) ────────────────────────────
+// Stage 1: the token-identity component. Gathers @p seq rows out of the PACKED
+// NVFP4 [vocab_ple, layers * ple_dim] table and scales them by its OWN
+// multiplier — bf16(sqrt(ple_dim)) = 16.0 at the real 256-wide PLE, which is
+// NOT the main table's bf16(sqrt(hidden)) = 50.5. @p total is
+// layers * ple_dim; the output is [seq][total].
+cudaError_t RunGemmaDensePleGatherNvfp4(cudaStream_t stream,
+                                        const std::uint8_t *packed,
+                                        const std::uint8_t *scales,
+                                        float global_scale,
+                                        const std::int32_t *ids, __half *out,
+                                        int seq, int total, float embed_scale);
+
+// Stage 3: out = (ctx + token) * combine_scale, elementwise (upstream's
+// `(per_layer_projection + per_layer_inputs) * per_layer_input_scale`).
+cudaError_t RunGemmaDensePleCombine(cudaStream_t stream, const __half *ctx,
+                                    const __half *token, __half *out,
+                                    std::int64_t n, float combine_scale);
+
+// Stage 4 (per layer): out = gelu_tanh(gate) * ple_slice[layer], where @p ple
+// is the [seq][layers*ple] combined signal and the slice for THIS layer starts
+// at @p layer within each token's row. One launch for the whole chunk: a
+// per-token loop over the contiguous GeGLU kernel issues `seq` launches per
+// layer (42*seq on this family).
+cudaError_t RunGemmaDensePleGate(cudaStream_t stream, const __half *gate,
+                                 const __half *ple, int layer, __half *out,
+                                 int seq, int ple_dim, int total);
+
 // Softcapped tied-head logits (logits = tanh(l / cap) * cap) plus a
 // deterministic argmax (lowest index wins a tie) and its logit value. The
 // projections run through the neutral NVFP4 GEMV (the warp-per-row kernel,
@@ -140,6 +168,13 @@ struct GemmaDenseGenContext {
         __half *gate_up = nullptr;  // [S][2I]
         __half *act = nullptr;      // [S][I]
         __half *ffn = nullptr;      // [S][H]
+        // Per-Layer Embeddings (gemma-4 "E4B" variant). All null on a tree
+        // without PLE; `ple` is [S][layers*ple] and is sliced per layer.
+        __half *ple_tok = nullptr;  // [S][L*ple] token-identity component
+        __half *ple_ctx = nullptr;  // [S][L*ple] context projection (normed)
+        __half *ple = nullptr;      // [S][L*ple] the combined signal
+        __half *ple_gate = nullptr; // [S][ple]   per-layer gate projection
+        __half *ple_proj = nullptr; // [S][H]     per-layer expansion
         __half *logits_h = nullptr; // [V] half GEMV output of the tied head
         float *logits = nullptr;    // [V] fp32 + the argmax winner tail
         int32_t *ids = nullptr;     // [S]
@@ -148,11 +183,15 @@ struct GemmaDenseGenContext {
         float *maxv = nullptr;      // [1]
         float *attn_part = nullptr; // split-KV partials
         size_t seq_cap = 0, q_rows_cap = 0, kv_rows_cap = 0;
+        // ple_dim * layers, 0 when the tree has no PLE.
+        std::int64_t ple_total_cap = 0;
 
         void Free();
         cudaError_t Alloc(std::int64_t H, std::int64_t I, std::int64_t V,
                           size_t S, size_t q_rows_max, size_t kv_rows_max,
-                          size_t nh, size_t hd);
+                          size_t nh, size_t hd,
+                          std::int64_t ple_total = 0,
+                          std::int64_t ple_dim = 0);
     };
 
     Workspace ws;

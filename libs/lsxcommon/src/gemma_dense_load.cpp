@@ -32,7 +32,8 @@ namespace fs = std::filesystem;
 // sibling's geometry and the tree would spread out at the wrong width. Both
 // parsers (the checkpoint's config.json and the converted model.index.json)
 // call this.
-std::string ValidateGemmaDenseTopology(const GemmaDenseTopology &top)
+std::string ValidateGemmaDenseTopology(const GemmaDenseTopology &top,
+                                       bool kv_heads_derivable)
 {
     std::string out;
     const auto need = [&out](const char *field, int v) {
@@ -46,7 +47,11 @@ std::string ValidateGemmaDenseTopology(const GemmaDenseTopology &top)
     need("vocab_size", top.vocab_size);
     need("num_attention_heads", top.num_attention_heads);
     need("num_key_value_heads", top.num_key_value_heads);
-    need("num_global_key_value_heads", top.num_global_key_value_heads);
+    // medgemma-2-E4B ships `num_global_key_value_heads: null`; the converter
+    // derives it from a full layer's k_proj row count and re-runs this gate
+    // with kv_heads_derivable == false. Everything else must state it.
+    if (!kv_heads_derivable)
+        need("num_global_key_value_heads", top.num_global_key_value_heads);
     need("head_dim", top.head_dim);
     need("global_head_dim", top.global_head_dim);
     return out;
@@ -102,6 +107,16 @@ std::string GemmaDenseGeometryMismatch(const GemmaDenseFrozen &f,
                                 top.layer_types[static_cast<size_t>(l)], "\n");
         }
     }
+
+    // The two optional mechanisms. They are NOT cosmetic: a tree converted with
+    // PLE handed to a passport without it decodes a model whose per-layer
+    // residual stream is missing, and a KV-sharing tree handed to a passport
+    // that expects per-layer projections has 18 layers reading an empty cache.
+    add("hidden_size_per_layer_input", f.hidden_size_per_layer_input,
+        top.hidden_size_per_layer_input);
+    add("num_kv_shared_layers", f.num_kv_shared_layers,
+        top.num_kv_shared_layers);
+    add("attention_k_eq_v", f.attention_k_eq_v, top.attention_k_eq_v);
     return out;
 }
 
@@ -203,18 +218,32 @@ cudaError_t LoadGlobal(const fs::path &pinned_dir, GemmaDensePinnedWeights &pw,
     }
     bool have_embed = false;
     for (const auto &r : nv_res->records) {
-        if (r.name.find("embed_tokens.weight") == std::string::npos) continue;
-        const cudaError_t e = fastload::UploadNvfp4Weight(
-            &r, pw.embed, stream, ring, bytes_acc, nullptr);
-        if (e != cudaSuccess) {
-            log::error(std::string("[gemma_dense_load] nvfp4 embed upload "
-                                   "failed: ") +
-                       cudaGetErrorString(e));
-            return e;
+        // Exact names: `embed_tokens_per_layer.weight` is a DIFFERENT table and
+        // must not satisfy the tied-head lookup (nor be overwritten by it).
+        if (r.name == "model.language_model.embed_tokens.weight") {
+            const cudaError_t e = fastload::UploadNvfp4Weight(
+                &r, pw.embed, stream, ring, bytes_acc, nullptr);
+            if (e != cudaSuccess) {
+                log::error(std::string("[gemma_dense_load] nvfp4 embed upload "
+                                       "failed: ") +
+                           cudaGetErrorString(e));
+                return e;
+            }
+            pw.vocab_size = pw.embed.rows;
+            pw.hidden = pw.embed.cols;
+            have_embed = true;
+        } else if (r.name ==
+                   "model.language_model.embed_tokens_per_layer.weight") {
+            const cudaError_t e = fastload::UploadNvfp4Weight(
+                &r, pw.ple.embed, stream, ring, bytes_acc, nullptr);
+            if (e != cudaSuccess) return e;
+            pw.has_ple = true;
+        } else if (r.name ==
+                   "model.language_model.per_layer_model_projection.weight") {
+            const cudaError_t e = fastload::UploadNvfp4Weight(
+                &r, pw.ple.model_proj, stream, ring, bytes_acc, nullptr);
+            if (e != cudaSuccess) return e;
         }
-        pw.vocab_size = pw.embed.rows;
-        pw.hidden = pw.embed.cols;
-        have_embed = true;
     }
     if (!have_embed) {
         log::error("[gemma_dense_load] embed_tokens.weight missing in "
@@ -249,12 +278,42 @@ cudaError_t LoadGlobal(const fs::path &pinned_dir, GemmaDensePinnedWeights &pw,
         pw.final_norm_arena = arena;
         pw.final_norm_arena_bytes = arena_bytes;
     }
+
+    // PLE's global norm (ple_dim wide). Its own arena, because its width is the
+    // PLE width and not the hidden size.
+    if (pw.has_ple) {
+        auto *pnorm = FindTensor(tensors, "per_layer_projection_norm.weight");
+        if (!pnorm || pnorm->rank != 1 || pnorm->shape[0] <= 0 ||
+            pnorm->bytes < static_cast<size_t>(pnorm->shape[0]) * 2) {
+            log::error("[gemma_dense_load] per_layer_projection_norm.weight "
+                       "missing/malformed in global.arrow");
+            return cudaErrorInvalidValue;
+        }
+        std::vector<lsxcommon::TensorView> views(1);
+        views[0].name = pnorm->name;
+        views[0].rank = pnorm->rank;
+        views[0].shape = pnorm->shape;
+        views[0].bytes = pnorm->bytes;
+        views[0].data = pnorm->data;
+        std::vector<fastload::UploadJob> jobs = {
+            {&views[0], reinterpret_cast<void **>(&pw.ple.d_proj_norm),
+             fastload::CvKind::kBf16ToHalf, nullptr, nullptr}};
+        void *arena = nullptr;
+        size_t arena_bytes = 0;
+        const cudaError_t e = fastload::RunUploadJobs(
+            std::move(jobs), &arena, &arena_bytes, stream, ring, bytes_acc,
+            nullptr);
+        if (e != cudaSuccess) return e;
+        pw.ple.arena = arena;
+        pw.ple.arena_bytes = arena_bytes;
+    }
     return cudaSuccess;
 }
 
 cudaError_t LoadLayer(const std::vector<lsxcommon::TensorView> &tensors,
                       GemmaDenseLayerWeights &lw, float *h_layer_scalar,
-                      cudaStream_t stream, std::uint64_t &bytes_acc)
+                      bool kv_shared_layer, cudaStream_t stream,
+                      std::uint64_t &bytes_acc)
 {
     PinnedStagingRing ring;
     if (!ring.ok()) return cudaErrorMemoryAllocation;
@@ -333,21 +392,46 @@ cudaError_t LoadLayer(const std::vector<lsxcommon::TensorView> &tensors,
     const Nvfp4Recs gate = gather("mlp.gate_proj.weight");
     const Nvfp4Recs up = gather("mlp.up_proj.weight");
     const Nvfp4Recs down = gather("mlp.down_proj.weight");
+    // Per-Layer Embeddings (gemma-4 "E4B" variant). Absent on a 31B/12B tree,
+    // and then the layer simply has no PLE half.
+    const Nvfp4Recs ple_gate = gather("per_layer_input_gate.weight");
+    const Nvfp4Recs ple_proj = gather("per_layer_projection.weight");
 
-    if (!complete(q) || !complete(k) || !complete(o) || !complete(gate) ||
-        !complete(up) || !complete(down)) {
+    // k_proj is REQUIRED on a layer that owns its K/V and FORBIDDEN on a
+    // KV-shared one: a shared layer transports the producer's cache, so a
+    // k_proj here would be a weight the engine silently ignores.
+    const bool kv_shared = kv_shared_layer;
+    if (!complete(q) || !complete(o) || !complete(gate) || !complete(up) ||
+        !complete(down) || (kv_shared ? false : !complete(k))) {
         log::error("[gemma_dense_load] layer is missing an NVFP4 projection "
                    "triple (packed + scales + global_scale)");
         return cudaErrorInvalidValue;
     }
+    if (kv_shared && (complete(k) || complete(v))) {
+        log::error("[gemma_dense_load] a KV-shared layer carries a k_proj or "
+                   "v_proj; the converted tree claims to share K/V and does "
+                   "not");
+        return cudaErrorInvalidValue;
+    }
     cudaError_t e = upload_nv(q, lw.attn_q);
-    if (e == cudaSuccess) e = upload_nv(k, lw.attn_k);
+    if (e == cudaSuccess && !kv_shared) e = upload_nv(k, lw.attn_k);
     // v is optional: a full-attention layer ties V to K and ships no triple.
-    if (e == cudaSuccess && complete(v)) e = upload_nv(v, lw.attn_v);
+    if (e == cudaSuccess && !kv_shared && complete(v)) e = upload_nv(v, lw.attn_v);
     if (e == cudaSuccess) e = upload_nv(o, lw.attn_o);
     if (e == cudaSuccess) e = upload_nv(gate, lw.mlp_gate);
     if (e == cudaSuccess) e = upload_nv(up, lw.mlp_up);
     if (e == cudaSuccess) e = upload_nv(down, lw.mlp_down);
+    // PLE is all-or-nothing per layer: a layer with one half of the triple and
+    // not the other is a tree the converter cannot have written.
+    if (e == cudaSuccess && complete(ple_gate) != complete(ple_proj)) {
+        log::error("[gemma_dense_load] layer has one PLE projection and not "
+                   "the other");
+        return cudaErrorInvalidValue;
+    }
+    if (e == cudaSuccess && complete(ple_gate)) {
+        e = upload_nv(ple_gate, lw.ple_gate);
+        if (e == cudaSuccess) e = upload_nv(ple_proj, lw.ple_proj);
+    }
     if (e != cudaSuccess) return e;
 
 
@@ -379,21 +463,35 @@ cudaError_t LoadLayer(const std::vector<lsxcommon::TensorView> &tensors,
                         lw.mlp_up_res)) != cudaSuccess) return e;
     if ((e = upload_res(gather("mlp.down_proj.weight.res"),
                         lw.mlp_down_res)) != cudaSuccess) return e;
+    if ((e = upload_res(gather("per_layer_input_gate.weight.res"),
+                        lw.ple_gate_res)) != cudaSuccess) return e;
+    if ((e = upload_res(gather("per_layer_projection.weight.res"),
+                        lw.ple_proj_res)) != cudaSuccess) return e;
 
     auto *in_norm = FindTensor(tensors, "input_layernorm.weight");
     auto *post_norm = FindTensor(tensors, "post_attention_layernorm.weight");
     auto *pre_ffn = FindTensor(tensors, "pre_feedforward_layernorm.weight");
     auto *post_ffn = FindTensor(tensors, "post_feedforward_layernorm.weight");
     auto *q_norm = FindTensor(tensors, "self_attn.q_norm.weight");
-    auto *k_norm = FindTensor(tensors, "self_attn.k_norm.weight");
+    // k_norm is required exactly where k_proj is (a shared layer has neither).
+    auto *k_norm = kv_shared ? nullptr
+                             : FindTensor(tensors, "self_attn.k_norm.weight");
     if (!in_norm || !post_norm || !pre_ffn || !post_ffn || !q_norm ||
-        !k_norm) {
+        (!kv_shared && !k_norm)) {
         log::error("[gemma_dense_load] layer missing norm tensors");
+        return cudaErrorInvalidValue;
+    }
+    const lsxcommon::TensorView *ple_post_norm =
+        complete(ple_gate) ? FindTensor(tensors, "post_per_layer_input_norm.weight")
+                           : nullptr;
+    if (complete(ple_gate) && !ple_post_norm) {
+        log::error("[gemma_dense_load] PLE layer missing "
+                   "post_per_layer_input_norm.weight");
         return cudaErrorInvalidValue;
     }
 
     std::vector<lsxcommon::TensorView> views;
-    views.reserve(6);
+    views.reserve(7);
     auto make_job = [&](const lsxcommon::TensorView *t, void **dst) {
         if (!t) return fastload::UploadJob{nullptr, dst,
                                            fastload::CvKind::kBf16ToHalf,
@@ -416,6 +514,8 @@ cudaError_t LoadLayer(const std::vector<lsxcommon::TensorView> &tensors,
         make_job(post_ffn, reinterpret_cast<void **>(&lw.d_post_ffn)),
         make_job(q_norm, reinterpret_cast<void **>(&lw.d_q_norm)),
         make_job(k_norm, reinterpret_cast<void **>(&lw.d_k_norm)),
+        make_job(ple_post_norm,
+                 reinterpret_cast<void **>(&lw.d_ple_post_norm)),
     };
     void *arena = nullptr;
     size_t arena_bytes = 0;
@@ -460,6 +560,9 @@ void GemmaDenseLayerWeights::Free()
     mlp_gate.Free();
     mlp_up.Free();
     mlp_down.Free();
+    // The PLE planes live in their own allocations on a PLE tree.
+    ple_gate.Free();
+    ple_proj.Free();
     // Every residual plane added by the loader must be released here too: a
     // leaked plane is invisible on one load and shows up as an OOM on the NEXT
     // model (on gemma-4-31b it surfaced as a SelfCheck failure in the following
@@ -471,7 +574,19 @@ void GemmaDenseLayerWeights::Free()
     mlp_gate_res.Free();
     mlp_up_res.Free();
     mlp_down_res.Free();
+    ple_gate_res.Free();
+    ple_proj_res.Free();
     *this = GemmaDenseLayerWeights{};
+}
+
+void GemmaDensePleWeights::Free()
+{
+    if (arena) cudaFree(arena);
+    arena = nullptr;
+    arena_bytes = 0;
+    d_proj_norm = nullptr;
+    embed.Free();
+    model_proj.Free();
 }
 
 void GemmaDensePinnedWeights::Free()
@@ -481,6 +596,8 @@ void GemmaDensePinnedWeights::Free()
     final_norm_arena_bytes = 0;
     d_final_norm = nullptr;
     embed.Free();
+    ple.Free();
+    has_ple = false;
     vocab_size = 0;
     hidden = 0;
     resident_bytes = 0;
@@ -524,25 +641,10 @@ cudaError_t LoadGemmaDensePinnedWeights(const std::string &model_path,
     pw.layers.assign(static_cast<size_t>(max_layer + 1), GemmaDenseLayerWeights{});
 
     pw.h_layer_scalar.resize(pw.layers.size(), 1.0f);
-    for (int l = 0; l <= max_layer; ++l) {
-        const auto path = pinned_dir / absl::StrCat("layer_", l, ".arrow");
-        if (!fs::exists(path)) continue;
-        auto tensors_res = LoadArrowFile(path.string());
-        if (!tensors_res.ok()) {
-            log::error("[gemma_dense_load] ERROR loading " + path.string() +
-                       ": " + tensors_res.status().ToString());
-            return cudaErrorInvalidValue;
-        }
-        e = LoadLayer(tensors_res->tensors, pw.layers[static_cast<size_t>(l)],
-                      &pw.h_layer_scalar[static_cast<size_t>(l)], stream,
-                      bytes_acc);
-        if (e != cudaSuccess) return e;
-    }
 
-    pw.resident_bytes = bytes_acc;
-
-    // Topology from the index. Mandatory for generation; a parse failure is
-    // logged and surfaces through ValidateGeometry.
+    // Topology from the index FIRST: the per-layer loader needs to know which
+    // layers are KV-shared (they ship no k_proj/k_norm) and which carry PLE, so
+    // parsing it after the loop would make a legitimate tree look malformed.
     auto idx_path = fs::path(model_path) / "model.index.json";
     if (!fs::exists(idx_path))
         idx_path = fs::path(model_path) / "model.index.json";
@@ -558,6 +660,34 @@ cudaError_t LoadGemmaDensePinnedWeights(const std::string &model_path,
     // how one of them ends up 19% off with every number still plausible.
     pw.embed_scale = GemmaDenseEmbedScale(pw.top.hidden_size);
     pw.attention_scale = 1.0f;  // Gemma-4 has no score scale (per-head QK-norm)
+    // PLE's own three constants. The second embedding table is scaled by
+    // bf16(sqrt(ple_dim)) — 16.0 at the real 256-wide PLE, NOT the main table's
+    // 50.5 — and the context projection by hidden_size**-0.5, then the two
+    // components are combined with 2**-0.5.
+    pw.ple_embed_scale = GemmaDenseEmbedScale(pw.top.hidden_size_per_layer_input);
+    pw.ple_context_scale =
+        pw.top.hidden_size > 0
+            ? 1.0f / std::sqrt(static_cast<float>(pw.top.hidden_size))
+            : 1.0f;
+    pw.ple_combine_scale = 0.70710678118654752f;
+
+    for (int l = 0; l <= max_layer; ++l) {
+        const auto path = pinned_dir / absl::StrCat("layer_", l, ".arrow");
+        if (!fs::exists(path)) continue;
+        auto tensors_res = LoadArrowFile(path.string());
+        if (!tensors_res.ok()) {
+            log::error("[gemma_dense_load] ERROR loading " + path.string() +
+                       ": " + tensors_res.status().ToString());
+            return cudaErrorInvalidValue;
+        }
+        const bool kv_shared = pw.top.IsKvShared(l);
+        e = LoadLayer(tensors_res->tensors, pw.layers[static_cast<size_t>(l)],
+                      &pw.h_layer_scalar[static_cast<size_t>(l)], kv_shared,
+                      stream, bytes_acc);
+        if (e != cudaSuccess) return e;
+    }
+
+    pw.resident_bytes = bytes_acc;
     return cudaSuccess;
 }
 
@@ -583,6 +713,11 @@ cudaError_t GemmaDenseKvCache::Allocate(const GemmaDensePinnedWeights &pw,
         }
         geo[l] = KvCacheGeometry::Make(KvCacheLayout::kPosMajor, max_total_in,
                                        kv_heads, head_dim, 1);
+        // A KV-SHARED layer owns no storage: it reads the producer layer's
+        // rows (the last non-shared layer of its own type). Allocating here
+        // anyway wastes 18/42 of the cache at the real geometry and hides a tree
+        // whose sharing was mis-declared.
+        if (pw.top.IsKvShared(static_cast<int>(l))) continue;
         const size_t sz = static_cast<size_t>(geo[l].LayerStride()) *
                           sizeof(__half);
         if (cudaMalloc(&dk[l], sz) != cudaSuccess ||

@@ -1,0 +1,156 @@
+{
+  "model_type": "medgemma-2-e4b-it",
+  "display_name": "medgemma-2-e4b-it",
+  "family": "gemma",
+  "variant": "e4b",
+  "model_class": "Gemma4_E4BDenseModel",
+  "model_header": "gemma_dense_e4b_model.h",
+  "passport": "libs/lsxcommon/include/lsxcommon/gemma_dense_e4b_constants.h",
+  "namespace": "lsxcommon::gemma_dense_e4b::frozen",
+  "format_tag": "",
+  "forge_flag": "--gemma4dense",
+  "tokenizer_kind": 11,
+  "vault": {
+    "org": "google",
+    "dir": "medgemma-2-E4B-it",
+    "env": "LSX_TEST_MEDGEMMA_2_E4B_IT_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "built",
+      "artifact": {
+        "sha256": "6ef3f9c45c4c9af32d5a0e95019e6d1575e7fb9fcb6bfa57c177d29449c8fc6e",
+        "bytes": 6296,
+        "tree_bytes": 4245096565,
+        "planes": 46,
+        "store": "google/medgemma-2-E4B-it/nvfp4"
+      },
+      "codecs": [
+        "bf16",
+        "nvfp4"
+      ],
+      "codec_mask": 34,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 818,
+          "text": "The capital of France is **Paris**.",
+          "logits_hash": "64ba77f179be0934",
+          "date": "2026-12-06"
+        },
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-06"
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-06"
+        },
+        "det": {
+          "result": "fail",
+          "cases": "2/3",
+          "failed": "DET-TEST-02",
+          "cause": "source-model answer: the SOURCE itself emits 'CRITICAL' where the prompt template names 'CATASTROPHIC'. Both words begin and end with 'C', so both satisfy the stated constraint; measured at the fork the source prefers CRITICAL by +0.750 logits. The engine reproduces the source token-for-token, so this is source parity, not an engine defect (the granite-switch R10 class).",
+          "deterministic": true,
+          "date": "2026-12-06"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-06"
+        }
+      }
+    }
+  },
+  "lifecycle_tu": [
+    "gemma_dense_e4b_model.cpp",
+    "gemma_dense_model.cpp",
+    "gemma_dense_inference.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_gemma_dense_e4b_convert"
+    ],
+    "load": [
+      "test_gemma_dense_e4b_loader"
+    ],
+    "model": [
+      "test_gemma_dense_e4b_model"
+    ],
+    "kernels": [
+      "test_gemma_dense_e4b_kernels"
+    ],
+    "selfcheck": [
+      "test_gemma_dense_e4b_selfcheck"
+    ],
+    "fsi": [
+      "test_gemma_dense_e4b_fsi_selfcheck"
+    ],
+    "code": [
+      "test_gemma_dense_e4b_code_selfcheck"
+    ],
+    "det": [
+      "test_gemma_dense_e4b_det_selfcheck"
+    ],
+    "mcp": [
+      "test_gemma_dense_e4b_mcp_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_medgemma_2_e4b_it"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_medgemma_2_e4b_it",
+    "timeout": 1200
+  },
+  "target_overrides": {
+    "test_gemma_dense_e4b_convert": {
+      "env": []
+    },
+    "test_gemma_dense_e4b_loader": {
+      "skip": false
+    },
+    "test_gemma_dense_e4b_kernels": {
+      "skip": false
+    },
+    "test_gemma_dense_e4b_fsi_selfcheck": {
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_gemma_dense_e4b_code_selfcheck": {
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_gemma_dense_e4b_det_selfcheck": {
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_gemma_dense_e4b_mcp_selfcheck": {
+      "form": "parity",
+      "kind": "mcp"
+    },
+    "test_gemma_dense_e4b_selfcheck": {
+      "form": "selfcheck"
+    }
+  },
+  "tool_roundtrip": true,
+  "auto_path_determinism": false,
+  "cooperative_cancel": true,
+  "golden_debt": {},
+  "report": "docs/model-reports/2026-12-06-MedGemma-2-E4B-IT.md",
+  "notes": "Gemma-4 'E4B' dense variant: 42 layers, 2560 wide, Per-Layer Embeddings + KV sharing on the last 18 layers; vision tower + audio tower stripped.",
+  "selfcheck_max_gen": 2,
+  "selfcheck_bit_exact": false,
+  "selfcheck_frame_prompt": true,
+  "convert_residual_plane": false,
+  "source_class": {
+    "model_type": "gemma4",
+    "architectures": "Gemma4ForConditionalGeneration"
+  }
+}

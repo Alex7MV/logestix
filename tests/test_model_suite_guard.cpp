@@ -782,6 +782,16 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         // its render+parse round-trip too. The runtime glue is shared, not
         // copied: gemma_dense_model.cpp inherits it for both classes.
         {"gemma-4-12b-it", {"test_gemma_tool_framing"}},
+        // medgemma-2-E4B-it ships the Gemma-4 canonical chat template with the
+        // same added_tokens, so the shared gemma codec target proves its
+        // render+parse round-trip too. What DIFFERS is the generation prompt:
+        // this template does NOT append the empty thinking channel the 12B's
+        // does (measured: with it, greedy output becomes "The capital of
+        // France.\nFrance.\nIdentify"), which is why the row declares
+        // selfcheck_frame_prompt and its own prompt-framing case extends the
+        // shared target.
+        {"medgemma-2-e4b-it",
+         {"test_gemma_tool_framing", "test_gemma_prompt_framing"}},
         {"kimi-k2.7-code", {"test_kimi_tool_framing"}},
         {"ornith-1.5-35b-a3b", {"test_qwen_tool_framing"}},
         {"phi-4", {"test_phi_tool_framing"}},

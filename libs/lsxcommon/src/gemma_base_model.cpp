@@ -34,11 +34,40 @@ const prompt::FramingDescriptor kFraming = {
     3, 9,
     /*leading_bos=*/true,
 };
+
+// medgemma-2-E4B-it ships the same canonical template EXCEPT for the
+// generation prompt: it emits `<|turn>model\n` alone, without the empty
+// thinking channel the 12B/26B/31B templates append when enable_thinking is
+// false (`{%- if not enable_thinking -%}{{- '<|channel>thought\n<channel|>' }}`
+// is absent from its `add_generation_prompt` block).
+//
+// This is a MEASURED difference, not a cosmetic one. On the real tokenizer and
+// bf16 weights, greedy continuation of the framed prompt:
+//   with the channel:    "The capital of France.\nFrance.\nIdentify"
+//   without it:          "The capital of France is **Paris**."
+// so a family-wide descriptor would make this checkpoint fail its own
+// SelfCheck while every other member kept passing. THE FRAMING BELONGS TO THE
+// CHECKPOINT, which is why it travels as data (GemmaDenseModel::framing_).
+const prompt::FramingDescriptor kFramingE4B = {
+    {"<|turn>", "user", "\n"},
+    {"<turn|>", "\n", "<|turn>", "model", "\n"},
+    3, 5,
+    /*leading_bos=*/true,
+};
+
 bool BuildPromptInputIds(const ArrowTokenizerDb &tok,
                          std::string_view raw_prompt,
                          std::vector<int32_t> &out_ids)
 {
     return prompt::ApplyFraming(kFraming, tok, raw_prompt, out_ids);
+}
+
+bool BuildPromptInputIdsWith(const prompt::FramingDescriptor &desc,
+                             const ArrowTokenizerDb &tok,
+                             std::string_view raw_prompt,
+                             std::vector<int32_t> &out_ids)
+{
+    return prompt::ApplyFraming(desc, tok, raw_prompt, out_ids);
 }
 } // namespace gemma
 

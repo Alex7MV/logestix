@@ -22,7 +22,8 @@
 
 namespace lsxcommon {
 
-bool RenderGemmaConversation(const ChatConversation &conv, std::string &out);
+bool RenderGemmaConversation(const ChatConversation &conv, std::string &out,
+                             bool emit_empty_thought_channel = true);
 
 std::vector<ToolCall> ParseGemmaToolCallText(std::string_view text);
 
