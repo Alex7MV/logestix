@@ -4337,6 +4337,12 @@ target_include_directories(test_gigachat_moe_omni_convert PRIVATE
     ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
 lsx_copy_arrow_dlls(test_gigachat_moe_omni_convert ARROW_ONLY)
 
+add_executable(test_gigachat_moe_omni_loader test_gigachat_moe_omni_loader.cpp)
+target_link_libraries(test_gigachat_moe_omni_loader PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+target_include_directories(test_gigachat_moe_omni_loader PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+
 add_executable(test_gigachat_moe_kernels test_gigachat_moe_kernels.cpp)
 target_link_libraries(test_gigachat_moe_kernels PRIVATE
     lsxcommon Catch2::Catch2WithMain)

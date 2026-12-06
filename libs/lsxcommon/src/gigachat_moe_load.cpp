@@ -144,6 +144,10 @@ bool LoadGigaChatIndex(const std::string &model_path, GigaChatIndex &out,
         else if (key == "rms_norm_eps") out.rms_norm_eps = d;
         else if (key == "router_scaling_factor") out.router_scaling_factor = d;
         else if (key == "swiglu_limit") out.swiglu_limit = d;
+        // Written only by a conversion whose spec names a factor (the omni
+        // member). Absent means "the converter did not declare one", which the
+        // omni passport refuses and the family gate ignores.
+        else if (key == "yarn_factor") out.yarn_factor = d;
         else if (key == "bos_token_id") out.bos_token_id = di;
         else if (key == "eos_token_id") out.eos_token_id = di;
         else if (key == "pad_token_id") out.pad_token_id = di;

@@ -35,6 +35,10 @@ struct GigaChatIndex {
     double rms_norm_eps = 0.0;
     double router_scaling_factor = 0.0;
     double swiglu_limit = 0.0;
+    // YaRN factor the conversion declared (0.0 = the index has no such key).
+    // A member whose checkpoint trained at a different factor refuses rather
+    // than building the wrong rope tables; see the omni passport.
+    double yarn_factor = 0.0;
     int bos_token_id = -1;
     int eos_token_id = -1;
     int pad_token_id = -1;
