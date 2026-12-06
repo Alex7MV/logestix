@@ -306,7 +306,11 @@ inline void WriteGigaChatCheckpoint(const std::filesystem::path &dir,
 
 // Writes a byte-level Arrow tokenizer db (specials + ASCII bytes, no merges)
 // into `pinned`. Enough to exercise the chatml-v5 framing.
-inline void WriteTokenizerArrows(const std::filesystem::path &pinned)
+// `omni_markers` adds the multimodal/GCML markers only the Omni checkpoint
+// declares (128012 `<|function_call|>`, 128013 `|GCML|`). The shared rows stay
+// byte-identical for the sibling's tests.
+inline void WriteTokenizerArrows(const std::filesystem::path &pinned,
+                                 bool omni_markers = false)
 {
     namespace fs = std::filesystem;
     fs::create_directories(pinned);
@@ -325,6 +329,13 @@ inline void WriteTokenizerArrows(const std::filesystem::path &pinned)
     set(128001, "<|message_sep|>\n\n", 1);
     set(128014, "<think>", 1);
     set(128015, "</think>", 1);
+    if (omni_markers)
+    {
+        set(128002, "<|file|>", 1);
+        set(128003, "<|/file|>", 1);
+        set(128012, "<|function_call|>", 1);
+        set(128013, "\xEF\xBD\x9CGCML\xEF\xBD\x9C", 0);
+    }
 
     lsxcommon::TokenizerVocabMeta meta;
     meta.bos_id = 1;

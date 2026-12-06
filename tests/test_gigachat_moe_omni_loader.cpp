@@ -8,6 +8,8 @@
 // rope factor does not error, it produces confident garbage.
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdlib>
+
 #include "lsxcommon/gigachat_moe_omni_load.h"
 #include "lsxcommon/index_layout.h"
 
@@ -18,6 +20,18 @@ namespace omni = lsxcommon::gigachat_omni;
 namespace frozen = lsxcommon::gigachat_omni::frozen;
 
 namespace {
+
+// This suite validates the REAL passport, so the synthetic escape hatch is forced
+// off whatever the surrounding ctest environment says (the row's `load` stage sets
+// LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1 for the fixture tests).
+void DisableSyntheticGeometry()
+{
+#ifdef _WIN32
+    _putenv_s("LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY", "0");
+#else
+    setenv("LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY", "0", 1);
+#endif
+}
 
 // The Omni text tower's passport, as model.index.json reports it.
 GigaChatIndex OmniIndex()
@@ -49,6 +63,7 @@ GigaChatIndex OmniIndex()
 
 TEST_CASE("omni geometry validator accepts the omni index", "[gigachat][load]")
 {
+    DisableSyntheticGeometry();
     const auto idx = OmniIndex();
     std::string err;
     CHECK(omni::ValidateOmniGeometryAgainst(idx, err));
@@ -58,6 +73,7 @@ TEST_CASE("omni geometry validator accepts the omni index", "[gigachat][load]")
 TEST_CASE("omni geometry validator refuses the reasoning yarn factor",
           "[gigachat][load]")
 {
+    DisableSyntheticGeometry();
     auto idx = OmniIndex();
     idx.yarn_factor = 8.0;   // the sibling's factor
     std::string err;
@@ -68,6 +84,7 @@ TEST_CASE("omni geometry validator refuses the reasoning yarn factor",
 TEST_CASE("omni geometry validator refuses a missing yarn factor",
           "[gigachat][load]")
 {
+    DisableSyntheticGeometry();
     // A pre-spec index (or a Reasoning tree) carries no yarn_factor at all.
     auto idx = OmniIndex();
     idx.yarn_factor = 0.0;
@@ -79,6 +96,7 @@ TEST_CASE("omni geometry validator refuses a missing yarn factor",
 TEST_CASE("omni geometry validator refuses a wrong frozen field",
           "[gigachat][load]")
 {
+    DisableSyntheticGeometry();
     for (int which = 0; which < 6; ++which)
     {
         auto idx = OmniIndex();

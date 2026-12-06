@@ -4343,6 +4343,54 @@ target_link_libraries(test_gigachat_moe_omni_loader PRIVATE
 target_include_directories(test_gigachat_moe_omni_loader PRIVATE
     "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
 
+# ── GigaChat3.5-Omni-432B-A28B (text tower of an omni-modal checkpoint) ───
+add_executable(test_gigachat_moe_omni_tokenizer_parity
+    test_gigachat_moe_omni_tokenizer_parity.cpp)
+# Canonical model resolution: the test reads its checkpoint/artifact path from
+# the registry (tests/test_manifest_query_root.h) instead of a store literal.
+target_include_directories(test_gigachat_moe_omni_tokenizer_parity PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_link_libraries(test_gigachat_moe_omni_tokenizer_parity PRIVATE
+    lsxstorage lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_gigachat_moe_omni_tokenizer_parity PRIVATE
+    "LSX_GIGACHAT_OMNI_FIXTURE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/gigachat\"")
+lsx_copy_arrow_dlls(test_gigachat_moe_omni_tokenizer_parity ARROW_ONLY)
+
+add_executable(test_gigachat_moe_omni_math test_gigachat_moe_omni_math.cpp)
+target_link_libraries(test_gigachat_moe_omni_math PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+target_include_directories(test_gigachat_moe_omni_math PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+
+add_executable(test_gigachat_moe_omni_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_gigachat_moe_omni_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_gigachat_moe_omni_selfcheck PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_gigachat_moe_omni_selfcheck PRIVATE
+    "LSX_SELFCHECK_MODEL=\"gigachat3.5-432b-a28b-omni\"")
+
+add_executable(test_gigachat_tool_framing_omni test_gigachat_tool_framing_omni.cpp)
+target_link_libraries(test_gigachat_tool_framing_omni PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+
+lsx_add_parity_gate(NAME test_gigachat_moe_omni_fsi_selfcheck
+                    MODEL gigachat3.5-432b-a28b-omni KIND fsi)
+lsx_add_parity_gate(NAME test_gigachat_moe_omni_code_selfcheck
+                    MODEL gigachat3.5-432b-a28b-omni KIND code)
+lsx_add_parity_gate(NAME test_gigachat_moe_omni_det_selfcheck
+                    MODEL gigachat3.5-432b-a28b-omni KIND det)
+lsx_add_parity_gate(NAME test_gigachat_moe_omni_mcp_selfcheck
+                    MODEL gigachat3.5-432b-a28b-omni KIND mcp)
+
+add_executable(test_gigachat_moe_omni_model test_gigachat_moe_omni_model.cpp)
+target_link_libraries(test_gigachat_moe_omni_model PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+target_include_directories(test_gigachat_moe_omni_model PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+lsx_copy_arrow_dlls(test_gigachat_moe_omni_model ARROW_ONLY)
+
 add_executable(test_gigachat_moe_kernels test_gigachat_moe_kernels.cpp)
 target_link_libraries(test_gigachat_moe_kernels PRIVATE
     lsxcommon Catch2::Catch2WithMain)

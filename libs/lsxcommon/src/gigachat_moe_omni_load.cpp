@@ -25,6 +25,21 @@ bool Fail(std::string &error, const char *what, auto got, auto want)
 bool ValidateOmniGeometryAgainst(const gigachat::GigaChatIndex &idx,
                                  std::string &error)
 {
+    // The member-specific value FIRST, and before the synthetic escape hatch:
+    // a fixture relaxes the geometry it cannot build at full size, never the rope
+    // schedule the checkpoint was trained with. 0.0 means the index carries no
+    // `yarn_factor` at all — that is the Reasoning pipeline's tree, whose tables
+    // this model must not use.
+    if (idx.yarn_factor != frozen::kYarnFactor)
+    {
+        error = absl::StrFormat(
+            "omni yarn factor mismatch: model.index.json reports %.1f, the Omni "
+            "text tower was trained at %.1f (the Reasoning sibling is 8.0); "
+            "re-convert with --gigachat_omni",
+            idx.yarn_factor, frozen::kYarnFactor);
+        return false;
+    }
+
     // A synthetic fixture relaxes the geometry gates exactly like the family
     // converter does — one gate, one env var (synthetic_geometry.h).
     if (SyntheticGeometryAllowed()) return true;
@@ -71,18 +86,6 @@ bool ValidateOmniGeometryAgainst(const gigachat::GigaChatIndex &idx,
             return false;
         }
 
-    // The member-specific values. 0.0 means the index carries no `yarn_factor`
-    // at all: that is the Reasoning pipeline's tree, whose rope tables are the
-    // ones this model must not use.
-    if (idx.yarn_factor != kYarnFactor)
-    {
-        error = absl::StrFormat(
-            "omni yarn factor mismatch: model.index.json reports %.1f, the Omni "
-            "text tower was trained at %.1f (the Reasoning sibling is 8.0); "
-            "re-convert with --gigachat_omni",
-            idx.yarn_factor, kYarnFactor);
-        return false;
-    }
     return true;
 }
 

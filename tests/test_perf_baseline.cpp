@@ -155,6 +155,10 @@ const PerfModel kGigachat = {
     "The capital of France is", 2048};
 const PerfModel kGigachat4 = {
     "gigachat4-37b-a4b", "The capital of France is", 2048};
+// The text tower of the omni-modal sibling: same routed-expert streaming profile
+// as the Reasoning row, so the same 2048-token protocol makes the two comparable.
+const PerfModel kGigachatOmni = {
+    "gigachat3.5-432b-a28b-omni", "The capital of France is", 2048};
 // The 708B's 386.9 GB expert set cannot live on the card: 488 expert touches
 // per token stream ~12.1 GB over PCIe, so this row measures the family's
 // host-store path rather than its compute path.
@@ -784,6 +788,11 @@ TEST_CASE("perf baseline: qwen3.5-9b", "[perf]")
 TEST_CASE("perf baseline: gigachat3.5-432b-a28b-reasoning", "[perf]")
 {
     RunPerfModel(kGigachat);
+}
+
+TEST_CASE("perf baseline: gigachat3.5-432b-a28b-omni", "[perf]")
+{
+    RunPerfModel(kGigachatOmni);
 }
 
 TEST_CASE("perf baseline: gigachat4-37b-a4b", "[perf]")

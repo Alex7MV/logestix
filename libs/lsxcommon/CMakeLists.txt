@@ -84,6 +84,7 @@ add_library(lsxcommon STATIC
     src/gigachat_moe_708b_model.cpp
     src/gigachat_moe_omni_convert.cpp
     src/gigachat_moe_omni_load.cpp
+    src/gigachat_moe_omni_model.cpp
     src/mimo_moe_convert.cpp
     src/mimo_moe_load.cpp
     src/mimo_moe_expert_cache.cpp

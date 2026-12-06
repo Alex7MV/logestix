@@ -23,7 +23,13 @@
 
 namespace lsxcommon {
 
-class GigaChat35Model final : public ModelBase {
+// One member of the GigaChat3.5 family. The decode body (Load, Infer, SelfCheck,
+// framing, tool bridge) is the family's: every member runs the same hybrid
+// MLA + GatedDeltaNet + MoE pipeline over the same expert cache. What differs is
+// the passport — its geometry, and the variant knobs the pipeline takes as data.
+// A sibling therefore overrides the two hooks at the bottom plus `Type()`, instead
+// of carrying a second copy of a 400-line decode loop that would drift.
+class GigaChat35Model : public ModelBase {
 public:
     static const std::string kType;  // "gigachat3.5-432b-a28b-reasoning"
 
@@ -51,6 +57,18 @@ public:
 
     // Test/diagnostics access to the parsed passport.
     const gigachat::GigaChatIndex &IndexForTest() const { return idx_; }
+
+protected:
+    // The member's own frozen gate. The default is this checkpoint's passport;
+    // a sibling adds the values it does NOT share (the omni member's YaRN factor,
+    // which no geometry field can express and which silently builds the wrong
+    // rope tables when inherited).
+    virtual bool ValidateMemberGeometry(const gigachat::GigaChatIndex &idx,
+                                        std::string &error) const;
+
+    // The member's variant knobs, applied after the shared dims are derived.
+    // Everything here is data on GcPipelineDims, so no kernel branches on it.
+    virtual void ApplyMemberPipelineDims(gigachat::GcPipelineDims &dims) const;
 
 private:
     void TeardownWeights() override;

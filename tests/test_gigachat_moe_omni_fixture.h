@@ -39,18 +39,11 @@ inline void WriteGigaChatOmniCheckpoint(const std::filesystem::path &dir)
                                           /*name_prefix=*/"language_model.",
                                           /*with_ballast=*/true);
     gigachattest::WriteTokenizerJson(dir);
-
-    // The real checkpoint ships a 1032-line chat_template.jinja; the fixture only
-    // needs a tokenizer, but when the source tree is present on this host the
-    // template is copied so a test can render against the real one.
-    const std::filesystem::path real =
-        "/mnt/fast_storage/lsx_model/ai-sage/GigaChat3.5-Omni-432B-A28B/"
-        "chat_template.jinja";
-    std::error_code ec;
-    if (std::filesystem::exists(real, ec))
-        std::filesystem::copy_file(real, dir / "chat_template.jinja",
-                                   std::filesystem::copy_options::overwrite_existing,
-                                   ec);
+    // No chat_template.jinja: the fixture proves the WEIGHT conversion, and the
+    // tool bridge is proven on the codec's own frame (test_gigachat_tool_
+    // framing_omni) plus the real checkpoint's captured parity goldens. Copying
+    // the source template in would mean this header knew the store layout, and
+    // test_model_suite_guard forbids that for exactly this reason.
 }
 
 } // namespace gigachatomnittest

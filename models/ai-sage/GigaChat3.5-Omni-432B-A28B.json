@@ -1,0 +1,116 @@
+{
+  "model_type": "gigachat3.5-432b-a28b-omni",
+  "display_name": "gigachat3.5-432b-a28b-omni",
+  "family": "gigachat",
+  "variant": "omni",
+  "model_class": "GigaChat35OmniModel",
+  "model_header": "../include/lsxcommon/gigachat_moe_omni_model.h",
+  "passport": "libs/lsxcommon/src/gigachat_moe_omni_constants.h",
+  "namespace": "lsxcommon::gigachat_omni::frozen",
+  "format_tag": "",
+  "forge_flag": "--gigachat_omni",
+  "tokenizer_kind": 3,
+  "vault": {
+    "org": "ai-sage",
+    "dir": "GigaChat3.5-Omni-432B-A28B",
+    "env": "LSX_TEST_GIGACHAT3_5_432B_A28B_OMNI_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "not-built"
+    }
+  },
+  "lifecycle_tu": [
+    "gigachat_moe_omni_model.cpp",
+    "gigachat_moe_model.cpp"
+  ],
+  "stages": {
+    "convert": [
+      "test_gigachat_moe_omni_convert"
+    ],
+    "load": [
+      "test_gigachat_moe_omni_loader",
+      "test_gigachat_moe_omni_tokenizer_parity"
+    ],
+    "model": [
+      "test_gigachat_moe_omni_model",
+      "test_gigachat_tool_framing_omni"
+    ],
+    "kernels": [
+      "test_gigachat_moe_omni_math"
+    ],
+    "selfcheck": [
+      "test_gigachat_moe_omni_selfcheck"
+    ],
+    "fsi": [
+      "test_gigachat_moe_omni_fsi_selfcheck"
+    ],
+    "code": [
+      "test_gigachat_moe_omni_code_selfcheck"
+    ],
+    "det": [
+      "test_gigachat_moe_omni_det_selfcheck"
+    ],
+    "mcp": [
+      "test_gigachat_moe_omni_mcp_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_gigachat_omni"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_gigachat_omni",
+    "timeout": 3600
+  },
+  "target_overrides": {
+    "test_gigachat_moe_omni_loader": {
+      "label": "fast",
+      "skip": false
+    },
+    "test_gigachat_moe_omni_math": {
+      "label": "fast"
+    },
+    "test_gigachat_moe_omni_tokenizer_parity": {
+      "label": "fast"
+    },
+    "test_gigachat_tool_framing_omni": {
+      "label": "fast"
+    },
+    "test_gigachat_moe_omni_selfcheck": {
+      "form": "selfcheck"
+    },
+    "test_gigachat_moe_omni_fsi_selfcheck": {
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_gigachat_moe_omni_code_selfcheck": {
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_gigachat_moe_omni_det_selfcheck": {
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_gigachat_moe_omni_mcp_selfcheck": {
+      "form": "parity",
+      "kind": "mcp"
+    }
+  },
+  "tool_roundtrip": true,
+  "auto_path_determinism": false,
+  "cooperative_cancel": true,
+  "selfcheck_frame_prompt": false,
+  "selfcheck_max_gen": 2,
+  "selfcheck_bit_exact": false,
+  "golden_debt": {},
+  "aliases": [
+    "gigachat3.5-omni-432b-a28b"
+  ],
+  "source_class": {
+    "model_type": "gigachat3_5_omni",
+    "architectures": "GigaChat35OmniForConditionalGeneration"
+  },
+  "report": "docs/model-reports/2026-12-06-GigaChat3.5-Omni-432B-A28B.md",
+  "notes": "text tower of an omni-modal checkpoint; vision/audio towers counted as ballast"
+}
