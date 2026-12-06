@@ -42,6 +42,7 @@ enum class Pipeline {
     kGigachat,
     kGigachat4,
     kGigachat4_708B,
+    kGigachatOmni,
     kGlmFlash,
     kGranite,
     kGraniteSwitch,
@@ -103,6 +104,7 @@ struct Flags {
     bool gigachat = false;
     bool gigachat4 = false;
     bool gigachat4_708b = false;
+    bool gigachat_omni = false;
     bool glmflash = false;
     bool granite = false;
     bool granite_switch = false;

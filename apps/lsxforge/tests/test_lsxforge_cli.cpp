@@ -370,3 +370,23 @@ TEST_CASE("--layers parses a resumable conversion window", "[lsxforge][cli]")
     err.clear();
     CHECK_FALSE(lsxforge::ParseLayerWindow(":5", first, last, err));
 }
+
+TEST_CASE("forge cli: --gigachat_omni selects the omni text-tower pipeline",
+          "[lsxforge][cli]")
+{
+    Flags f = Base();
+    f.gigachat_omni = true;
+    const auto r = ResolvePipeline(f);
+    CHECK(r.error.empty());
+    CHECK(r.pipeline == Pipeline::kGigachatOmni);
+    // The operator-facing label is pinned by test_forge_codec_profile, which is
+    // the target that already links the label table.
+
+    // The sibling's flag stays a different pipeline: one flag, one converter.
+    Flags both = Base();
+    both.gigachat = true;
+    both.gigachat_omni = true;
+    const auto rb = ResolvePipeline(both);
+    CHECK(rb.pipeline == Pipeline::kError);
+    CHECK(rb.error.find("--gigachat") != std::string::npos);
+}

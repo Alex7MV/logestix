@@ -93,7 +93,8 @@ void FillCpu(ExecPlan *p, const hw::HardwareTarget &t)
     p->cpu_avx512_expert_gemv = t.arch.rfind("avx512", 0) == 0;
     // No device to split a layer with, so the hybrid placement is off.
     p->cpu_moe_hybrid = false;
-    p->cpu_threads_default = cpu::PhysicalCoreCount();
+    p->cpu_threads_default =
+        cpu::HybridThreadTarget(cpu::PhysicalCoreCount(), cpu::kHostStreamGbs);
 }
 
 } // namespace
@@ -127,7 +128,12 @@ ExecPlan ResolveExecPlan(const hw::HardwareTarget &t)
     if (t.vendor == hw::Vendor::kNvidia && p.smem_per_block_bytes > 0) {
         p.cpu_avx512_expert_gemv = HostAvx512Once();
         p.cpu_moe_hybrid = p.cpu_avx512_expert_gemv;
-        p.cpu_threads_default = cpu::PhysicalCoreCount();
+        // Bandwidth-bound, not core-bound: the pool streams NVFP4 expert planes
+        // out of host RAM, so it is sized to the memory ceiling and capped, not
+        // to the core count. On an 80-core box the old core-count sizing built
+        // 80 participants against a 64-thread saturation point.
+        p.cpu_threads_default =
+            cpu::HybridThreadTarget(cpu::PhysicalCoreCount(), cpu::kHostStreamGbs);
     }
     return p;
 }

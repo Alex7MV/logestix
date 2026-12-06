@@ -240,3 +240,24 @@ TEST_CASE("only the deepseek families are declared as FP8-preserving",
                    Pipeline::kCosmos, Pipeline::kGeneric})
         CHECK_FALSE(PipelineKeepsFp8(p));
 }
+
+TEST_CASE("forge codec profile: every pipeline has a distinct CLI label",
+          "[forge][codec]")
+{
+    // The label is what an operator's error message names and what the next
+    // command is derived from, so a pipeline that reuses a sibling's label sends
+    // them to the wrong converter.
+    CHECK(std::string(lsxforge::PipelineLabel(
+              lsxforge::Pipeline::kGigachatOmni)) == "gigachat-omni");
+    CHECK(std::string(lsxforge::PipelineLabel(
+              lsxforge::Pipeline::kGigachat)) == "gigachat");
+    // The omni row is nvfp4 only: its converter writes the historical NVFP4
+    // layout and reads no profile, so any other profile must be refused before
+    // a byte is read.
+    CHECK(lsxforge::ProfileRefusal(lsxforge::Pipeline::kGigachatOmni,
+                                   lsxforge::CodecProfile::kNvFp4)
+              .empty());
+    CHECK_FALSE(lsxforge::ProfileRefusal(lsxforge::Pipeline::kGigachatOmni,
+                                         lsxforge::CodecProfile::kBf16)
+                    .empty());
+}

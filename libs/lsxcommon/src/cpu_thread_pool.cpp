@@ -87,6 +87,25 @@ int PhysicalCoreCount()
     return cached;
 }
 
+int HybridThreadTarget(int physical_cores, double host_stream_gbs)
+{
+    // Cores the box actually has; a caller that could not ask gets one, because a
+    // pool of zero participants is not a pool.
+    int n = physical_cores > 0 ? physical_cores : 1;
+    // The measured ceiling: more threads than this cannot read faster.
+    if (n > kHybridMaxThreads) n = kHybridMaxThreads;
+    // ... and the bandwidth term, which is the binding one on a box whose memory
+    // is slower than the one the cap was measured on. A probe that failed (0) or
+    // returned nonsense leaves the core/cap answer alone: falling back to a
+    // runnable pool beats refusing to start over a measurement.
+    if (host_stream_gbs > 0.0) {
+        const int by_bw =
+            static_cast<int>(host_stream_gbs / kPerThreadStreamGbs);
+        if (by_bw < n) n = by_bw;
+    }
+    return n < 1 ? 1 : n;
+}
+
 struct ThreadPool::Impl {
     int n = 1;                        // participants INCLUDING the caller
     std::vector<std::thread> workers;  // n - 1

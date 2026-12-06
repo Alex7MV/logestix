@@ -816,6 +816,11 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         {"nemotron-ultra-550b-a55b",
          {"test_nemotron_ultra_tool_framing", "test_nemotron_ultra_selfcheck"}},
         {"gigachat3.5-432b-a28b-reasoning", {"test_gigachat_tool_framing"}},
+        // The Omni member speaks the same chatml-v5 GCML wire format (the
+        // template diff against the reasoning sibling is multimodal plumbing),
+        // but its tokenizer declares `<think>`/`</think>` SPECIAL, so its own
+        // target pins the id-scanning path rather than the decoded-text path.
+        {"gigachat3.5-432b-a28b-omni", {"test_gigachat_tool_framing_omni"}},
         // GigaChat4 ships the SAME chatml-v5 template and the same GCML wire
         // format as 3.5 (the template diff is attachments/text-block plumbing),
         // so the family codec target proves render+parse for it too; the model

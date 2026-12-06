@@ -561,3 +561,69 @@ silently:
 4. **`test_manifest_store_guard` needs both roots** and SKIPs when either is
    missing (`SKIP_RETURN_CODE 4`), so on a clean checkout the store rules are
    unproven by ctest — `--store-self-test` covers the logic, not the data.
+
+### G11. The host routed-expert thread count is capped at 64 on a bandwidth argument that was never measured on *these* reads (2026-12-06, open)
+
+**Status: open — a policy shipped on one measurement, and the second measurement
+disagrees with it. This entry is the research plan, not a defect report.**
+
+`libs/lsxcommon/src/exec_dispatch.cpp` used to size the hybrid pool as
+`cpu::PhysicalCoreCount()` — 80 on this workstation. The pool is bandwidth-bound
+rather than core-bound (every participant streams NVFP4 expert planes out of host
+RAM), so it is now
+`cpu::HybridThreadTarget(cores, host_stream_gbs)` =
+`min(cores, kHybridMaxThreads=64, host_stream_gbs / kPerThreadStreamGbs)`, with
+`kPerThreadStreamGbs = kHostStreamGbs / kHybridMaxThreads` = `210.0 / 64` derived
+from the measurement rather than chosen (commit `9be22e83`, pinned by
+`tests/test_cpu_moe_hybrid_threads.cpp` and a pin in `test_exec_dispatch`).
+
+**The number the cap rests on.** 210 GB/s at 64 threads, measured by a host-only
+probe over a real `layer_10` expert directory of the 708B member
+(`models/gigachat4-708b-a41b`, §G6). That probe read the expert files
+*sequentially*; the 708B's shipped host layer then reached 108 GB/s effective at
+80 threads, i.e. 51 % of that ceiling.
+
+**Why it is open.** The first model to run under the cap lost throughput rather
+than gaining it. `GigaChat3.5-Omni-432B-A28B`, host placement, canonical
+2048-token protocol, AOCC Release, card idle:
+
+| pool | t/s | note |
+|---|---|---|
+| 80 threads (pre-`9be22e83` reference) | **5.69** | `perf_baseline` row seeded 2026-12-06 |
+| 64 threads (shipped policy) | **4.82** | 84.7 % of the row — `DEGRADED`, not within tolerance |
+
+So on *gathered* expert reads (top-8 of 256 experts per layer, 7168→2048→7168) the
+knee is not at 64, or the knee is a property of the probe's access pattern rather
+than of the bus. Two readings are still possible and this entry exists because
+the tree cannot yet tell them apart:
+
+1. **The cap is a real policy cost on this model** (gathered reads want more
+   outstanding requests than 64 threads issue), in which case the cap must be
+   per-access-pattern, not a single global constant.
+2. **The 5.69 reference was measured under a different thermal/power state**, in
+   which case the cap is innocent and the row's re-seed is the whole fix.
+
+**Research plan (the debt).**
+
+1. Sweep the pool at 16 / 32 / 48 / 64 / 80 / 96 threads on this model's host
+   placement, canonical protocol, one GPU workload at a time, ≥2 repeats per
+   point, recording t/s *and* the `[cpu-moe]` instrument line's `cpu_gbps` /
+   `barrier_ms` / `wait_ms`. The bandwidth term is the interesting one: if
+   `cpu_gbps` flattens at 64 while t/s drops, the loss is not bandwidth.
+2. Repeat the same sweep on the 708B, whose 80-thread effective rate is the
+   number 210 GB/s was extrapolated from. A knee that sits at 64 there and above
+   64 here means the constant is model-dependent and must move behind the
+   placement policy.
+3. Replace `kHostStreamGbs = 210.0` with a startup probe (multi-threaded,
+   same access pattern as the expert reads — `pread` into a scratch buffer, not
+   `memcpy` of one big block) so the formula has a measured input on any host
+   instead of a constant calibrated on one. `MeasureMemoryBandwidthGbs` is the
+   *device* probe and is not reusable for this.
+4. Only then decide whether `kHybridMaxThreads` stays a global constant, becomes a
+   per-model value, or disappears in favour of the probe's answer alone.
+
+**Cost if wrong, today.** The tree ships a 15 % host-placement regression on one
+model (`O2`/`O5` in `open-tasks/live/models/gigachat3.5-omni-432b-a28b.md`) and an
+unverified 64-thread assumption for every other hybrid row. Nothing about
+correctness or bit-exactness moves with the thread count on the *device*
+placement, which is the canonical row for every model in this tree.

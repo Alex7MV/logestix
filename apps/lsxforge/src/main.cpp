@@ -23,6 +23,7 @@
 #include "lsxcommon/gigachat_moe_convert.h"
 #include "lsxcommon/gigachat_moe_37b_convert.h"
 #include "lsxcommon/gigachat_moe_708b_convert.h"
+#include "lsxcommon/gigachat_moe_omni_convert.h"
 #include "lsxcommon/alice_moe_convert.h"
 #include "lsxcommon/kimi_moe_k3_convert.h"
 #include "lsxcommon/kimi_moe_pro_convert.h"
@@ -139,6 +140,9 @@ ABSL_FLAG(bool, gigachat, false,
           "GigaChat3.5-432B-A28B-Reasoning (hybrid MLA+GDN+MoE) conversion pipeline");
 ABSL_FLAG(bool, gigachat4, false,
           "GigaChat4-37B-A4B (hybrid GDN + DSA MLA + MoE) conversion pipeline");
+ABSL_FLAG(bool, gigachat_omni, false,
+          "GigaChat3.5-Omni-432B-A28B: convert the text tower, count the "
+          "vision/audio towers as ballast");
 ABSL_FLAG(bool, gigachat4_708b, false,
           "GigaChat4-708B-A41B (the 37B's 64-layer sibling: 61 MoE layers, "
           "16 DSA MLA layers) conversion pipeline");
@@ -295,6 +299,7 @@ int main(int argc, char* argv[]) {
     bool gigachat = absl::GetFlag(FLAGS_gigachat);
     bool gigachat4 = absl::GetFlag(FLAGS_gigachat4);
     bool gigachat4_708b = absl::GetFlag(FLAGS_gigachat4_708b);
+    bool gigachat_omni = absl::GetFlag(FLAGS_gigachat_omni);
     bool glmflash = absl::GetFlag(FLAGS_glmflash);
     bool granite = absl::GetFlag(FLAGS_granite);
     bool granite_switch = absl::GetFlag(FLAGS_granite_switch);
@@ -424,6 +429,7 @@ int main(int argc, char* argv[]) {
     flags.gigachat = gigachat;
     flags.gigachat4 = gigachat4;
     flags.gigachat4_708b = gigachat4_708b;
+    flags.gigachat_omni = gigachat_omni;
     flags.glmflash = glmflash;
     flags.granite = granite;
     flags.granite_switch = granite_switch;
@@ -1650,6 +1656,21 @@ int main(int argc, char* argv[]) {
             return finish(1);
         }
         lsxcommon::log::info("GigaChat4-708B conversion complete");
+        return finish(0);
+    }
+
+    case lsxforge::Pipeline::kGigachatOmni: {
+        lsxcommon::log::info(
+            "GigaChat3.5-Omni-432B-A28B text tower (unified logestix layout; "
+            "vision/audio towers counted as ballast, never written)");
+        auto st = lsxcommon::gigachat::ConvertGigaChatOmniModel(input_path,
+                                                               output_path);
+        if (!st.ok()) {
+            lsxcommon::log::error(absl::StrFormat(
+                "GigaChat-Omni conversion failed: %s", st.ToString()));
+            return finish(1);
+        }
+        lsxcommon::log::info("GigaChat-Omni conversion complete");
         return finish(0);
     }
 

@@ -61,6 +61,7 @@ const char *PipelineLabel(Pipeline p)
     case Pipeline::kGigachat: return "gigachat";
     case Pipeline::kGigachat4: return "gigachat4";
     case Pipeline::kGigachat4_708B: return "gigachat4-708b";
+    case Pipeline::kGigachatOmni: return "gigachat-omni";
     case Pipeline::kGranite: return "granite";
     case Pipeline::kGraniteSwitch: return "granite-switch";
     case Pipeline::kPhi: return "phi";
@@ -119,6 +120,7 @@ PipelineKind PipelineKindOf(Pipeline p)
     case Pipeline::kGigachat:
     case Pipeline::kGigachat4:
     case Pipeline::kGigachat4_708B:
+    case Pipeline::kGigachatOmni:
     case Pipeline::kMimo:
     case Pipeline::kAlice:
     case Pipeline::kXing:

@@ -184,6 +184,19 @@ def _apply_template_kwargs(template_kwargs, opts):
     for k, v in extra.items():
         template_kwargs[k] = v
     return template_kwargs
+# GigaChat3.5-Omni-432B-A28B: the TEXT TOWER of the omni-modal checkpoint. Same
+# constraint as its reasoning sibling (the vendor's multi-GPU FP8 stack, no
+# single-GPU path, an 864 GB BF16 body), so the golden is the prompt's Expected
+# Template framed with this checkpoint's own chat_template.jinja. The template
+# spells `<s>` literally, so the ids are encoded with add_special_tokens=False —
+# exactly one BOS, like the engine's chatml-v5 framing. Recorded deviation, not a
+# silent one. Only the text tower is ingested: the vision/audio towers are
+# counted as ballast, which is why the golden exercises text tool calls only.
+OVERRIDES["gigachat3.5-432b-a28b-omni"] = {
+    "add_special_tokens": False,
+    "unrunnable": "432B FP8-block-128 vendor stack (multi-GPU reference); no "
+                  "single-GPU path and the BF16 body (864 GB) exceeds host RAM",
+}
 
 GENERIC = {"trust_remote_code": True, "max_new_tokens": 512,
            "device": None, "dtype": None, "enable_thinking": False,

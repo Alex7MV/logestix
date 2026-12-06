@@ -151,6 +151,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | **hy4-flash** | PASS (x3, `923e8ab7c8027eb2`, framed) ‖ | **2/3** (FSI-02) | 3/3 (template) | 3/3 (template) | — |
 | **granite-switch-4.1-30b** | PASS | 3/3 | 3/3 | **2/3** (DET-02) | — |
 | **gigachat3.5-432b-a28b-reasoning** | PASS | 3/3 | 3/3 | 3/3 | — |
+| **gigachat3.5-432b-a28b-omni** | PASS (x3, `88558c52b20bf065`) | **1/3** (FSI-01 annuity-due `*exp(r)`, FSI-02 numeric substitution; template goldens, neither rewritten) | 3/3 (template) | 3/3 (template) | 3/3 |
 | **gigachat4-37b-a4b** | PASS (x3, `20148869d4404e55`, framed) | 3/3 (template) | 3/3 (template) | 3/3 (template) | — |
 | **gigachat4-708b-a41b** | PASS (x3, `4c91393c68d0b3e8`, raw BPE) | **2/3** (FSI-02, template golden) | 3/3 (template) | **2/3** (DET-03, template) | — |
 | **kimi-k3** | PASS (x3, `5c1e227265d6a27b`, framed) | not run (template golden) | not run (template golden) | not run (template golden) | **debt** (§2) |

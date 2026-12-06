@@ -118,7 +118,23 @@ bool GigaChat35Model::BuildPipelineDims(gigachat::GcPipelineDims &d) const
     d.rms_eps = static_cast<float>(idx_.rms_norm_eps);
     d.routed_scale = static_cast<float>(idx_.router_scaling_factor);
     d.swiglu_limit = static_cast<float>(idx_.swiglu_limit);
+    // Member-specific knobs last, so a sibling's values always win over the
+    // family defaults this function just derived.
+    ApplyMemberPipelineDims(d);
     return true;
+}
+
+bool GigaChat35Model::ValidateMemberGeometry(const gigachat::GigaChatIndex &idx,
+                                             std::string &error) const
+{
+    return gigachat::ValidateGigaChatGeometry(idx, error);
+}
+
+void GigaChat35Model::ApplyMemberPipelineDims(gigachat::GcPipelineDims &) const
+{
+    // GigaChat3.5-432B-A28B-Reasoning: GcPipelineDims' defaults ARE this
+    // checkpoint's variant knobs (zero-centred norms at offset 1+w, gate from the
+    // normalized row, 8x YaRN, no logit soft cap, no DSA indexer).
 }
 
 bool GigaChat35Model::Load()
@@ -132,7 +148,7 @@ bool GigaChat35Model::Load()
         log::error(absl::StrFormat("[gigachat] index error: %s", err));
         return AbortLoad();
     }
-    if (!gigachat::ValidateGigaChatGeometry(idx_, err))
+    if (!ValidateMemberGeometry(idx_, err))
     {
         log::error(absl::StrFormat("[gigachat] frozen geometry mismatch: %s",
                                    err));

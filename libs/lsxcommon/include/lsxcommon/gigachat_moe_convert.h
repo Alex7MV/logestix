@@ -53,12 +53,20 @@ enum class GigaChatTensorKind {
     ExpertUp,
     ExpertDown,
     Mtp,
+    // A tensor outside the language tower that the row does not consume
+    // (an omni-modal checkpoint's vision/audio encoder or its projector). It is
+    // COUNTED into model.index.json and never written — §1.4 of the codec
+    // contract: no plane the load path cannot reach.
+    Ballast,
 };
 
 struct ParsedGigaChatTensor {
     GigaChatTensorKind kind = GigaChatTensorKind::Unknown;
     int layer = -1;
     int expert = -1;  // only for ExpertGate / ExpertUp / ExpertDown
+    // Index into the omni ballast root table (0 vision_tower, 1 audio_tower,
+    // 2 vision_projector, 3 audio_projector), -1 otherwise.
+    int ballast_root = -1;
 };
 
 // Classifies an HF GigaChat3.5 tensor name. `weight_scale_inv` names classify
@@ -105,6 +113,41 @@ arrow::Status DequantFp8Block128ToBf16Gpu(const std::vector<uint8_t> &fp8,
                                           const std::vector<uint8_t> &scale_f32,
                                           const std::vector<int64_t> &scale_shape,
                                           std::vector<uint8_t> &bf16);
+
+// Conversion knobs shared by the GigaChat3.5 family. The defaults are
+// GigaChat3.5-432B-A28B-Reasoning's own values, so a caller that passes a
+// default-constructed spec converts that checkpoint exactly as before.
+//
+// The knobs exist because the Omni checkpoint of the same architecture ships
+// the same text tower under a `language_model.` prefix, surrounded by vision and
+// audio towers that this engine cannot consume, with a 4x YaRN factor instead of
+// the Reasoning checkpoint's 8x. None of that belongs in the shared pipeline, so
+// it arrives as data — the same shape GigaChat4's Gc4IngestSpec uses.
+struct GigaChatIngestSpec {
+    // Stripped from every tensor name before classification. The logical (that
+    // is, stripped) name is what gets written into the artifact records, so the
+    // family loader — which looks tensors up by their `model.`-rooted suffix —
+    // reads an Omni tree with no knowledge of the prefix.
+    const char *name_prefix = "";
+    // The checkpoint class the artifact declares in model.index.json.
+    const char *model_name = "GigaChat3.5-432B-A28B-Reasoning";
+    // Tensor-name roots that are COUNTED and dropped instead of converted.
+    std::vector<std::string> ballast_roots;
+    // YaRN factor written into the index (0 = do not write the key).
+    double yarn_factor = 0.0;
+};
+
+arrow::Status ConvertGigaChatModelWithSpec(const std::string &input_path,
+                                           const std::string &output_path,
+                                           const GigaChatIngestSpec &spec);
+
+// The spec-aware classifier a conversion uses: strips `spec.name_prefix` (a name
+// that does not carry it is Unknown, which is a hard error — that is how a
+// sibling checkpoint pointed at the wrong pipeline is refused), reports
+// `spec.ballast_roots` as Ballast, and otherwise defers to
+// classify_gigachat_tensor.
+ParsedGigaChatTensor classify_gigachat_tensor_with_spec(
+    const std::string &name, const GigaChatIngestSpec &spec);
 
 arrow::Status ConvertGigaChatModel(const std::string &input_path,
                                    const std::string &output_path);

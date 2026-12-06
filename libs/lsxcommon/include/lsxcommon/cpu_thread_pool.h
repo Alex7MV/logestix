@@ -63,5 +63,35 @@ private:
 // the pool cannot disagree.
 int PhysicalCoreCount();
 
+// Upper bound on host routed-expert threads. The pool is BANDWIDTH-bound, not
+// core-bound: each participant streams NVFP4 expert planes out of host RAM, so
+// past the point where the memory subsystem saturates, extra threads buy
+// contention instead of throughput.
+//
+// 64 is the measured saturation point of this tree's development machine — a
+// probe over a real `layer_10` expert directory read 210 GB/s at 64 threads
+// (docs/open-tasks/live/models/gigachat4-708b-a41b.md §G6), and the shipped
+// 708B host-FFN layer reached 108 GB/s effective with the 80-thread default.
+inline constexpr int kHybridMaxThreads = 64;
+
+// Stream bandwidth one AVX-512 participant needs to keep its pipeline fed. It is
+// DERIVED, not chosen: the probe measured kHostStreamGbs at kHybridMaxThreads, so
+// a host that reaches the same ceiling yields exactly the cap and a host with
+// half the bandwidth yields exactly half the pool. Written as the division so the
+// two numbers cannot drift apart.
+inline constexpr double kHostStreamGbs = 210.0;
+inline constexpr double kPerThreadStreamGbs = kHostStreamGbs / kHybridMaxThreads;
+
+// The pool size the hybrid backend should build:
+//   min(physical cores, kHybridMaxThreads, host_stream_gbs / kPerThreadStreamGbs)
+// clamped to at least one participant.
+//
+// `host_stream_gbs` is the host's achievable streaming read bandwidth; 0 or a
+// negative value means "not measured", which falls back to the core/cap terms
+// rather than refusing to run a pool. The argument exists so a caller that DID
+// measure its box (a slower memory subsystem, a VM, a different socket) gets a
+// smaller pool than the cap instead of the same 64.
+int HybridThreadTarget(int physical_cores, double host_stream_gbs);
+
 } // namespace cpu
 } // namespace lsxcommon

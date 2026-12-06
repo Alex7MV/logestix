@@ -55,6 +55,10 @@ Resolution ResolvePipeline(const Flags &flags)
             // does not declare and that operators could not type.
             {"--gigachat4_708b",
              {Pipeline::kGigachat4_708B, flags.gigachat4_708b}},
+            // Omni-modal checkpoints of the 3.5 tower: the text tower is
+            // ingested, the vision/audio towers are counted as ballast.
+            {"--gigachat_omni",
+             {Pipeline::kGigachatOmni, flags.gigachat_omni}},
             {"--mimo", {Pipeline::kMimo, flags.mimo}},
             {"--qwen38flashnext",
              {Pipeline::kQwen38FlashNext, flags.qwen38flashnext}},
