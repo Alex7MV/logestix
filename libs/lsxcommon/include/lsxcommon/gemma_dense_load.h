@@ -37,11 +37,19 @@ struct GemmaDenseLayerWeights {
     __half *d_k_norm = nullptr;
     float *d_layer_scalar = nullptr;  // F32 [1]
 
-    // NVFP4 projections. On a full-attention layer attn_v.d_packed is null:
-    // upstream ties V to K (attention_k_eq_v), so V is the RAW k_proj output
-    // and v_norm is applied to it (NOT the k-normed, rotated key).
+    // NVFP4 projections. On a full-attention layer attn_v.d_packed is null
+    // when the checkpoint ties V to K (attention_k_eq_v), so V is the RAW
+    // k_proj output and v_norm is applied to it (NOT the k-normed, rotated
+    // key). On a KV-SHARED layer attn_k, attn_v AND d_k_norm are all null:
+    // that layer reads the producer layer's cache.
     lsx_nvfp4::LsxNvfp4Weight attn_q, attn_k, attn_v, attn_o;
     lsx_nvfp4::LsxNvfp4Weight mlp_gate, mlp_up, mlp_down;
+
+    // Per-Layer Embeddings (gemma-4 "E4B" variant): the layer-local half of the
+    // mechanism. Null on every checkpoint without PLE (31B/12B).
+    lsx_nvfp4::LsxNvfp4Weight ple_gate;   // [ple_dim, hidden]
+    lsx_nvfp4::LsxNvfp4Weight ple_proj;   // [hidden, ple_dim]
+    __half *d_ple_post_norm = nullptr;    // [hidden] post_per_layer_input_norm
 
     // Second NVFP4 plane per projection: the residual `w - dequant(base)`.
     // Uploaded from the `<name>.res.*` records when the tree carries them (the
@@ -51,6 +59,7 @@ struct GemmaDenseLayerWeights {
     // tree and the measured 26B recipe left it at 4 bits.
     lsx_nvfp4::LsxNvfp4Weight attn_q_res, attn_k_res, attn_v_res, attn_o_res;
     lsx_nvfp4::LsxNvfp4Weight mlp_gate_res, mlp_up_res, mlp_down_res;
+    lsx_nvfp4::LsxNvfp4Weight ple_gate_res, ple_proj_res;
 
     // Non-null when the norms came from one arena allocation; Free() releases
     // it as a whole.
@@ -58,6 +67,19 @@ struct GemmaDenseLayerWeights {
     size_t arena_bytes = 0;
 
     bool HasV() const { return attn_v.d_packed != nullptr; }
+    bool HasPle() const { return ple_gate.d_packed != nullptr; }
+
+    void Free();
+};
+
+// The global half of Per-Layer Embeddings: the packed token-identity table, the
+// context projection and the ple_dim-wide norm over that projection's output.
+struct GemmaDensePleWeights {
+    lsx_nvfp4::LsxNvfp4Weight embed;      // [vocab_ple, layers*ple_dim]
+    lsx_nvfp4::LsxNvfp4Weight model_proj; // [layers*ple_dim, hidden]
+    __half *d_proj_norm = nullptr;        // [ple_dim]
+    void *arena = nullptr;
+    size_t arena_bytes = 0;
 
     void Free();
 };
@@ -82,6 +104,19 @@ struct GemmaDensePinnedWeights {
 
     GemmaDenseTopology top;  // from <root>/model.index.json
     std::uint64_t resident_bytes = 0;
+
+    // Per-Layer Embeddings (gemma-4 "E4B" variant). `has_ple` is false on every
+    // checkpoint without the mechanism, and the decode then skips the whole
+    // path — a legacy tree keeps loading unchanged.
+    GemmaDensePleWeights ple;
+    bool has_ple = false;
+    // bf16(sqrt(ple_dim)) = 16.0 at 256: the SECOND embedding table's own
+    // scale, not the main table's 50.5.
+    float ple_embed_scale = 1.0f;
+    // hidden_size**-0.5, applied to the context projection before its norm.
+    float ple_context_scale = 1.0f;
+    // 2**-0.5, the combine factor of the two PLE components.
+    float ple_combine_scale = 0.70710678118654752f;
 
     // Arithmetic constants of THIS checkpoint, filled by the loader from the
     // topology it read: the embedding multiplier (bf16-rounded sqrt(hidden)) and

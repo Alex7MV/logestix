@@ -684,6 +684,11 @@ void GemmaDenseGenContext::Workspace::Free()
     F((void **)&gate_up);
     F((void **)&act);
     F((void **)&ffn);
+    F((void **)&ple_tok);
+    F((void **)&ple_ctx);
+    F((void **)&ple);
+    F((void **)&ple_gate);
+    F((void **)&ple_proj);
     F((void **)&logits_h);
     F((void **)&logits);
     F((void **)&ids);
@@ -692,6 +697,7 @@ void GemmaDenseGenContext::Workspace::Free()
     F((void **)&maxv);
     F((void **)&attn_part);
     seq_cap = q_rows_cap = kv_rows_cap = 0;
+    ple_total_cap = 0;
 }
 
 cudaError_t GemmaDenseGenContext::Workspace::Alloc(std::int64_t H,
@@ -699,7 +705,9 @@ cudaError_t GemmaDenseGenContext::Workspace::Alloc(std::int64_t H,
                                                    std::int64_t V, size_t S,
                                                    size_t q_rows_max,
                                                    size_t kv_rows_max,
-                                                   size_t nh, size_t hd)
+                                                   size_t nh, size_t hd,
+                                                   std::int64_t ple_total,
+                                                   std::int64_t ple_dim)
 {
     Free();
     cudaError_t e = cudaSuccess;
@@ -716,6 +724,16 @@ cudaError_t GemmaDenseGenContext::Workspace::Alloc(std::int64_t H,
     if ((e = A((void **)&gate_up, S * 2 * I * 2)) != cudaSuccess) return e;
     if ((e = A((void **)&act, S * I * 2)) != cudaSuccess) return e;
     if ((e = A((void **)&ffn, S * H * 2)) != cudaSuccess) return e;
+    if (ple_total > 0) {
+        const size_t pt = static_cast<size_t>(ple_total);
+        if ((e = A((void **)&ple_tok, S * pt * 2)) != cudaSuccess) return e;
+        if ((e = A((void **)&ple_ctx, S * pt * 2)) != cudaSuccess) return e;
+        if ((e = A((void **)&ple, S * pt * 2)) != cudaSuccess) return e;
+        if ((e = A((void **)&ple_gate,
+                   S * static_cast<size_t>(ple_dim) * 2)) != cudaSuccess)
+            return e;
+        if ((e = A((void **)&ple_proj, S * H * 2)) != cudaSuccess) return e;
+    }
     if ((e = A((void **)&logits_h, static_cast<size_t>(V) * 2)) != cudaSuccess)
         return e;
     // logits carry the argmax tail: vocab floats + per-block winners
@@ -737,6 +755,7 @@ cudaError_t GemmaDenseGenContext::Workspace::Alloc(std::int64_t H,
     seq_cap = S;
     q_rows_cap = q_rows_max;
     kv_rows_cap = kv_rows_max;
+    ple_total_cap = ple_total;
     return cudaSuccess;
 }
 
@@ -866,6 +885,88 @@ cudaError_t RunGemmaDenseEmbedGatherNvfp4(cudaStream_t stream,
     return cudaGetLastError();
 }
 
+// ── Per-Layer Embeddings (gemma-4 "E4B" variant) ────────────────────────────
+// The token-identity gather IS the main embedding kernel with a different row
+// width (layers*ple instead of hidden) and a different multiplier; keeping one
+// kernel is what makes the NVFP4 decode (nibble + block scale + global_scale)
+// identical in both tables. @p total is the packed row width.
+cudaError_t RunGemmaDensePleGatherNvfp4(cudaStream_t stream,
+                                        const std::uint8_t *packed,
+                                        const std::uint8_t *scales,
+                                        float global_scale,
+                                        const std::int32_t *ids, __half *out,
+                                        int seq, int total, float embed_scale)
+{
+    if (!packed || !scales || !ids || !out || seq <= 0 || total <= 0)
+        return cudaErrorInvalidValue;
+    const dim3 grid(static_cast<unsigned>((total + 255) / 256),
+                    static_cast<unsigned>(seq));
+    gemma_dense_embed_nvfp4_kernel<<<grid, 256, 0, stream>>>(
+        packed, scales, global_scale, ids, out, total, embed_scale);
+    return cudaGetLastError();
+}
+
+__global__ void gemma_dense_ple_combine_kernel(const __half *__restrict__ ctx,
+                                               const __half *__restrict__ token,
+                                               __half *__restrict__ out,
+                                               std::int64_t n,
+                                               float combine_scale)
+{
+    const std::int64_t i =
+        static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    // One rounding, after the sum and the scale (upstream adds in fp32 and
+    // scales by 2^-0.5 before the tensor returns to the weight dtype).
+    const float sum = __half2float(ctx[i]) + __half2float(token[i]);
+    out[i] = __float2half(sum * combine_scale);
+}
+
+cudaError_t RunGemmaDensePleCombine(cudaStream_t stream, const __half *ctx,
+                                    const __half *token, __half *out,
+                                    std::int64_t n, float combine_scale)
+{
+    if (!ctx || !token || !out || n <= 0) return cudaErrorInvalidValue;
+    const int blocks = static_cast<int>((n + kThreads - 1) / kThreads);
+    gemma_dense_ple_combine_kernel<<<blocks, kThreads, 0, stream>>>(
+        ctx, token, out, n, combine_scale);
+    return cudaGetLastError();
+}
+
+// out[t][d] = gelu_tanh(gate[t][d]) * ple[t][layer*ple_dim + d]
+__global__ void gemma_dense_ple_gate_kernel(const __half *__restrict__ gate,
+                                            const __half *__restrict__ ple,
+                                            int layer, __half *__restrict__ out,
+                                            int ple_dim, int total,
+                                            std::int64_t n)
+{
+    const std::int64_t i =
+        static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const std::int64_t t = i / ple_dim;
+    const std::int64_t d = i - t * ple_dim;
+    const float g = __half2float(gate[i]);
+    // gelu_pytorch_tanh: 0.5*x*(1+tanh(sqrt(2/pi)*(x+0.044715*x^3))).
+    const float x3 = g * g * g;
+    const float inner = 0.7978845608028654f * (g + 0.044715f * x3);
+    const float act = 0.5f * g * (1.0f + tanhf(inner));
+    out[i] = __float2half(act * __half2float(
+                                    ple[t * total + static_cast<std::int64_t>(layer) * ple_dim + d]));
+}
+
+cudaError_t RunGemmaDensePleGate(cudaStream_t stream, const __half *gate,
+                                 const __half *ple, int layer, __half *out,
+                                 int seq, int ple_dim, int total)
+{
+    if (!gate || !ple || !out || seq <= 0 || ple_dim <= 0 || total <= 0 ||
+        layer < 0 || (layer + 1) * ple_dim > total)
+        return cudaErrorInvalidValue;
+    const std::int64_t n = static_cast<std::int64_t>(seq) * ple_dim;
+    const int blocks = static_cast<int>((n + kThreads - 1) / kThreads);
+    gemma_dense_ple_gate_kernel<<<blocks, kThreads, 0, stream>>>(
+        gate, ple, layer, out, ple_dim, total, n);
+    return cudaGetLastError();
+}
+
 cudaError_t RunGemmaDenseLogitsArgmax(cudaStream_t stream,
                                       const std::uint8_t *packed,
                                       const std::uint8_t *scales,
@@ -911,7 +1012,17 @@ namespace {
 //           RoPE on q and k only
 //   a   = attention(scale 1.0, sliding band on the local layers)
 //   x  += rms(a @ o_proj, post_attn)
-//   n2  = rms(x, pre_ffn); x += rms(mlp(n2), post_ffn); x *= layer_scalar
+//   n2  = rms(x, pre_ffn); x += rms(mlp(n2), post_ffn)
+//   x  += rms(proj(act(gate(x)) * ple[l]), post_per_layer_input_norm)   # PLE
+//   x  *= layer_scalar
+//
+// Two VARIANT behaviours, both data-driven from the loaded topology:
+//   * gemma-4 "E4B" Per-Layer Embeddings: the block above runs only when the
+//     tree carries PLE (31B/12B have none);
+//   * KV sharing: a layer at/after `FirstKvSharedLayer()` computes no K/V at
+//     all and attends with the PRODUCER layer's cache (the last non-shared
+//     layer of its own type), which is passed in as @p dk / @p dv / the
+//     geometries.
 cudaError_t ForwardLayer(cudaStream_t stream,
                          const GemmaDensePinnedWeights &pw,
                          const GemmaDenseLayerWeights &lw, int layer_idx,
@@ -923,6 +1034,7 @@ cudaError_t ForwardLayer(cudaStream_t stream,
     const std::int64_t H = top.hidden_size;
     const std::int64_t I = top.intermediate_size;
     const bool full = top.IsFull(layer_idx);
+    const bool kv_shared = top.IsKvShared(layer_idx);
     const int nh = top.num_attention_heads;
     const int hd = top.HeadDim(layer_idx);
     const int nkv = top.KvHeads(layer_idx);
@@ -971,34 +1083,48 @@ cudaError_t ForwardLayer(cudaStream_t stream,
     e = project(lw.attn_q, lw.attn_q_res, ws.normed, ws.q,
                 static_cast<int>(H), q_rows);
     if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
-    e = project(lw.attn_k, lw.attn_k_res, ws.normed, ws.k,
-                static_cast<int>(H), kv_rows);
-    if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
-    if (lw.HasV()) {
-        e = project(lw.attn_v, lw.attn_v_res, ws.normed, ws.v,
+    if (!kv_shared) {
+        e = project(lw.attn_k, lw.attn_k_res, ws.normed, ws.k,
                     static_cast<int>(H), kv_rows);
         if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
-    } else {
-        // attention_k_eq_v on the global layers: V IS the raw k_proj output
-        // (upstream takes `value_states = key_states` BEFORE k_norm/RoPE).
-        e = cudaMemcpyAsync(ws.v, ws.k,
-                            static_cast<size_t>(seq) * kv_rows * sizeof(__half),
-                            cudaMemcpyDeviceToDevice, stream);
+        if (lw.HasV()) {
+            e = project(lw.attn_v, lw.attn_v_res, ws.normed, ws.v,
+                        static_cast<int>(H), kv_rows);
+            if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
+        } else if (top.attention_k_eq_v) {
+            // attention_k_eq_v: V IS the raw k_proj output (upstream takes
+            // `value_states = key_states` BEFORE k_norm/RoPE). The E4B variant
+            // sets this false and every layer ships its own v_proj, so the
+            // guard is on the topology, not on the layer type.
+            e = cudaMemcpyAsync(ws.v, ws.k,
+                                static_cast<size_t>(seq) * kv_rows * sizeof(__half),
+                                cudaMemcpyDeviceToDevice, stream);
+            if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
+        } else {
+            // Neither a v_proj nor the K/V tie: the checkpoint is missing a
+            // projection this layer needs. Fail loudly rather than attend with
+            // whatever the scratch buffer happens to hold.
+            GD_FAIL_LINE(cudaErrorInvalidValue);
+            return cudaErrorInvalidValue;
+        }
+        // k_norm and v_norm (plain, no weight): both act PER HEAD.
+        e = RunGemmaDenseHeadNorm(stream, ws.k, lw.d_k_norm, ws.k, seq, nkv, hd,
+                                  static_cast<float>(eps));
+        if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
+        e = RunGemmaDenseHeadNorm(stream, ws.v, nullptr, ws.v, seq, nkv, hd,
+                                  static_cast<float>(eps));
         if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
     }
 
-    // q_norm / k_norm (weighted) and v_norm (plain). Both act PER HEAD.
+    // q_norm (weighted) on every layer: even a KV-shared layer normalises its
+    // OWN query.
     e = RunGemmaDenseHeadNorm(stream, ws.q, lw.d_q_norm, ws.q, seq, nh, hd,
                               static_cast<float>(eps));
     if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
-    e = RunGemmaDenseHeadNorm(stream, ws.k, lw.d_k_norm, ws.k, seq, nkv, hd,
-                              static_cast<float>(eps));
-    if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
-    e = RunGemmaDenseHeadNorm(stream, ws.v, nullptr, ws.v, seq, nkv, hd,
-                              static_cast<float>(eps));
-    if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
 
-    // RoPE on q and k only; values keep their (unrotated) v_norm form.
+    // RoPE on q and k only; values keep their (unrotated) v_norm form. A
+    // KV-shared layer still rotates q; its k scratch is rotated but never
+    // read, which is why passing ws.k here is harmless.
     {
         std::vector<std::int32_t> pos(static_cast<size_t>(seq));
         for (int i = 0; i < seq; ++i)
@@ -1012,21 +1138,24 @@ cudaError_t ForwardLayer(cudaStream_t stream,
         if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
     }
 
-    // Append this chunk's k/v rows to the layer cache. The cache is POS-MAJOR
-    // (KvCacheLayout::kPosMajor), so one token's row is kv_heads*head_dim
-    // contiguous halves: copying only head_stride (== head_dim) would leave
-    // every KV head but the first reading uninitialized memory.
-    const std::size_t row_bytes = static_cast<std::size_t>(kgeo.kv_heads) *
-                                  static_cast<std::size_t>(kgeo.head_dim) *
-                                  sizeof(__half);
-    e = cudaMemcpyAsync(dk + kgeo.Offset(0, 0, pos_base), ws.k,
-                        row_bytes * static_cast<size_t>(seq),
-                        cudaMemcpyDeviceToDevice, stream);
-    if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
-    e = cudaMemcpyAsync(dv + vgeo.Offset(0, 0, pos_base), ws.v,
-                        row_bytes * static_cast<size_t>(seq),
-                        cudaMemcpyDeviceToDevice, stream);
-    if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
+    if (!kv_shared) {
+        // Append this chunk's k/v rows to THIS layer's cache. The cache is
+        // POS-MAJOR (KvCacheLayout::kPosMajor), so one token's row is
+        // kv_heads*head_dim contiguous halves: copying only head_stride
+        // (== head_dim) would leave every KV head but the first reading
+        // uninitialized memory.
+        const std::size_t row_bytes = static_cast<std::size_t>(kgeo.kv_heads) *
+                                      static_cast<std::size_t>(kgeo.head_dim) *
+                                      sizeof(__half);
+        e = cudaMemcpyAsync(dk + kgeo.Offset(0, 0, pos_base), ws.k,
+                            row_bytes * static_cast<size_t>(seq),
+                            cudaMemcpyDeviceToDevice, stream);
+        if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
+        e = cudaMemcpyAsync(dv + vgeo.Offset(0, 0, pos_base), ws.v,
+                            row_bytes * static_cast<size_t>(seq),
+                            cudaMemcpyDeviceToDevice, stream);
+        if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
+    }
 
     // Attention. Decode (seq == 1) takes the split-KV path for long context;
     // short contexts use the unsplit kernel.
@@ -1099,6 +1228,73 @@ cudaError_t ForwardLayer(cudaStream_t stream,
                kThreads, 0, stream>>>(ws.proj, ws.x, numel);
         if (e == cudaSuccess) e = cudaGetLastError();
         if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
+    }
+
+    // ── Per-Layer Embeddings (gemma-4 "E4B" variant) ────────────────────────
+    // Upstream order, and it is load-bearing: AFTER the FFN residual and
+    // BEFORE layer_scalar.
+    //   residual = x
+    //   x  = act(per_layer_input_gate(x)) * ple[l]
+    //   x  = per_layer_projection(x)
+    //   x  = post_per_layer_input_norm(x)
+    //   x  = residual + x
+    if (pw.has_ple && lw.HasPle()) {
+        const int ple = top.hidden_size_per_layer_input;
+        const int total = top.num_layers * ple;
+        // gate: hidden -> ple. The output is [seq][ple]; ws.ple holds every
+        // layer side by side ([seq][layers*ple]) and PleGate takes the layer
+        // index instead of a contiguous slice.
+        e = RunLsxNvfp4Gemm(stream, ws.x, lw.ple_gate.d_packed,
+                            lw.ple_gate.d_scales, lw.ple_gate.global_scale,
+                            ws.ple_gate, seq, static_cast<int>(H), ple);
+        if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
+        if (lw.ple_gate_res.d_packed != nullptr) {
+            e = RunLsxNvfp4Gemm(stream, ws.x, lw.ple_gate_res.d_packed,
+                                lw.ple_gate_res.d_scales,
+                                lw.ple_gate_res.global_scale, ws.ple_gate,
+                                seq, static_cast<int>(H), ple, true);
+            if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
+        }
+        // act(gate) * ple[l] — same "gelu_tanh(a) * b" shape as GeGLU, but the
+        // second operand has a LAYER STRIDE of `total`, so the strided kernel
+        // takes the layer index rather than a contiguous block.
+        e = RunGemmaDensePleGate(stream, ws.ple_gate, ws.ple, layer_idx,
+                                 ws.ple_gate, seq, ple, total);
+        if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
+        // expansion: ple -> hidden.
+        e = RunLsxNvfp4Gemm(stream, ws.ple_gate, lw.ple_proj.d_packed,
+                            lw.ple_proj.d_scales, lw.ple_proj.global_scale,
+                            ws.ple_proj, seq, ple, static_cast<int>(H));
+        if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
+        if (lw.ple_proj_res.d_packed != nullptr) {
+            e = RunLsxNvfp4Gemm(stream, ws.ple_gate, lw.ple_proj_res.d_packed,
+                                lw.ple_proj_res.d_scales,
+                                lw.ple_proj_res.global_scale, ws.ple_proj,
+                                seq, ple, static_cast<int>(H), true);
+            if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
+        }
+        // post_per_layer_input_norm is a FULL-width (hidden) RMSNorm applied to
+        // the expansion, then added to the residual.
+        if (!lw.d_ple_post_norm) {
+            GD_FAIL_LINE(cudaErrorInvalidValue);
+            return cudaErrorInvalidValue;
+        }
+        e = RunGemmaDenseRMSNorm(stream, ws.ple_proj, lw.d_ple_post_norm,
+                                 ws.proj, seq, static_cast<int>(H),
+                                 static_cast<float>(eps));
+        if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
+        const std::int64_t numel = static_cast<std::int64_t>(seq) * H;
+        kernels::AddInPlaceKernel<__half>
+            <<<static_cast<unsigned>((numel + kThreads - 1) / kThreads),
+               kThreads, 0, stream>>>(ws.proj, ws.x, numel);
+        if ((e = cudaGetLastError()) != cudaSuccess) {
+            GD_FAIL_LINE(e);
+            return e;
+        }
+    }
+
+    {
+        const std::int64_t numel = static_cast<std::int64_t>(seq) * H;
         // hidden *= layer_scalar (upstream's nn.Buffer, applied last).
         gemma_dense_scale_kernel<<<static_cast<unsigned>(
                                        (numel + kThreads - 1) / kThreads),
@@ -1178,15 +1374,18 @@ cudaError_t RunGemmaDenseGeneration(
     }
 
     auto &ws = ctx->ws;
+    const std::int64_t ple_dim = top.hidden_size_per_layer_input;
+    const std::int64_t ple_total =
+        pw.has_ple ? ple_dim * top.num_layers : 0;
     const size_t need = static_cast<size_t>(P) +
                         static_cast<size_t>(std::max(max_gen_tokens, 1)) + 8;
     if (!ctx->ws_ready || ws.seq_cap < need || ws.q_rows_cap < q_rows_max ||
-        ws.kv_rows_cap < kv_rows_max) {
+        ws.kv_rows_cap < kv_rows_max || ws.ple_total_cap < ple_total) {
         const cudaError_t e = ws.Alloc(H, top.intermediate_size, V,
                                        std::max<size_t>(need, 64), q_rows_max,
                                        kv_rows_max,
                                        static_cast<size_t>(top.num_attention_heads),
-                                       hd_max);
+                                       hd_max, ple_total, ple_dim);
         if (e != cudaSuccess) {
             out.error_msg = "workspace alloc failed";
             return e;
@@ -1196,13 +1395,71 @@ cudaError_t RunGemmaDenseGeneration(
 
     const float softcap = top.final_logit_softcapping;
 
+    // ── Per-Layer Embeddings: the two global components ────────────────────
+    // `ple[t][l][d] = (ctx[t][l][d] + token[t][l][d]) * 2^-0.5`, where
+    //   token = embed_tokens_per_layer(ids) * bf16(sqrt(ple_dim))
+    //   ctx   = rms_ple(per_layer_model_projection(x_embed) * hidden^-0.5)
+    // The RMS is over EACH ple_dim slice (rows = seq*layers, width = ple_dim),
+    // not over the flat layers*ple row.
+    auto compute_ple = [&](int seq) -> cudaError_t {
+        if (ple_total <= 0) return cudaSuccess;
+        if (!pw.has_ple || !pw.ple.embed.d_packed ||
+            !pw.ple.model_proj.d_packed || !pw.ple.d_proj_norm) {
+            return cudaErrorInvalidValue;
+        }
+        cudaError_t e = RunGemmaDensePleGatherNvfp4(
+            stream, pw.ple.embed.d_packed, pw.ple.embed.d_scales,
+            pw.ple.embed.global_scale, ws.ids, ws.ple_tok, seq,
+            static_cast<int>(ple_total), pw.ple_embed_scale);
+        if (e != cudaSuccess) return e;
+        // context projection: hidden -> layers*ple, then the projector's own
+        // fp32 scale (hidden^-0.5), then the per-slice RMSNorm.
+        e = RunLsxNvfp4Gemm(stream, ws.x, pw.ple.model_proj.d_packed,
+                            pw.ple.model_proj.d_scales,
+                            pw.ple.model_proj.global_scale, ws.ple_ctx, seq,
+                            static_cast<int>(H), static_cast<int>(ple_total));
+        if (e != cudaSuccess) return e;
+        // Upstream multiplies BEFORE normalising. An RMSNorm is scale-invariant
+        // apart from eps, so folding the scale elsewhere would agree to within
+        // rounding — and disagree with the reference at the one place a parity
+        // probe looks. Apply it here, once, over the whole chunk.
+        {
+            const std::int64_t n = static_cast<std::int64_t>(seq) * ple_total;
+            gemma_dense_scale_kernel<<<static_cast<unsigned>(
+                                           (n + kThreads - 1) / kThreads),
+                                       kThreads, 0, stream>>>(
+                ws.ple_ctx, pw.ple_context_scale, n);
+            e = cudaGetLastError();
+            if (e != cudaSuccess) return e;
+        }
+        e = RunGemmaDenseRMSNorm(stream, ws.ple_ctx, pw.ple.d_proj_norm,
+                                 ws.ple_ctx, seq * static_cast<int>(top.num_layers),
+                                 static_cast<int>(ple_dim),
+                                 static_cast<float>(top.rms_norm_eps));
+        if (e != cudaSuccess) return e;
+        return RunGemmaDensePleCombine(
+            stream, ws.ple_ctx, ws.ple_tok, ws.ple,
+            static_cast<std::int64_t>(seq) * ple_total, pw.ple_combine_scale);
+    };
+
     auto run_layers = [&](int seq, int pos_base) -> cudaError_t {
         for (int l = 0; l < top.num_layers; ++l) {
             const auto &lw = pw.layers[static_cast<size_t>(l)];
+            // KV SHARING: a shared layer owns no cache and no K/V weights; it
+            // attends with the last non-shared layer of its own type. Passing
+            // its own (null) pointers would read address 0.
+            int src = l;
+            if (top.IsKvShared(l)) {
+                src = top.KvProducerLayer(l);
+                if (src < 0 || src >= l) {
+                    out.error_msg = "kv-shared layer has no producer";
+                    return cudaErrorInvalidValue;
+                }
+            }
             const cudaError_t e = ForwardLayer(
                 stream, pw, lw, l, ws, seq, pos_base,
-                kv.dk[static_cast<size_t>(l)], kv.dv[static_cast<size_t>(l)],
-                kv.geo[static_cast<size_t>(l)], kv.geo[static_cast<size_t>(l)]);
+                kv.dk[static_cast<size_t>(src)], kv.dv[static_cast<size_t>(src)],
+                kv.geo[static_cast<size_t>(src)], kv.geo[static_cast<size_t>(src)]);
             if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
         }
         return cudaSuccess;
@@ -1235,6 +1492,9 @@ cudaError_t RunGemmaDenseGeneration(
                                               pw.embed.global_scale, ws.ids,
                                               ws.x, seq, V, H,
                                               pw.embed_scale);
+        // PLE consumes the MAIN embedding (ws.x) as its context input, so it
+        // must run after the gather and before the first layer.
+        if (e == cudaSuccess) e = compute_ple(seq);
         if (e == cudaSuccess) e = run_layers(seq, 0);
         std::int32_t tok = -1;
         if (e == cudaSuccess) e = SampleNext(stream, ws, pw, seq, softcap);
@@ -1278,6 +1538,7 @@ cudaError_t RunGemmaDenseGeneration(
                                               pw.embed.global_scale, ws.ids,
                                               ws.x, 1, V, H,
                                               pw.embed_scale);
+        if (e == cudaSuccess) e = compute_ple(1);
         if (e == cudaSuccess) e = run_layers(1, pos_base);
         std::int32_t tok = -1;
         if (e == cudaSuccess) e = SampleNext(stream, ws, pw, 1, softcap);
