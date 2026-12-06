@@ -119,6 +119,18 @@ the symbolic form.
 - **O1.** FSI-02 form miss (above) — a golden that pins "symbolic, not numeric"
   is the honest fix, and it belongs in `tools/fsi_prompts.json`'s Output
   Specification for both GigaChat rows rather than in a rewritten golden.
-- **O2.** Throughput is bounded by routed-expert H2D, the same ceiling the
+- **O2.** **The automatic expert placement picks the slower side on this card.**
+  Canonical 2 048-token rows on the 5090: device placement (`LSX_CPU_MOE=off`)
+  **9.61 t/s** (`perf`) / `9.45` (`r3`), TTFT 4.55/4.61 s, 180/182 W; host-CPU
+  placement **5.69 t/s**, TTFT 9.26 s, 106 W — the host backend is **1.69x
+  slower**. The automatic policy turns the host path on for any AVX-512 host
+  (`exec_dispatch.cpp`: `cpu_avx512_expert_gemv = HostAvx512Once()`) without
+  consulting the model's working set, which is a win on the 708B member
+  (3.71 → 6.41 t/s) and a loss here. Both placements are therefore pinned as
+  their own perf rows rather than graded on `auto`. A residency-aware default
+  (choose the host path only when the device holds a small fraction of the
+  expert set) is the real fix and is not attempted here.
+- **O3.** Throughput is bounded by routed-expert H2D, the same ceiling the
   Reasoning sibling documents (`docs/GIGACHAT_SPEED_AUDIT.md`): the model fits only
-  as a streamed expert set.
+  as a streamed expert set. 9.61 t/s against the sibling's measured 11.32 is the
+  same class; the sibling's number was taken with the same device placement.
