@@ -179,7 +179,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - geometry: `libs/lsxcommon/src/gigachat_moe_omni_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--gigachat_omni`
 - tokenizer kind 3
-- store `ai-sage/GigaChat3.5-Omni-432B-A28B` (env `LSX_TEST_GIGACHAT3_5_432B_A28B_OMNI_ROOT`); `nvfp4` (preferred) — not built
+- store `ai-sage/GigaChat3.5-Omni-432B-A28B` (env `LSX_TEST_GIGACHAT3_5_432B_A28B_OMNI_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|nvfp4, sha256 `e3648f89f768…`, selfcheck pass, fsi fail, code pass, det pass, mcp pass
 - lifecycle TUs: `gigachat_moe_omni_model.cpp`, `gigachat_moe_model.cpp`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
 - perf: not seeded

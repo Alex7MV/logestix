@@ -792,7 +792,35 @@ TEST_CASE("perf baseline: gigachat3.5-432b-a28b-reasoning", "[perf]")
 
 TEST_CASE("perf baseline: gigachat3.5-432b-a28b-omni", "[perf]")
 {
+    // Device placement (LSX_CPU_MOE=off, pinned by the manifest row). The
+    // automatic policy turns the host-CPU routed-expert backend on for any host
+    // with AVX-512, and on THIS model that is the slower placement: measured at
+    // max_gen 128 on the 5090, 7.4 t/s device vs 4.0 t/s host with TTFT 4.6 s vs
+    // 9.2 s. A canonical row that graded "auto" would record whichever the box
+    // happened to pick, which is the same trap the Nemotron Ultra selfcheck
+    // placement pin documents.
     RunPerfModel(kGigachatOmni);
+}
+
+// The host-expert placement of the same model, for comparison with the device
+// row above (the GigaChat4-708B pair has the same shape). Its case title carries
+// the mode because a Catch2 binary cannot hold two cases of one name.
+TEST_CASE("perf baseline: gigachat3.5-432b-a28b-omni-cpu-moe", "[perf]")
+{
+    // Automatic placement, like the 708B/Ultra cpu-moe rows: the target's env
+    // clears LSX_CPU_MOE so the policy decides, which on an AVX-512 host means
+    // the host computes the routed set.
+    if (!lsxcommon::exec::ActiveExecPlan().cpu_avx512_expert_gemv)
+        SKIP("no AVX-512 expert path on this host");
+#ifdef _WIN32
+    _putenv_s("LSX_CPU_MOE", "");
+#else
+    setenv("LSX_CPU_MOE", "", 1);
+#endif
+    // One mode: this row IS a placement, so an "r3" twin would measure the same
+    // split twice (the rule stated above RunPerfModel).
+    RunPerfModel({kGigachatOmni.model_type, kGigachatOmni.prompt,
+                  kGigachatOmni.max_gen}, {"cpu-moe"});
 }
 
 TEST_CASE("perf baseline: gigachat4-37b-a4b", "[perf]")
