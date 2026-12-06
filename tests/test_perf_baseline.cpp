@@ -87,6 +87,16 @@ const PerfModel kMedgemmaE4B = {
     "Write a detailed long essay about the history of computing, from "
     "Babbage to modern GPUs.",
     2048};
+// medgemma-2-26B-A4B-it (Gemma-4 MoE variant): the medical sibling of
+// gemma-4-26b-a4b-it, i.e. the SAME tower geometry — 30 layers / 2816 wide /
+// 128 experts top-8 — so its number is directly comparable with that row's
+// 128.25 t/s at the identical protocol, and a divergence there is a regression
+// in one of the two, not a property of the checkpoint.
+const PerfModel kMedgemma26B = {
+    "medgemma-2-26b-a4b-it",
+    "Write a detailed long essay about the history of computing, from "
+    "Babbage to modern GPUs.",
+    2048};
 const PerfModel kGlmFlash = {
     "glm-5.3-flash", "The capital of France is", 2048};
 // glm-5.2 and qwen3.5-9b are registered but not present in the local vault:
@@ -676,6 +686,11 @@ TEST_CASE("perf baseline: gemma-4-12b-it", "[perf]")
 TEST_CASE("perf baseline: medgemma-2-e4b-it", "[perf]")
 {
     RunPerfModel(kMedgemmaE4B);
+}
+
+TEST_CASE("perf baseline: medgemma-2-26b-a4b-it", "[perf]")
+{
+    RunPerfModel(kMedgemma26B);
 }
 
 TEST_CASE("perf baseline: glm-5.3-flash", "[perf]")

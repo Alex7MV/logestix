@@ -1552,8 +1552,20 @@ int main(int argc, char* argv[]) {
     }
 
     case lsxforge::Pipeline::kGemma4: {
-        lsxcommon::log::info("Gemma-4 pipeline (logestix-gemma layout)");
-        auto st = lsxcommon::gemma::ConvertGemmaModel(input_path, output_path);
+        // Per-checkpoint conversion choices, taken from the manifest row (like
+        // the dense sibling): the residual plane doubles the attn + dense-MLP
+        // bytes, so it is a measured decision per member, and the index records
+        // the checkpoint's own name rather than the family's first member.
+        lsxcommon::gemma::GemmaConvertOptions g_opts;
+        if (const auto ident = lsxforge::ModelIdentityFor(input_path)) {
+            g_opts.residual_plane = ident->convert_residual_plane;
+            g_opts.model_name = ident->model_dir;
+        }
+        lsxcommon::log::info(absl::StrFormat(
+            "Gemma-4 pipeline (logestix-gemma layout), residual plane: %s",
+            g_opts.residual_plane ? "attn+mlp" : "none (4-bit only)"));
+        auto st = lsxcommon::gemma::ConvertGemmaModel(input_path, output_path,
+                                                      g_opts);
         if (!st.ok()) {
             lsxcommon::log::error(absl::StrFormat("Gemma conversion failed: %s", st.ToString()));
             return finish(1);

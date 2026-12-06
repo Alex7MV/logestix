@@ -59,6 +59,7 @@ add_library(lsxcommon STATIC
     src/dory_tool_format.cpp
     src/gemma_base_model.cpp
     src/gemma_moe_model.cpp
+    src/gemma_moe_med2_model.cpp
     src/gemma_dense_model.cpp
     src/gemma_dense_12b_model.cpp
     src/gemma_dense_e4b_model.cpp

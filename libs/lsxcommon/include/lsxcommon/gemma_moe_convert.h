@@ -71,22 +71,51 @@ struct GemmaTopology {
     std::vector<int> eos_ids;
     int pad_id = 0;
     int total_pinned_tensors = 0;
+    // Provenance of the converted tree: the checkpoint's own name. Recorded in
+    // model.index.json's "model" field. It used to be the literal
+    // "gemma-4-26B-A4B-it" for every member of the family, which made a
+    // converted tree describe a checkpoint it was not built from.
+    std::string model_name;
+    // Multimodal ballast the converter identified and dropped (Model Ingestion
+    // Protocol stage 0.4: stored and counted, never applied).
+    int skipped_visual_tensors = 0;
+    // Second NVFP4 plane placement written by the conversion, as recorded in
+    // model.index.json: "attn+mlp" when the residual plane was requested,
+    // "none" for a 4-bit-only tree.
+    std::string residual = "attn+mlp";
     VramProfile vram;
     std::string error_msg;
+};
+
+// Per-checkpoint conversion choices. The pipeline is the family's; these are the
+// two things that legitimately differ between the members it serves.
+struct GemmaConvertOptions {
+    // Second NVFP4 plane carrying the residual w - dequant(base) on the
+    // attention projections and the dense MLP (decoded as one more GEMV with
+    // acc=true: ~8 effective bits for 2x the bytes). It DOUBLES those tensors'
+    // bytes, so it is a measured per-checkpoint decision, not a constant;
+    // today's default keeps the shipped 26B tree's layout.
+    bool residual_plane = true;
+    // Name written to model.index.json's "model" field — the provenance of the
+    // converted tree. Empty means "the checkpoint's own directory name".
+    std::string model_name;
 };
 
 // Parses text_config out of <input>/config.json. Mandatory file; hard error_msg.
 GemmaTopology load_gemma_topology(const std::string &config_path);
 
-// Writes <output_root>/logestix/model.index.json ("format": "logestix-gemma").
+// Writes <output_root>/model.index.json (format "logestix-gemma": layout 2,
+// per-layer geometry, the residual-plane placement and the counted ballast).
 arrow::Status WriteGemmaModelIndex(const std::string &output_root,
                                    const GemmaTopology &top);
 
-// Full conversion pipeline (protocol stage 1): safetensors -> GLM-style
-// layout (pinned/global.arrow + pinned/layer_N.arrow raw BF16/F32; routed
-// experts NVFP4-packed one-file-per-expert under logestix/experts).
+// Full conversion pipeline (protocol stage 1): safetensors -> the family layout
+// (pinned/global.arrow + pinned/layer_N.arrow holding NVFP4 triples and raw
+// BF16/F32 tensors; routed experts NVFP4-packed one file per expert under
+// experts/).
 arrow::Status ConvertGemmaModel(const std::string &input_path,
-                                const std::string &output_root);
+                                const std::string &output_root,
+                                const GemmaConvertOptions &opts = {});
 
 } // namespace gemma
 } // namespace lsxcommon

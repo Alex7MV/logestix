@@ -792,6 +792,13 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         // shared target.
         {"medgemma-2-e4b-it",
          {"test_gemma_tool_framing", "test_gemma_prompt_framing"}},
+        // medgemma-2-26B-A4B-it ships a chat_template.jinja BYTE-IDENTICAL to
+        // gemma-4-26B-A4B-it's (sha256 compared at stage 0), so the shared gemma
+        // codec target proves its native render+parse round-trip, and its
+        // generation frame is the FAMILY one (the empty thinking channel IS
+        // appended) — the opposite of the E4B row above, which is why the frame
+        // is a property of the checkpoint and each row names its own proof.
+        {"medgemma-2-26b-a4b-it", {"test_gemma_tool_framing"}},
         {"kimi-k2.7-code", {"test_kimi_tool_framing"}},
         {"ornith-1.5-35b-a3b", {"test_qwen_tool_framing"}},
         {"phi-4", {"test_phi_tool_framing"}},

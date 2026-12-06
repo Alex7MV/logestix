@@ -17,6 +17,8 @@
 #include <lsxcommon/prompt_framing.h>
 #include <lsxcommon/tokenizer.h>
 
+#include "test_manifest_query_root.h"
+
 namespace fs = std::filesystem;
 
 namespace {
@@ -220,6 +222,68 @@ TEST_CASE("medgemma-2 framing encodes without a thinking channel",
         if (id == channel) family_has_channel = true;
     CHECK(family_has_channel);
     CHECK(family_ids.size() > ids.size());
+
+    f.db = lsxcommon::ArrowTokenizerDb{};
+    fs::remove_all(f.pinned);
+}
+
+TEST_CASE("medgemma-2-26B uses the FAMILY frame, pinned against its own tokenizer",
+          "[gemma][framing]")
+{
+    // The two medgemma checkpoints disagree about the generation prompt, so the
+    // verdict has to be measured per checkpoint rather than inherited from the
+    // "medgemma" name. This member's chat_template.jinja is byte-identical to
+    // gemma-4-26B-A4B-it's: `add_generation_prompt` DOES append
+    // `<|channel>thought\n<channel|>` when thinking is off, so the family
+    // descriptor is the frame the engine must serve (the E4B's channel-free
+    // render would be a different prompt).
+    //
+    // Proven on the REAL tokenizer, with the same framing call the model uses:
+    // the framed ids must end in the channel sentinels, and the frame must equal
+    // what the checkpoint's own template+tokenizer produce for the same prompt
+    // (the tokenizer-only MCP capture recorded exactly those ids).
+    const auto dir = manifest_query::SourceDirFor("medgemma-2-26b-a4b-it");
+    if (dir.empty()) SKIP("medgemma-2-26b-a4b-it has no manifest row");
+    const auto tok_json = dir / "tokenizer.json";
+    if (!fs::exists(tok_json))
+        SKIP("no checkpoint tokenizer at " + tok_json.string());
+
+    DbFiles f = BuildDb("gemma4_framing_med2", tok_json.string());
+    const auto lookup = [&](const char *s) {
+        return lsxcommon::arrow_tokenizer_lookup(f.db, s, std::strlen(s));
+    };
+    const int32_t channel = lookup("<|channel>");
+    const int32_t channel_end = lookup("<channel|>");
+    const int32_t turn = lookup("<|turn>");
+    const int32_t model_tok = lookup("model");
+    REQUIRE(channel >= 0);
+    REQUIRE(channel_end >= 0);
+    REQUIRE(turn >= 0);
+    REQUIRE(model_tok >= 0);
+
+    std::vector<int32_t> ids;
+    REQUIRE(lsxcommon::gemma::BuildPromptInputIds(
+        f.db, "The capital of France is", ids));
+    REQUIRE(ids.size() > 9);
+    // BOS-led turn frame, ending with the empty thinking channel.
+    REQUIRE(ids.front() == f.db.bos_id);
+    REQUIRE(ids[1] == turn);
+    REQUIRE(ids[ids.size() - 7] == turn);
+    REQUIRE(ids[ids.size() - 6] == model_tok);
+    REQUIRE(ids[ids.size() - 5] == lookup("\n"));
+    REQUIRE(ids[ids.size() - 4] == channel);
+    REQUIRE(ids[ids.size() - 2] == lookup("\n"));
+    REQUIRE(ids[ids.size() - 1] == channel_end);
+
+    // The E4B descriptor on the SAME tokenizer produces a SHORTER frame without
+    // the channel — i.e. the distinction is a property of the descriptor, and
+    // pointing this checkpoint at it would silently change its prompt.
+    std::vector<int32_t> e4b_ids;
+    REQUIRE(lsxcommon::gemma::BuildPromptInputIdsWith(
+        lsxcommon::gemma::kFramingE4B, f.db, "The capital of France is",
+        e4b_ids));
+    CHECK(e4b_ids.back() == lookup("\n"));
+    for (int32_t id : e4b_ids) CHECK(id != channel);
 
     f.db = lsxcommon::ArrowTokenizerDb{};
     fs::remove_all(f.pinned);

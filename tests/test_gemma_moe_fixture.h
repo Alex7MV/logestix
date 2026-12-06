@@ -9,6 +9,7 @@
 
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_join.h>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -58,17 +59,6 @@ inline const GemmaTestConfig &TestCfg()
     return cfg;
 }
 
-inline std::vector<uint8_t> MakeBf16(int64_t n)
-{
-    std::vector<uint8_t> out(static_cast<size_t>(n) * 2);
-    for (int64_t i = 0; i < n; ++i) {
-        uint16_t bits = static_cast<uint16_t>((i * 2654435761u) % 65536);
-        out[static_cast<size_t>(i) * 2 + 0] = static_cast<uint8_t>(bits & 0xff);
-        out[static_cast<size_t>(i) * 2 + 1] = static_cast<uint8_t>(bits >> 8);
-    }
-    return out;
-}
-
 inline std::vector<uint8_t> MakeF32Values(
     int64_t n, const std::function<float(int64_t)> &pattern)
 {
@@ -97,6 +87,29 @@ inline std::vector<uint8_t> MakeBf16Values(
             static_cast<uint8_t>(bits >> 8);
     }
     return out;
+}
+
+// Deterministic BF16 payload (bounded, finite — see below).
+//
+// These used to be raw pseudo-random 16-bit patterns, which are finite but
+// astronomically scaled (0.0, 1.1e35, -1.8e31, 2.8e27, ...). That is fine for a
+// shape/plumbing fixture and fatal for a DECODE probe: an RMSNorm weight of
+// magnitude 1e35 drives x^2 past FLT_MAX two layers later, the logits become
+// NaN, argmax returns its -1 sentinel and -1 then indexes the embedding table
+// one row before its base (an out-of-bounds read that poisons the CUDA context
+// for the rest of the binary — OPEN_TASKS A3.7 filed the symptom).
+//
+// So the pattern below is BOUNDED and smooth instead: deterministic, no NaN/Inf,
+// |v| <= ~1.0, and distinguishable per index so a wrong-row or wrong-tensor
+// gather is still visible. The quantizer's block scales and the RMSNorm
+// denominators both stay inside float range, which is what makes the synthetic
+// convert -> load -> decode path a numeric probe rather than a NaN pump.
+inline std::vector<uint8_t> MakeBf16(int64_t n)
+{
+    return MakeBf16Values(n, [](int64_t i) {
+        return 0.5f * std::sin(0.13f * static_cast<float>(i)) +
+               0.25f * std::cos(0.71f * static_cast<float>(i));
+    });
 }
 
 struct FakeTensor {

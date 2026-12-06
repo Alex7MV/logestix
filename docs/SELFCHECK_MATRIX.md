@@ -32,6 +32,15 @@ byte-exact** — the third row wired to the MCP gate; its FSI-02 red is a SOURCE
 the source itself prefers `1` over `Rate` at the fork by 0.556 logits — see
 `docs/model-reports/2026-11-28-Gemma-4-12B-IT.md`),
 extended **2026-11-29** (Cosmos3-Edge, the text/Reasoner tower of an omni-modal checkpoint, ingested as a bf16 artifact on a Jetson Orin NX 16 GB / sm_87 — no FP4 on that silicon, so the bf16 profile is a hardware requirement, not a preference),
+extended **2026-12-06** (**medgemma-2-26B-A4B-it**: the gemma-4-26B MoE tower
+under its own medical row — same geometry, its own passport. SelfCheck Paris ×3
+`603e69a5ecf42d05`, MCP 3/3 byte-exact, CODE 3/3, DET 3/3 deterministic,
+**FSI 2/3**. Its FSI-02 red is NOT a tie like the 12B's: at the 261-token fork the
+source prefers `Rate` by **+4.375** logits while the engine substitutes the
+numbers, and four measurements place the remaining error on the routed-expert
+plane — see `docs/model-reports/2026-12-06-MedGemma-2-26B-A4B-IT.md` and
+`docs/open-tasks/live/models/medgemma-2-26b-a4b-it.md` `M2`. **121.50 t/s** auto /
+124.10 bit-exact, ~2.29 GB pinned + 16 GiB expert store),
 re-measured **2026-11-28** (**phi-4** and **qwen3.5-9b** — the two bootstrap
 artifacts of the hardware-native codec contract, after every converted tree in the
 vault was deleted on 2026-11-27). Both were converted from their real checkpoints
@@ -129,6 +138,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | **gemma-4-31b-it** | PASS | **2/3** (FSI-01) | 3/3 | 3/3 | — |
 | **gemma-4-12b-it** | PASS (x3, `31d7a1672d89ccdc`) | **2/3** (FSI-02) | 3/3 | 3/3 | 3/3 |
 | **medgemma-2-e4b-it** | PASS (x3, `64ba77f179be0934`) | 3/3 | 3/3 | **2/3** (DET-02) | 3/3 |
+| **medgemma-2-26b-a4b-it** | PASS (x3, `603e69a5ecf42d05`, framed) | **2/3** (FSI-02) | 3/3 | 3/3 | 3/3 (exact) |
 | **mellum2-12b-a2.5b-thinking** | PASS (x3, `6554bd3ed7f0d227`) | 3/3 | 3/3 | 3/3 | 3/3 |
 | granite-4.2-30b | PASS | 3/3 | 3/3 | 3/3 | — |
 | ornith-1.5-35b-a3b | PASS | 3/3 | 3/3 | 3/3 | — |

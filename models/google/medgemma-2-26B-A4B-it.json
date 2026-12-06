@@ -1,0 +1,162 @@
+{
+  "model_type": "medgemma-2-26b-a4b-it",
+  "display_name": "medgemma-2-26B-A4B-it",
+  "family": "gemma",
+  "variant": "med2",
+  "model_class": "Gemma4_Med2_26BA4BModel",
+  "model_header": "gemma_moe_med2_model.h",
+  "passport": "libs/lsxcommon/include/lsxcommon/gemma_moe_med2_constants.h",
+  "namespace": "lsxcommon::gemma_med2::frozen",
+  "format_tag": "",
+  "forge_flag": "--gemma4",
+  "tokenizer_kind": 11,
+  "vault": {
+    "org": "google",
+    "dir": "medgemma-2-26B-A4B-it",
+    "env": "LSX_TEST_MEDGEMMA_2_26B_A4B_IT_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "built",
+      "artifact": {
+        "sha256": "d09f7e7a6008ee4e2fd21e6615d92aef3390f3c1641ccb6f9a1faf26e9f0e342",
+        "bytes": 510920,
+        "tree_bytes": 15191937348,
+        "planes": 3874,
+        "store": "google/medgemma-2-26B-A4B-it/nvfp4"
+      },
+      "codecs": [
+        "bf16",
+        "nvfp4"
+      ],
+      "codec_mask": 34,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 818,
+          "text": "The capital of France is **Paris**.",
+          "logits_hash": "603e69a5ecf42d05",
+          "date": "2026-12-06"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-06"
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-06"
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "runs": "3",
+          "date": "2026-12-06"
+        },
+        "fsi": {
+          "result": "fail",
+          "cases": "2/3",
+          "failed": "FSI-TEST-02",
+          "cause": "engine-vs-source divergence in the BODY, not a tie: the prompt asks for the equation using the provided variable names and the source answers symbolically. Teacher-forced at the 261-token fork (bf16 source, transformers 5.15.1) the source prefers 'Rate' (21796) at 26.875 over '1' (236770) at 22.5, a +4.375 margin, while the engine emits the numeric form. Localised by measurement: the artifact's records decode at base relL2 0.095 / base+res 0.0086 (q/o/gate_proj, sliding and full layers), the routed experts at 0.0949 with w1/w3 unswapped, and the 4-bit head reproduces the source's answer given the source's own hidden state (Rate 26.803 vs 1 22.336). Recovering the engine's final hidden state from its logit row (control exact, cos 1.000000) gives cos 0.9475 against the source, so the remaining 4-bit plane -- the routed experts, which carry no residual -- owns the fork. Fixing it needs an ExpertStore entry-layout change (the entry is static_assert-ed <=128 bytes) plus a 2x expert read per token, i.e. infrastructure work with a measured t/s cost.",
+          "date": "2026-12-06"
+        }
+      },
+      "notes": "Measured 2026-12-06 on RTX 5090 (linux-release-znver4-aocc, canonical 2048-token essay protocol): 121.50 t/s auto / 124.10 t/s bit-exact, TTFT 141.87/123.01 ms, 346.63/356.81 W avg, 853/836 power samples; 2289566328 B pinned + a 16 GiB pinned expert store."
+    }
+  },
+  "lifecycle_tu": [
+    "gemma_moe_med2_model.cpp",
+    "gemma_base_model.cpp",
+    "gemma_moe_inference.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_gemma_moe_med2_convert"
+    ],
+    "load": [
+      "test_gemma_moe_loader"
+    ],
+    "model": [
+      "test_gemma_moe_med2_model",
+      "test_gemma_prompt_framing",
+      "test_gemma_tool_framing"
+    ],
+    "kernels": [
+      "test_gemma_moe_norm",
+      "test_gemma_moe_rotary",
+      "test_gemma_moe_attn",
+      "test_gemma_moe_moe"
+    ],
+    "selfcheck": [
+      "test_gemma_moe_med2_selfcheck"
+    ],
+    "fsi": [
+      "test_gemma_moe_med2_fsi_selfcheck"
+    ],
+    "code": [
+      "test_gemma_moe_med2_code_selfcheck"
+    ],
+    "det": [
+      "test_gemma_moe_med2_det_selfcheck"
+    ],
+    "mcp": [
+      "test_gemma_moe_med2_mcp_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_medgemma_2_26b_a4b_it"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_medgemma_2_26b_a4b_it",
+    "timeout": 1800
+  },
+  "target_overrides": {
+    "test_gemma_moe_med2_convert": {
+      "env": []
+    },
+    "test_gemma_moe_med2_model": {
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_gemma_moe_med2_selfcheck": {
+      "form": "selfcheck"
+    },
+    "test_gemma_moe_med2_fsi_selfcheck": {
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_gemma_moe_med2_code_selfcheck": {
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_gemma_moe_med2_det_selfcheck": {
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_gemma_moe_med2_mcp_selfcheck": {
+      "form": "parity",
+      "kind": "mcp"
+    }
+  },
+  "tool_roundtrip": true,
+  "auto_path_determinism": false,
+  "cooperative_cancel": true,
+  "golden_debt": {},
+  "report": "docs/model-reports/2026-12-06-MedGemma-2-26B-A4B-IT.md",
+  "notes": "Gemma-4 MoE 'medgemma-2' variant: 30 layers, 2816 wide, 128 experts top-8, 1024 sliding window, 5 full layers; vision tower (356 tensors) stripped and counted. Shares gemma-4-26B's tower geometry with its own passport; the family's test_gemma_moe_model is not claimed (A3.15).",
+  "selfcheck_max_gen": 2,
+  "selfcheck_bit_exact": false,
+  "selfcheck_frame_prompt": true,
+  "convert_residual_plane": true,
+  "source_class": {
+    "model_type": "gemma4",
+    "architectures": "Gemma4ForConditionalGeneration"
+  }
+}

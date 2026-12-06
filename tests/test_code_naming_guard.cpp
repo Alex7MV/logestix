@@ -26,7 +26,7 @@ std::regex SchemeRegex()
 {
     const std::string fam    = "(?:glm|qwen|gemma|kimi|deepseek|nemotron|gigachat|ornith|granite|mimo|phi|dory|alice|xing|mistral|minimax|hy|flint|ling|beam|step|inkling|muse|cosmos|mellum)";
     const std::string type   = "(?:moe|dense)";
-    const std::string var    = "(?:27b|12b|31b|37b|708b|8b|e4b|flash|36|v41|pro|nvfp4|switch|simulmt|large4|k3|ultra|base|loop|varloop|1017|v4|omni)";
+    const std::string var    = "(?:27b|12b|31b|37b|708b|8b|e4b|med2|flash|36|v41|pro|nvfp4|switch|simulmt|large4|k3|ultra|base|loop|varloop|1017|v4|omni)";
     const std::string subsys = "(?:attn|csa|head|moe|pipeline|exp|indexer)";
     const std::string tail   =
         "(?:convert"
@@ -384,6 +384,19 @@ TEST_CASE("naming guard accepts nemotron_moe_nvfp4_* stems", "[naming][guard]")
     CHECK(m("nemotron_moe_nvfp4_load"));
     CHECK(m("nemotron_moe_nvfp4_dequant"));
     CHECK(m("nemotron_moe_nvfp4_model"));
+}
+
+TEST_CASE("naming guard accepts gemma_moe_med2_* stems", "[naming][guard]")
+{
+    // medgemma-2-26B-A4B-it: the gemma MoE tower under its own registered row.
+    // The `med2` variant slot is what keeps its passport and class distinguishable
+    // from gemma-4-26b-a4b-it's `gemma_moe_*` files in a grep.
+    auto m = [](const std::string &s) {
+        return std::regex_match(s, SchemeRegex());
+    };
+    CHECK(m("gemma_moe_med2_constants"));
+    CHECK(m("gemma_moe_med2_model"));
+    CHECK(m("gemma_moe_med2_convert"));
 }
 
 TEST_CASE("naming guard accepts granite_dense_* stems", "[naming][guard]")

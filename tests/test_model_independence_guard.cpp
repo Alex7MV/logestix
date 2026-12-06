@@ -175,6 +175,13 @@ TEST_CASE("each passport defines its geometry in its own namespace or class",
          "namespace frozen {"},
         {"../include/lsxcommon/gemma_dense_e4b_constants.h",
          "namespace frozen {"},
+        // medgemma-2-26B-A4B-it: the gemma-4-26B MoE tower under its own
+        // medical row. Same numbers as the sibling by measurement, re-declared
+        // because one namespace per registered model is the invariant (the
+        // nemotron BF16/NVFP4 pair is the precedent) — and the two are pinned
+        // against each other in tests/test_gemma_moe_med2_model.cpp.
+        {"../include/lsxcommon/gemma_moe_med2_constants.h",
+         "namespace gemma_med2 {"},
         {"../include/lsxcommon/kimi_moe_load.h", "namespace kimi {"},
         {"qwen_moe_constants.h", "namespace frozen {"},
         {"qwen_moe_exp_constants.h", "namespace frozen {"},

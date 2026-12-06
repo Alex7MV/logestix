@@ -22,6 +22,7 @@
 #include <absl/container/flat_hash_set.h>
 #include <absl/strings/numbers.h>
 #include <absl/strings/str_cat.h>
+#include <absl/strings/str_join.h>
 
 namespace lsxcommon {
 namespace gemma {
@@ -52,6 +53,19 @@ std::regex &re_linear(const std::string &suffix)
     if (it == cache.end())
         it = cache.emplace(suffix, std::regex(pat)).first;
     return it->second;
+}
+
+// VramTensorPolicy takes plain function pointers (it is NVCC-safe by
+// construction), so the residual-plane predicate cannot capture the conversion
+// knob: it is one function, and the caller hands `nullptr` when the conversion
+// wrote no second plane.
+bool HasGemmaResidualPlane(const std::string &name)
+{
+    auto k = classify_gemma_tensor(name).kind;
+    return k == TensorKind::AttnQ || k == TensorKind::AttnK ||
+           k == TensorKind::AttnV || k == TensorKind::AttnO ||
+           k == TensorKind::MlpGate || k == TensorKind::MlpUp ||
+           k == TensorKind::MlpDown;
 }
 
 } // namespace
@@ -332,10 +346,11 @@ arrow::Status WriteGemmaModelIndex(const std::string &output_root,
     std::ostringstream j;
     j << "{\n"
       << "  \"layout\": 2,\n"
-      << "  \"model\": \"gemma-4-26B-A4B-it\",\n"
+      << "  \"model\": \"" << top.model_name << "\",\n"
       // No codec keys (design §2.4.3 rule 5): artifact.fb owns the map.
-      << "  \"residual\": \"attn+mlp\",\n"
-      << "  \"num_layers\": " << top.num_layers
+      << "  \"residual\": \"" << top.residual << "\",\n"
+      << "  \"skipped_visual_tensors\": " << top.skipped_visual_tensors
+      << ",\n  \"num_layers\": " << top.num_layers
       << ",\n  \"layer_types\": [";
     for (size_t i = 0; i < top.layer_types.size(); ++i) {
         if (i) j << ",";
@@ -380,7 +395,8 @@ arrow::Status WriteGemmaModelIndex(const std::string &output_root,
 // ── Converter ───────────────────────────────────────────────────────────────
 
 arrow::Status ConvertGemmaModel(const std::string &input_path,
-                                const std::string &output_root)
+                                const std::string &output_root,
+                                const GemmaConvertOptions &opts)
 {
     namespace fs = std::filesystem;
 
@@ -411,6 +427,13 @@ arrow::Status ConvertGemmaModel(const std::string &input_path,
 
     GemmaTopology top;
     top.num_layers = max_layer + 1;
+    // Provenance: the caller's name (the manifest row's model directory) wins;
+    // otherwise the checkpoint's own leaf. Never a sibling's literal.
+    top.model_name =
+        !opts.model_name.empty()
+            ? opts.model_name
+            : fs::path(input_path).filename().string();
+    top.residual = opts.residual_plane ? "attn+mlp" : "none";
 
     // Config.json is mandatory and authoritative.
     auto cfg_path = fs::path(input_path) / "config.json";
@@ -466,15 +489,33 @@ arrow::Status ConvertGemmaModel(const std::string &input_path,
 
     auto expected = generate_gemma_expected_names(top);
     std::vector<std::string> present_names;
+    std::vector<std::string> unclassified;
     absl::flat_hash_set<int> present_layers;
     for (auto &shard : model.shards)
         for (auto &t : shard.tensors) {
             auto p = classify_gemma_tensor(t.name);
-            if (p.kind == TensorKind::Unknown || p.kind == TensorKind::Visual)
+            if (p.kind == TensorKind::Unknown) {
+                // Stage 0.4: a tensor the classifier does not know is an ERROR,
+                // not a skip. Dropping it silently produces a tree that loads and
+                // answers wrong, and the checkpoint's inventory is the only place
+                // the omission could ever have been visible.
+                unclassified.push_back(t.name);
                 continue;
+            }
+            if (p.kind == TensorKind::Visual) {
+                // Multimodal ballast: stored and COUNTED, never applied.
+                ++top.skipped_visual_tensors;
+                continue;
+            }
             present_names.push_back(t.name);
             if (p.layer >= 0) present_layers.insert(p.layer);
         }
+    if (!unclassified.empty()) {
+        std::sort(unclassified.begin(), unclassified.end());
+        return arrow::Status::Invalid(
+            "unclassified tensor(s) — the gemma converter refuses to drop them: ",
+            absl::StrJoin(unclassified, ", "));
+    }
     ARROW_RETURN_NOT_OK(
         integrity::CheckTensorCoverage(expected, present_names, "gemma"));
     ARROW_RETURN_NOT_OK(
@@ -500,9 +541,16 @@ arrow::Status ConvertGemmaModel(const std::string &input_path,
     }));
 
     // NVFP4 record helpers: dense weights are emitted as a triple of pinned
-    // records (<name>.packed E2M1 nibbles | <name>.scales uint8 per 16 elems |
+    // records (<name>.packed E2M1 nibbles | <name>.scales E4M3 per 16 elems |
     // <name>.global_scale F32). The loader detects the triple and uploads
     // LsxNvfp4Weight instead of the raw BF16 tensor.
+    //
+    // Each record NAMES its codec. Verifier rule D1 rejects `U8` on a weight
+    // plane, and the artifact scan runs before anything is published: a tree
+    // written with the retired ambiguous spelling was quantised on the GPU for
+    // minutes and then thrown away with "the converted tree is not a valid
+    // artifact" (OPEN_TASKS `M1`; the dense gemma converters already spelled it
+    // this way).
     auto quantize_bf16_to_nvfp4 =
         [](const std::vector<uint8_t> &raw, const std::vector<int64_t> &shape,
            std::vector<uint8_t> &packed, std::vector<uint8_t> &scales,
@@ -518,11 +566,13 @@ arrow::Status ConvertGemmaModel(const std::string &input_path,
            std::vector<TensorRecord> &dst) {
             TensorRecord pk, sc, gs;
             pk.name = base + ".packed";
-            pk.dtype = "U8";
+            pk.dtype = "NVFP4";
             pk.shape = shape;
             pk.data = packed;
             sc.name = base + ".scales";
-            sc.dtype = "U8";
+            // E4M3 block scales: a companion plane (no codec bit of its own),
+            // named for what it is rather than as bytes.
+            sc.dtype = "F8_E4M3";
             sc.shape = shape;
             sc.data = scales;
             gs.name = base + ".global_scale";
@@ -621,13 +671,16 @@ arrow::Status ConvertGemmaModel(const std::string &input_path,
                 append_nvfp4_records(t.name, packed, scales, gs, r.shape,
                                      raw_by_layer[p.layer]);
                 total_pinned += 3;  // packed + scales + global_scale records
+                if (!opts.residual_plane) continue;
                 // Second plane: the residual w - dequant(base), decoded as one
                 // more GEMV with acc=true (~8 bits for 2x the bytes, no new
                 // codec). Attn + dense MLP only: an offline recipe ablation
                 // (2026-10-24) cleared every gemma-4-26b FSI/CODE flip with
                 // these at 8 bits and the routed experts at 4, and the experts
                 // are what the decode streams, so upgrading them would cost
-                // t/s for nothing measured.
+                // t/s for nothing measured. Whether a member asks for the plane
+                // at all is `GemmaConvertOptions::residual_plane` — it doubles
+                // those tensors' bytes.
                 std::vector<uint8_t> rp, rs;
                 float rgs = 1.0f;
                 if (!gpu::quantize_residual_tensor_gpu(
@@ -751,30 +804,35 @@ arrow::Status ConvertGemmaModel(const std::string &input_path,
 
         std::vector<VramTensorInfo> vram_inventory;
         for (const auto &shard : model.shards)
-            for (const auto &t : shard.tensors)
+            for (const auto &t : shard.tensors) {
+                // Ballast is counted as a tensor, never as residency: a vision
+                // tower the converter drops must not inflate the VRAM profile
+                // the runtime plans its expert cache from.
+                if (classify_gemma_tensor(t.name).kind == TensorKind::Visual)
+                    continue;
                 vram_inventory.push_back({t.name, t.numel(), t.byte_size()});
+            }
 
-        top.vram = EstimateVram(vram_inventory,
-            {+[](const std::string &n) {
-                 return gemma_tensor_is_nvfp4(
-                     classify_gemma_tensor(n).kind);
-             },
-             +[](const std::string &n) -> VramTensorClass {
-                 auto k = classify_gemma_tensor(n).kind;
-                 return (k == TensorKind::ExpertsGateUp ||
-                         k == TensorKind::ExpertsDown)
-                            ? VramTensorClass::RoutedExpert
-                            : VramTensorClass::Resident;
-             },
-             // attn + dense MLP carry the residual plane (experts do not).
-             +[](const std::string &n) {
-                 auto k = classify_gemma_tensor(n).kind;
-                 return k == TensorKind::AttnQ || k == TensorKind::AttnK ||
-                        k == TensorKind::AttnV || k == TensorKind::AttnO ||
-                        k == TensorKind::MlpGate || k == TensorKind::MlpUp ||
-                        k == TensorKind::MlpDown;
-             }},
-            vg);
+        // Function pointers, not std::function (VramTensorPolicy is
+        // NVCC-safe by construction), so the residual predicate is selected
+        // between two file-scope functions instead of capturing the knob.
+        VramTensorPolicy policy{
+            +[](const std::string &n) {
+                return gemma_tensor_is_nvfp4(classify_gemma_tensor(n).kind);
+            },
+            +[](const std::string &n) -> VramTensorClass {
+                auto k = classify_gemma_tensor(n).kind;
+                return (k == TensorKind::ExpertsGateUp ||
+                        k == TensorKind::ExpertsDown)
+                           ? VramTensorClass::RoutedExpert
+                           : VramTensorClass::Resident;
+            },
+            /*is_int8=*/nullptr,
+            // attn + dense MLP carry the residual plane (experts do not) —
+            // only when this conversion wrote one.
+            opts.residual_plane ? &HasGemmaResidualPlane : nullptr,
+        };
+        top.vram = EstimateVram(vram_inventory, policy, vg);
         spdlog::info("VRAM profile: min={} optimal={} max={} (ctx={})",
                      FormatBytesHuman(top.vram.min_bytes),
                      FormatBytesHuman(top.vram.optimal_bytes),
