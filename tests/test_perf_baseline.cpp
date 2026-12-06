@@ -75,6 +75,18 @@ const PerfModel kGemma12B = {
     "Write a detailed long essay about the history of computing, from "
     "Babbage to modern GPUs.",
     2048};
+// medgemma-2-E4B-it (Gemma-4 "E4B" dense variant): the same 2048-token essay
+// protocol. Two mechanisms make its number interesting rather than merely
+// scaled: the PLE block adds two small GEMVs per layer (hidden<->256), and the
+// 18 KV-shared layers skip their k/v projections entirely, so the resident
+// bytes are ~4.2 GB at 4 bits while the per-token read is 24/42 of the
+// projections' share. Comparing it against the 12B's 59.85 t/s is only
+// meaningful at the same max_gen/prompt pair.
+const PerfModel kMedgemmaE4B = {
+    "medgemma-2-e4b-it",
+    "Write a detailed long essay about the history of computing, from "
+    "Babbage to modern GPUs.",
+    2048};
 const PerfModel kGlmFlash = {
     "glm-5.3-flash", "The capital of France is", 2048};
 // glm-5.2 and qwen3.5-9b are registered but not present in the local vault:
@@ -659,6 +671,11 @@ TEST_CASE("perf baseline: gemma-4-31b-it", "[perf]")
 TEST_CASE("perf baseline: gemma-4-12b-it", "[perf]")
 {
     RunPerfModel(kGemma12B);
+}
+
+TEST_CASE("perf baseline: medgemma-2-e4b-it", "[perf]")
+{
+    RunPerfModel(kMedgemmaE4B);
 }
 
 TEST_CASE("perf baseline: glm-5.3-flash", "[perf]")

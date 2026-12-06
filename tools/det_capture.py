@@ -22,6 +22,12 @@ OVERRIDES = {
     # text-tower subset. AutoModelForCausalLM has no mapping for
     # Gemma4UnifiedForConditionalGeneration, hence the dedicated loader.
     "gemma-4-12b-it": {"loader": "gemma4_unified", "device_map": "auto"},
+    # medgemma-2-E4B-it (`gemma4` conditional generation): the 8B bf16 tree fits
+    # the card. Its generation prompt DIFFERS from the rest of the family — no
+    # default `<|channel>thought\n<channel|>` — and the engine serves that
+    # render (gemma::kFramingE4B), so the oracle pins it and verifies it against
+    # the checkpoint's own template before any golden is written.
+    "medgemma-2-e4b-it": {"loader": "medgemma2", "device_map": "auto"},
 
     # Muse-Glimmer-30B: text-tower-only CPU oracle (the 59.5 GB BF16 multimodal
     # tree does not fit the card); reasoning model, ignore_eos for the answer.
@@ -649,6 +655,17 @@ def capture(model, model_type, out, max_new_tokens, device_map=None):
         # No capture-side framing facts: the family template and the tokenizer
         # are byte-identical to the 31B's, so the golden is the plain render.
         opts.update(gemma4_unified_oracle.capture_opts())
+        print("device:", next(lm.parameters()).device, file=sys.stderr)
+    elif opts.get("loader") == "medgemma2":
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import medgemma2_oracle
+        # The checkpoint's own template must still render the frame the engine
+        # serves (no default thinking channel); refuse to capture otherwise.
+        rendered = medgemma2_oracle.verify_generation_prompt(model, tok)
+        print("generation prompt:", repr(rendered.split("<|turn>model")[-1]),
+              file=sys.stderr)
+        lm = medgemma2_oracle.load(model, opts.get("device_map"))
+        opts.update(medgemma2_oracle.capture_opts())
         print("device:", next(lm.parameters()).device, file=sys.stderr)
     elif opts.get("loader") == "muse_text":
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

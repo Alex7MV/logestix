@@ -128,6 +128,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | **gemma-4-26b-a4b-it** | PASS | 3/3 | 3/3 | 3/3 | — |
 | **gemma-4-31b-it** | PASS | **2/3** (FSI-01) | 3/3 | 3/3 | — |
 | **gemma-4-12b-it** | PASS (x3, `31d7a1672d89ccdc`) | **2/3** (FSI-02) | 3/3 | 3/3 | 3/3 |
+| **medgemma-2-e4b-it** | PASS (x3, `64ba77f179be0934`) | 3/3 | 3/3 | **2/3** (DET-02) | 3/3 |
 | **mellum2-12b-a2.5b-thinking** | PASS (x3, `6554bd3ed7f0d227`) | 3/3 | 3/3 | 3/3 | 3/3 |
 | granite-4.2-30b | PASS | 3/3 | 3/3 | 3/3 | — |
 | ornith-1.5-35b-a3b | PASS | 3/3 | 3/3 | 3/3 | — |
