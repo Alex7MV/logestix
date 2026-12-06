@@ -51,6 +51,17 @@ struct GemmaDenseTopology {
     int head_dim = 0;                     // sliding layers
     int global_head_dim = 0;              // full-attention layers
     int sliding_window = 0;
+    // Per-Layer Embeddings (gemma-4 "E4B" variant): the packed table is
+    // [vocab_size_per_layer_input, num_layers * hidden_size_per_layer_input].
+    // 0 means "this checkpoint has no PLE", which is the 31B/12B case.
+    int hidden_size_per_layer_input = 0;
+    int vocab_size_per_layer_input = 0;
+    // The last N layers ship no k_proj / v_proj / k_norm and reuse the
+    // full-length K/V of the last non-shared layer of their own type.
+    int num_kv_shared_layers = 0;
+    // gemma-4-31B/12B tie V to K on the full-attention layers; the E4B variant
+    // does not. Read as data so neither branch is a guess.
+    bool attention_k_eq_v = true;
     float rms_norm_eps = 1e-6f;
     float rope_theta_sliding = 10000.0f;
     float rope_theta_full = 1000000.0f;
@@ -64,6 +75,11 @@ struct GemmaDenseTopology {
     // applied). Written to model.index.json so the stripped mass is auditable
     // after the checkpoint is gone.
     int skipped_visual_tensors = 0;
+    // Dead K/V weights of the KV-shared layers, stripped and counted. The real
+    // medgemma-2 checkpoint ships 18 x (k_proj, v_proj, k_norm) and upstream
+    // never applies them; the count keeps that mass auditable after the
+    // checkpoint is gone.
+    int skipped_shared_kv_tensors = 0;
     // The checkpoint this tree was converted from (the input directory's leaf).
     // NOT a hardcoded model card: an artifact that still says "gemma-4-31B-it"
     // cannot be told apart from the 31B tree by a reader.
@@ -101,6 +117,43 @@ struct GemmaDenseTopology {
                              : static_cast<double>(rope_theta_sliding);
     }
     int Window(int layer) const { return IsFull(layer) ? 0 : sliding_window; }
+
+    // True when this checkpoint carries Per-Layer Embeddings.
+    bool HasPle() const { return hidden_size_per_layer_input > 0; }
+    // First layer that shares another layer's K/V (== num_layers when the
+    // checkpoint has no KV sharing).
+    int FirstKvSharedLayer() const { return num_layers - num_kv_shared_layers; }
+    bool IsKvShared(int layer) const
+    {
+        return layer >= FirstKvSharedLayer() &&
+               layer < num_layers && FirstKvSharedLayer() >= 0 &&
+               num_kv_shared_layers > 0;
+    }
+    // The layer whose full-length K/V a KV-shared layer reuses: the LAST
+    // non-shared layer of the same layer type (upstream's
+    // `store_full_length_kv`). -1 when no such layer exists, which a loader
+    // must treat as an error rather than as "attend nothing".
+    int KvProducerLayer(int layer) const
+    {
+        if (layer < 0 || static_cast<size_t>(layer) >= layer_types.size())
+            return -1;
+        const std::string &want = layer_types[static_cast<size_t>(layer)];
+        int found = -1;
+        for (int l = 0; l < FirstKvSharedLayer(); ++l)
+            if (layer_types[static_cast<size_t>(l)] == want) found = l;
+        return found;
+    }
+    // The layer whose FULL-LENGTH K/V must be retained for the shared layers:
+    // true for the last non-shared layer of each present type.
+    bool StoresSharedKv(int layer) const
+    {
+        if (num_kv_shared_layers <= 0 || IsKvShared(layer)) return false;
+        if (layer < 0 || static_cast<size_t>(layer) >= layer_types.size())
+            return false;
+        for (int s = FirstKvSharedLayer(); s < num_layers; ++s)
+            if (KvProducerLayer(s) == layer) return true;
+        return false;
+    }
 };
 
 // ── The frozen expectations, as DATA ───────────────────────────────────────
@@ -138,6 +191,15 @@ struct GemmaDenseFrozen {
     float attention_scale = 1.0f;
     // 5:1 pattern: layer l is full_attention iff (l + 1) % period == 0.
     int full_layer_period = 0;
+    // ── Optional mechanisms, as data ───────────────────────────────────────
+    // Per-Layer Embeddings: 0 means "this checkpoint has none" (31B/12B).
+    int hidden_size_per_layer_input = 0;
+    // The last N layers reuse another layer's K/V: 0 means "no sharing".
+    int num_kv_shared_layers = 0;
+    // True when the full-attention layers tie V to K (31B/12B). The E4B
+    // variant sets it false, and a tree decoded with the wrong branch attends
+    // with the k projection where upstream used the v projection.
+    bool attention_k_eq_v = true;
 };
 
 // Non-empty when a REQUIRED geometry field is absent/zero. Called by both
@@ -147,7 +209,8 @@ struct GemmaDenseFrozen {
 // `sliding_window`/`max_position_embeddings` are deliberately NOT required —
 // a full-attention-only tree has no window, and the context length is not a
 // decode parameter.
-std::string ValidateGemmaDenseTopology(const GemmaDenseTopology &top);
+std::string ValidateGemmaDenseTopology(const GemmaDenseTopology &top,
+                                       bool kv_heads_derivable = false);
 
 // Empty when `top` is the tree `f` describes; otherwise every difference on its
 // own line (a re-converted tree that is wrong twice must not need two runs to

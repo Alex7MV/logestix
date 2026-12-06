@@ -101,6 +101,8 @@ bool parse_text_config(const std::string &json, GemmaDenseTopology &t)
         get_i(src, "total_pinned_tensors", t.total_pinned_tensors);
     t.skipped_visual_tensors =
         get_i(src, "skipped_visual_tensors", t.skipped_visual_tensors);
+    t.skipped_shared_kv_tensors = get_i(src, "skipped_shared_kv_tensors",
+                                       t.skipped_shared_kv_tensors);
     if (auto m = root["model"].get_string(); m.error() == simdjson::SUCCESS)
         t.model_name = std::string(m.value());
     else if (auto m2 = src["model"].get_string();
@@ -115,6 +117,20 @@ bool parse_text_config(const std::string &json, GemmaDenseTopology &t)
     t.head_dim = get_i(src, "head_dim", t.head_dim);
     t.global_head_dim = get_i(src, "global_head_dim", t.global_head_dim);
     t.sliding_window = get_i(src, "sliding_window", t.sliding_window);
+    // Per-Layer Embeddings (gemma-4 "E4B" variant) and KV sharing. Both default
+    // to 0, which is the 31B/12B shape: "absent" must mean "not in this
+    // checkpoint", never "a sibling's value".
+    t.hidden_size_per_layer_input =
+        get_i(src, "hidden_size_per_layer_input", t.hidden_size_per_layer_input);
+    t.vocab_size_per_layer_input =
+        get_i(src, "vocab_size_per_layer_input", t.vocab_size_per_layer_input);
+    t.num_kv_shared_layers =
+        get_i(src, "num_kv_shared_layers", t.num_kv_shared_layers);
+    {
+        bool b = false;
+        if (src["attention_k_eq_v"].get_bool().get(b) == simdjson::SUCCESS)
+            t.attention_k_eq_v = b;
+    }
     t.rms_norm_eps =
         static_cast<float>(get_d(src, "rms_norm_eps", t.rms_norm_eps));
     t.final_logit_softcapping = static_cast<float>(
@@ -198,9 +214,29 @@ bool parse_text_config(const std::string &json, GemmaDenseTopology &t)
     // serves several checkpoints, so the value a default would supply is
     // another size's. (The gate would refuse the tree at Load; failing here
     // instead saves the GPU pass.)
-    const std::string missing = ValidateGemmaDenseTopology(t);
+    //
+    // `num_global_key_value_heads` is the one field the CONVERTER may derive:
+    // medgemma-2-E4B ships it as `null`, and the k_proj row count of a
+    // full-attention layer states it unambiguously. The converter re-runs the
+    // strict gate after deriving, so a checkpoint where the shapes do not
+    // settle it still fails here.
+    const std::string missing = ValidateGemmaDenseTopology(t, true);
     if (!missing.empty()) {
         t.error_msg = "config.json is missing geometry: " + missing;
+        return false;
+    }
+    // PLE is all-or-nothing: a per-layer width without the packed table's
+    // vocabulary (or the reverse) is a config the loader cannot serve.
+    if ((t.hidden_size_per_layer_input > 0) !=
+        (t.vocab_size_per_layer_input > 0)) {
+        t.error_msg =
+            "config.json declares one PLE width and not the other "
+            "(hidden_size_per_layer_input / vocab_size_per_layer_input)";
+        return false;
+    }
+    if (t.num_kv_shared_layers < 0 || t.num_kv_shared_layers >= t.num_layers) {
+        t.error_msg = "config.json: num_kv_shared_layers must be in "
+                      "[0, num_hidden_layers)";
         return false;
     }
     return true;
@@ -211,28 +247,46 @@ std::vector<std::string> generate_expected_names(const GemmaDenseTopology &top)
     std::vector<std::string> expected;
     expected.push_back("model.language_model.embed_tokens.weight");
     expected.push_back("model.language_model.norm.weight");
+    // Per-Layer Embeddings are globals: the packed token-identity table, the
+    // context projection and the 256-wide norm over its output.
+    if (top.HasPle()) {
+        expected.push_back(
+            "model.language_model.embed_tokens_per_layer.weight");
+        expected.push_back(
+            "model.language_model.per_layer_model_projection.weight");
+        expected.push_back(
+            "model.language_model.per_layer_projection_norm.weight");
+    }
 
     for (int l = 0; l < top.num_layers; ++l) {
         const std::string base =
             absl::StrCat("model.language_model.layers.", l, ".");
         const bool full = top.IsFull(l);
+        // A KV-shared layer ships NO k_proj / v_proj / k_norm: its K/V comes
+        // from the last non-shared layer of its own type.
+        const bool shared = top.IsKvShared(l);
+        // `attention_k_eq_v` (31B/12B) ties V to K on the FULL layers only;
+        // the E4B variant sets it false and every layer owns a v_proj.
+        const bool tied_v = top.attention_k_eq_v && full;
         for (const char *s : {
                  "input_layernorm.weight",
                  "post_attention_layernorm.weight",
                  "pre_feedforward_layernorm.weight",
                  "post_feedforward_layernorm.weight",
                  "layer_scalar",
+                 // PLE triple: present on EVERY layer, shared ones included.
+                 top.HasPle() ? "per_layer_input_gate.weight" : nullptr,
+                 top.HasPle() ? "per_layer_projection.weight" : nullptr,
+                 top.HasPle() ? "post_per_layer_input_norm.weight" : nullptr,
                  "mlp.gate_proj.weight",
                  "mlp.up_proj.weight",
                  "mlp.down_proj.weight",
                  "self_attn.q_proj.weight",
-                 "self_attn.k_proj.weight",
-                 // Full-attention layers tie V to K (attention_k_eq_v): the
-                 // checkpoint ships no self_attn.v_proj for them.
-                 full ? nullptr : "self_attn.v_proj.weight",
+                 shared ? nullptr : "self_attn.k_proj.weight",
+                 (shared || tied_v) ? nullptr : "self_attn.v_proj.weight",
                  "self_attn.o_proj.weight",
                  "self_attn.q_norm.weight",
-                 "self_attn.k_norm.weight",
+                 shared ? nullptr : "self_attn.k_norm.weight",
              }) {
             if (s) expected.push_back(base + s);
         }
@@ -277,6 +331,13 @@ ParsedTensor classify_gemma_dense_tensor(const std::string &name)
         name.rfind("vision_tower.", 0) == 0 ||
         name.rfind("model.vision_embedder.", 0) == 0 ||
         name.rfind("vision_embedder.", 0) == 0 ||
+        // The `gemma4` conditional-generation wrapper (medgemma-2) ships the
+        // FULL audio Conformer tower as well. Match on the prefix, not on
+        // `.weight`: 744 of its 751 tensors are input_max/input_min/output_max/
+        // output_min clip scalars plus per_dim_scale, and a suffix rule would
+        // leave them unclassified.
+        name.rfind("model.audio_tower.", 0) == 0 ||
+        name.rfind("audio_tower.", 0) == 0 ||
         name.rfind("model.embed_vision.", 0) == 0 ||
         name.rfind("embed_vision.", 0) == 0 ||
         name.rfind("model.embed_audio.", 0) == 0 ||
@@ -287,10 +348,24 @@ ParsedTensor classify_gemma_dense_tensor(const std::string &name)
         return {K::Embed, -1};
     if (name == "model.language_model.norm.weight") return {K::FinalNorm, -1};
 
+    // Per-Layer Embeddings (gemma-4 "E4B" variant). The packed table is a
+    // SECOND embedding — folding it into Embed would make the tied-head kernel
+    // read 10752-wide rows out of a 2560-wide table.
+    if (name == "model.language_model.embed_tokens_per_layer.weight")
+        return {K::PleEmbed, -1};
+    if (name == "model.language_model.per_layer_model_projection.weight")
+        return {K::PleModelProj, -1};
+    if (name == "model.language_model.per_layer_projection_norm.weight")
+        return {K::PleProjNorm, -1};
+
     auto P = [&](K kind, const char *suffix) -> std::optional<ParsedTensor> {
         return match_layer(name, re_linear(suffix), kind);
     };
 
+    if (auto p = P(K::PleGate, R"(per_layer_input_gate\.weight$)")) return *p;
+    if (auto p = P(K::PleProj, R"(per_layer_projection\.weight$)")) return *p;
+    if (auto p = P(K::PlePostNorm, R"(post_per_layer_input_norm\.weight$)"))
+        return *p;
     if (auto p = P(K::LayerScalar, R"(layer_scalar$)")) return *p;
     if (auto p = P(K::AttnQNorm, R"(self_attn\.q_norm\.weight$)")) return *p;
     if (auto p = P(K::AttnKNorm, R"(self_attn\.k_norm\.weight$)")) return *p;
@@ -311,6 +386,29 @@ ParsedTensor classify_gemma_dense_tensor(const std::string &name)
     return {K::Unknown, -1};
 }
 
+ParsedTensor classify_gemma_dense_tensor_for(const std::string &name,
+                                             const GemmaDenseTopology &top)
+{
+    ParsedTensor p = classify_gemma_dense_tensor(name);
+    // A KV-shared layer transports its K/V from the producer layer, so its own
+    // k_proj / v_proj / k_norm are dead weight. The real checkpoint ships them
+    // (the upstream module does not even declare the attributes, and the loader
+    // lists them as unexpected keys), which is why this is a strip-and-count and
+    // not a refusal.
+    if (p.layer >= 0 && top.IsKvShared(p.layer)) {
+        switch (p.kind) {
+        case TensorKind::AttnK:
+        case TensorKind::AttnV:
+        case TensorKind::AttnKNorm:
+            p.kind = TensorKind::SharedKvBallast;
+            break;
+        default:
+            break;
+        }
+    }
+    return p;
+}
+
 bool gemma_dense_tensor_is_nvfp4(TensorKind kind)
 {
     switch (kind) {
@@ -322,6 +420,12 @@ bool gemma_dense_tensor_is_nvfp4(TensorKind kind)
     case TensorKind::MlpUp:
     case TensorKind::MlpDown:
     case TensorKind::Embed:
+    // The PLE projections are ordinary linears and take the same 4-bit plane;
+    // the two PLE RMSNorms stay high precision like every other norm.
+    case TensorKind::PleEmbed:
+    case TensorKind::PleModelProj:
+    case TensorKind::PleGate:
+    case TensorKind::PleProj:
         return true;
     default:
         return false;
@@ -399,6 +503,16 @@ arrow::Status WriteGemmaDenseModelIndex(const std::string &output_root,
       << ",\n  \"head_dim\": " << top.head_dim
       << ",\n  \"global_head_dim\": " << top.global_head_dim
       << ",\n  \"sliding_window\": " << top.sliding_window
+      // Variant fields (gemma-4 "E4B"): the loader must know whether the tree
+      // carries PLE and whether its last layers share K/V, and a tree that
+      // claims a mechanism it does not hold has to be visible.
+      << ",\n  \"hidden_size_per_layer_input\": "
+      << top.hidden_size_per_layer_input
+      << ",\n  \"vocab_size_per_layer_input\": "
+      << top.vocab_size_per_layer_input
+      << ",\n  \"num_kv_shared_layers\": " << top.num_kv_shared_layers
+      << ",\n  \"attention_k_eq_v\": "
+      << (top.attention_k_eq_v ? "true" : "false")
       << ",\n  \"rms_norm_eps\": " << top.rms_norm_eps
       << ",\n  \"rope_theta_full\": " << top.rope_theta_full
       << ",\n  \"partial_rotary_factor\": " << top.partial_rotary_factor
@@ -415,6 +529,8 @@ arrow::Status WriteGemmaDenseModelIndex(const std::string &output_root,
       << "\n  \"pad_id\": " << top.pad_id
       << ",\n  \"total_pinned_tensors\": " << top.total_pinned_tensors
       << ",\n  \"skipped_visual_tensors\": " << top.skipped_visual_tensors
+      << ",\n  \"skipped_shared_kv_tensors\": "
+      << top.skipped_shared_kv_tensors
       << ",\n" << FormatVramJson(top.vram) << "\n}";
 
     std::ofstream out(dir / "model.index.json");
@@ -441,6 +557,7 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
     // the type decision needs config geometry: rows are collected first.
     int max_layer = -1;
     absl::btree_map<int, int64_t> q_rows_by_layer;
+    absl::btree_map<int, int64_t> k_rows_by_layer;
     int64_t skipped_visual = 0;
     for (auto &shard : model.shards)
         for (auto &t : shard.tensors) {
@@ -454,6 +571,8 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
                 max_layer = std::max(max_layer, p.layer);
                 if (p.kind == TensorKind::AttnQ && t.shape.size() == 2)
                     q_rows_by_layer[p.layer] = t.shape[0];
+                if (p.kind == TensorKind::AttnK && t.shape.size() == 2)
+                    k_rows_by_layer[p.layer] = t.shape[0];
             }
         }
     if (max_layer < 0)
@@ -519,20 +638,89 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
         }
     }
 
+    // `num_global_key_value_heads` is derivable from the checkpoint and is
+    // absent (null) in medgemma-2-E4B's config.json. A full-attention layer's
+    // k_proj row count / global_head_dim IS that number; every full layer must
+    // agree, and a checkpoint where they disagree is refused rather than
+    // averaged. Sliding layers get the same cross-check against
+    // num_key_value_heads, which the config does state.
+    {
+        int derived_global = -1;
+        for (int l = 0; l < top.num_layers; ++l) {
+            if (!k_rows_by_layer.count(l)) continue;
+            const int64_t rows = k_rows_by_layer[l];
+            if (top.IsFull(l)) {
+                if (rows % top.global_head_dim != 0)
+                    return arrow::Status::Invalid(
+                        "layers.", l, ".self_attn.k_proj has ", rows,
+                        " rows, not a multiple of global_head_dim ",
+                        top.global_head_dim);
+                const int nkv = static_cast<int>(rows / top.global_head_dim);
+                if (derived_global < 0)
+                    derived_global = nkv;
+                else if (derived_global != nkv)
+                    return arrow::Status::Invalid(
+                        "full-attention layers disagree on the global KV head "
+                        "count: layers.", l, " has ", nkv, ", an earlier full "
+                        "layer has ", derived_global);
+            } else {
+                if (rows % top.head_dim != 0)
+                    return arrow::Status::Invalid(
+                        "layers.", l, ".self_attn.k_proj has ", rows,
+                        " rows, not a multiple of head_dim ", top.head_dim);
+                const int nkv = static_cast<int>(rows / top.head_dim);
+                if (top.num_key_value_heads > 0 &&
+                    nkv != top.num_key_value_heads)
+                    return arrow::Status::Invalid(
+                        "layers.", l, ".self_attn.k_proj implies ", nkv,
+                        " KV heads; config.json says ", top.num_key_value_heads);
+            }
+        }
+        if (top.num_global_key_value_heads > 0) {
+            if (derived_global > 0 &&
+                derived_global != top.num_global_key_value_heads)
+                return arrow::Status::Invalid(
+                    "config.json says num_global_key_value_heads = ",
+                    top.num_global_key_value_heads, "; the tensors say ",
+                    derived_global);
+        } else if (derived_global > 0) {
+            top.num_global_key_value_heads = derived_global;
+        } else {
+            // No non-shared full layer to measure (a sliding-only tree is
+            // legal): fall back to the sliding count, which is what upstream's
+            // `num_key_value_heads` means when the global field is absent.
+            top.num_global_key_value_heads =
+                top.num_key_value_heads > 0 ? top.num_key_value_heads : 1;
+        }
+    }
+    {
+        const std::string missing = ValidateGemmaDenseTopology(top);
+        if (!missing.empty())
+            return arrow::Status::Invalid("geometry still incomplete after "
+                                          "derivation: ", missing);
+    }
+
     ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_path, model));
 
     const auto expected = generate_expected_names(top);
     std::vector<std::string> present_names;
     absl::flat_hash_set<int> present_layers;
     std::vector<std::string> unclassified;
+    int64_t skipped_shared_kv = 0;
     for (auto &shard : model.shards)
         for (auto &t : shard.tensors) {
-            auto p = classify_gemma_dense_tensor(t.name);
+            // Topology-aware: a K/V weight on a KV-shared layer is dead ballast
+            // the real checkpoint ships (see classify_gemma_dense_tensor_for).
+            auto p = classify_gemma_dense_tensor_for(t.name, top);
             if (p.kind == TensorKind::Unknown) {
                 unclassified.push_back(t.name);
                 continue;
             }
             if (p.kind == TensorKind::Visual) continue;
+            if (p.kind == TensorKind::SharedKvBallast) {
+                ++skipped_shared_kv;
+                continue;
+            }
             present_names.push_back(t.name);
             if (p.layer >= 0) present_layers.insert(p.layer);
         }
@@ -635,8 +823,11 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
 
     for (auto &shard : model.shards)
         for (auto &t : shard.tensors) {
-            auto p = classify_gemma_dense_tensor(t.name);
-            if (p.kind == TensorKind::Unknown || p.kind == TensorKind::Visual)
+            // Topology-aware: dead K/V weights of a KV-shared layer are never
+            // read, quantized or stored (the loader refuses to see them).
+            auto p = classify_gemma_dense_tensor_for(t.name, top);
+            if (p.kind == TensorKind::Unknown || p.kind == TensorKind::Visual ||
+                p.kind == TensorKind::SharedKvBallast)
                 continue;
 
             auto data = ReadTensorData(input_path, shard, t);
@@ -650,9 +841,18 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
             r.shape = t.shape;
             r.data = std::move(data);
 
-            // Tied embed/lm_head table: NVFP4 in global_nvfp4.arrow
-            // (6-column DenseNvfp4Schema, the repo's shared layout).
-            if (p.kind == TensorKind::Embed) {
+            // Tied embed/lm_head table + the PLE packed table + any global
+            // (layer < 0) projection: NVFP4 in global_nvfp4.arrow (6-column
+            // DenseNvfp4Schema, the repo's shared layout).
+            //
+            // The PLE table is a SECOND embedding, kept as its own record: the
+            // tied-head kernel reads the `embed_tokens` record by name, and a
+            // tree that merged the two would make it read 10752-wide rows out
+            // of a 2560-wide table.
+            const bool global_nvfp4_plane =
+                p.kind == TensorKind::Embed || p.kind == TensorKind::PleEmbed ||
+                (gemma_dense_tensor_is_nvfp4(p.kind) && p.layer < 0);
+            if (global_nvfp4_plane) {
                 lsxcommon::DenseNvfp4Record rec;
                 rec.name = t.name;
                 rec.shape = t.shape;
@@ -738,13 +938,15 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
         ARROW_RETURN_NOT_OK(WriteRecordBatchToFile(
             *batch, pinned_dir / absl::StrCat("layer_", layer, ".arrow")));
     }
-    spdlog::info("gemma-4 dense: {} layers converted, {} vision tensors stored "
-                 "and counted, {} pinned records, residual plane: {}",
-                 top.num_layers, skipped_visual, total_pinned,
+    spdlog::info("gemma-4 dense: {} layers converted, {} vision tensors and {} "
+                 "dead KV-shared weights stored and counted, {} pinned records, "
+                 "residual plane: {}",
+                 top.num_layers, skipped_visual, skipped_shared_kv, total_pinned,
                  opts.residual_plane ? "attn+mlp" : "none (4-bit only)");
 
     top.total_pinned_tensors = static_cast<int>(total_pinned);
     top.skipped_visual_tensors = static_cast<int>(skipped_visual);
+    top.skipped_shared_kv_tensors = static_cast<int>(skipped_shared_kv);
 
     // Conversion-time VRAM profile. Everything this family stores is resident
     // (there are no routed experts); the vision ballast is NOT uploaded, so it
@@ -761,12 +963,20 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
         std::vector<VramTensorInfo> vram_inventory;
         for (const auto &shard : model.shards)
             for (const auto &t : shard.tensors) {
-                if (classify_gemma_dense_tensor(t.name).kind ==
-                    TensorKind::Visual)
+                // Ballast is never uploaded, so it must not enter the resident
+                // inventory: the vision/audio towers AND the dead K/V weights
+                // of the KV-shared layers.
+                const auto k =
+                    classify_gemma_dense_tensor_for(t.name, top).kind;
+                if (k == TensorKind::Visual ||
+                    k == TensorKind::SharedKvBallast)
                     continue;
                 vram_inventory.push_back({t.name, t.numel(), t.byte_size()});
             }
 
+        // The policy is consulted only for tensors still IN the inventory, so
+        // the name-only classifier is exact here: the ballast (including the
+        // dead KV-shared K/V) was filtered out above.
         top.vram = EstimateVram(
             vram_inventory,
             {+[](const std::string &n) {

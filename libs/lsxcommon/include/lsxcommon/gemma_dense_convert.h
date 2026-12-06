@@ -24,8 +24,22 @@ inline constexpr const char *kFormatTag = "logestix-gemma-dense";
 enum class TensorKind {
     Unknown,
     Visual,     // multimodal ballast: skipped (and counted), never applied
+    // K/V weights and k_norm on a KV-SHARED layer: the real checkpoint SHIPS
+    // them (18 layers x k_proj/v_proj/k_norm) and upstream NEVER applies them —
+    // the shared layer's module has no k_proj at all and the tensors are listed
+    // in `_keys_to_ignore_on_load_unexpected`. Stripped and counted, like the
+    // multimodal towers; storing them would put a dead 4-bit plane in every
+    // shared layer.
+    SharedKvBallast,
     Embed,      // tied embed_tokens / lm_head table
     FinalNorm,
+    // Per-Layer Embeddings (gemma-4 "E4B" variant).
+    PleEmbed,      // packed [vocab, layers*ple] token-identity table
+    PleModelProj,  // [layers*ple, hidden] context projection
+    PleProjNorm,   // [ple] RMSNorm weight
+    PleGate,       // per layer: [ple, hidden]  gate
+    PleProj,       // per layer: [hidden, ple]  expansion
+    PlePostNorm,   // per layer: [hidden]       post-PLE RMSNorm
     AttnQ,
     AttnK,
     AttnV,      // absent on full-attention layers (attention_k_eq_v)
@@ -50,6 +64,15 @@ struct ParsedTensor {
 // Classifies one safetensors tensor name. An unrecognised name is TensorKind::
 // Unknown on purpose: the pipeline then errors instead of silently dropping it.
 ParsedTensor classify_gemma_dense_tensor(const std::string &name);
+
+// Topology-aware classification. Identical to the name-only form except that a
+// K/V weight or k_norm on a KV-SHARED layer becomes SharedKvBallast: the real
+// checkpoint ships those tensors and upstream never applies them, so they are
+// stripped and counted rather than stored (or refused, which would reject the
+// real checkpoint). Every pass that converts or covers a tree must use THIS,
+// because `generate_expected_names` does not list them either.
+ParsedTensor classify_gemma_dense_tensor_for(const std::string &name,
+                                             const GemmaDenseTopology &top);
 
 // True for the tensors emitted as NVFP4 (packed nibbles + E4M3 block scales +
 // an F32 global scale). Norms, the per-layer scalar and the vision ballast stay
