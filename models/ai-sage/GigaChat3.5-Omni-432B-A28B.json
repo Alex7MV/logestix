@@ -67,8 +67,27 @@
           "passed": 3,
           "total": 3,
           "date": "2026-12-06"
+        },
+        "perf": {
+          "result": "measured",
+          "date": "2026-12-06",
+          "protocol": "canonical 2048-token prompt 'The capital of France is'",
+          "placement_device": {
+            "mode": "perf",
+            "tokens_per_sec": 9.61,
+            "ttft_ms": 4554.1,
+            "avg_power_w": 180.4
+          },
+          "placement_host": {
+            "mode": "cpu-moe",
+            "tokens_per_sec": 5.69,
+            "ttft_ms": 9261.2,
+            "avg_power_w": 106.4
+          },
+          "note": "device placement is 1.69x the host placement on this card, so the auto policy's host-CPU backend is the slower side here (the 708B sibling is the opposite). Both rows are pinned by their target env rather than graded on 'auto'."
         }
-      }
+      },
+      "notes": "text tower only: vision/audio towers + projectors counted as ballast (1168 tensors), never converted. 4x YaRN factor (the reasoning sibling is 8x). SelfCheck Paris x3 e8fa6d8fe13eab1e; FSI 2/3 (O1 form miss, golden left red), CODE/DET/MCP 3/3. Device placement 9.61 t/s vs host-CPU 5.69 t/s at the canonical protocol."
     }
   },
   "lifecycle_tu": [
