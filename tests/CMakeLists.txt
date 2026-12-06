@@ -4328,6 +4328,15 @@ target_include_directories(test_gigachat_moe_convert PRIVATE
     ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
 lsx_copy_arrow_dlls(test_gigachat_moe_convert ARROW_ONLY)
 
+add_executable(test_gigachat_moe_omni_convert test_gigachat_moe_omni_convert.cpp)
+target_compile_definitions(test_gigachat_moe_omni_convert PRIVATE
+    LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1)
+target_link_libraries(test_gigachat_moe_omni_convert PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+target_include_directories(test_gigachat_moe_omni_convert PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+lsx_copy_arrow_dlls(test_gigachat_moe_omni_convert ARROW_ONLY)
+
 add_executable(test_gigachat_moe_kernels test_gigachat_moe_kernels.cpp)
 target_link_libraries(test_gigachat_moe_kernels PRIVATE
     lsxcommon Catch2::Catch2WithMain)

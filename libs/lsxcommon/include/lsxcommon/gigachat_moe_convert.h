@@ -53,12 +53,20 @@ enum class GigaChatTensorKind {
     ExpertUp,
     ExpertDown,
     Mtp,
+    // A tensor outside the language tower that the row does not consume
+    // (an omni-modal checkpoint's vision/audio encoder or its projector). It is
+    // COUNTED into model.index.json and never written — §1.4 of the codec
+    // contract: no plane the load path cannot reach.
+    Ballast,
 };
 
 struct ParsedGigaChatTensor {
     GigaChatTensorKind kind = GigaChatTensorKind::Unknown;
     int layer = -1;
     int expert = -1;  // only for ExpertGate / ExpertUp / ExpertDown
+    // Index into the omni ballast root table (0 vision_tower, 1 audio_tower,
+    // 2 vision_projector, 3 audio_projector), -1 otherwise.
+    int ballast_root = -1;
 };
 
 // Classifies an HF GigaChat3.5 tensor name. `weight_scale_inv` names classify
