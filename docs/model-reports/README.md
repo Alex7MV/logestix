@@ -97,4 +97,5 @@ only thing the row could tell you.
 | CUDA 13.5 driver-unlock (capability, not a model) | `2026-12-05-cuda-13.5-driver-unlock.md` |
 | GigaChat3.5-Omni-432B-A28B (text tower) | `2026-12-06-GigaChat3.5-Omni-432B-A28B.md` |
 | GigaChat family, four members (comparison) | `2026-12-06-GigaChat-3.5-vs-Omni-vs-4-Comparison.md` |
+| Thinking Machines Inkling family, four members (comparison) | `2026-12-06-ThinkingMachines-Inkling-Family-Comparison.md` |
 
