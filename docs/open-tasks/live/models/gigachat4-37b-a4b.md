@@ -8,8 +8,10 @@ Branch `feat/model-GigaChat4-37B-A4B`. Report:
 **Real-weight gates (release/AOCC tree).** SelfCheck bit-exact ×3
 (`logits_hash 20148869d4404e55`, top-1 `Paris`), FSI 3/3, CODE 3/3,
 DET 3/3, tool round-trip `get_weather {"city":"Paris"}`, perf seeded through
-the harness: **59.06 t/s** / TTFT 449 ms at the canonical 2 048-token
-protocol. 23 GB artifact from a 39 GB FP8/BF16 source; the entire 19.7 GB
+the harness: **63.45 t/s** / TTFT 455 ms at the canonical 2 048-token
+protocol (`r3` 56.12 t/s / 532 ms). This line said 59.06 for a while: that was the
+first seed, superseded the same day by the release re-seed (`2280212b`), and the
+registry is what the row means. 23 GB artifact from a 39 GB FP8/BF16 source; the entire 19.7 GB
 expert set is device-resident, so decode is compute-bound, not PCIe-bound.
 
 **The defect this ingestion shipped with, and how it was found.**
