@@ -260,24 +260,30 @@ GigaChatTopology ParseGigaChatConfig(const std::string &config_json_text)
     };
 
     bool have_hidden = false, have_layers = false, have_vocab = false;
-    for (auto field : root)
-    {
-        std::string_view key;
-        if (field.unescaped_key().get(key) != simdjson::SUCCESS) continue;
+
+    // One field -> one geometry slot. Shared by the root object and by a nested
+    // `text_config`, because the two shapes are the same data at different
+    // depths: GigaChat3.5-432B-A28B-Reasoning puts it at the root, while an
+    // omni-modal checkpoint of the same tower (GigaChat35OmniForConditional-
+    // Generation) wraps the identical text fields in `text_config` and uses the
+    // root for the vision/audio configs. Reading only the root used to report
+    // "missing required geometry" for a checkpoint whose geometry was present
+    // one level down.
+    auto handle = [&](std::string_view key, simdjson::ondemand::value val) {
         if (key == "full_attention_layers")
         {
             simdjson::ondemand::array arr;
-            if (field.value().get_array().get(arr) == simdjson::SUCCESS)
+            if (val.get_array().get(arr) == simdjson::SUCCESS)
                 for (auto elem : arr)
                 {
                     int64_t v = 0;
                     if (elem.get_int64().get(v) == simdjson::SUCCESS)
                         t.full_attention_layers.push_back(static_cast<int>(v));
                 }
-            continue;
+            return;
         }
         double d = 0.0;
-        if (!as_num(field.value(), d)) continue;
+        if (!as_num(val, d)) return;
         const int di = static_cast<int>(d);
         if (key == "hidden_size") { t.hidden = di; have_hidden = true; }
         else if (key == "num_hidden_layers") { t.layers = di; have_layers = true; }
@@ -294,6 +300,26 @@ GigaChatTopology ParseGigaChatConfig(const std::string &config_json_text)
         else if (key == "bos_token_id") t.bos_id = di;
         else if (key == "eos_token_id") t.eos_id = di;
         else if (key == "pad_token_id") t.pad_id = di;
+    };
+
+    for (auto field : root)
+    {
+        std::string_view key;
+        if (field.unescaped_key().get(key) != simdjson::SUCCESS) continue;
+        if (key == "text_config")
+        {
+            simdjson::ondemand::object sub;
+            if (field.value().get_object().get(sub) != simdjson::SUCCESS)
+                continue;
+            for (auto sf : sub)
+            {
+                std::string_view skey;
+                if (sf.unescaped_key().get(skey) != simdjson::SUCCESS) continue;
+                handle(skey, sf.value());
+            }
+            continue;
+        }
+        handle(key, field.value());
     }
 
     if (!have_hidden || !have_layers || !have_vocab)
