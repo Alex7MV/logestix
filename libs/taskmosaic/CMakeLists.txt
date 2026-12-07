@@ -10,6 +10,7 @@ add_library(lsxtaskmosaic STATIC
     src/text.cpp
     src/config.cpp
     src/catalog.cpp
+    src/extract.cpp
 )
 
 target_include_directories(lsxtaskmosaic

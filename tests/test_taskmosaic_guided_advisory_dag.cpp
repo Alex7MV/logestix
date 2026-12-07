@@ -8,6 +8,7 @@
 
 #include <taskmosaic/advisory/catalog.h>
 #include <taskmosaic/advisory/config.h>
+#include <taskmosaic/advisory/extract.h>
 #include <taskmosaic/advisory/text.h>
 #include <taskmosaic/advisory/value.h>
 
@@ -580,4 +581,191 @@ TEST_CASE("advisory catalog: rejects malformed items with a document path",
             R"J({"items":[{"id":"A1","ticker":"AAA","score":1,"pros":[1,2]}]})J",
             "items[0].pros");
     }
+}
+
+// ── Task 4: SlotExtractorNode ──────────────────────────────────────────────
+
+namespace {
+
+const char* kSlotHorizon = R"J({"key":"horizon_months","type":"integer","required":true,"label":"срок","question":"На какой срок?","min":1,"max":120,"regex":[{"pattern":"(\\d+)\\s*(?:год\\w*|лет\\w*)","multiplier":12}],"phrases":[{"phrase":"полгода","value":6},{"phrase":"два года","value":24},{"phrase":"год","value":12}]})J";
+
+const char* kSlotTolerance = R"J({"key":"tolerance","type":"float","required":true,"label":"просадка","question":"Какая просадка терпима?","min":0,"max":100,"regex":[{"pattern":"(\\d+(?:[.,]\\d+)?)\\s*(?:процент\\w*|%)","multiplier":1}]})J";
+
+const char* kSlotQualification = R"J({"key":"qualification","type":"enum","required":true,"label":"статус","question":"Вы квалифицированный?","values":["qualified","unqualified"],"phrases":[{"phrase":"неквалифицированный","value":"unqualified"},{"phrase":"квалифицированный","value":"qualified"}]})J";
+
+const char* kSlotNote = R"J({"key":"note","type":"string","label":"заметка","question":"Заметка?","phrases":[{"phrase":"срочно","value":"urgent"}]})J";
+
+const char* kSlotAware = R"J({"key":"market_aware","type":"boolean","label":"опыт","question":"Есть опыт?","phrases":[{"phrase":"да","value":true},{"phrase":"нет","value":false}]})J";
+
+AdvisoryConfig ExtractConfig(const std::string& slots)
+{
+    ConfigDoc d;
+    d.slots = slots;
+    AdvisoryConfig cfg;
+    std::vector<ConfigError> errs;
+    const bool ok = ParseAdvisoryConfig(d.Render(), cfg, errs);
+    INFO(Joined(errs));
+    INFO(d.Render());
+    REQUIRE(ok);
+    return cfg;
+}
+
+AdvisoryConfig FullExtractConfig()
+{
+    return ExtractConfig(std::string(kSlotHorizon) + "," + kSlotTolerance +
+                         "," + kSlotQualification + "," + kSlotNote + "," +
+                         kSlotAware);
+}
+
+std::int64_t AsInt(const SlotMap& slots, const std::string& key)
+{
+    const auto it = slots.find(key);
+    REQUIRE(it != slots.end());
+    return std::get<std::int64_t>(it->second);
+}
+
+std::string AsStr(const SlotMap& slots, const std::string& key)
+{
+    const auto it = slots.find(key);
+    REQUIRE(it != slots.end());
+    return std::get<std::string>(it->second);
+}
+
+}  // namespace
+
+TEST_CASE("advisory extract: integer multiplier and comma decimal",
+          "[taskmosaic][advisory]")
+{
+    const AdvisoryConfig cfg = FullExtractConfig();
+    SlotMap slots;
+    bool sticky = false;
+    const ExtractionResult r =
+        ExtractSlots("хочу на 5 лет, просадка до 20,5 процента", slots, cfg, sticky);
+    CHECK(AsInt(slots, "horizon_months") == 60);
+    const auto tol = slots.find("tolerance");
+    REQUIRE(tol != slots.end());
+    CHECK(ToMicros(std::get<double>(tol->second)) == 20500000);
+    CHECK(r.changed);
+    REQUIRE(r.matches.size() >= 2);
+    CHECK(r.matches[0].slot == "horizon_months");
+    CHECK(r.matches[0].from_regex);
+    CHECK_FALSE(r.matches[0].clamped);
+}
+
+TEST_CASE("advisory extract: longest phrase wins and a suffix is not a match",
+          "[taskmosaic][advisory]")
+{
+    const AdvisoryConfig cfg = FullExtractConfig();
+    SlotMap slots;
+    bool sticky = false;
+
+    // "неквалифицированный" must not also satisfy "квалифицированный".
+    ExtractSlots("я неквалифицированный", slots, cfg, sticky);
+    CHECK(AsStr(slots, "qualification") == "unqualified");
+
+    // "два года" (24) beats the bare "год" (12).
+    ExtractSlots("на два года", slots, cfg, sticky);
+    CHECK(AsInt(slots, "horizon_months") == 24);
+}
+
+TEST_CASE("advisory extract: a correction replaces the earlier value",
+          "[taskmosaic][advisory]")
+{
+    const AdvisoryConfig cfg = FullExtractConfig();
+    SlotMap slots;
+    bool sticky = false;
+    ExtractionResult r = ExtractSlots("на 2 года", slots, cfg, sticky);
+    CHECK(AsInt(slots, "horizon_months") == 24);
+    CHECK(r.changed);
+
+    r = ExtractSlots("нет, лучше на 7 лет", slots, cfg, sticky);
+    CHECK(AsInt(slots, "horizon_months") == 84);
+    CHECK(r.changed);
+    // "нет" is a declared boolean phrase too, so the count is not asserted; the
+    // horizon match is what the correction is about.
+    bool horizon_seen = false;
+    for (const SlotMatch& m : r.matches)
+        if (m.slot == "horizon_months")
+        {
+            horizon_seen = true;
+            CHECK(m.matched_text == "7 лет");
+        }
+    CHECK(horizon_seen);
+
+    // A turn that repeats the same value changes nothing.
+    r = ExtractSlots("на 7 лет", slots, cfg, sticky);
+    CHECK_FALSE(r.changed);
+}
+
+TEST_CASE("advisory extract: clamping keeps the value and records it",
+          "[taskmosaic][advisory]")
+{
+    const AdvisoryConfig cfg = FullExtractConfig();
+    SlotMap slots;
+    bool sticky = false;
+    const ExtractionResult r = ExtractSlots("на 300 лет", slots, cfg, sticky);
+    CHECK(AsInt(slots, "horizon_months") == 120);  // 3600 clamped to the max
+    REQUIRE(r.matches.size() == 1);
+    CHECK(r.matches[0].clamped);
+    CHECK(r.matches[0].before_clamp == 3600.0);
+}
+
+TEST_CASE("advisory extract: missing required slots keep declaration order",
+          "[taskmosaic][advisory]")
+{
+    const AdvisoryConfig cfg = FullExtractConfig();
+    SlotMap slots;
+    bool sticky = false;
+    ExtractionResult r = ExtractSlots("", slots, cfg, sticky);
+    REQUIRE(r.missing_required_slots.size() == 3);
+    CHECK(r.missing_required_slots[0] == "horizon_months");
+    CHECK(r.missing_required_slots[1] == "tolerance");
+    CHECK(r.missing_required_slots[2] == "qualification");
+    CHECK_FALSE(r.changed);
+
+    r = ExtractSlots("просадка 15 процентов", slots, cfg, sticky);
+    REQUIRE(r.missing_required_slots.size() == 2);
+    CHECK(r.missing_required_slots[0] == "horizon_months");
+    CHECK(r.missing_required_slots[1] == "qualification");
+}
+
+TEST_CASE("advisory extract: explain-from-scratch is sticky, objection is not",
+          "[taskmosaic][advisory]")
+{
+    ConfigDoc d;
+    d.slots = std::string(kSlotHorizon);
+    d.constraints = "";
+    AdvisoryConfig cfg;
+    std::vector<ConfigError> errs;
+    REQUIRE(ParseAdvisoryConfig(d.Render(), cfg, errs));
+    cfg.explain.phrases = {NormalizeUtf8("ничего не понимаю")};
+    cfg.objection.phrases = {NormalizeUtf8("а если рынок упадёт")};
+    cfg.objection.answer = "падение возможно";
+
+    SlotMap slots;
+    bool sticky = false;
+    ExtractionResult r =
+        ExtractSlots("я ничего не понимаю", slots, cfg, sticky);
+    CHECK(r.wants_explanation);
+    CHECK(sticky);
+
+    r = ExtractSlots("на 3 года", slots, cfg, sticky);
+    CHECK(r.wants_explanation);  // session memory
+    CHECK_FALSE(r.objection);
+
+    r = ExtractSlots("а если рынок упадет?", slots, cfg, sticky);
+    CHECK(r.objection);  // folded ё: "упадёт" and "упадет" are the same phrase
+    CHECK(r.objection_answer == "падение возможно");
+}
+
+TEST_CASE("advisory extract: boolean and string slots", "[taskmosaic][advisory]")
+{
+    const AdvisoryConfig cfg = FullExtractConfig();
+    SlotMap slots;
+    bool sticky = false;
+    ExtractSlots("опыт есть, да. и срочно", slots, cfg, sticky);
+    const auto aware = slots.find("market_aware");
+    REQUIRE(aware != slots.end());
+    CHECK(std::get<bool>(aware->second));
+    CHECK(AsStr(slots, "note") == "urgent");
 }
