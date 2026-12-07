@@ -1206,6 +1206,9 @@ _NON_MODEL_TESTS = frozenset({
     "test_integrated_pipeline", "test_json_escape", "test_kernels_common", "test_kv_cache_layout", "test_kv_cache_layout_device",
     "test_license_guard", "test_lifecycle_plan", "test_logging_guard", "test_lsx_gemv",
     "test_lsx_kernels", "test_lsx_nvfp4_dispatch", "test_manifest_sync", "test_model_engine",
+    # TaskMosaic advisory pipeline: infrastructure (host-only library + one
+    # demo), it owns no model and appears in no manifest stage list.
+    "test_taskmosaic_guided_advisory_dag",
     "test_model_factory", "test_model_independence_guard", "test_model_integrity", "test_model_runtime",
     "test_model_suite_guard", "test_mosaic_frontend_route", "test_mosaic_network", "test_nvfp4_pack",
     "test_nvfp4_scale", "test_parity_selfcheck_naming_guard", "test_path_registry", "test_perf_baseline",
