@@ -44,7 +44,8 @@ applied to the one family that owns two NVFP4-only *gather* kernels.
    loads, at the canonical 2048-token protocol, with every gate of the row green
    at the bar the operator approved.
 2. The family keeps its NVFP4 path **bit-identical** — the 5090 numbers in the
-   existing `nvfp4` profile block must not move.
+   existing `nvfp4` profile block must not move, and `--codec-profile nvfp4`
+   must keep producing the same tree (D0).
 3. Every engine change is proved by a test that was RED first, and each stage
    lands with its test in the same commit.
 
@@ -109,6 +110,46 @@ pool. Not a product this board can gate.
 ---
 
 ## Design
+
+### D0. Two profiles, one row — `nvfp4` is refused here, not retired
+
+This family keeps **both** encodings as products. The gemma-dense converter
+already writes `nvfp4`, and after this work it also writes `int8-w8a16`; the
+choice is the `--codec-profile` flag and the artifact's declared mask, never a
+build variant or a second pipeline.
+
+What happens on this board is the **codec gate doing its job**, not a gap:
+
+| target | `SupportedCodecs()` | `nvfp4` artifact (mask 34) | `int8-w8a16` artifact (mask 11) |
+|---|---|---|---|
+| `nvidia:sm_120` | `f32,bf16,f16,i8,mxfp8,nvfp4,mxfp4` | admitted | admitted |
+| `nvidia:sm_87` (this board) | `f32,bf16,f16,i8` | **refused** — `missing = nvfp4` | admitted |
+
+`SupportedCodecs(sm_87) = kAmpereMask` (`hardware_target.cpp`): GA10x has no FP4
+tensor core, so the mask genuinely lacks the bit. On an explicit nvfp4 load the
+refusal is `artifact uses [nvfp4] which 'nvidia:sm_87' does not execute natively
+(it supports [f32,bf16,f16,i8])`, and `ModelBase::BeginLoad` then lists the
+profiles of the same model this device *can* run — which, once this work lands,
+is `int8-w8a16`. An auto-selection (`Resolve`) filters by the same mask before
+ranking, so it never picks the nvfp4 tree here.
+
+Consequences that are requirements, not trivia:
+
+- **The `nvfp4` profile block in the manifest stays `built`** with its own
+  `target: nvidia:sm_120`, codecs, mask and gate results. Nothing in this work
+  edits it; Task 2's paired test proves the converter still writes it byte for
+  byte, and Task 10's diff proves the manifest row did not move.
+- **`preferred_profile` is a pin selector, not a support statement.** The
+  generated selfcheck target pins one `LSX_SELFCHECK_EXPECT_HASH` per row, taken
+  from the preferred profile; this board's gate can only be pinned to a hash it
+  can reproduce. The `qwen3.5-9b` row has exactly this shape (three built
+  profiles, `preferred_profile: "int8-w8a16"`).
+- **The rank has a consequence worth stating.** `CodecProfilePreference()` lists
+  `int8-w8a16` before `nvfp4`, so a store that holds *both* artifacts makes a
+  Blackwell box select int8 too. The two artifacts live in different stores here
+  (this board's `~/lsx_store/artifacts`, the 5090's `/mnt/fast_storage/...`), so
+  neither machine's auto-selection moves. Copying the int8 tree onto the 5090
+  store *would* change what the 5090 loads, and that is policy, not a defect.
 
 ### D1. Clip the profile at everything 2-D — measured, not assumed
 

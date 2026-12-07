@@ -66,13 +66,20 @@
 - [ ] **Step 1: Write the failing test**
 
 ```cpp
-TEST_CASE("gemma4-dense consumes --codec-profile and refuses a bf16 tree it "
-          "cannot measure", "[forge_profile]") {
+TEST_CASE("gemma4-dense consumes --codec-profile and implements both "
+          "encodings it can produce", "[forge_profile]") {
+    // The row is DUAL-PROFILE: nvfp4 stays a product (the 5090 artifact) and
+    // int8-w8a16 joins it (this board). The pipeline must accept both and
+    // refuse only the profile that has no artifact contract at all.
     CHECK(PipelineConsumesProfile(Pipeline::kGemma4Dense));
-    CHECK(ProfileRefusal(Pipeline::kGemma4Dense,
-                         CodecProfile::kInt8W8A16).empty());
+    CHECK(PipelineImplementsProfile(Pipeline::kGemma4Dense,
+                                    CodecProfile::kNvFp4));
+    CHECK(PipelineImplementsProfile(Pipeline::kGemma4Dense,
+                                    CodecProfile::kInt8W8A16));
     CHECK(ProfileRefusal(Pipeline::kGemma4Dense,
                          CodecProfile::kNvFp4).empty());
+    CHECK(ProfileRefusal(Pipeline::kGemma4Dense,
+                         CodecProfile::kInt8W8A16).empty());
     // A bf16 tree of the smallest dense member is 14.89 GiB against a measured
     // 10.55 GiB allocatable pool: not a product this converter can measure.
     const std::string why =
@@ -252,11 +259,57 @@ Expected: FAIL — `global_nvfp4.arrow` exists / records are `NVFP4`, because `o
 6. Keep the emitted index's `"residual": ...` string as `"none"` for int8 (it is
    keyed off `opts.residual_plane`, which stays false for this row).
 
-- [ ] **Step 4: Confirm GREEN**
+- [ ] **Step 4: Add the paired regression case — the nvfp4 tree is untouched**
+
+The profile branch must not have narrowed the converter. Same fixture, two
+conversions, both asserted in one case:
+
+```cpp
+TEST_CASE("gemma e4b convert: the nvfp4 tree is still the nvfp4 tree",
+          "[gemma_e4b][convert][profile]") {
+    // Same checkpoint, two artifact trees. The nvfp4 one keeps the triple
+    // records and global_nvfp4.arrow (the 5090 artifact's layout); the int8 one
+    // keeps the I8/F32 pair and no global_nvfp4.arrow. A converter that "now
+    // does int8" by replacing the nvfp4 path is the regression this pins.
+    ... // fixture as in Step 1, converted twice into out_nv / out_int8
+
+    auto g = lsxcommon::LoadDenseNvfp4BatchViews(
+        out_nv / "pinned" / "global_nvfp4.arrow");
+    REQUIRE(g.ok());
+    CHECK_FALSE(exists(out_int8 / "pinned" / "global_nvfp4.arrow"));
+    {
+        auto lb = lsxcommon::LoadTensorBatchViews(out_nv / "pinned" / "layer_0.arrow");
+        REQUIRE(lb.ok());
+        auto has = [&](std::string_view n, std::string_view dt) {
+            for (const auto &t : lb->tensors)
+                if (t.name == n) return t.dtype == dt;
+            return false;
+        };
+        const std::string lp = "model.language_model.layers.0.self_attn.";
+        CHECK(has(lp + "q_proj.weight.packed", "NVFP4"));
+        CHECK(has(lp + "q_proj.weight.scales", "F8_E4M3"));
+        CHECK(has(lp + "q_proj.weight.global_scale", "F32"));
+    }
+    // The mask the verifier computes is the sm_120 one, and it is NOT the int8
+    // mask: the two trees are different products.
+    auto scan_nv = lsxcommon::ScanArtifactTree(out_nv.string());
+    auto scan_i8 = lsxcommon::ScanArtifactTree(out_int8.string());
+    REQUIRE(scan_nv.ok);
+    REQUIRE(scan_i8.ok);
+    CHECK((scan_nv.mask & (1ull << 5)) != 0);   // nvfp4
+    CHECK((scan_i8.mask & (1ull << 5)) == 0);
+    CHECK(scan_nv.mask != scan_i8.mask);
+}
+```
+
+Run it before the earlier green run; it must pass with the Step 3 code and fail
+if the nvfp4 arm was altered.
+
+- [ ] **Step 5: Confirm GREEN**
 
 Run the same command, plus `ctest --test-dir build/linux-debug -R "test_gemma_dense_(e4b_)?convert" --output-on-failure` so the nvfp4 sibling rows stay green.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 6: Commit**
 
 ```bash
 git add libs/lsxcommon/include/lsxcommon/gemma_dense_convert.h libs/lsxcommon/src/gemma_dense_convert.cpp apps/lsxforge/src/main.cpp tests/test_gemma_dense_e4b_convert.cpp
@@ -838,7 +891,8 @@ git commit -m "test: seed the medgemma-2-e4b-it int8-w8a16 perf rows on the Orin
 - Consumes: the numbers from Tasks 7–9.
 - Produces: `profiles["int8-w8a16"]` with `status: "built"`, `artifact {sha256, bytes, tree_bytes, planes, store, target: "nvidia:sm_87"}`, `codecs: ["f32","bf16","int8"]`, `codec_mask: 11`, and `gates` for selfcheck/fsi/code/det/mcp.
 
-- [ ] **Step 1: Add the profile block** (nvfp4 block untouched, byte for byte)
+- [ ] **Step 1: Add the profile block** (nvfp4 block untouched, byte for byte —
+  the diff of this commit must show zero changed lines inside `profiles.nvfp4`)
 
 ```jsonc
     "int8-w8a16": {
@@ -864,6 +918,62 @@ git commit -m "test: seed the medgemma-2-e4b-it int8-w8a16 perf rows on the Orin
   5090. This is the `qwen3.5-9b` shape (`preferred_profile: "int8-w8a16"` with an
   `nvfp4` block beside it) and the alternative — leaving the pin on nvfp4 — makes
   this board's own gate unpassable.
+
+  `preferred_profile` is a PIN selector, not a statement about which profiles are
+  supported: both blocks stay `built`, each with its own `target` and gates.
+
+- [ ] **Step 2b: Add the row-level "both profiles, one gate" test**
+
+In `tests/test_storage_select_profile.cpp` (label `fast`, the file that already
+owns profile selection over synthetic stores), pin this row's two real masks on
+the two real targets:
+
+```cpp
+TEST_CASE("medgemma-2-e4b-it: nvfp4 is refused on sm_87, int8-w8a16 runs, and "
+          "both run on sm_120", "[select][profile]") {
+    // Needs `#include "lsxcommon/hardware_target.h"` in this file (the masks and
+    // MakeProfile are already here; the target/gate vocabulary is not).
+    // The row's declared masks (models/google/medgemma-2-E4B-it.json):
+    //   nvfp4       -> f32|bf16|nvfp4            = 34
+    //   int8-w8a16  -> f32|bf16|int8             = 11
+    // GA10x has no FP4 tensor core, so the nvfp4 artifact is refused HERE and
+    // admitted on Blackwell: that is the codec gate working, not a defect.
+    const uint64_t kNvfp4Mask = kF32 | kBF16 | kNvFp4;
+    const uint64_t kInt8Mask = kF32 | kBF16 | kI8Sym;
+    TempDir root;
+    ScopedEnv env("LSX_ARTIFACT_ROOT", root.path().c_str());
+    MakeProfile(root.path(), "google", "medgemma-2-E4B-it", "nvfp4", kNvfp4Mask);
+    MakeProfile(root.path(), "google", "medgemma-2-E4B-it", "int8-w8a16",
+                kInt8Mask);
+
+    const auto sm87 = lsxcommon::hw::TargetFromComputeCapability(8, 7);
+    const auto refused = lsxcommon::hw::CheckCodecs(kNvfp4Mask, sm87);
+    CHECK_FALSE(refused.allowed);
+    CHECK(refused.missing == kNvFp4);
+    CHECK(lsxcommon::hw::CheckCodecs(kInt8Mask, sm87).allowed);
+
+    // Selection never offers the tree this device cannot execute.
+    const auto on_orin = SelectProfile(
+        "google", "medgemma-2-E4B-it", lsxcommon::hw::SupportedCodecs(sm87),
+        lsxcommon::hw::CodecProfilePreference());
+    REQUIRE(on_orin.has_value());
+    CHECK(on_orin->profile == "int8-w8a16");
+
+    // Blackwell runs both; the rank decides, and int8-w8a16 leads the table.
+    const auto sm120 = lsxcommon::hw::TargetFromComputeCapability(12, 0);
+    CHECK(lsxcommon::hw::CheckCodecs(kNvfp4Mask, sm120).allowed);
+    CHECK(lsxcommon::hw::CheckCodecs(kInt8Mask, sm120).allowed);
+    const auto on_5090 = SelectProfile(
+        "google", "medgemma-2-E4B-it", lsxcommon::hw::SupportedCodecs(sm120),
+        lsxcommon::hw::CodecProfilePreference());
+    REQUIRE(on_5090.has_value());
+    CHECK(on_5090->profile == "int8-w8a16");   // rank, not capability
+}
+```
+
+Run: `ctest --test-dir build/linux-debug -R test_storage_select_profile --output-on-failure`.
+Expected: PASS. If the artifact store is later consolidated onto one box, this
+test is the record of what that consolidation changes.
 
 - [ ] **Step 3: Regenerate and prove**
 
@@ -933,12 +1043,12 @@ git commit -m "docs: publish the medgemma-2-e4b-it int8-w8a16 Orin ingestion rep
 
 ## Self-Review
 
-**Spec coverage.** D1 (what is int8) → Task 2. D2 (profile plumbing, streaming)
-→ Tasks 1–3. D3 (loader) → Task 4. D4 (kernels + dispatcher) → Tasks 5–6. D5
-(probe as data, goldens) → Tasks 8, 10. D6 (what the board forces) → Tasks 3, 7,
-and the 9.5 GiB ceiling in Task 7 Step 3. Acceptance set → Tasks 8–11. Artifact
-placement by `ArtifactProfileDir` → Task 7 Step 3 (no hardcoded path). Report →
-Task 11.
+**Spec coverage.** D0 (two profiles, nvfp4 refused here) → Tasks 1, 2 Step 4, 10
+Step 2b. D1 (what is int8) → Task 2. D2 (profile plumbing, streaming) → Tasks
+1–3. D3 (loader) → Task 4. D4 (kernels + dispatcher) → Tasks 5–6. D5 (probe as
+data, goldens) → Tasks 8, 10. D6 (what the board forces) → Tasks 3, 7, and the
+9.5 GiB ceiling in Task 7 Step 3. Acceptance set → Tasks 8–11. Artifact placement
+by `ArtifactProfileDir` → Task 7 Step 3 (no hardcoded path). Report → Task 11.
 
 **Type consistency.** `GemmaDenseConvertOptions.profile`,
 `GemmaDenseConversionStats.peak_staged_host_bytes/layers_flushed`,
