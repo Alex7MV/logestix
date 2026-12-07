@@ -3508,7 +3508,10 @@ lsx_add_test(NAME test_index_codec_rule LABEL fast LINK lsxstorage)
 # ── Target-aware profile selection (design §2.7, invariant I4) ─────────────
 # With one profile per model the choice was directory-iteration order; with two
 # it decides which artifact loads. Host-only: the capability arrives as a mask.
-lsx_add_test(NAME test_storage_select_profile LABEL fast LINK lsxstorage)
+# The codec gate and the rank table live in lsxcommon and storage takes both as
+# parameters, so this test links both: it is the one place they meet.
+lsx_add_test(NAME test_storage_select_profile LABEL fast
+    LINK lsxstorage lsxcommon)
 
 # ── Required index fields: registry guard (see libs/lsxcommon/index_fields.h) ──
 lsx_add_test(NAME test_index_fields LABEL fast LINK lsxcommon

@@ -163,22 +163,28 @@ std::string FormatMask(CodecMask mask);
 // ── Profile preference (design §2.7, invariant I4) ─────────────────────────
 //
 // Which of a model's compatible profiles a device should load, most desirable
-// first. The rationale is bytes per element: the most compressed profile the
-// target can EXECUTE wins, which is also the throughput order — and a profile
-// with no kernel on that target is excluded by the capability mask, not by this
-// list.
+// first. A profile with no kernel on the target is excluded by the capability
+// mask BEFORE this list is consulted, so this list only ever decides between
+// profiles the device can actually execute.
 //
-// `int8-w8a16` leads because on sm_120 it is native AND half the bytes of
-// nvfp4's neighbours, but the list is a policy, not a measurement: spec §8.2
-// says the order between nvfp4 and int8-w8a16 on Blackwell must be corrected
-// from the Branch-3 perf rows, and this is the one place to correct it.
+// `nvfp4` leads. The order is not "fewest bytes": between these two it is which
+// profile is the measured one on the hardware that runs both. On Blackwell
+// `nvfp4` executes on the FP4 tensor cores and carries every gate and perf row
+// the sm_120 artifacts were measured on, so it is the profile such a box should
+// load when both trees exist; `int8-w8a16` is the GA10x answer, and GA10x never
+// sees this choice because the mask has already removed `nvfp4` there (no FP4
+// and no FP8 tensor core on sm_86/sm_87).
+//
+// Measured 2026-12-07, medgemma-2-E4B-it — the row that made the question
+// concrete, because the same checkpoint ships as an nvfp4 artifact gated on
+// sm_120 and an int8-w8a16 artifact gated on sm_87.
 //
 // Declared here (host-only, no allocation in the hot path) so that a caller
 // cannot invent its own order: storage takes the list as a parameter and has no
 // opinion, lsxcommon has exactly one.
 inline const std::vector<std::string> &CodecProfilePreference()
 {
-    static const std::vector<std::string> v = {"int8-w8a16", "nvfp4", "mxfp8",
+    static const std::vector<std::string> v = {"nvfp4", "int8-w8a16", "mxfp8",
                                                "bf16"};
     return v;
 }
