@@ -469,7 +469,8 @@ void ParseGuard(const element& root, AdvisoryConfig& cfg,
         numbers.type() == element_type::ARRAY)
     {
         array extra_numbers;
-        numbers.get_array().get(extra_numbers);
+        if (numbers.get_array().get(extra_numbers) != simdjson::SUCCESS)
+            Fail(errs, "guard.extra_numbers", "extra_numbers must be an array");
         for (element n : extra_numbers)
         {
             double d = 0.0;

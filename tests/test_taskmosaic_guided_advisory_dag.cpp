@@ -9,6 +9,7 @@
 #include <taskmosaic/advisory/catalog.h>
 #include <taskmosaic/advisory/config.h>
 #include <taskmosaic/advisory/extract.h>
+#include <taskmosaic/advisory/guard.h>
 #include <taskmosaic/advisory/solver.h>
 #include <taskmosaic/advisory/text.h>
 #include <taskmosaic/advisory/value.h>
@@ -1013,4 +1014,188 @@ TEST_CASE("advisory solver: an empty eligible set is honest",
     CHECK(HasNote(ev, "no_eligible_candidates"));
     CHECK(ev.rejected.size() == 4);
     CHECK(DescribeEvidence(ev).find("no_eligible_candidates") != std::string::npos);
+}
+
+// ── Task 6: PostRenderGuard ────────────────────────────────────────────────
+
+namespace {
+
+const char* kGuardFields = R"J([{"key":"ter","type":"float","required":true},{"key":"dd","type":"float","required":true},{"key":"group","type":"string","required":true}])J";
+
+const char* kGuardCatalog = R"J({"items":[{"id":"A11","ticker":"AAA","name":"Alpha","ter":0.45,"dd":18,"group":"x"},{"id":"A22","ticker":"AA2","name":"Beta","ter":1.20,"dd":30,"group":"y"}]})J";
+
+struct GuardFixture
+{
+    AdvisoryConfig cfg;
+    Catalog catalog;
+    DecisionEvidence evidence;
+};
+
+GuardFixture MakeGuardFixture()
+{
+    ConfigDoc d;
+    d.slots = "";
+    d.catalog_fields = kGuardFields;
+    d.criteria = R"J({"id":"cost","weight":100,"kind":"numeric_range","field":"ter","direction":"lower_better","range":[0,3]})J";
+    d.diversification = R"J({"field":"group","max_per_group":2})J";
+    d.top_k = "2";
+    d.disclaimer = R"J("не рекомендация")J";
+    d.guard_banned = R"J("banned_phrases":["гарантированн","покупайте только"])J";
+
+    GuardFixture f;
+    std::vector<ConfigError> errs;
+    const bool cfg_ok = ParseAdvisoryConfig(d.Render(), f.cfg, errs);
+    INFO(Joined(errs));
+    INFO(d.Render());
+    REQUIRE(cfg_ok);
+    const bool cat_ok = ParseCatalog(kGuardCatalog, f.cfg, f.catalog, errs);
+    INFO(Joined(errs));
+    REQUIRE(cat_ok);
+    f.evidence = Solve(SlotMap{}, f.catalog, f.cfg);
+    REQUIRE(f.evidence.top.size() == 2);
+    return f;
+}
+
+std::size_t CountCode(const GuardVerdict& v, GuardCode code)
+{
+    std::size_t n = 0;
+    for (const GuardViolation& x : v.violations)
+        if (x.code == code) ++n;
+    return n;
+}
+
+bool HasOffender(const GuardVerdict& v, GuardCode code, const std::string& text)
+{
+    for (const GuardViolation& x : v.violations)
+        if (x.code == code && x.offender.find(text) != std::string::npos)
+            return true;
+    return false;
+}
+
+std::string Describe(const GuardVerdict& v)
+{
+    std::string s;
+    for (const GuardViolation& x : v.violations)
+        s += std::string(GuardCodeName(x.code)) + ":" + x.offender + "\n";
+    return s;
+}
+
+}  // namespace
+
+TEST_CASE("advisory guard: a clean reply passes", "[taskmosaic][advisory]")
+{
+    const GuardFixture f = MakeGuardFixture();
+    const std::string text =
+        "AAA — издержки 0,45%, просадка 18\n"
+        "AA2 — издержки 1,20%, просадка 30\n"
+        "не рекомендация";
+    const GuardVerdict v =
+        CheckRenderedReply(text, f.evidence, SlotMap{}, f.cfg);
+    INFO(Describe(v));
+    CHECK(v.ok);
+    CHECK(v.violations.empty());
+}
+
+TEST_CASE("advisory guard: an invented identifier is refused",
+          "[taskmosaic][advisory]")
+{
+    const GuardFixture f = MakeGuardFixture();
+    const std::string text =
+        "AAA — 0,45%\nAA2 — 1,20%\nZZZ обещает 18\nне рекомендация";
+    const GuardVerdict v =
+        CheckRenderedReply(text, f.evidence, SlotMap{}, f.cfg);
+    INFO(Describe(v));
+    CHECK_FALSE(v.ok);
+    CHECK(HasOffender(v, GuardCode::kUnknownIdentifier, "ZZZ"));
+    CHECK(CountCode(v, GuardCode::kUnknownNumber) == 0);
+}
+
+TEST_CASE("advisory guard: a number that is nowhere in evidence is refused",
+          "[taskmosaic][advisory]")
+{
+    const GuardFixture f = MakeGuardFixture();
+    const std::string text =
+        "AAA — 0,45%\nAA2 — 1,20%\nдоходность 9,99\nне рекомендация";
+    const GuardVerdict v =
+        CheckRenderedReply(text, f.evidence, SlotMap{}, f.cfg);
+    INFO(Describe(v));
+    CHECK_FALSE(v.ok);
+    CHECK(HasOffender(v, GuardCode::kUnknownNumber, "9,99"));
+    CHECK(CountCode(v, GuardCode::kUnknownIdentifier) == 0);
+}
+
+TEST_CASE("advisory guard: swapped values are misattributed, not unknown",
+          "[taskmosaic][advisory]")
+{
+    const GuardFixture f = MakeGuardFixture();
+    const std::string text =
+        "AAA — 1,20%\nAA2 — 0,45%\nне рекомендация";
+    const GuardVerdict v =
+        CheckRenderedReply(text, f.evidence, SlotMap{}, f.cfg);
+    INFO(Describe(v));
+    CHECK_FALSE(v.ok);
+    CHECK(CountCode(v, GuardCode::kUnknownNumber) == 0);
+    CHECK(CountCode(v, GuardCode::kMisattributedNumber) == 2);
+    CHECK(HasOffender(v, GuardCode::kMisattributedNumber, "1,20"));
+    CHECK(HasOffender(v, GuardCode::kMisattributedNumber, "0,45"));
+}
+
+TEST_CASE("advisory guard: a directive phrase is refused",
+          "[taskmosaic][advisory]")
+{
+    const GuardFixture f = MakeGuardFixture();
+    const std::string text =
+        "AAA — 0,45%, AA2 — 1,20%. Гарантированная доходность!\n"
+        "не рекомендация";
+    const GuardVerdict v =
+        CheckRenderedReply(text, f.evidence, SlotMap{}, f.cfg);
+    INFO(Describe(v));
+    CHECK_FALSE(v.ok);
+    CHECK(CountCode(v, GuardCode::kBannedPhrase) == 1);
+    CHECK(HasOffender(v, GuardCode::kBannedPhrase, "гарантированн"));
+}
+
+TEST_CASE("advisory guard: the disclaimer is mandatory",
+          "[taskmosaic][advisory]")
+{
+    const GuardFixture f = MakeGuardFixture();
+    const std::string clean = "AAA — 0,45%\nAA2 — 1,20%";
+    GuardVerdict v = CheckRenderedReply(clean, f.evidence, SlotMap{}, f.cfg);
+    INFO(Describe(v));
+    CHECK_FALSE(v.ok);
+    CHECK(CountCode(v, GuardCode::kMissingDisclaimer) == 1);
+    CHECK(v.violations.size() == 1);
+
+    // Case and spacing do not matter: the guard compares normalised text.
+    const std::string shouty =
+        "AAA — 0,45%\nAA2 — 1,20%\nНЕ   РЕКОМЕНДАЦИЯ";
+    v = CheckRenderedReply(shouty, f.evidence, SlotMap{}, f.cfg);
+    INFO(Describe(v));
+    CHECK(v.ok);
+}
+
+TEST_CASE("advisory guard: every evidenced item must be mentioned",
+          "[taskmosaic][advisory]")
+{
+    const GuardFixture f = MakeGuardFixture();
+    const std::string text = "AAA — 0,45%, просадка 18\nне рекомендация";
+    const GuardVerdict v =
+        CheckRenderedReply(text, f.evidence, SlotMap{}, f.cfg);
+    INFO(Describe(v));
+    CHECK_FALSE(v.ok);
+    CHECK(HasOffender(v, GuardCode::kMissingEvidenceItem, "AA2"));
+    CHECK(CountCode(v, GuardCode::kUnknownIdentifier) == 0);
+}
+
+TEST_CASE("advisory guard: an empty reply is refused", "[taskmosaic][advisory]")
+{
+    const GuardFixture f = MakeGuardFixture();
+    for (const std::string& text : {std::string(""), std::string("   \n\t")})
+    {
+        const GuardVerdict v =
+            CheckRenderedReply(text, f.evidence, SlotMap{}, f.cfg);
+        CHECK_FALSE(v.ok);
+        REQUIRE(v.violations.size() == 1);
+        CHECK(v.violations[0].code == GuardCode::kEmptyReply);
+    }
 }
