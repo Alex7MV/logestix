@@ -1,6 +1,7 @@
 #include "taskmosaic/advisory/guard.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <regex>

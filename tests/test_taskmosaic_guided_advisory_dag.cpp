@@ -2016,3 +2016,19 @@ TEST_CASE("advisory perf: the deterministic nodes cost microseconds",
     CHECK(extract_us < 50000);
 }
 
+
+TEST_CASE("advisory solver: top_k larger than the catalogue returns what exists",
+          "[taskmosaic][advisory]")
+{
+    // The config cannot know how many items a catalogue holds, so top_k is not
+    // validated against it. A short list is the honest result, not a padding.
+    SolveSetup setup =
+        MakeSolveSetup(kSolveCriteria, "", 2, /*top_k=*/10, kSolveCatalogThree);
+    const DecisionEvidence ev =
+        Solve(SolveSlots("qualified", 24), setup.catalog, setup.cfg);
+    CHECK(ev.top.size() == ev.ranked.size());
+    CHECK(ev.top.size() == 3);
+    CHECK(HasNote(ev, "diversification relaxed") == false);
+    for (std::size_t i = 0; i < ev.top.size(); ++i)
+        CHECK(ev.top[i].rank == static_cast<int>(i + 1));
+}
