@@ -8,6 +8,7 @@
 
 #include <taskmosaic/advisory/catalog.h>
 #include <taskmosaic/advisory/config.h>
+#include <taskmosaic/advisory/engine.h>
 #include <taskmosaic/advisory/extract.h>
 #include <taskmosaic/advisory/guard.h>
 #include <taskmosaic/advisory/solver.h>
@@ -1338,4 +1339,320 @@ TEST_CASE("advisory render: the fallback card names every compared item",
     const GuardVerdict v = CheckRenderedReply(card, f.evidence, slots, f.cfg);
     INFO(Describe(v));
     CHECK(v.ok);
+}
+
+// ── Task 8: the AdvisoryEngine ──────────────────────────────────────────────
+
+namespace {
+
+const char* kEngineFields = R"J([{"key":"cost","type":"float","required":true},{"key":"horizon","type":"integer","required":true},{"key":"is_qual_only","type":"boolean","required":true},{"key":"group","type":"string","required":true}])J";
+
+const char* kEngineSlots = R"J({"key":"qualification","type":"enum","required":true,"label":"статус","question":"Вы квалифицированный?","help":"Это про доступ к некоторым инструментам.","values":["qualified","unqualified"],"phrases":[{"phrase":"неквалифицированный","value":"unqualified"},{"phrase":"квалифицированный","value":"qualified"}]},{"key":"horizon_months","type":"integer","required":true,"label":"срок","question":"На какой срок?","help":"Срок — это когда деньги понадобятся обратно.","min":1,"max":600,"regex":[{"pattern":"(\\d+)\\s*(?:год\\w*|лет\\w*)","multiplier":12}],"phrases":[{"phrase":"два года","value":24}]},{"key":"tolerance","type":"float","required":true,"label":"просадка","question":"Какая просадка терпима?","regex":[{"pattern":"(\\d+(?:[.,]\\d+)?)\\s*(?:процент\\w*|%)","multiplier":1}]},{"key":"asset_preference","type":"enum","label":"предпочтение","question":"Какие активы ближе?","values":["x","y","z"]})J";
+
+const char* kEngineCriteria = R"J({"id":"cost","weight":30,"kind":"numeric_range","field":"cost","direction":"lower_better","range":[0,3]},{"id":"horizon","weight":70,"kind":"client_cap","field":"horizon","slot":"horizon_months","cap_range":12})J";
+
+/// One catalogue for the engine tests: the same four items the solver cases use,
+/// so the expectations here and there describe the same world.
+struct EngineFixture
+{
+    AdvisoryConfig cfg;
+    Catalog catalog;
+};
+
+EngineFixture MakeEngineFixture(bool fallback_with_disclaimer = true)
+{
+    ConfigDoc d;
+    d.slots = kEngineSlots;
+    d.catalog_fields = kEngineFields;
+    d.criteria = kEngineCriteria;
+    d.constraints = kSolveConstraints;
+    d.top_k = "2";
+    d.retries = "2";  // the demo's budget: two retries, then the card
+    d.diversification = R"J({"field":"group","max_per_group":1})J";
+    d.disclaimer = R"J("не рекомендация")J";
+    d.guard_banned = R"J("banned_phrases":["гарантированн","покупайте только"])J";
+    d.reply_template = R"J("{{preamble}}{{#each items}}{{item.ticker}} — {{item.cost}}\n{{/each}}{{disclaimer}}")J";
+    d.objection_template = R"J("{{preamble}}{{objection_answer}} {{disclaimer}}")J";
+    d.fallback_template = fallback_with_disclaimer
+        ? R"J("{{#each items}}{{item.ticker}} — {{item.cost}}\n{{/each}}{{disclaimer}}")J"
+        : R"J("{{#each items}}{{item.ticker}} — {{item.cost}}\n{{/each}}")J";
+
+    EngineFixture f;
+    std::vector<ConfigError> errs;
+    const bool cfg_ok = ParseAdvisoryConfig(d.Render(), f.cfg, errs);
+    INFO(Joined(errs));
+    INFO(d.Render());
+    REQUIRE(cfg_ok);
+    f.cfg.render.decimal_separator = ',';
+    f.cfg.domain.explanation_preamble = "Объясняю с нуля.";
+    f.cfg.explain.phrases = {NormalizeUtf8("ничего не понимаю")};
+    f.cfg.objection.phrases = {NormalizeUtf8("а если рынок упадёт")};
+    f.cfg.objection.answer = "падение возможно";
+    const bool cat_ok = ParseCatalog(kSolveCatalog, f.cfg, f.catalog, errs);
+    INFO(Joined(errs));
+    REQUIRE(cat_ok);
+    return f;
+}
+
+/// A generator that answers from the templates (so it is guard-clean by
+/// construction) unless the test wants the first attempt to be broken.
+class ScriptedGenerator : public IGuidedTextGenerator
+{
+public:
+    enum class Mode { kClean, kFirstBroken, kAlwaysBroken };
+
+    explicit ScriptedGenerator(const AdvisoryConfig& cfg) : tpl_(cfg) {}
+
+    RenderResult Generate(const RenderRequest& request) override
+    {
+        retry_indices.push_back(request.retry_index);
+        violation_counts.push_back(request.violations.size());
+        if (mode == Mode::kAlwaysBroken)
+            return RenderResult{true, broken_reply, std::string()};
+        if (mode == Mode::kFirstBroken && request.retry_index == 0)
+            return RenderResult{true, broken_reply, std::string()};
+        return tpl_.Generate(request);
+    }
+
+    Mode mode = Mode::kClean;
+    std::string broken_reply = "ZZZ — 9,99%";
+    std::vector<int> retry_indices;
+    std::vector<std::size_t> violation_counts;
+
+private:
+    TemplateTextGenerator tpl_;
+};
+
+bool TraceHas(const AdvisoryTurn& turn, const std::string& needle)
+{
+    for (const TraceEvent& event : turn.trace)
+        if (event.node.find(needle) != std::string::npos ||
+            event.action.find(needle) != std::string::npos ||
+            event.note.find(needle) != std::string::npos)
+            return true;
+    return false;
+}
+
+std::size_t CountChar(const std::string& text, char c)
+{
+    std::size_t n = 0;
+    for (char x : text)
+        if (x == c) ++n;
+    return n;
+}
+
+std::int64_t SlotInt(const SessionState& state, const std::string& key)
+{
+    const auto it = state.slots.find(key);
+    REQUIRE(it != state.slots.end());
+    return std::get<std::int64_t>(it->second);
+}
+
+}  // namespace
+
+TEST_CASE("advisory engine: two turns fill the slots then recommend",
+          "[taskmosaic][advisory]")
+{
+    EngineFixture f = MakeEngineFixture();
+    ScriptedGenerator gen(f.cfg);
+    AdvisoryEngine engine(f.cfg, f.catalog, gen);
+
+    AdvisoryTurn turn = engine.Converse("на 2 года, неквалифицированный");
+    CHECK(turn.kind == TurnKind::kClarify);
+    REQUIRE(turn.missing.size() == 1);
+    CHECK(turn.missing[0] == "tolerance");
+    CHECK(turn.reply.find("Какая просадка терпима?") != std::string::npos);
+    CHECK(turn.attempts == 0);
+    CHECK_FALSE(turn.evidence.has_value());
+
+    turn = engine.Converse("просадка до 20 процентов");
+    INFO(turn.reply);
+    CHECK(turn.kind == TurnKind::kRecommend);
+    REQUIRE(turn.evidence.has_value());
+    CHECK(turn.evidence->top.size() == 2);
+    CHECK(turn.guard.ok);
+    CHECK(turn.reply.find("не рекомендация") != std::string::npos);
+    for (const ScoredItem& item : turn.evidence->top)
+        CHECK(turn.reply.find(item.item->token) != std::string::npos);
+}
+
+TEST_CASE("advisory engine: three turns with a mid-dialogue correction",
+          "[taskmosaic][advisory]")
+{
+    EngineFixture f = MakeEngineFixture();
+    ScriptedGenerator gen(f.cfg);
+    AdvisoryEngine engine(f.cfg, f.catalog, gen);
+
+    AdvisoryTurn turn = engine.Converse("на 2 года, неквалифицированный");
+    CHECK(turn.kind == TurnKind::kClarify);
+    CHECK(SlotInt(engine.state(), "horizon_months") == 24);
+
+    turn = engine.Converse("нет, лучше на 7 лет");
+    CHECK(turn.kind == TurnKind::kClarify);  // tolerance is still missing
+    CHECK(SlotInt(engine.state(), "horizon_months") == 84);
+    CHECK(turn.missing.size() == 1);
+    CHECK(turn.missing[0] == "tolerance");
+
+    turn = engine.Converse("просадка 20 процентов");
+    CHECK(turn.kind == TurnKind::kRecommend);
+    REQUIRE(turn.evidence.has_value());
+    CHECK(turn.guard.ok);
+}
+
+TEST_CASE("advisory engine: the clarifier asks at most two questions and explains",
+          "[taskmosaic][advisory]")
+{
+    EngineFixture f = MakeEngineFixture();
+    ScriptedGenerator gen(f.cfg);
+    AdvisoryEngine engine(f.cfg, f.catalog, gen);
+
+    const AdvisoryTurn turn = engine.Converse("я ничего не понимаю");
+    INFO(turn.reply);
+    CHECK(turn.kind == TurnKind::kClarify);
+    CHECK(turn.missing.size() == 3);          // all three required slots
+    CHECK(CountChar(turn.reply, '?') <= 2);   // clarifier_limit
+    CHECK(turn.reply.rfind("Объясняю с нуля.", 0) == 0);
+    const bool has_help = turn.reply.find("Это про доступ") != std::string::npos ||
+        turn.reply.find("Срок — это когда") != std::string::npos;
+    CHECK(has_help);
+    CHECK(TraceHas(turn, "SlotExtractor"));
+    CHECK(TraceHas(turn, "Clarifier"));
+}
+
+TEST_CASE("advisory engine: a guard violation triggers a diagnosed retry",
+          "[taskmosaic][advisory]")
+{
+    EngineFixture f = MakeEngineFixture();
+    ScriptedGenerator gen(f.cfg);
+    gen.mode = ScriptedGenerator::Mode::kFirstBroken;
+    AdvisoryEngine engine(f.cfg, f.catalog, gen);
+
+    engine.Converse("на 2 года, неквалифицированный, просадка 20 процентов");
+    const AdvisoryTurn turn =
+        engine.Converse("просадка 20 процентов");
+
+    INFO(turn.reply);
+    CHECK(turn.kind == TurnKind::kRecommend);
+    CHECK(turn.guard.ok);
+    CHECK(turn.attempts == 2);
+    REQUIRE(gen.retry_indices.size() >= 2);
+    CHECK(gen.retry_indices[gen.retry_indices.size() - 2] == 0);
+    CHECK(gen.retry_indices.back() == 1);
+    CHECK(gen.violation_counts.back() > 0);  // the diagnostics reached the retry
+}
+
+TEST_CASE("advisory engine: exhausted retries fall back to a guarded card",
+          "[taskmosaic][advisory]")
+{
+    EngineFixture f = MakeEngineFixture();
+    ScriptedGenerator gen(f.cfg);
+    gen.mode = ScriptedGenerator::Mode::kAlwaysBroken;
+    AdvisoryEngine engine(f.cfg, f.catalog, gen);
+
+    const AdvisoryTurn turn =
+        engine.Converse("на 2 года, неквалифицированный, просадка 20 процентов");
+    INFO(turn.reply);
+    CHECK(turn.kind == TurnKind::kRecommend);
+    CHECK(turn.attempts == 3);  // max_retries 2 -> three attempts
+    CHECK(turn.guard.ok);       // the card itself passes the guard
+    CHECK(TraceHas(turn, "used_fallback"));
+    REQUIRE(turn.evidence.has_value());
+    for (const ScoredItem& item : turn.evidence->top)
+        CHECK(turn.reply.find(item.item->token) != std::string::npos);
+}
+
+TEST_CASE("advisory engine: a broken fallback is an error, never an unguarded answer",
+          "[taskmosaic][advisory]")
+{
+    EngineFixture f = MakeEngineFixture(/*fallback_with_disclaimer=*/false);
+    ScriptedGenerator gen(f.cfg);
+    gen.mode = ScriptedGenerator::Mode::kAlwaysBroken;
+    AdvisoryEngine engine(f.cfg, f.catalog, gen);
+
+    const AdvisoryTurn turn =
+        engine.Converse("на 2 года, неквалифицированный, просадка 20 процентов");
+    INFO(turn.reply);
+    CHECK(turn.kind == TurnKind::kError);
+    CHECK_FALSE(turn.guard.ok);
+    // The emitted text makes no claim at all: no digits, no identifiers.
+    CHECK(CountChar(turn.reply, '0') == 0);
+    CHECK(CountChar(turn.reply, '9') == 0);
+    CHECK(turn.reply.find_first_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") ==
+          std::string::npos);
+}
+
+TEST_CASE("advisory engine: an objection reuses the same evidence",
+          "[taskmosaic][advisory]")
+{
+    EngineFixture f = MakeEngineFixture();
+    ScriptedGenerator gen(f.cfg);
+    AdvisoryEngine engine(f.cfg, f.catalog, gen);
+
+    const AdvisoryTurn rec =
+        engine.Converse("на 2 года, неквалифицированный, просадка 20 процентов");
+    REQUIRE(rec.kind == TurnKind::kRecommend);
+    REQUIRE(rec.evidence.has_value());
+
+    const AdvisoryTurn objection = engine.Converse("а если рынок упадёт?");
+    INFO(objection.reply);
+    for (const TraceEvent& e : objection.trace)
+        INFO(e.node << " / " << e.action << " / " << e.note);
+    CHECK(objection.kind == TurnKind::kObjection);
+    REQUIRE(objection.evidence.has_value());
+    CHECK(DescribeEvidence(*objection.evidence) ==
+          DescribeEvidence(*rec.evidence));
+    CHECK(objection.guard.ok);
+    CHECK(objection.reply.find("падение возможно") != std::string::npos);
+}
+
+TEST_CASE("advisory engine: an objection before any evidence is grounded, not invented",
+          "[taskmosaic][advisory]")
+{
+    EngineFixture f = MakeEngineFixture();
+    ScriptedGenerator gen(f.cfg);
+    AdvisoryEngine engine(f.cfg, f.catalog, gen);
+
+    const AdvisoryTurn turn = engine.Converse("а если рынок упадёт?");
+    INFO(turn.reply);
+    CHECK(turn.kind == TurnKind::kObjection);
+    CHECK_FALSE(turn.evidence.has_value());
+    CHECK(TraceHas(turn, "objection_without_evidence"));
+    CHECK(turn.reply == "падение возможно");
+}
+
+TEST_CASE("advisory engine: a turn that adds nothing is recorded",
+          "[taskmosaic][advisory]")
+{
+    EngineFixture f = MakeEngineFixture();
+    ScriptedGenerator gen(f.cfg);
+    AdvisoryEngine engine(f.cfg, f.catalog, gen);
+
+    engine.Converse("на 2 года");
+    const AdvisoryTurn second = engine.Converse("на 2 года");
+    CHECK(second.kind == TurnKind::kClarify);
+    CHECK(TraceHas(second, "no_slot_progress"));
+}
+
+TEST_CASE("advisory engine: timings are measured per node",
+          "[taskmosaic][advisory]")
+{
+    EngineFixture f = MakeEngineFixture();
+    ScriptedGenerator gen(f.cfg);
+    AdvisoryEngine engine(f.cfg, f.catalog, gen);
+
+    const AdvisoryTurn turn =
+        engine.Converse("на 2 года, неквалифицированный, просадка 20 процентов");
+    REQUIRE(turn.evidence.has_value());
+    CHECK(turn.evidence->solver_micros > 0);
+    CHECK(turn.turn_micros >= turn.evidence->solver_micros);
+    CHECK(turn.turn_micros > 0);
+    REQUIRE_FALSE(turn.trace.empty());
+    bool solver_traced = false;
+    for (const TraceEvent& event : turn.trace)
+        if (event.node == "Solver")
+        {
+            solver_traced = true;
+            CHECK(event.micros > 0);
+        }
+    CHECK(solver_traced);
 }
