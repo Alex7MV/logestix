@@ -2,6 +2,7 @@
 #include "lsxcommon/config_json.h"
 
 #include "lsxcommon/converter.h"
+#include "lsxcommon/int8_quant.h"
 #include "lsxcommon/model_integrity.h"
 #include "lsxcommon/safetensors.h"
 #include "lsxcommon/safetensors_gpu.h"
@@ -547,6 +548,19 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
 {
     namespace fs = std::filesystem;
 
+    // One profile per tree, resolved HERE so the branch is a property of the
+    // conversion rather than of every tensor. `kDefault` is a flagless run, and
+    // every artifact measured before profiles existed is nvfp4.
+    const lsxcommon::CodecProfile profile =
+        opts.profile == lsxcommon::CodecProfile::kDefault
+            ? lsxcommon::CodecProfile::kNvFp4
+            : opts.profile;
+    const bool int8_weights = profile == lsxcommon::CodecProfile::kInt8W8A16;
+    if (profile != lsxcommon::CodecProfile::kNvFp4 && !int8_weights)
+        return arrow::Status::Invalid(
+            "gemma-4 dense writes nvfp4 or int8-w8a16; profile '",
+            lsxcommon::CodecProfileName(profile), "' has no converted form");
+
     auto model = lsxcommon::scan_directory(input_path);
     if (model.shards.empty())
         return arrow::Status::Invalid("no safetensors shards found in ",
@@ -791,6 +805,37 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
         dst.push_back(std::move(gs));
     };
 
+    // `int8-w8a16`: one I8 plane plus its `<name>.scale` F32 companion (one
+    // scale per OUTER row), as two sibling records in the same PinnedSchema file
+    // the NVFP4 triple would have lived in. The arithmetic is
+    // lsxcommon/int8_quant.h; this only chooses the record layout, which is the
+    // one `fastload::AppendStoredPlaneJobs` reads back on the load side.
+    //
+    // No residual plane: the residual exists to recover 4-bit body error, and
+    // 8-bit codes do not need it (granite-switch records the same decision).
+    auto append_int8_records = [](const std::string &base,
+                                  const std::vector<uint8_t> &raw,
+                                  int64_t numel, const std::string &dtype,
+                                  const std::vector<int64_t> &shape,
+                                  std::vector<TensorRecord> &dst) -> bool {
+        std::vector<uint8_t> codes, scale_bytes;
+        if (!int8q::QuantizeWeightToPlane(raw.data(), numel, dtype, shape,
+                                          codes, scale_bytes))
+            return false;
+        TensorRecord w, sc;
+        w.name = base;
+        w.dtype = "I8";
+        w.shape = shape;
+        w.data = std::move(codes);
+        sc.name = base + ".scale";
+        sc.dtype = "F32";
+        sc.shape = {shape[0]};
+        sc.data = std::move(scale_bytes);
+        dst.push_back(std::move(w));
+        dst.push_back(std::move(sc));
+        return true;
+    };
+
     const auto pinned_dir = fs::path(output_root) / "pinned";
     // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
     // This ran after the last write until 2026-12-03, so a missing or
@@ -852,6 +897,26 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
             const bool global_nvfp4_plane =
                 p.kind == TensorKind::Embed || p.kind == TensorKind::PleEmbed ||
                 (gemma_dense_tensor_is_nvfp4(p.kind) && p.layer < 0);
+            if (global_nvfp4_plane && int8_weights) {
+                // Both gather tables and the PLE context projection are int8,
+                // for the same reason the projections are: on GA10x W8A16 is
+                // the densest encoding that exists. The tied head is the widest
+                // GEMV of every step and the PLE table is the largest tensor of
+                // the checkpoint, so leaving either in BF16 costs resident read
+                // volume (head) or does not fit at all (PLE: 10.33 GiB of a
+                // 10.55 GiB pool).
+                if (!append_int8_records(t.name, r.data, t.numel(), r.dtype,
+                                         r.shape, global_raw))
+                    return arrow::Status::IOError(
+                        "int8 quantisation failed for ", t.name);
+                total_pinned += 2;
+                // The BF16 copy must not outlive its codes: 5.25 GiB of PLE
+                // table is the largest transient of the whole conversion, and
+                // the globals are staged to the end.
+                r.data.clear();
+                r.data.shrink_to_fit();
+                continue;
+            }
             if (global_nvfp4_plane) {
                 lsxcommon::DenseNvfp4Record rec;
                 rec.name = t.name;
@@ -868,6 +933,17 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
                 // The projections' planes are what clears this family's gate.
                 global_nvfp4.push_back(std::move(rec));
                 ++total_pinned;
+                continue;
+            }
+
+            if (gemma_dense_tensor_is_nvfp4(p.kind) && int8_weights) {
+                if (!append_int8_records(t.name, r.data, t.numel(), r.dtype,
+                                         r.shape, raw_by_layer[p.layer]))
+                    return arrow::Status::IOError(
+                        "int8 quantisation failed for ", t.name);
+                total_pinned += 2;   // the codes and their row scale are one plane
+                r.data.clear();
+                r.data.shrink_to_fit();
                 continue;
             }
 
@@ -940,9 +1016,13 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
     }
     spdlog::info("gemma-4 dense: {} layers converted, {} vision tensors and {} "
                  "dead KV-shared weights stored and counted, {} pinned records, "
-                 "residual plane: {}",
+                 "profile: {}, residual plane: {}",
                  top.num_layers, skipped_visual, skipped_shared_kv, total_pinned,
-                 opts.residual_plane ? "attn+mlp" : "none (4-bit only)");
+                 lsxcommon::CodecProfileName(profile),
+                 opts.residual_plane && !int8_weights
+                     ? "attn+mlp"
+                     : (int8_weights ? "n/a (int8 tree)"
+                                     : "none (4-bit only)"));
 
     top.total_pinned_tensors = static_cast<int>(total_pinned);
     top.skipped_visual_tensors = static_cast<int>(skipped_visual);
@@ -977,14 +1057,27 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
         // The policy is consulted only for tensors still IN the inventory, so
         // the name-only classifier is exact here: the ballast (including the
         // dead KV-shared K/V) was filtered out above.
-        top.vram = EstimateVram(
-            vram_inventory,
-            {+[](const std::string &n) {
-                 return gemma_dense_tensor_is_nvfp4(
-                     classify_gemma_dense_tensor(n).kind);
-             },
-             +[](const std::string &) { return VramTensorClass::Resident; }},
-            vg);
+        //
+        // The estimate follows the tree's OWN encoding: int8 codes cost
+        // numel + 4 bytes per output row, NVFP4 nibbles numel/2 + numel/16. A
+        // policy that always said nvfp4 would advertise 7.0 GiB for a tree that
+        // is 3.5 GiB of planes, and the governor would size the KV cache and
+        // slots against a number the artifact never had.
+        VramTensorPolicy vram_policy;
+        vram_policy.is_nvfp4 = +[](const std::string &n) {
+            return gemma_dense_tensor_is_nvfp4(
+                classify_gemma_dense_tensor(n).kind);
+        };
+        vram_policy.mem_class = +[](const std::string &) {
+            return VramTensorClass::Resident;
+        };
+        if (int8_weights) {
+            // Same set of tensors: the predicate answers "is this a quantized
+            // linear/table", and this tree encodes that set as int8.
+            vram_policy.is_int8 = vram_policy.is_nvfp4;
+            vram_policy.is_nvfp4 = nullptr;
+        }
+        top.vram = EstimateVram(vram_inventory, vram_policy, vg);
         spdlog::info("VRAM profile: min={} optimal={} max={} (ctx={})",
                      FormatBytesHuman(top.vram.min_bytes),
                      FormatBytesHuman(top.vram.optimal_bytes),
@@ -993,7 +1086,8 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
     }
 
     ARROW_RETURN_NOT_OK(
-        WriteGemmaDenseModelIndex(output_root, top, opts.residual_plane));
+        WriteGemmaDenseModelIndex(output_root, top,
+                                  opts.residual_plane && !int8_weights));
 
 
     return arrow::Status::OK();
