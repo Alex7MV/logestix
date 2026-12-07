@@ -127,6 +127,20 @@ arrow::Status WriteGemmaDenseModelIndex(const std::string &output_root,
                                        const GemmaDenseTopology &top,
                                        bool residual_plane);
 
+// What the conversion actually had to hold, measured by the converter rather
+// than estimated: the peak of "bytes staged between reading a tensor and writing
+// it", and how many layer groups it released as they completed.
+//
+// This is not instrumentation for its own sake. A converter that accumulates
+// every layer and writes at the end has a peak proportional to the MODEL, and on
+// a 16 GB unified-memory board that is the difference between an artifact and a
+// SIGKILL (measured 2026-12-02 on qwen3.5-9b, exit 137). The bound the tests pin
+// is "globals + a constant number of layers".
+struct GemmaDenseConversionStats {
+    int64_t peak_staged_host_bytes = 0;
+    int layers_flushed = 0;
+};
+
 // Full conversion pipeline: safetensors -> pinned layout
 //   pinned/global.arrow         raw BF16 (final norm)
 //   pinned/global_nvfp4.arrow   the tied NVFP4 embed/lm_head table
@@ -139,7 +153,8 @@ arrow::Status WriteGemmaDenseModelIndex(const std::string &output_root,
 // describes.
 arrow::Status ConvertGemmaDenseModel(
     const std::string &input_path, const std::string &output_root,
-    const GemmaDenseConvertOptions &opts = GemmaDenseConvertOptions{});
+    const GemmaDenseConvertOptions &opts = GemmaDenseConvertOptions{},
+    GemmaDenseConversionStats *stats = nullptr);
 
 } // namespace gemma_dense
 } // namespace lsxcommon

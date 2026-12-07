@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -629,6 +630,82 @@ TEST_CASE("gemma e4b convert: the nvfp4 tree is still the nvfp4 tree",
     CHECK((scan_nv.mask & lsxcommon::hw::Mask(lsxcommon::hw::PlaneCodec::kNvFp4)) != 0);
     CHECK((scan_i8.mask & lsxcommon::hw::Mask(lsxcommon::hw::PlaneCodec::kNvFp4)) == 0);
     CHECK(scan_nv.mask != scan_i8.mask);
+
+    remove_all(tmp);
+}
+
+// ── The converter must not need host RAM proportional to the model ─────────
+//
+// Measured 2026-12-02 on this board: converting Qwen3.5-9B to `int8-w8a16` was
+// SIGKILLed (exit 137) while building `global.arrow`, because the converter
+// accumulated EVERY layer's records and only started writing once the whole
+// checkpoint had been read — "whole model + one Arrow copy of it". The same
+// shape here is fatal by arithmetic rather than by accident: ~7.0 GiB of int8
+// records plus a 5.25 GiB transient read of the PLE table, against a 15.29 GiB
+// unified pool that is simultaneously the device pool.
+//
+// The property, stated so that it can fail: the bytes the converter holds
+// between reading a tensor and writing it must be bounded by the globals plus a
+// CONSTANT number of layers, never by the layer count.
+TEST_CASE("gemma e4b int8 conversion stages one layer at a time, not the whole "
+          "model", "[gemma_e4b][convert][profile]")
+{
+    using namespace std::filesystem;
+    auto tmp = temp_directory_path() / "gemma4e4b_conv_mem";
+    remove_all(tmp);
+    create_directories(tmp);
+    auto tensors = gemma_e4b_test::BuildSyntheticGemmaE4BModel();
+    synthtest::WriteSafetensors(tmp, "model.safetensors", tensors);
+    gemma_e4b_test::WriteConfig(tmp);
+    copy_file(TOKENIZER_TEST_DATA_DIR "/synthetic_gemma_tok.json",
+              tmp / "tokenizer.json");
+    const auto out = tmp / "out";
+
+    // What the source holds, counted in the INT8 terms the converter stages:
+    // one byte per element plus one f32 per output row for a 2-D weight, and
+    // the checkpoint's own bytes for a 1-D norm / scalar.
+    const auto top = lsxcommon::gemma_dense::load_gemma_dense_topology(
+        (tmp / "config.json").string());
+    int64_t global_bytes = 0, largest_layer = 0;
+    std::map<int, int64_t> per_layer;
+    for (const auto &t : tensors) {
+        const auto p =
+            lsxcommon::gemma_dense::classify_gemma_dense_tensor_for(t.name, top);
+        if (p.kind == K::Unknown || p.kind == K::Visual ||
+            p.kind == K::SharedKvBallast)
+            continue;
+        const int64_t staged =
+            t.shape.size() == 2
+                ? static_cast<int64_t>(t.shape[0]) * t.shape[1] +
+                      4 * static_cast<int64_t>(t.shape[0])
+                : static_cast<int64_t>(t.data.size());
+        if (p.layer < 0) global_bytes += staged;
+        else per_layer[p.layer] += staged;
+    }
+    REQUIRE(!per_layer.empty());
+    for (const auto &kv : per_layer)
+        largest_layer = std::max(largest_layer, kv.second);
+
+    lsxcommon::gemma_dense::GemmaDenseConversionStats stats;
+    lsxcommon::gemma_dense::GemmaDenseConvertOptions opts;
+    opts.profile = lsxcommon::CodecProfile::kInt8W8A16;
+    auto st = lsxcommon::gemma_dense::ConvertGemmaDenseModel(
+        tmp.string(), out.string(), opts, &stats);
+    REQUIRE(st.ok());
+
+    INFO("peak staged " << stats.peak_staged_host_bytes << " B; globals "
+                        << global_bytes << " B; largest layer " << largest_layer
+                        << " B; flushed " << stats.layers_flushed);
+    // "At most the globals plus two layers", not "less than the model": the
+    // globals are unavoidable (they are written as one batch at the end), and
+    // two layers is a ceiling generous enough for the record being quantized
+    // while the previous flush is still in flight, yet far below the 8-layer
+    // accumulation this replaces.
+    CHECK(stats.peak_staged_host_bytes <= global_bytes + 2 * largest_layer);
+    CHECK(stats.layers_flushed == gemma_e4b_test::TestCfg().num_layers);
+    // And the bound is not vacuous: the globals alone must be staged, because a
+    // converter that staged nothing would also satisfy the ceiling above.
+    CHECK(stats.peak_staged_host_bytes >= global_bytes / 2);
 
     remove_all(tmp);
 }

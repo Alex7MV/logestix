@@ -544,7 +544,8 @@ arrow::Status WriteGemmaDenseModelIndex(const std::string &output_root,
 
 arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
                                      const std::string &output_root,
-                                     const GemmaDenseConvertOptions &opts)
+                                     const GemmaDenseConvertOptions &opts,
+                                     GemmaDenseConversionStats *stats)
 {
     namespace fs = std::filesystem;
 
@@ -767,6 +768,34 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
         {"hidden_size", {top.hidden_size, static_cast<int>(embed_h)}},
     }));
 
+    // ── Staging pre-pass: how many tensors each group will produce ─────────
+    //
+    // The converter writes a group (the globals, or one layer) the moment it is
+    // complete and releases its records, so the bytes it holds are bounded by
+    // "globals + the layers still in flight" instead of by the model. What makes
+    // that order-independent is counting the members up front: the same loop that
+    // classified the tensors already walks every one of them.
+    //
+    // Measured motivation (2026-12-02, qwen3.5-9b on this board): the converter
+    // accumulated every layer and wrote at the end, so the peak was "whole model
+    // + one Arrow copy of it" and the run was SIGKILLed (exit 137) while writing
+    // `global.arrow`.
+    int64_t expected_global = 0;
+    absl::btree_map<int, int64_t> expected_per_layer;
+    for (auto &shard : model.shards)
+        for (auto &t : shard.tensors) {
+            auto p = classify_gemma_dense_tensor_for(t.name, top);
+            if (p.kind == TensorKind::Unknown || p.kind == TensorKind::Visual ||
+                p.kind == TensorKind::SharedKvBallast)
+                continue;
+            if (p.layer < 0) ++expected_global;
+            else ++expected_per_layer[p.layer];
+        }
+    int64_t seen_global = 0;
+    absl::btree_map<int, int64_t> seen_per_layer;
+    int64_t peak_staged = 0;
+    int layers_flushed = 0;
+
     // Dense weights are emitted as a triple of pinned records
     // (<name>.packed E2M1 nibbles | <name>.scales E4M3 per 16 | <name>.
     // global_scale F32); the loader detects the triple and uploads an
@@ -866,6 +895,70 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
     absl::btree_map<int, std::vector<TensorRecord>> raw_by_layer;
     int64_t total_pinned = 0;
 
+    // Bytes currently staged, measured by walking the groups rather than by
+    // hand-maintained deltas: a missed `-=` would report a peak that never came
+    // down, and the number is the whole point of the exercise.
+    auto staged_size = [](const std::vector<TensorRecord> &recs) {
+        int64_t b = 0;
+        for (const auto &r : recs) b += static_cast<int64_t>(r.data.size());
+        return b;
+    };
+    auto staged_size_nvfp4 = [](const std::vector<DenseNvfp4Record> &recs) {
+        int64_t b = 0;
+        for (const auto &r : recs)
+            b += static_cast<int64_t>(r.packed.size() + r.scales.size());
+        return b;
+    };
+    auto staged_now = [&]() {
+        int64_t b = staged_size(global_raw) + staged_size_nvfp4(global_nvfp4);
+        for (const auto &kv : raw_by_layer) b += staged_size(kv.second);
+        return b;
+    };
+    auto note_peak = [&]() {
+        const int64_t b = staged_now();
+        if (b > peak_staged) peak_staged = b;
+    };
+
+    // Writes and releases one layer's records. The draining batch appends each
+    // record into the column it reserved once and hands the record's bytes back,
+    // so the column is not built beside a second copy of itself.
+    auto flush_layer = [&](int layer) -> arrow::Status {
+        auto it = raw_by_layer.find(layer);
+        if (it == raw_by_layer.end() || it->second.empty())
+            return arrow::Status::OK();
+        auto batch = PinnedSchema::MakeBatchDraining(&it->second);
+        if (!batch.ok()) return batch.status();
+        ARROW_RETURN_NOT_OK(WriteRecordBatchToFile(
+            *batch, pinned_dir / absl::StrCat("layer_", layer, ".arrow")));
+        raw_by_layer.erase(it);
+        ++layers_flushed;
+        return arrow::Status::OK();
+    };
+
+    auto flush_globals = [&]() -> arrow::Status {
+        if (global_raw.empty()) return arrow::Status::OK();
+        auto batch = PinnedSchema::MakeBatchDraining(&global_raw);
+        if (!batch.ok()) return batch.status();
+        ARROW_RETURN_NOT_OK(
+            WriteRecordBatchToFile(*batch, pinned_dir / "global.arrow"));
+        global_raw.clear();
+        global_raw.shrink_to_fit();
+        return arrow::Status::OK();
+    };
+
+    // A group is complete when every tensor the pre-pass counted for it has been
+    // processed. This family has no fused pairs, so there is no "parked waiting
+    // for a partner" condition.
+    auto maybe_flush = [&](int layer) -> arrow::Status {
+        if (layer < 0)
+            return seen_global == expected_global ? flush_globals()
+                                                  : arrow::Status::OK();
+        const auto it = expected_per_layer.find(layer);
+        if (it == expected_per_layer.end()) return arrow::Status::OK();
+        if (seen_per_layer[layer] < it->second) return arrow::Status::OK();
+        return flush_layer(layer);
+    };
+
     for (auto &shard : model.shards)
         for (auto &t : shard.tensors) {
             // Topology-aware: dead K/V weights of a KV-shared layer are never
@@ -885,6 +978,12 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
             r.dtype = t.dtype;
             r.shape = t.shape;
             r.data = std::move(data);
+
+            // Every processed tensor belongs to the globals or to exactly one
+            // layer, so counting HERE (outside the branches) is what makes the
+            // flush below order-independent.
+            if (p.layer < 0) ++seen_global;
+            else ++seen_per_layer[p.layer];
 
             // Tied embed/lm_head table + the PLE packed table + any global
             // (layer < 0) projection: NVFP4 in global_nvfp4.arrow (6-column
@@ -994,25 +1093,34 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
                 raw_by_layer[p.layer].push_back(std::move(r));
             }
             ++total_pinned;
+
+            // Peak BEFORE the flush: the number that matters is what the
+            // converter actually had to hold, which includes the moment a group
+            // became complete. Measuring after would report zero for the globals
+            // and make the counter meaningless.
+            note_peak();
+            ARROW_RETURN_NOT_OK(maybe_flush(p.layer));
         }
 
-    if (!global_raw.empty()) {
-        auto batch = PinnedSchema::MakeBatch(global_raw);
-        if (!batch.ok()) return batch.status();
-        ARROW_RETURN_NOT_OK(
-            WriteRecordBatchToFile(*batch, pinned_dir / "global.arrow"));
-    }
+    // Everything should already be on disk: `maybe_flush` released each group as
+    // it completed. This block is the safety net for a group the pre-pass did not
+    // anticipate, and it writes through the SAME draining path so a fallback
+    // never reintroduces the whole-model peak it exists to avoid.
+    ARROW_RETURN_NOT_OK(flush_globals());
     if (!global_nvfp4.empty()) {
         auto batch = lsxcommon::DenseNvfp4Schema::MakeBatch(global_nvfp4);
         if (!batch.ok()) return batch.status();
         ARROW_RETURN_NOT_OK(
             WriteRecordBatchToFile(*batch, pinned_dir / "global_nvfp4.arrow"));
+        global_nvfp4.clear();
+        global_nvfp4.shrink_to_fit();
     }
-    for (auto &[layer, recs] : raw_by_layer) {
-        auto batch = PinnedSchema::MakeBatch(recs);
-        if (!batch.ok()) return batch.status();
-        ARROW_RETURN_NOT_OK(WriteRecordBatchToFile(
-            *batch, pinned_dir / absl::StrCat("layer_", layer, ".arrow")));
+    while (!raw_by_layer.empty())
+        ARROW_RETURN_NOT_OK(flush_layer(raw_by_layer.begin()->first));
+
+    if (stats != nullptr) {
+        stats->peak_staged_host_bytes = peak_staged;
+        stats->layers_flushed = layers_flushed;
     }
     spdlog::info("gemma-4 dense: {} layers converted, {} vision tensors and {} "
                  "dead KV-shared weights stored and counted, {} pinned records, "
