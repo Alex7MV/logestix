@@ -8,6 +8,7 @@
 add_library(lsxtaskmosaic STATIC
     src/value.cpp
     src/text.cpp
+    src/config.cpp
 )
 
 target_include_directories(lsxtaskmosaic

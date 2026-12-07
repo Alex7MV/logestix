@@ -6,6 +6,7 @@
 // docs/superpowers/specs/2026-12-07-taskmosaic-guided-advisory-dag-design.md
 #include <catch2/catch_test_macros.hpp>
 
+#include <taskmosaic/advisory/config.h>
 #include <taskmosaic/advisory/text.h>
 #include <taskmosaic/advisory/value.h>
 
@@ -169,4 +170,276 @@ TEST_CASE("advisory: library source carries no domain vocabulary",
     }());
     CHECK(scanned > 0);
     CHECK(violations.empty());
+}
+
+// ── Task 2: declarative config ─────────────────────────────────────────────
+
+namespace {
+
+const char* kSlotA =
+    R"J({"key":"a","type":"integer","required":true,"label":"A","question":"A?",)J"
+    R"J("regex":[{"pattern":"(\\d+)","multiplier":1}],)J"
+    R"J("phrases":[{"phrase":"one","value":1}]})J";
+
+const char* kCriterionA =
+    R"J({"id":"c","weight":100,"kind":"numeric_range","field":"score",)J"
+    R"J("direction":"higher_better","range":[0,10]})J";
+
+const char* kGuardBanned = R"("banned_phrases":["гарантированн"])";
+
+/// The minimal valid document, with every knob exposed so one test can break
+/// exactly one thing. Defaults are the frozen values later tasks rely on.
+struct ConfigDoc
+{
+    std::string schema_version = "1";
+    std::string slots = kSlotA;
+    std::string catalog_fields = R"([{"key":"score","type":"float"}])";
+    std::string constraints = "";
+    std::string criteria = kCriterionA;
+    std::string top_k = "3";
+    std::string diversification = "{}";
+    std::string guard_ident = R"("[A-Z]{2,6}")";
+    std::string guard_number = R"("\\d+(?:[.,]\\d+)?")";
+    std::string guard_banned = kGuardBanned;
+    std::string extra_identifiers = "[]";
+    std::string disclaimer = R"("не рекомендация")";
+    std::string tolerance = "0";
+    std::string retries = "1";
+    std::string clarifier_limit = "2";
+    std::string reply_template = R"("x{{disclaimer}}")";
+    std::string objection_template = R"("y{{disclaimer}}")";
+    std::string fallback_template = R"("z{{disclaimer}}")";
+
+    std::string Render() const
+    {
+        std::string s;
+        s += R"({"schema_version":)" + schema_version;
+        s += R"(,"domain":{"id":"d","title":"t"})";
+        s += R"(,"slots":[)" + slots + "]";
+        s += R"(,"catalog":{"fields":)" + catalog_fields + "}";
+        s += R"(,"hard_constraints":[)" + constraints + "]";
+        s += R"(,"scoring":{"criteria":[)" + criteria + R"(],"top_k":)" +
+             top_k + R"(,"diversification":)" + diversification + "}";
+        s += R"(,"guard":{"identifier_pattern":)" + guard_ident +
+             R"(,"number_pattern":)" + guard_number +
+             R"(,"extra_identifiers":)" + extra_identifiers +
+             R"(,"number_tolerance_micros":)" + tolerance +
+             "," + guard_banned + R"(,"required_disclaimer":)" + disclaimer + "}";
+        s += R"(,"render":{"max_retries":)" + retries +
+             R"(,"clarifier_limit":)" + clarifier_limit +
+             R"(,"reply_template":)" + reply_template +
+             R"(,"objection_template":)" + objection_template +
+             R"(,"fallback_template":)" + fallback_template + "}}";
+        return s;
+    }
+};
+
+std::string Joined(const std::vector<ConfigError>& errs)
+{
+    std::string s;
+    for (const auto& e : errs) s += e.path + ": " + e.message + "\n";
+    return s;
+}
+
+std::vector<ConfigError> ErrorsFor(const ConfigDoc& doc)
+{
+    AdvisoryConfig cfg;
+    std::vector<ConfigError> errs;
+    ParseAdvisoryConfig(doc.Render(), cfg, errs);
+    return errs;
+}
+
+void ExpectPath(const ConfigDoc& doc, const std::string& want)
+{
+    const std::vector<ConfigError> errs = ErrorsFor(doc);
+    std::string joined;
+    for (const auto& e : errs) joined += e.path + ": " + e.message + "\n";
+    INFO(joined);
+    REQUIRE_FALSE(errs.empty());
+    bool found = false;
+    for (const auto& e : errs)
+        if (e.path.find(want) != std::string::npos) found = true;
+    CHECK(found);
+}
+
+}  // namespace
+
+TEST_CASE("advisory config: minimal document parses", "[taskmosaic][advisory]")
+{
+    const ConfigDoc doc;
+    AdvisoryConfig cfg;
+    std::vector<ConfigError> errs;
+    const bool ok = ParseAdvisoryConfig(doc.Render(), cfg, errs);
+    INFO(Joined(errs));
+    REQUIRE(ok);
+    CHECK(errs.empty());
+    CHECK(cfg.schema_version == 1);
+    CHECK(cfg.domain.id == "d");
+    REQUIRE(cfg.slots.size() == 1);
+    CHECK(cfg.slots[0].type == SlotType::kInteger);
+    CHECK(cfg.slots[0].required);
+    REQUIRE(cfg.slots[0].phrases.size() == 1);
+    CHECK(cfg.slots[0].phrases[0].first == "one");
+    CHECK(std::get<std::int64_t>(cfg.slots[0].phrases[0].second) == 1);
+    REQUIRE(cfg.catalog.fields.size() == 1);
+    CHECK(cfg.catalog.fields[0].type == SlotType::kFloat);
+    REQUIRE(cfg.scoring.criteria.size() == 1);
+    CHECK(cfg.scoring.criteria[0].weight == 100);
+    CHECK(cfg.scoring.top_k == 3);
+    CHECK(cfg.render.max_retries == 1);
+    CHECK(cfg.guard.required_disclaimer == "не рекомендация");
+    REQUIRE(cfg.FindSlot("a") != nullptr);
+    CHECK(cfg.FindSlot("b") == nullptr);
+    CHECK(cfg.FindCatalogField("score") != nullptr);
+    CHECK(cfg.FindCatalogField("nope") == nullptr);
+}
+
+TEST_CASE("advisory config: validation rejects with a document path",
+          "[taskmosaic][advisory]")
+{
+    {   // invalid JSON
+        AdvisoryConfig cfg;
+        std::vector<ConfigError> errs;
+        CHECK_FALSE(ParseAdvisoryConfig("{", cfg, errs));
+        REQUIRE_FALSE(errs.empty());
+        CHECK(errs[0].path == "json");
+    }
+    {   // unsupported schema version
+        ConfigDoc d;
+        d.schema_version = "2";
+        ExpectPath(d, "schema_version");
+    }
+    {   // unknown slot type
+        ConfigDoc d;
+        d.slots = R"({"key":"a","type":"decimal","label":"A","question":"A?"})";
+        ExpectPath(d, "slots[0].type");
+    }
+    {   // duplicate slot key
+        ConfigDoc d;
+        d.slots = std::string(kSlotA) + "," + kSlotA;
+        ExpectPath(d, "slots[1].key");
+    }
+    {   // a required slot must ask something
+        ConfigDoc d;
+        d.slots = R"({"key":"a","type":"integer","required":true,"label":"A"})";
+        ExpectPath(d, "slots[0].question");
+    }
+    {   // an enum slot needs its members
+        ConfigDoc d;
+        d.slots = R"({"key":"a","type":"enum","required":true,"label":"A",)"
+                  R"("question":"A?"})";
+        ExpectPath(d, "slots[0].values");
+    }
+    {   // a phrase may not name a member the enum does not declare
+        ConfigDoc d;
+        d.slots = R"({"key":"a","type":"enum","required":true,"label":"A",)"
+                  R"("question":"A?","values":["one","two"],)"
+                  R"("phrases":[{"phrase":"one","value":1}]})";
+        ExpectPath(d, "slots[0].phrases[0].value");
+    }
+    {   // an uncompilable numeric rule is a config bug, not a runtime surprise
+        ConfigDoc d;
+        d.slots = R"({"key":"a","type":"integer","label":"A","question":"A?",)"
+                  R"("regex":[{"pattern":"(\\d+"}]})";
+        ExpectPath(d, "slots[0].regex[0].pattern");
+    }
+    {   // weights are integer points that must total 100
+        ConfigDoc d;
+        d.criteria = R"({"id":"c","weight":90,"kind":"numeric_range",)"
+                     R"("field":"score","direction":"higher_better","range":[0,10]})";
+        ExpectPath(d, "scoring.criteria");
+    }
+    {   // top_k must be positive
+        ConfigDoc d;
+        d.top_k = "0";
+        ExpectPath(d, "scoring.top_k");
+    }
+    {   // a criterion may only score a declared catalogue field
+        ConfigDoc d;
+        d.criteria = R"({"id":"c","weight":100,"kind":"numeric_range",)"
+                     R"("field":"nope","direction":"higher_better","range":[0,10]})";
+        ExpectPath(d, "scoring.criteria[0].field");
+    }
+    {   // a numeric range cannot score a string field
+        ConfigDoc d;
+        d.catalog_fields = R"([{"key":"score","type":"string"}])";
+        ExpectPath(d, "scoring.criteria[0].kind");
+    }
+    {   // a client_cap criterion must name a declared slot
+        ConfigDoc d;
+        d.criteria = R"({"id":"c","weight":100,"kind":"client_cap",)"
+                     R"("field":"score","slot":"nope"})";
+        ExpectPath(d, "scoring.criteria[0].slot");
+    }
+    {   // diversification needs a positive cap and a declared field
+        ConfigDoc d;
+        d.diversification = R"({"field":"score","max_per_group":0})";
+        ExpectPath(d, "scoring.diversification.max_per_group");
+    }
+    {   // a hard constraint must compare a declared field
+        ConfigDoc d;
+        d.constraints = R"({"id":"k","reason":"r","check":{"field":"nope",)"
+                        R"("op":"eq","value":1}})";
+        ExpectPath(d, "hard_constraints[0].check.field");
+    }
+    {   // ... and name exactly one right-hand side
+        ConfigDoc d;
+        d.constraints = R"({"id":"k","reason":"r","check":{"field":"score",)"
+                        R"("op":"eq"}})";
+        ExpectPath(d, "hard_constraints[0].check");
+    }
+    {   // ... or a declared client slot
+        ConfigDoc d;
+        d.constraints = R"({"id":"k","reason":"r","check":{"field":"score",)"
+                        R"("op":"eq","slot":"nope"}})";
+        ExpectPath(d, "hard_constraints[0].check.slot");
+    }
+    {   // an unknown operator is refused
+        ConfigDoc d;
+        d.constraints = R"({"id":"k","reason":"r","check":{"field":"score",)"
+                        R"("op":"approximately","value":1}})";
+        ExpectPath(d, "hard_constraints[0].check.op");
+    }
+    {   // a guard with no banned list can never fire
+        ConfigDoc d;
+        d.guard_banned = R"("banned_phrases":[])";
+        ExpectPath(d, "guard.banned_phrases");
+    }
+    {   // the disclaimer is the one text the guard insists on
+        ConfigDoc d;
+        d.disclaimer = R"("")";
+        ExpectPath(d, "guard.required_disclaimer");
+    }
+    {   // a negative retry budget is nonsense
+        ConfigDoc d;
+        d.retries = "-1";
+        ExpectPath(d, "render.max_retries");
+    }
+    {   // the render templates are what the caller sees; they are not optional
+        ConfigDoc d;
+        d.reply_template = R"("")";
+        ExpectPath(d, "render.reply_template");
+    }
+    {   // at most one question is still "at most two"
+        ConfigDoc d;
+        d.clarifier_limit = "0";
+        ExpectPath(d, "render.clarifier_limit");
+    }
+}
+
+TEST_CASE("advisory config: banned phrases and phrase tables are stored normalised",
+          "[taskmosaic][advisory]")
+{
+    ConfigDoc d;
+    d.guard_banned = R"("banned_phrases":["ГАРАНТИРОВАНН","  Покупайте   только "])";
+    d.slots = R"({"key":"a","type":"integer","label":"A","question":"A?",)"
+              R"("phrases":[{"phrase":"Два Года","value":24}]})";
+    AdvisoryConfig cfg;
+    std::vector<ConfigError> errs;
+    const bool ok = ParseAdvisoryConfig(d.Render(), cfg, errs);
+    INFO(Joined(errs));
+    REQUIRE(ok);
+    CHECK(cfg.guard.banned_phrases[0] == "гарантированн");
+    CHECK(cfg.guard.banned_phrases[1] == "покупайте только");
+    CHECK(cfg.slots[0].phrases[0].first == "два года");
 }
