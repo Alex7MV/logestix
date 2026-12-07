@@ -9,6 +9,7 @@
 #include <taskmosaic/advisory/catalog.h>
 #include <taskmosaic/advisory/config.h>
 #include <taskmosaic/advisory/extract.h>
+#include <taskmosaic/advisory/solver.h>
 #include <taskmosaic/advisory/text.h>
 #include <taskmosaic/advisory/value.h>
 
@@ -768,4 +769,248 @@ TEST_CASE("advisory extract: boolean and string slots", "[taskmosaic][advisory]"
     REQUIRE(aware != slots.end());
     CHECK(std::get<bool>(aware->second));
     CHECK(AsStr(slots, "note") == "urgent");
+}
+
+// ── Task 5: DeterministicConstraintSolverNode ──────────────────────────────
+
+namespace {
+
+const char* kSolveFields = R"J([{"key":"cost","type":"float","required":true},{"key":"horizon","type":"integer","required":true},{"key":"is_qual_only","type":"boolean","required":true},{"key":"group","type":"string","required":true}])J";
+
+const char* kSolveCatalog = R"J({"items":[{"id":"A1","ticker":"AAA","name":"Alpha","cost":0.0,"horizon":12,"is_qual_only":false,"group":"x"},{"id":"A2","ticker":"BBB","name":"Beta","cost":1.5,"horizon":24,"is_qual_only":false,"group":"y"},{"id":"A3","ticker":"CCC","name":"Gamma","cost":3.0,"horizon":6,"is_qual_only":false,"group":"x"},{"id":"A4","ticker":"DDD","name":"Delta","cost":0.1,"horizon":6,"is_qual_only":true,"group":"z"}]})J";
+
+const char* kSolveCatalogThree = R"J({"items":[{"id":"A1","ticker":"AAA","name":"Alpha","cost":0.0,"horizon":12,"is_qual_only":false,"group":"x"},{"id":"A2","ticker":"BBB","name":"Beta","cost":1.5,"horizon":24,"is_qual_only":false,"group":"y"},{"id":"A3","ticker":"CCC","name":"Gamma","cost":3.0,"horizon":6,"is_qual_only":false,"group":"x"}]})J";
+
+const char* kSolveSlots = R"J({"key":"qualification","type":"enum","required":true,"label":"status","question":"status?","values":["qualified","unqualified"]},{"key":"horizon_months","type":"integer","required":true,"label":"horizon","question":"horizon?"})J";
+
+const char* kSolveConstraints = R"J({"id":"availability","reason":"not available","when":{"slot":"qualification","op":"eq","value":"unqualified"},"check":{"field":"is_qual_only","op":"eq","value":false}},{"id":"horizon_fit","reason":"horizon too long","check":{"field":"horizon","op":"le","slot":"horizon_months"}})J";
+
+const char* kSolveCriteria = R"J({"id":"cost","label":"cost","weight":30,"kind":"numeric_range","field":"cost","direction":"lower_better","range":[0,3]},{"id":"horizon","label":"horizon","weight":70,"kind":"client_cap","field":"horizon","slot":"horizon_months","cap_range":12})J";
+
+struct SolveSetup
+{
+    AdvisoryConfig cfg;
+    Catalog catalog;
+};
+
+SolveSetup MakeSolveSetup(const std::string& criteria = kSolveCriteria,
+                          const std::string& constraints = kSolveConstraints,
+                          int max_per_group = 1, int top_k = 2,
+                          const std::string& catalog_doc = kSolveCatalog,
+                          const std::string& fields = kSolveFields,
+                          const std::string& slots_doc = kSolveSlots)
+{
+    ConfigDoc d;
+    d.slots = slots_doc;
+    d.catalog_fields = fields;
+    d.criteria = criteria;
+    d.constraints = constraints;
+    d.top_k = std::to_string(top_k);
+    d.diversification = R"J({"field":"group","max_per_group":)J" +
+        std::to_string(max_per_group) + "}";
+
+    SolveSetup setup;
+    std::vector<ConfigError> errs;
+    const bool ok = ParseAdvisoryConfig(d.Render(), setup.cfg, errs);
+    INFO(Joined(errs));
+    INFO(d.Render());
+    REQUIRE(ok);
+    const bool cat_ok = ParseCatalog(catalog_doc, setup.cfg, setup.catalog, errs);
+    INFO(Joined(errs));
+    REQUIRE(cat_ok);
+    return setup;
+}
+
+SlotMap SolveSlots(const std::string& qualification, std::int64_t horizon)
+{
+    SlotMap slots;
+    slots["qualification"] = qualification;
+    slots["horizon_months"] = horizon;
+    return slots;
+}
+
+std::vector<std::string> RankedIds(const DecisionEvidence& ev)
+{
+    std::vector<std::string> ids;
+    for (const ScoredItem& item : ev.ranked) ids.push_back(item.item->id);
+    return ids;
+}
+
+std::vector<std::string> TopIds(const DecisionEvidence& ev)
+{
+    std::vector<std::string> ids;
+    for (const ScoredItem& item : ev.top) ids.push_back(item.item->id);
+    return ids;
+}
+
+bool HasNote(const DecisionEvidence& ev, const std::string& needle)
+{
+    for (const std::string& note : ev.notes)
+        if (note.find(needle) != std::string::npos) return true;
+    return false;
+}
+
+}  // namespace
+
+TEST_CASE("advisory solver: hard constraints reject and say why",
+          "[taskmosaic][advisory]")
+{
+    SolveSetup setup = MakeSolveSetup();
+    const DecisionEvidence ev =
+        Solve(SolveSlots("unqualified", 12), setup.catalog, setup.cfg);
+
+    // Rejections are reported in catalogue order, each with its own constraint.
+    REQUIRE(ev.rejected.size() == 2);
+    CHECK(ev.rejected[0].item_id == "A2");
+    CHECK(ev.rejected[0].constraint_id == "horizon_fit");
+    CHECK(ev.rejected[0].reason == "horizon too long");
+    CHECK(ev.rejected[1].item_id == "A4");
+    CHECK(ev.rejected[1].constraint_id == "availability");
+    CHECK(ev.rejected[1].reason == "not available");
+    CHECK(ev.catalog_size == 4);
+    CHECK(ev.ranked.size() == 2);
+
+    // A qualified client makes the qualified-only item eligible again; the
+    // horizon constraint still applies to it.
+    const DecisionEvidence qual =
+        Solve(SolveSlots("qualified", 12), setup.catalog, setup.cfg);
+    REQUIRE(qual.rejected.size() == 1);
+    CHECK(qual.rejected[0].item_id == "A2");
+    CHECK(qual.ranked.size() == 3);
+
+    // With room for the long horizon, nothing is filtered at all.
+    const DecisionEvidence long_h =
+        Solve(SolveSlots("qualified", 24), setup.catalog, setup.cfg);
+    CHECK(long_h.rejected.empty());
+    CHECK(long_h.ranked.size() == 4);
+
+    // A short horizon rejects everything that does not fit it.
+    const DecisionEvidence short_h =
+        Solve(SolveSlots("qualified", 6), setup.catalog, setup.cfg);
+    REQUIRE(short_h.rejected.size() == 2);
+    CHECK(short_h.rejected[0].item_id == "A1");
+    CHECK(short_h.rejected[0].constraint_id == "horizon_fit");
+    CHECK(short_h.rejected[1].item_id == "A2");
+}
+
+TEST_CASE("advisory solver: totals are exact integer micros",
+          "[taskmosaic][advisory]")
+{
+    // No hard constraints here: this case is about the arithmetic, and the
+    // client_cap criterion (not a filter) is what separates the items.
+    SolveSetup setup = MakeSolveSetup(kSolveCriteria, "", 1, 2,
+                                      kSolveCatalogThree);
+    const DecisionEvidence ev =
+        Solve(SolveSlots("unqualified", 12), setup.catalog, setup.cfg);
+
+    CHECK(RankedIds(ev) == std::vector<std::string>{"A1", "A3", "A2"});
+    REQUIRE(ev.ranked.size() == 3);
+    CHECK(ev.ranked[0].total_micros == 1000000);
+    CHECK(ev.ranked[1].total_micros == 700000);
+    CHECK(ev.ranked[2].total_micros == 150000);
+
+    const ScoredItem& beta = ev.ranked[2];
+    REQUIRE(beta.breakdown.size() == 2);
+    CHECK(beta.breakdown[0].criterion_id == "cost");
+    CHECK(beta.breakdown[0].weight_micros == 300000);
+    CHECK(beta.breakdown[0].norm_micros == 500000);
+    CHECK(beta.breakdown[0].contribution_micros == 150000);
+    CHECK(beta.breakdown[1].criterion_id == "horizon");
+    CHECK(beta.breakdown[1].norm_micros == 0);
+    CHECK(beta.breakdown[1].contribution_micros == 0);
+    CHECK(ev.active_weight_micros == 1000000);
+}
+
+TEST_CASE("advisory solver: contributions sum to the total",
+          "[taskmosaic][advisory]")
+{
+    SolveSetup setup = MakeSolveSetup(kSolveCriteria, "", 1, 2,
+                                      kSolveCatalogThree);
+    const DecisionEvidence ev =
+        Solve(SolveSlots("unqualified", 12), setup.catalog, setup.cfg);
+    for (const ScoredItem& item : ev.ranked)
+    {
+        std::int64_t sum = 0;
+        for (const CriterionScore& c : item.breakdown)
+            sum += c.contribution_micros;
+        const std::int64_t expected =
+            (sum * 1000000 + ev.active_weight_micros / 2) /
+            ev.active_weight_micros;
+        CHECK(expected == item.total_micros);
+    }
+}
+
+TEST_CASE("advisory solver: an optional criterion redistributes its weight",
+          "[taskmosaic][advisory]")
+{
+    // cost 30 + horizon 50 + an optional match 20 whose slot is unset.
+    const char* criteria = R"J({"id":"cost","weight":30,"kind":"numeric_range","field":"cost","direction":"lower_better","range":[0,3]},{"id":"horizon","weight":50,"kind":"client_cap","field":"horizon","slot":"horizon_months","cap_range":12},{"id":"pref","weight":20,"kind":"match","field":"group","slot":"asset_preference","optional":true})J";
+    const char* slots = R"J({"key":"qualification","type":"enum","required":true,"label":"status","question":"status?","values":["qualified","unqualified"]},{"key":"horizon_months","type":"integer","required":true,"label":"horizon","question":"horizon?"},{"key":"asset_preference","type":"enum","label":"pref","question":"pref?","values":["x","y","z"]})J";
+    SolveSetup setup = MakeSolveSetup(criteria, kSolveConstraints, 1, 2,
+                                      kSolveCatalog, kSolveFields, slots);
+
+    const DecisionEvidence ev =
+        Solve(SolveSlots("unqualified", 12), setup.catalog, setup.cfg);
+    CHECK(ev.active_weight_micros == 800000);  // 30 + 50 points
+    REQUIRE_FALSE(ev.ranked.empty());
+    CHECK(ev.ranked[0].item->id == "A1");
+    CHECK(ev.ranked[0].total_micros == 1000000);  // not 800000: scaled to 100
+
+    // With the optional slot answered, its 20 points participate.
+    SlotMap answered = SolveSlots("unqualified", 12);
+    answered["asset_preference"] = std::string("x");
+    const DecisionEvidence with_pref =
+        Solve(answered, setup.catalog, setup.cfg);
+    CHECK(with_pref.active_weight_micros == 1000000);
+    CHECK(with_pref.ranked[0].item->id == "A1");
+}
+
+TEST_CASE("advisory solver: diversification caps groups and relaxes with a note",
+          "[taskmosaic][advisory]")
+{
+    SolveSetup setup = MakeSolveSetup(kSolveCriteria, "", 1, 2,
+                                      kSolveCatalogThree);
+    const DecisionEvidence ev =
+        Solve(SolveSlots("unqualified", 12), setup.catalog, setup.cfg);
+    // x, x, y already rank as A1, A3, A2; the cap is one per group.
+    CHECK(TopIds(ev) == std::vector<std::string>{"A1", "A2"});
+    CHECK_FALSE(HasNote(ev, "diversification relaxed"));
+
+    // Two items in one group and top_k 2: the cap cannot be honoured, so the
+    // second pass fills the list and records that it did.
+    const char* two_in_one_group = R"J({"items":[{"id":"X1","ticker":"XAA","name":"Ex one","cost":0.0,"horizon":12,"is_qual_only":false,"group":"x"},{"id":"X2","ticker":"XBB","name":"Ex two","cost":1.0,"horizon":12,"is_qual_only":false,"group":"x"}]})J";
+    SolveSetup tight = MakeSolveSetup(kSolveCriteria, "", 1, 2,
+                                      two_in_one_group);
+    const DecisionEvidence relaxed =
+        Solve(SolveSlots("qualified", 12), tight.catalog, tight.cfg);
+    CHECK(TopIds(relaxed) == std::vector<std::string>{"X1", "X2"});
+    CHECK(HasNote(relaxed, "diversification relaxed"));
+}
+
+TEST_CASE("advisory solver: ties break on id and are reproducible",
+          "[taskmosaic][advisory]")
+{
+    const char* twins = R"J({"items":[{"id":"B1","ticker":"BAA","name":"B one","cost":0.5,"horizon":12,"is_qual_only":false,"group":"x"},{"id":"A9","ticker":"AAA","name":"A nine","cost":0.5,"horizon":12,"is_qual_only":false,"group":"y"}]})J";
+    SolveSetup setup = MakeSolveSetup(kSolveCriteria, "", 2, 2, twins);
+    const SlotMap slots = SolveSlots("qualified", 12);
+
+    const DecisionEvidence first = Solve(slots, setup.catalog, setup.cfg);
+    const DecisionEvidence second = Solve(slots, setup.catalog, setup.cfg);
+    const DecisionEvidence third = Solve(slots, setup.catalog, setup.cfg);
+    CHECK(RankedIds(first) == std::vector<std::string>{"A9", "B1"});
+    CHECK(DescribeEvidence(first) == DescribeEvidence(second));
+    CHECK(DescribeEvidence(second) == DescribeEvidence(third));
+}
+
+TEST_CASE("advisory solver: an empty eligible set is honest",
+          "[taskmosaic][advisory]")
+{
+    SolveSetup setup = MakeSolveSetup();
+    const DecisionEvidence ev =
+        Solve(SolveSlots("qualified", 3), setup.catalog, setup.cfg);
+    CHECK(ev.ranked.empty());
+    CHECK(ev.top.empty());
+    CHECK(HasNote(ev, "no_eligible_candidates"));
+    CHECK(ev.rejected.size() == 4);
+    CHECK(DescribeEvidence(ev).find("no_eligible_candidates") != std::string::npos);
 }
