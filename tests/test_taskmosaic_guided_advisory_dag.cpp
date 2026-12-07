@@ -1595,8 +1595,7 @@ TEST_CASE("advisory engine: an objection reuses the same evidence",
 
     const AdvisoryTurn objection = engine.Converse("а если рынок упадёт?");
     INFO(objection.reply);
-    for (const TraceEvent& e : objection.trace)
-        INFO(e.node << " / " << e.action << " / " << e.note);
+    INFO("guard: " << Describe(objection.guard));
     CHECK(objection.kind == TurnKind::kObjection);
     REQUIRE(objection.evidence.has_value());
     CHECK(DescribeEvidence(*objection.evidence) ==
@@ -1655,4 +1654,263 @@ TEST_CASE("advisory engine: timings are measured per node",
             CHECK(event.micros > 0);
         }
     CHECK(solver_traced);
+}
+
+TEST_CASE("advisory render: pros and cons render as a readable list",
+          "[taskmosaic][advisory]")
+{
+    // The catalogue keeps pros/cons outside the typed field map (they are lists
+    // of prose), so the renderer joins them itself.
+    const char* fields = R"J([{"key":"ter","type":"float","required":true},{"key":"group","type":"string","required":true}])J";
+    const char* catalog = R"J({"items":[{"id":"A11","ticker":"AAA","name":"Alpha","ter":0.45,"group":"x","pros":["низкие издержки","высокая ликвидность"],"cons":["мало риска"]},{"id":"A22","ticker":"AA2","name":"Beta","ter":1.20,"group":"y"}]})J";
+    ConfigDoc d;
+    d.slots = "";
+    d.catalog_fields = fields;
+    d.criteria = R"J({"id":"cost","weight":100,"kind":"numeric_range","field":"ter","direction":"lower_better","range":[0,3]})J";
+    d.diversification = R"J({"field":"group","max_per_group":2})J";
+    d.top_k = "2";
+    d.reply_template = R"J("{{#each items}}{{item.ticker}} +: {{item.pros}} -: {{item.cons}}\n{{/each}}{{disclaimer}}")J";
+
+    AdvisoryConfig cfg;
+    Catalog cat;
+    std::vector<ConfigError> errs;
+    const bool ok = ParseAdvisoryConfig(d.Render(), cfg, errs);
+    INFO(Joined(errs));
+    REQUIRE(ok);
+    REQUIRE(ParseCatalog(catalog, cfg, cat, errs));
+    const DecisionEvidence ev = Solve(SlotMap{}, cat, cfg);
+    REQUIRE(ev.top.size() == 2);
+
+    TemplateTextGenerator gen(cfg);
+    RenderRequest request;
+    request.evidence = &ev;
+    const SlotMap slots;
+    request.slots = &slots;
+    request.config = &cfg;
+    const RenderResult r = gen.Generate(request);
+    INFO(r.text);
+    REQUIRE(r.ok);
+    CHECK(r.text.find("+: низкие издержки; высокая ликвидность") !=
+          std::string::npos);
+    CHECK(r.text.find("-: мало риска") != std::string::npos);
+    CHECK(r.text.find("AA2 +:  -:") != std::string::npos);
+}
+
+TEST_CASE("advisory guard: the rejected count is evidence too",
+          "[taskmosaic][advisory]")
+{
+    // A reply that says "one candidate was filtered out" is making a claim the
+    // evidence supports, so that integer must be quotable.
+    const char* fields = R"J([{"key":"ter","type":"float","required":true},{"key":"horizon","type":"integer","required":true},{"key":"group","type":"string","required":true}])J";
+    const char* catalog = R"J({"items":[{"id":"A11","ticker":"AAA","name":"Alpha","ter":0.45,"horizon":12,"group":"x"},{"id":"A22","ticker":"AA2","name":"Beta","ter":1.20,"horizon":12,"group":"y"},{"id":"A33","ticker":"AA3","name":"Gamma","ter":2.00,"horizon":120,"group":"z"}]})J";
+    ConfigDoc d;
+    d.slots = R"J({"key":"horizon_months","type":"integer","required":true,"label":"срок","question":"Срок?"})J";
+    d.catalog_fields = fields;
+    d.criteria = R"J({"id":"cost","weight":100,"kind":"numeric_range","field":"ter","direction":"lower_better","range":[0,3]})J";
+    d.constraints = R"J({"id":"horizon_fit","reason":"too long","check":{"field":"horizon","op":"le","slot":"horizon_months"}})J";
+    d.diversification = R"J({"field":"group","max_per_group":2})J";
+    d.top_k = "2";
+
+    AdvisoryConfig cfg;
+    Catalog cat;
+    std::vector<ConfigError> errs;
+    const bool ok = ParseAdvisoryConfig(d.Render(), cfg, errs);
+    INFO(Joined(errs));
+    REQUIRE(ok);
+    REQUIRE(ParseCatalog(catalog, cfg, cat, errs));
+    SlotMap slots;
+    slots["horizon_months"] = std::int64_t{24};
+    const DecisionEvidence ev = Solve(slots, cat, cfg);
+    REQUIRE(ev.top.size() == 2);
+    REQUIRE(ev.rejected.size() == 1);
+
+    const std::string text =
+        "AAA — 0,45\nAA2 — 1,20\nисключён 1 вариант\nне рекомендация";
+    const GuardVerdict v = CheckRenderedReply(text, ev, slots, cfg);
+    INFO(Describe(v));
+    CHECK(v.ok);
+}
+
+// ── Task 9: the reference declarative instantiation ────────────────────────
+
+namespace {
+
+std::string ExamplePath(const char* leaf)
+{
+    return std::string(LSX_SOURCE_DIR) + "/examples/finmayak_advisor/" + leaf;
+}
+
+struct ExampleFixture
+{
+    AdvisoryConfig cfg;
+    Catalog catalog;
+};
+
+ExampleFixture LoadExample()
+{
+    ExampleFixture f;
+    std::vector<ConfigError> errs;
+    const bool cfg_ok = LoadAdvisoryConfigFile(ExamplePath("advisory_dag.json"),
+                                               f.cfg, errs);
+    INFO(Joined(errs));
+    REQUIRE(cfg_ok);
+    const bool cat_ok = LoadCatalogFile(ExamplePath("funds_catalog.json"),
+                                        f.cfg, f.catalog, errs);
+    INFO(Joined(errs));
+    REQUIRE(cat_ok);
+    return f;
+}
+
+}  // namespace
+
+TEST_CASE("advisory example: the shipped catalogue and config validate",
+          "[taskmosaic][advisory]")
+{
+    const ExampleFixture f = LoadExample();
+    CHECK(f.cfg.domain.id == "finmayak_advisor");
+    REQUIRE(f.catalog.items.size() >= 12);
+
+    std::vector<std::string> ids, tickers, classes;
+    std::size_t qualitative = 0;
+    for (const CatalogItem& item : f.catalog.items)
+    {
+        CHECK(item.id.rfind("fund_", 0) != 0);
+        ids.push_back(item.id);
+        tickers.push_back(item.token);
+        classes.push_back(item.group);
+        if (item.token.size() < 3 || item.token.size() > 7)
+            FAIL_CHECK("ticker length out of the guard pattern: " << item.token);
+        if (!std::isupper(static_cast<unsigned char>(item.token[0])))
+            FAIL_CHECK("ticker must start uppercase: " << item.token);
+
+        const auto* qual_only = std::get_if<bool>(f.catalog.Get(item, "is_qual_only"));
+        REQUIRE(qual_only != nullptr);
+        if (*qual_only) ++qualitative;
+
+        const auto* ter = std::get_if<double>(f.catalog.Get(item, "ter_percent"));
+        const auto* dd = std::get_if<double>(f.catalog.Get(item, "max_drawdown_percent"));
+        const auto* horizon =
+            std::get_if<std::int64_t>(f.catalog.Get(item, "min_horizon_months"));
+        REQUIRE(ter != nullptr);
+        REQUIRE(dd != nullptr);
+        REQUIRE(horizon != nullptr);
+        CHECK(*ter > 0.0);
+        CHECK(*dd >= 0.0);
+        CHECK(*horizon >= 0);
+        CHECK_FALSE(item.pros.empty());
+        CHECK_FALSE(item.cons.empty());
+    }
+
+    // Identity is unique, which the guard depends on to attribute a number.
+    std::sort(ids.begin(), ids.end());
+    CHECK(std::adjacent_find(ids.begin(), ids.end()) == ids.end());
+    std::sort(tickers.begin(), tickers.end());
+    CHECK(std::adjacent_find(tickers.begin(), tickers.end()) == tickers.end());
+
+    // Every asset class the config scores is represented, and exactly one fund
+    // is qualification-gated so the availability constraint has work to do.
+    for (const char* wanted : {"money_market", "ofz_short", "ofz_long",
+                               "corporate_bonds", "equity_broad", "gold",
+                               "mixed"})
+    {
+        CHECK(std::find(classes.begin(), classes.end(), wanted) != classes.end());
+    }
+    CHECK(qualitative == 1);
+
+    // Internal consistency: cash funds are the safest thing in the catalogue.
+    const CatalogItem* mm = f.catalog.FindByToken("MMF");
+    REQUIRE(mm != nullptr);
+    const auto* mm_dd = std::get_if<double>(f.catalog.Get(*mm, "max_drawdown_percent"));
+    REQUIRE(mm_dd != nullptr);
+    for (const CatalogItem& item : f.catalog.items)
+    {
+        const auto* dd = std::get_if<double>(f.catalog.Get(item, "max_drawdown_percent"));
+        REQUIRE(dd != nullptr);
+        CHECK(*mm_dd <= *dd);
+    }
+}
+
+TEST_CASE("advisory example: the scripted three-turn scenario is grounded",
+          "[taskmosaic][advisory]")
+{
+    ExampleFixture f = LoadExample();
+    TemplateTextGenerator gen(f.cfg);
+    AdvisoryEngine engine(f.cfg, f.catalog, gen);
+
+    // Turn 1: a beginner asks for the basics.
+    AdvisoryTurn turn = engine.Converse("я ничего не понимаю в фондах");
+    INFO(turn.reply);
+    CHECK(turn.kind == TurnKind::kClarify);
+    CHECK(turn.reply.rfind(f.cfg.domain.explanation_preamble, 0) == 0);
+    CHECK(CountChar(turn.reply, '?') <= 2);
+    CHECK(turn.missing.size() == 3);
+
+    // Turn 2: the conditions arrive in one reply.
+    turn = engine.Converse(
+        "на 5 лет, просадка до 20 процентов, я неквалифицированный");
+    INFO(turn.reply);
+    INFO("missing=" << [&] { std::string s; for (const auto& m : turn.missing) s += m + ","; return s; }());
+    INFO("slots=" << engine.state().slots.size() << " kind=" << static_cast<int>(turn.kind));
+    INFO("guard: " << Describe(turn.guard));
+    for (const TraceEvent& e : turn.trace) UNSCOPED_INFO(e.node << " | " << e.action << " | " << e.note);
+    for (const TraceEvent& e : turn.trace) INFO(e.node << " | " << e.note);
+    CHECK(turn.kind == TurnKind::kRecommend);
+    REQUIRE(turn.evidence.has_value());
+    CHECK(turn.guard.ok);
+    REQUIRE(turn.evidence->top.size() == 3);
+    CHECK(turn.reply.find(f.cfg.guard.required_disclaimer) != std::string::npos);
+    for (const ScoredItem& item : turn.evidence->top)
+    {
+        CHECK(turn.reply.find(item.item->token) != std::string::npos);
+        const auto* qual_only =
+            std::get_if<bool>(f.catalog.Get(*item.item, "is_qual_only"));
+        REQUIRE(qual_only != nullptr);
+        CHECK_FALSE(*qual_only);
+        const auto* horizon = std::get_if<std::int64_t>(
+            f.catalog.Get(*item.item, "min_horizon_months"));
+        const auto* dd = std::get_if<double>(
+            f.catalog.Get(*item.item, "max_drawdown_percent"));
+        REQUIRE(horizon != nullptr);
+        REQUIRE(dd != nullptr);
+        CHECK(*horizon <= 60);
+        CHECK(*dd <= 20.0);
+    }
+    // The three picks are genuinely different asset classes.
+    std::vector<std::string> groups;
+    for (const ScoredItem& item : turn.evidence->top) groups.push_back(item.item->group);
+    std::sort(groups.begin(), groups.end());
+    CHECK(std::adjacent_find(groups.begin(), groups.end()) == groups.end());
+
+    // Turn 3: the user pushes back, and the answer is grounded in turn 2.
+    const std::string evidence_before = DescribeEvidence(*turn.evidence);
+    const AdvisoryTurn objection = engine.Converse("а если рынок упадёт?");
+    INFO(objection.reply);
+    CHECK(objection.kind == TurnKind::kObjection);
+    REQUIRE(objection.evidence.has_value());
+    CHECK(DescribeEvidence(*objection.evidence) == evidence_before);
+    CHECK(objection.guard.ok);
+    CHECK(objection.reply.find(f.cfg.guard.required_disclaimer) != std::string::npos);
+}
+
+TEST_CASE("advisory example: scoring is bit-exact across runs",
+          "[taskmosaic][advisory]")
+{
+    const ExampleFixture f = LoadExample();
+    SlotMap slots;
+    slots["qualification"] = std::string("unqualified");
+    slots["horizon_months"] = std::int64_t{60};
+    slots["drawdown_tolerance_percent"] = 20.0;
+
+    const DecisionEvidence first = Solve(slots, f.catalog, f.cfg);
+    const DecisionEvidence second = Solve(slots, f.catalog, f.cfg);
+    const DecisionEvidence third = Solve(slots, f.catalog, f.cfg);
+    REQUIRE(first.top.size() == 3);
+    CHECK(DescribeEvidence(first) == DescribeEvidence(second));
+    CHECK(DescribeEvidence(second) == DescribeEvidence(third));
+
+    // Ranking is monotonically non-increasing, and the top is capped by top_k.
+    for (std::size_t i = 1; i < first.ranked.size(); ++i)
+        CHECK(first.ranked[i - 1].total_micros >= first.ranked[i].total_micros);
+    CHECK(first.top.size() <=
+          static_cast<std::size_t>(f.cfg.scoring.top_k));
 }

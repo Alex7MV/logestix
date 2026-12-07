@@ -200,8 +200,18 @@ GuardVerdict CheckRenderedReply(std::string_view text,
                 context_numbers.push_back(MicrosOfValue(value));
         }
     if (cfg.guard.numbers_from_top_k)
+    {
+        // Both counts are claims the evidence makes: how many items were
+        // compared and how many were filtered out.
         context_numbers.push_back(
             static_cast<std::int64_t>(evidence.top.size()) * kFull);
+        context_numbers.push_back(
+            static_cast<std::int64_t>(evidence.rejected.size()) * kFull);
+    }
+    // Ranks 1..n are structural: a numbered list prints them before the item
+    // they belong to, so they cannot be attributed to any single item's window.
+    for (std::size_t i = 1; i <= evidence.top.size(); ++i)
+        context_numbers.push_back(static_cast<std::int64_t>(i) * kFull);
     for (double extra : cfg.guard.extra_numbers)
         context_numbers.push_back(ToMicros(extra));
 
@@ -284,7 +294,9 @@ GuardVerdict CheckRenderedReply(std::string_view text,
     }
 
     // ── disclaimer ─────────────────────────────────────────────────────────
-    const std::string disclaimer = NormalizeUtf8(cfg.guard.required_disclaimer);
+    // Both sides are folded the same way as the body; folding only one of them
+    // made a disclaimer containing "ё" unfindable in the reply.
+    const std::string disclaimer = NormalizeUtf8(cfg.guard.required_disclaimer, true);
     if (!disclaimer.empty() && folded.find(disclaimer) == std::string::npos)
         Add(verdict.violations, GuardCode::kMissingDisclaimer, disclaimer,
             "the mandatory disclaimer is missing");

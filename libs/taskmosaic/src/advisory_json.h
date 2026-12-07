@@ -163,8 +163,16 @@ inline bool ParseCriterionKind(std::string_view name, CriterionKind& out)
 
 inline bool ParseDirection(std::string_view name, Direction& out)
 {
-    if (name == "higher_better") { out = Direction::kHigherBetter; return true; }
-    if (name == "lower_better") { out = Direction::kLowerBetter; return true; }
+    if (name == "higher_better" || name == "higher_index_better")
+    {
+        out = Direction::kHigherBetter;
+        return true;
+    }
+    if (name == "lower_better" || name == "lower_index_better")
+    {
+        out = Direction::kLowerBetter;
+        return true;
+    }
     return false;
 }
 

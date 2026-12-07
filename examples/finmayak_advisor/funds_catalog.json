@@ -1,0 +1,330 @@
+{
+  "schema_version": 1,
+  "note": "Иллюстративный каталог для демонстрации GuidedAdvisoryDag. Названия, УК и числовые значения вымышлены и не являются офертой; структура повторяет каталог finmayak.com.",
+  "items": [
+    {
+      "id": "mm-01",
+      "ticker": "MMF",
+      "name": "Денежный рынок",
+      "uk_name": "УК «Первый капитал»",
+      "asset_class": "money_market",
+      "asset_class_title": "денежный рынок",
+      "ter_percent": 0.25,
+      "min_horizon_months": 0,
+      "max_drawdown_percent": 0.5,
+      "liquidity": "daily",
+      "liquidity_title": "вывод в любой рабочий день",
+      "is_qual_only": false,
+      "pros": [
+        "самые низкие издержки в каталоге",
+        "минимальный риск просадки",
+        "деньги доступны почти сразу"
+      ],
+      "cons": [
+        "доходность редко обгоняет инфляцию"
+      ]
+    },
+    {
+      "id": "mm-02",
+      "ticker": "MMF2",
+      "name": "Казначейский резерв",
+      "uk_name": "УК «Резерв»",
+      "asset_class": "money_market",
+      "asset_class_title": "денежный рынок",
+      "ter_percent": 0.40,
+      "min_horizon_months": 0,
+      "max_drawdown_percent": 0.8,
+      "liquidity": "daily",
+      "liquidity_title": "вывод в любой рабочий день",
+      "is_qual_only": false,
+      "pros": [
+        "очень высокая ликвидность",
+        "короткие инструменты в основе"
+      ],
+      "cons": [
+        "издержки выше, чем у самого дешёвого фонда денежного рынка"
+      ]
+    },
+    {
+      "id": "ofz-s-01",
+      "ticker": "OZS",
+      "name": "Короткие государственные облигации",
+      "uk_name": "УК «Долговая линия»",
+      "asset_class": "ofz_short",
+      "asset_class_title": "короткие ОФЗ",
+      "ter_percent": 0.60,
+      "min_horizon_months": 6,
+      "max_drawdown_percent": 4.0,
+      "liquidity": "daily",
+      "liquidity_title": "вывод в любой рабочий день",
+      "is_qual_only": false,
+      "pros": [
+        "государственный эмитент",
+        "низкая чувствительность к ставке"
+      ],
+      "cons": [
+        "доходность ниже длинных выпусков"
+      ]
+    },
+    {
+      "id": "ofz-s-02",
+      "ticker": "OZS2",
+      "name": "Короткие ОФЗ, расширенный",
+      "uk_name": "УК «Долговая линия»",
+      "asset_class": "ofz_short",
+      "asset_class_title": "короткие ОФЗ",
+      "ter_percent": 0.75,
+      "min_horizon_months": 9,
+      "max_drawdown_percent": 4.5,
+      "liquidity": "weekly",
+      "liquidity_title": "вывод раз в неделю",
+      "is_qual_only": false,
+      "pros": [
+        "шире набор выпусков",
+        "умеренная просадка"
+      ],
+      "cons": [
+        "вывод не ежедневный",
+        "издержки выше базового фонда"
+      ]
+    },
+    {
+      "id": "ofz-l-01",
+      "ticker": "OZL",
+      "name": "Длинные государственные облигации",
+      "uk_name": "УК «Долговая линия»",
+      "asset_class": "ofz_long",
+      "asset_class_title": "длинные ОФЗ",
+      "ter_percent": 0.70,
+      "min_horizon_months": 36,
+      "max_drawdown_percent": 15.0,
+      "liquidity": "daily",
+      "liquidity_title": "вывод в любой рабочий день",
+      "is_qual_only": false,
+      "pros": [
+        "потенциал роста при снижении ставок",
+        "низкие издержки для длинного долга"
+      ],
+      "cons": [
+        "заметная просадка при росте ставок",
+        "нужен длинный горизонт"
+      ]
+    },
+    {
+      "id": "ofz-l-02",
+      "ticker": "OZL2",
+      "name": "Длинные ОФЗ, активное управление",
+      "uk_name": "УК «Ставка»",
+      "asset_class": "ofz_long",
+      "asset_class_title": "длинные ОФЗ",
+      "ter_percent": 0.85,
+      "min_horizon_months": 60,
+      "max_drawdown_percent": 18.0,
+      "liquidity": "weekly",
+      "liquidity_title": "вывод раз в неделю",
+      "is_qual_only": false,
+      "pros": [
+        "управляющий меняет дюрацию под ставку"
+      ],
+      "cons": [
+        "самый длинный минимальный срок среди облигационных",
+        "просадка до 18%"
+      ]
+    },
+    {
+      "id": "corp-01",
+      "ticker": "CB1",
+      "name": "Корпоративные облигации высокого качества",
+      "uk_name": "УК «Кредит-плюс»",
+      "asset_class": "corporate_bonds",
+      "asset_class_title": "корпоративные облигации",
+      "ter_percent": 0.90,
+      "min_horizon_months": 12,
+      "max_drawdown_percent": 7.0,
+      "liquidity": "weekly",
+      "liquidity_title": "вывод раз в неделю",
+      "is_qual_only": false,
+      "pros": [
+        "премия к государственному долгу",
+        "умеренная просадка"
+      ],
+      "cons": [
+        "кредитный риск эмитентов",
+        "вывод не ежедневный"
+      ]
+    },
+    {
+      "id": "corp-02",
+      "ticker": "CB2",
+      "name": "Корпоративные облигации, широкий спектр",
+      "uk_name": "УК «Кредит-плюс»",
+      "asset_class": "corporate_bonds",
+      "asset_class_title": "корпоративные облигации",
+      "ter_percent": 1.10,
+      "min_horizon_months": 24,
+      "max_drawdown_percent": 9.0,
+      "liquidity": "monthly",
+      "liquidity_title": "вывод раз в месяц",
+      "is_qual_only": false,
+      "pros": [
+        "более широкая диверсификация эмитентов"
+      ],
+      "cons": [
+        "издержки выше",
+        "вывод только раз в месяц"
+      ]
+    },
+    {
+      "id": "eq-01",
+      "ticker": "EQB",
+      "name": "Акции широкого рынка",
+      "uk_name": "УК «Индекс»",
+      "asset_class": "equity_broad",
+      "asset_class_title": "акции широкого рынка",
+      "ter_percent": 1.20,
+      "min_horizon_months": 60,
+      "max_drawdown_percent": 40.0,
+      "liquidity": "daily",
+      "liquidity_title": "вывод в любой рабочий день",
+      "is_qual_only": false,
+      "pros": [
+        "потенциально самая высокая доходность на длинном горизонте",
+        "ежедневный вывод"
+      ],
+      "cons": [
+        "просадка до 40%",
+        "нужен горизонт от пяти лет"
+      ]
+    },
+    {
+      "id": "eq-02",
+      "ticker": "EQB2",
+      "name": "Акции широкого рынка, расширенный",
+      "uk_name": "УК «Индекс»",
+      "asset_class": "equity_broad",
+      "asset_class_title": "акции широкого рынка",
+      "ter_percent": 1.60,
+      "min_horizon_months": 84,
+      "max_drawdown_percent": 45.0,
+      "liquidity": "daily",
+      "liquidity_title": "вывод в любой рабочий день",
+      "is_qual_only": true,
+      "pros": [
+        "более широкий набор эмитентов"
+      ],
+      "cons": [
+        "доступен только квалифицированным инвесторам",
+        "самые высокие издержки",
+        "просадка до 45%"
+      ]
+    },
+    {
+      "id": "eq-03",
+      "ticker": "EQB3",
+      "name": "Акции широкого рынка, низкие издержки",
+      "uk_name": "УК «Индекс»",
+      "asset_class": "equity_broad",
+      "asset_class_title": "акции широкого рынка",
+      "ter_percent": 1.05,
+      "min_horizon_months": 48,
+      "max_drawdown_percent": 35.0,
+      "liquidity": "weekly",
+      "liquidity_title": "вывод раз в неделю",
+      "is_qual_only": false,
+      "pros": [
+        "самые низкие издержки среди акционных фондов каталога"
+      ],
+      "cons": [
+        "просадка до 35%",
+        "вывод не ежедневный"
+      ]
+    },
+    {
+      "id": "gold-01",
+      "ticker": "GLD",
+      "name": "Золото",
+      "uk_name": "УК «Металлы»",
+      "asset_class": "gold",
+      "asset_class_title": "золото",
+      "ter_percent": 1.00,
+      "min_horizon_months": 36,
+      "max_drawdown_percent": 28.0,
+      "liquidity": "daily",
+      "liquidity_title": "вывод в любой рабочий день",
+      "is_qual_only": false,
+      "pros": [
+        "не зависит от рынка акций напрямую",
+        "ежедневный вывод"
+      ],
+      "cons": [
+        "цена металла может падать годами",
+        "фонд не платит купонов"
+      ]
+    },
+    {
+      "id": "gold-02",
+      "ticker": "GLD2",
+      "name": "Золото, хеджированный",
+      "uk_name": "УК «Металлы»",
+      "asset_class": "gold",
+      "asset_class_title": "золото",
+      "ter_percent": 1.40,
+      "min_horizon_months": 24,
+      "max_drawdown_percent": 30.0,
+      "liquidity": "weekly",
+      "liquidity_title": "вывод раз в неделю",
+      "is_qual_only": false,
+      "pros": [
+        "сглаживает валютные колебания"
+      ],
+      "cons": [
+        "высокие издержки",
+        "хедж не устраняет падение цены металла"
+      ]
+    },
+    {
+      "id": "mix-01",
+      "ticker": "MIX",
+      "name": "Смешанный, консервативный",
+      "uk_name": "УК «Баланс»",
+      "asset_class": "mixed",
+      "asset_class_title": "смешанный",
+      "ter_percent": 1.30,
+      "min_horizon_months": 24,
+      "max_drawdown_percent": 18.0,
+      "liquidity": "weekly",
+      "liquidity_title": "вывод раз в неделю",
+      "is_qual_only": false,
+      "pros": [
+        "облигации и акции в одном фонде",
+        "просадка ниже чисто акционного"
+      ],
+      "cons": [
+        "издержки выше облигационных фондов",
+        "доля акций всё равно даёт убыток в плохой год"
+      ]
+    },
+    {
+      "id": "mix-02",
+      "ticker": "MIX2",
+      "name": "Смешанный, сбалансированный",
+      "uk_name": "УК «Баланс»",
+      "asset_class": "mixed",
+      "asset_class_title": "смешанный",
+      "ter_percent": 1.50,
+      "min_horizon_months": 36,
+      "max_drawdown_percent": 22.0,
+      "liquidity": "monthly",
+      "liquidity_title": "вывод раз в месяц",
+      "is_qual_only": false,
+      "pros": [
+        "выше доля акций, чем в консервативном",
+        "умеренная диверсификация"
+      ],
+      "cons": [
+        "самые высокие издержки среди смешанных",
+        "вывод только раз в месяц"
+      ]
+    }
+  ]
+}

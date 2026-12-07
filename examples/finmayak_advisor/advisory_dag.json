@@ -1,0 +1,231 @@
+{
+  "schema_version": 1,
+  "domain": {
+    "id": "finmayak_advisor",
+    "title": "Подбор фондов под ваши условия",
+    "persona": "Спокойный консультант: сначала выясняет условия, потом сравнивает варианты и честно называет риски.",
+    "explanation_preamble": "Объясню без терминов: фонд — это общий «кошелёк», куда складываются деньги многих людей, а управляющая компания покупает на них ценные бумаги. Вы владеете долей фонда, а не отдельными бумагами.",
+    "tone": "нейтральный, без обещаний доходности"
+  },
+  "slots": [
+    {
+      "key": "qualification",
+      "type": "enum",
+      "required": true,
+      "label": "статус инвестора",
+      "question": "Вы квалифицированный инвестор?",
+      "help": "Квалифицированным считается инвестор, который прошёл проверку у брокера: часть фондов доступна только им.",
+      "values": ["qualified", "unqualified"],
+      "phrases": [
+        {"phrase": "неквалифицированный", "value": "unqualified"},
+        {"phrase": "не квалифицированный", "value": "unqualified"},
+        {"phrase": "обычный инвестор", "value": "unqualified"},
+        {"phrase": "квалифицированный", "value": "qualified"}
+      ]
+    },
+    {
+      "key": "horizon_months",
+      "type": "integer",
+      "required": true,
+      "label": "срок",
+      "question": "На какой срок вы готовы вложить деньги?",
+      "help": "Срок — это когда деньги понадобятся обратно. Чем он короче, тем меньше подходят варианты с большой просадкой.",
+      "min": 1,
+      "max": 600,
+      "regex": [
+        {"pattern": "(\\d+)\\s*(?:год\\w*|лет\\w*)", "multiplier": 12},
+        {"pattern": "(\\d+)\\s*(?:мес\\w*|месяц\\w*)", "multiplier": 1}
+      ],
+      "phrases": [
+        {"phrase": "полгода", "value": 6},
+        {"phrase": "год", "value": 12},
+        {"phrase": "два года", "value": 24},
+        {"phrase": "три года", "value": 36},
+        {"phrase": "пять лет", "value": 60},
+        {"phrase": "десять лет", "value": 120}
+      ]
+    },
+    {
+      "key": "drawdown_tolerance_percent",
+      "type": "float",
+      "required": true,
+      "label": "допустимая просадка",
+      "question": "Какую просадку вы готовы пережить, не продавая?",
+      "help": "Просадка — это насколько сумма на счёте может временно уменьшиться. Она не означает убыток, если не продавать в этот момент.",
+      "min": 0,
+      "max": 100,
+      "regex": [
+        {"pattern": "(\\d+(?:[.,]\\d+)?)\\s*(?:процент\\w*|%)", "multiplier": 1},
+        {"pattern": "(?:просадк\\w*|падени\\w*)\\s*(?:до|в)?\\s*(\\d+(?:[.,]\\d+)?)", "multiplier": 1}
+      ]
+    },
+    {
+      "key": "asset_preference",
+      "type": "enum",
+      "required": false,
+      "label": "предпочтение по классу",
+      "question": "Какие активы вам ближе?",
+      "help": "Если предпочтений нет, просто пропустите этот вопрос.",
+      "values": [
+        "money_market",
+        "ofz_short",
+        "ofz_long",
+        "corporate_bonds",
+        "equity_broad",
+        "gold",
+        "mixed"
+      ],
+      "phrases": [
+        {"phrase": "денежный рынок", "value": "money_market"},
+        {"phrase": "деньги", "value": "money_market"},
+        {"phrase": "короткие офз", "value": "ofz_short"},
+        {"phrase": "длинные офз", "value": "ofz_long"},
+        {"phrase": "офз", "value": "ofz_short"},
+        {"phrase": "облигации", "value": "corporate_bonds"},
+        {"phrase": "акции", "value": "equity_broad"},
+        {"phrase": "золото", "value": "gold"},
+        {"phrase": "смешанный", "value": "mixed"}
+      ]
+    }
+  ],
+  "intents": {
+    "explain_from_scratch": {
+      "phrases": [
+        "ничего не понимаю",
+        "не понимаю в фондах",
+        "объясни с нуля",
+        "объясни простыми словами",
+        "с чего начать",
+        "я новичок"
+      ]
+    },
+    "objection": {
+      "phrases": [
+        "а если рынок упадёт",
+        "а если рынок упадет",
+        "а если будет падение",
+        "а если просадка",
+        "что если рынок упадёт",
+        "а вдруг рынок упадёт"
+      ],
+      "answer": "Падение возможно, и ни один вариант из таблицы не защищает от убытка. Смотрите на худшую просадку в таблице и на свой срок ({{slot.horizon_months}} мес.): чем короче срок, тем меньшая доля должна быть в вариантах с большой просадкой. Если деньги понадобятся раньше срока, продавать придётся именно в момент падения — это и есть основной риск."
+    }
+  },
+  "catalog": {
+    "id_field": "id",
+    "label_field": "name",
+    "token_field": "ticker",
+    "pros_field": "pros",
+    "cons_field": "cons",
+    "fields": [
+      {"key": "uk_name", "type": "string", "required": true},
+      {"key": "asset_class", "type": "enum", "required": true},
+      {"key": "asset_class_title", "type": "string", "required": true},
+      {"key": "ter_percent", "type": "float", "required": true},
+      {"key": "min_horizon_months", "type": "integer", "required": true},
+      {"key": "max_drawdown_percent", "type": "float", "required": true},
+      {"key": "liquidity", "type": "enum", "required": true},
+      {"key": "liquidity_title", "type": "string", "required": true},
+      {"key": "is_qual_only", "type": "boolean", "required": true}
+    ]
+  },
+  "hard_constraints": [
+    {
+      "id": "availability",
+      "reason": "фонд доступен только квалифицированным инвесторам",
+      "when": {"slot": "qualification", "op": "eq", "value": "unqualified"},
+      "check": {"field": "is_qual_only", "op": "eq", "value": false}
+    },
+    {
+      "id": "horizon_fit",
+      "reason": "минимальный срок фонда больше вашего горизонта",
+      "check": {"field": "min_horizon_months", "op": "le", "slot": "horizon_months"}
+    },
+    {
+      "id": "drawdown_fit",
+      "reason": "историческая просадка фонда больше той, которую вы готовы пережить",
+      "check": {"field": "max_drawdown_percent", "op": "le", "slot": "drawdown_tolerance_percent"}
+    }
+  ],
+  "scoring": {
+    "criteria": [
+      {
+        "id": "cost",
+        "label": "издержки",
+        "weight": 30,
+        "kind": "numeric_range",
+        "field": "ter_percent",
+        "direction": "lower_better",
+        "range": [0.0, 2.0]
+      },
+      {
+        "id": "risk",
+        "label": "просадка",
+        "weight": 25,
+        "kind": "numeric_range",
+        "field": "max_drawdown_percent",
+        "direction": "lower_better",
+        "range": [0.0, 30.0]
+      },
+      {
+        "id": "liquidity",
+        "label": "ликвидность",
+        "weight": 15,
+        "kind": "enum_rank",
+        "field": "liquidity",
+        "ranks": ["daily", "weekly", "monthly", "quarterly"],
+        "direction": "lower_index_better"
+      },
+      {
+        "id": "horizon",
+        "label": "соответствие сроку",
+        "weight": 20,
+        "kind": "client_cap",
+        "field": "min_horizon_months",
+        "slot": "horizon_months",
+        "cap_range": 24
+      },
+      {
+        "id": "preference",
+        "label": "предпочтение по классу",
+        "weight": 10,
+        "kind": "match",
+        "field": "asset_class",
+        "slot": "asset_preference",
+        "optional": true
+      }
+    ],
+    "top_k": 3,
+    "diversification": {
+      "field": "asset_class",
+      "max_per_group": 1
+    }
+  },
+  "guard": {
+    "identifier_pattern": "[A-Z][A-Z0-9]{2,6}",
+    "extra_identifiers": ["TER"],
+    "number_pattern": "\\d+(?:[.,]\\d+)?",
+    "number_tolerance_micros": 0,
+    "numbers_from_slots": true,
+    "numbers_from_top_k": true,
+    "extra_numbers": [],
+    "banned_phrases": [
+      "гарантированн",
+      "покупайте только",
+      "без риска",
+      "точно вырастет",
+      "обязательно купите"
+    ],
+    "required_disclaimer": "Это не индивидуальная инвестиционная рекомендация: решение принимаете вы, с учётом своих обстоятельств.",
+    "must_mention_all_evidence": true
+  },
+  "render": {
+    "max_retries": 2,
+    "clarifier_limit": 2,
+    "decimal_separator": ",",
+    "brief": "Сравни три варианта по издержкам, просадке, ликвидности и сроку, назови риски каждого и не обещай доходность.",
+    "reply_template": "{{preamble}}\n\nСравнение под ваши условия: срок {{slot.horizon_months}} мес., допустимая просадка {{slot.drawdown_tolerance_percent}}%.\n\n{{#each items}}{{item.rank}}. {{item.ticker}} — {{item.name}} ({{item.uk_name}})\n   класс: {{item.asset_class_title}}; издержки фонда: {{item.ter_percent}}% в год; минимальный срок: {{item.min_horizon_months}} мес.\n   историческая просадка: {{item.max_drawdown_percent}}%; {{item.liquidity_title}}\n   за: {{item.pros}}\n   против: {{item.cons}}\n\n{{/each}}Не подошли под ограничения: {{rejected_count}} вариант(ов) — они исключены по доступности, сроку или просадке.\n\n{{disclaimer}}",
+    "objection_template": "{{preamble}}{{objection_answer}}\n\n{{disclaimer}}",
+    "fallback_template": "{{#each items}}{{item.rank}}. {{item.ticker}} — {{item.name}}: издержки {{item.ter_percent}}% в год, просадка до {{item.max_drawdown_percent}}%, минимальный срок {{item.min_horizon_months}} мес.\n{{/each}}\n{{disclaimer}}"
+  }
+}

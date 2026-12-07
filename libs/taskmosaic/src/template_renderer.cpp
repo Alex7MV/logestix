@@ -60,6 +60,15 @@ std::string TemplateTextGenerator::ResolveTag(std::string_view tag,
         if (name == "rank") return std::to_string(ctx.item->rank);
         if (name == "score")
             return std::to_string(ctx.item->total_micros / 10000);
+        if (name == "pros" || name == "cons")
+        {
+            const std::vector<std::string>& list =
+                name == "pros" ? ctx.item->item->pros : ctx.item->item->cons;
+            std::string joined;
+            for (const std::string& entry : list)
+                joined = absl::StrCat(joined, joined.empty() ? "" : "; ", entry);
+            return joined;
+        }
         const auto field = ctx.item->item->fields.find(std::string(name));
         if (field == ctx.item->item->fields.end()) return std::string();
         if (const auto* i = std::get_if<std::int64_t>(&field->second))
