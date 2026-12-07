@@ -69,6 +69,15 @@ lsx_add_test(NAME test_tool_format_json LINK lsxcommon)
 # ── Neutral config/selfcheck host helpers (dedup Ф5, host-only) ────────
 lsx_add_test(NAME test_config_json LINK lsxcommon)
 
+# ── TaskMosaic advisory DAG (host-only, domain-neutral pipeline) ───────────
+# Slots, catalogue, evidence and the guard verdict stay in memory: the library
+# links simdjson + absl only, so no Arrow/CUDA runtime reaches this target. The
+# example files are read through the absolute source dir (never the cwd).
+lsx_add_test(NAME test_taskmosaic_guided_advisory_dag
+    LINK lsxtaskmosaic
+    DEFINE "LSX_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\""
+    LABEL fast)
+
 # ── deepseek model.index.json routing counts (host-only) ───────────────
 # The facade that keeps simdjson out of the deepseek .cu loaders: nvcc cannot
 # parse <arm_neon.h> on aarch64 (see the test's header comment), so the parse

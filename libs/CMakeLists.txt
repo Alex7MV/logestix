@@ -5,3 +5,5 @@ lsx_warning_policy()
 add_subdirectory(lsxstorage)
 add_subdirectory(lsxcommon)
 add_subdirectory(lsxnetwork)
+# Domain-neutral advisory pipeline: sits beside lsxcommon, depends on neither.
+add_subdirectory(taskmosaic)
