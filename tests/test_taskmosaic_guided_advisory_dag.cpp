@@ -6,6 +6,7 @@
 // docs/superpowers/specs/2026-12-07-taskmosaic-guided-advisory-dag-design.md
 #include <catch2/catch_test_macros.hpp>
 
+#include <taskmosaic/advisory/catalog.h>
 #include <taskmosaic/advisory/config.h>
 #include <taskmosaic/advisory/text.h>
 #include <taskmosaic/advisory/value.h>
@@ -326,26 +327,26 @@ TEST_CASE("advisory config: validation rejects with a document path",
     }
     {   // an enum slot needs its members
         ConfigDoc d;
-        d.slots = R"({"key":"a","type":"enum","required":true,"label":"A",)"
+        d.slots = R"J({"key":"a","type":"enum","required":true,"label":"A",)J"
                   R"("question":"A?"})";
         ExpectPath(d, "slots[0].values");
     }
     {   // a phrase may not name a member the enum does not declare
         ConfigDoc d;
-        d.slots = R"({"key":"a","type":"enum","required":true,"label":"A",)"
-                  R"("question":"A?","values":["one","two"],)"
+        d.slots = R"J({"key":"a","type":"enum","required":true,"label":"A",)J"
+                  R"J("question":"A?","values":["one","two"],)J"
                   R"("phrases":[{"phrase":"one","value":1}]})";
         ExpectPath(d, "slots[0].phrases[0].value");
     }
     {   // an uncompilable numeric rule is a config bug, not a runtime surprise
         ConfigDoc d;
-        d.slots = R"({"key":"a","type":"integer","label":"A","question":"A?",)"
+        d.slots = R"J({"key":"a","type":"integer","label":"A","question":"A?",)J"
                   R"("regex":[{"pattern":"(\\d+"}]})";
         ExpectPath(d, "slots[0].regex[0].pattern");
     }
     {   // weights are integer points that must total 100
         ConfigDoc d;
-        d.criteria = R"({"id":"c","weight":90,"kind":"numeric_range",)"
+        d.criteria = R"J({"id":"c","weight":90,"kind":"numeric_range",)J"
                      R"("field":"score","direction":"higher_better","range":[0,10]})";
         ExpectPath(d, "scoring.criteria");
     }
@@ -356,7 +357,7 @@ TEST_CASE("advisory config: validation rejects with a document path",
     }
     {   // a criterion may only score a declared catalogue field
         ConfigDoc d;
-        d.criteria = R"({"id":"c","weight":100,"kind":"numeric_range",)"
+        d.criteria = R"J({"id":"c","weight":100,"kind":"numeric_range",)J"
                      R"("field":"nope","direction":"higher_better","range":[0,10]})";
         ExpectPath(d, "scoring.criteria[0].field");
     }
@@ -367,7 +368,7 @@ TEST_CASE("advisory config: validation rejects with a document path",
     }
     {   // a client_cap criterion must name a declared slot
         ConfigDoc d;
-        d.criteria = R"({"id":"c","weight":100,"kind":"client_cap",)"
+        d.criteria = R"J({"id":"c","weight":100,"kind":"client_cap",)J"
                      R"("field":"score","slot":"nope"})";
         ExpectPath(d, "scoring.criteria[0].slot");
     }
@@ -378,25 +379,25 @@ TEST_CASE("advisory config: validation rejects with a document path",
     }
     {   // a hard constraint must compare a declared field
         ConfigDoc d;
-        d.constraints = R"({"id":"k","reason":"r","check":{"field":"nope",)"
+        d.constraints = R"J({"id":"k","reason":"r","check":{"field":"nope",)J"
                         R"("op":"eq","value":1}})";
         ExpectPath(d, "hard_constraints[0].check.field");
     }
     {   // ... and name exactly one right-hand side
         ConfigDoc d;
-        d.constraints = R"({"id":"k","reason":"r","check":{"field":"score",)"
+        d.constraints = R"J({"id":"k","reason":"r","check":{"field":"score",)J"
                         R"("op":"eq"}})";
         ExpectPath(d, "hard_constraints[0].check");
     }
     {   // ... or a declared client slot
         ConfigDoc d;
-        d.constraints = R"({"id":"k","reason":"r","check":{"field":"score",)"
+        d.constraints = R"J({"id":"k","reason":"r","check":{"field":"score",)J"
                         R"("op":"eq","slot":"nope"}})";
         ExpectPath(d, "hard_constraints[0].check.slot");
     }
     {   // an unknown operator is refused
         ConfigDoc d;
-        d.constraints = R"({"id":"k","reason":"r","check":{"field":"score",)"
+        d.constraints = R"J({"id":"k","reason":"r","check":{"field":"score",)J"
                         R"("op":"approximately","value":1}})";
         ExpectPath(d, "hard_constraints[0].check.op");
     }
@@ -432,7 +433,7 @@ TEST_CASE("advisory config: banned phrases and phrase tables are stored normalis
 {
     ConfigDoc d;
     d.guard_banned = R"("banned_phrases":["ГАРАНТИРОВАНН","  Покупайте   только "])";
-    d.slots = R"({"key":"a","type":"integer","label":"A","question":"A?",)"
+    d.slots = R"J({"key":"a","type":"integer","label":"A","question":"A?",)J"
               R"("phrases":[{"phrase":"Два Года","value":24}]})";
     AdvisoryConfig cfg;
     std::vector<ConfigError> errs;
@@ -442,4 +443,141 @@ TEST_CASE("advisory config: banned phrases and phrase tables are stored normalis
     CHECK(cfg.guard.banned_phrases[0] == "гарантированн");
     CHECK(cfg.guard.banned_phrases[1] == "покупайте только");
     CHECK(cfg.slots[0].phrases[0].first == "два года");
+}
+
+// ── Task 3: declarative catalogue ──────────────────────────────────────────
+
+namespace {
+
+/// The config a catalogue is parsed against: one required float, one group
+/// string, and a diversification cap on the group.
+ConfigDoc CatalogConfigDoc()
+{
+    ConfigDoc d;
+    d.catalog_fields =
+        R"J([{"key":"score","type":"float","required":true},)J"
+        R"J({"key":"g","type":"string"}])J";
+    d.diversification = R"J({"field":"g","max_per_group":2})J";
+    return d;
+}
+
+const char* kCatalogDoc =
+    R"J({"schema_version":1,"items":[)J"
+    R"J({"id":"A1","ticker":"AAA","name":"Alpha","score":1.5,"g":"g1",)J"
+    R"J("pros":["p1","p2"],"cons":["c1"]},)J"
+    R"J({"id":"A2","ticker":"BBB","name":"Beta","score":2.5,"g":"g2"},)J"
+    R"J({"id":"A3","ticker":"CCC","name":"Gamma","score":3.5,"g":"g1"}]})J";
+
+AdvisoryConfig CatalogConfig()
+{
+    AdvisoryConfig cfg;
+    std::vector<ConfigError> errs;
+    const ConfigDoc doc = CatalogConfigDoc();
+    const bool ok = ParseAdvisoryConfig(doc.Render(), cfg, errs);
+    INFO(Joined(errs));
+    INFO(doc.Render());
+    REQUIRE(ok);
+    return cfg;
+}
+
+std::vector<ConfigError> CatalogErrors(const std::string& doc)
+{
+    Catalog cat;
+    std::vector<ConfigError> errs;
+    ParseCatalog(doc, CatalogConfig(), cat, errs);
+    return errs;
+}
+
+void ExpectCatalogPath(const std::string& doc, const std::string& want)
+{
+    const std::vector<ConfigError> errs = CatalogErrors(doc);
+    INFO("doc: " << doc);
+    INFO(Joined(errs));
+    REQUIRE_FALSE(errs.empty());
+    bool found = false;
+    for (const auto& e : errs)
+        if (e.path.find(want) != std::string::npos) found = true;
+    CHECK(found);
+}
+
+}  // namespace
+
+TEST_CASE("advisory catalog: parses declared fields and derives the group",
+          "[taskmosaic][advisory]")
+{
+    Catalog cat;
+    std::vector<ConfigError> errs;
+    const bool ok = ParseCatalog(kCatalogDoc, CatalogConfig(), cat, errs);
+    INFO(Joined(errs));
+    REQUIRE(ok);
+    REQUIRE(cat.items.size() == 3);
+
+    const CatalogItem& a = cat.items[0];
+    CHECK(a.index == 0);
+    CHECK(a.id == "A1");
+    CHECK(a.token == "AAA");
+    CHECK(a.label == "Alpha");
+    CHECK(a.group == "g1");
+    REQUIRE(a.pros.size() == 2);
+    CHECK(a.pros[1] == "p2");
+    REQUIRE(a.cons.size() == 1);
+    CHECK(a.cons[0] == "c1");
+
+    const AdvisoryValue* score = cat.Get(a, "score");
+    REQUIRE(score != nullptr);
+    CHECK(ToMicros(std::get<double>(*score)) == 1500000);
+    CHECK(cat.Get(a, "nope") == nullptr);
+
+    CHECK(cat.items[1].group == "g2");
+    REQUIRE(cat.FindByToken("BBB") != nullptr);
+    CHECK(cat.FindByToken("BBB")->index == 1);
+    REQUIRE(cat.FindById("A3") != nullptr);
+    CHECK(cat.FindById("A3")->index == 2);
+    CHECK(cat.FindById("nope") == nullptr);
+    CHECK(cat.FindByToken("nope") == nullptr);
+}
+
+TEST_CASE("advisory catalog: rejects malformed items with a document path",
+          "[taskmosaic][advisory]")
+{
+    {   // invalid JSON
+        Catalog cat;
+        std::vector<ConfigError> errs;
+        CHECK_FALSE(ParseCatalog("{", CatalogConfig(), cat, errs));
+        REQUIRE_FALSE(errs.empty());
+        CHECK(errs[0].path == "json");
+    }
+    {   // a required declared field is missing
+        ExpectCatalogPath(
+            R"J({"items":[{"id":"A1","ticker":"AAA","score":1.5},)J"
+            R"J({"id":"A2","ticker":"BBB"}]})J",
+            "items[1].score");
+    }
+    {   // a declared float cannot hold a string
+        ExpectCatalogPath(
+            R"J({"items":[{"id":"A1","ticker":"AAA","score":"high"}]})J",
+            "items[0].score");
+    }
+    {   // identity is unique
+        ExpectCatalogPath(
+            R"J({"items":[{"id":"A1","ticker":"AAA","score":1},)J"
+            R"J({"id":"A1","ticker":"BBB","score":2}]})J",
+            "items[1].id");
+    }
+    {   // ... including the token
+        ExpectCatalogPath(
+            R"J({"items":[{"id":"A1","ticker":"AAA","score":1},)J"
+            R"J({"id":"A2","ticker":"AAA","score":2}]})J",
+            "items[1].ticker");
+    }
+    {   // an item with no identity cannot be referenced by the guard
+        ExpectCatalogPath(
+            R"J({"items":[{"score":1}]})J",
+            "items[0].id");
+    }
+    {   // pros is a list of strings or it is a config bug
+        ExpectCatalogPath(
+            R"J({"items":[{"id":"A1","ticker":"AAA","score":1,"pros":[1,2]}]})J",
+            "items[0].pros");
+    }
 }
