@@ -13,6 +13,7 @@ add_library(lsxtaskmosaic STATIC
     src/extract.cpp
     src/solver.cpp
     src/guard.cpp
+    src/template_renderer.cpp
 )
 
 target_include_directories(lsxtaskmosaic

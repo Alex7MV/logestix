@@ -11,6 +11,7 @@
 #include <taskmosaic/advisory/extract.h>
 #include <taskmosaic/advisory/guard.h>
 #include <taskmosaic/advisory/solver.h>
+#include <taskmosaic/advisory/template_renderer.h>
 #include <taskmosaic/advisory/text.h>
 #include <taskmosaic/advisory/value.h>
 
@@ -1198,4 +1199,143 @@ TEST_CASE("advisory guard: an empty reply is refused", "[taskmosaic][advisory]")
         REQUIRE(v.violations.size() == 1);
         CHECK(v.violations[0].code == GuardCode::kEmptyReply);
     }
+}
+
+// ── Task 7: generator interface and template renderer ──────────────────────
+
+namespace {
+
+/// Builds a guard-shaped fixture whose config carries the render templates this
+/// task exercises (comma decimal mark, an explanation preamble, two templates).
+GuardFixture MakeRenderFixture()
+{
+    ConfigDoc d;
+    d.slots = R"J({"key":"horizon_months","type":"integer","required":true,"label":"срок","question":"Срок?"})J";
+    d.catalog_fields = kGuardFields;
+    d.criteria = R"J({"id":"cost","weight":100,"kind":"numeric_range","field":"ter","direction":"lower_better","range":[0,3]})J";
+    d.diversification = R"J({"field":"group","max_per_group":2})J";
+    d.top_k = "2";
+    d.disclaimer = R"J("не рекомендация")J";
+    d.reply_template =
+        R"J("{{preamble}}{{#each items}}{{item.rank}} {{item.ticker}} — {{item.ter}}% {{item.dd}} {{slot.horizon_months}}\n{{/each}}{{disclaimer}}")J";
+    d.objection_template = R"J("{{preamble}}{{objection_answer}} {{disclaimer}}")J";
+    d.fallback_template =
+        R"J("{{#each items}}{{item.ticker}}: {{item.ter}}% {{item.dd}}\n{{/each}}{{disclaimer}}")J";
+    ConfigDoc with_render = d;
+
+    GuardFixture f;
+    std::vector<ConfigError> errs;
+    const bool cfg_ok = ParseAdvisoryConfig(with_render.Render(), f.cfg, errs);
+    INFO(Joined(errs));
+    INFO(with_render.Render());
+    REQUIRE(cfg_ok);
+    f.cfg.render.decimal_separator = ',';
+    f.cfg.domain.explanation_preamble = "Начнём с основ.";
+    f.cfg.objection.answer = "падение возможно";
+    const bool cat_ok = ParseCatalog(kGuardCatalog, f.cfg, f.catalog, errs);
+    INFO(Joined(errs));
+    REQUIRE(cat_ok);
+    f.evidence = Solve(SlotMap{}, f.catalog, f.cfg);
+    REQUIRE(f.evidence.top.size() == 2);
+    return f;
+}
+
+SlotMap RenderSlots()
+{
+    SlotMap slots;
+    slots["horizon_months"] = std::int64_t{60};
+    return slots;
+}
+
+RenderRequest MakeRenderRequest(const GuardFixture& f, const SlotMap& slots,
+                                RenderKind kind = RenderKind::kReply,
+                                bool wants_explanation = false)
+{
+    RenderRequest request;
+    request.evidence = &f.evidence;
+    request.slots = &slots;
+    request.config = &f.cfg;
+    request.utterance = "тест";
+    request.kind = kind;
+    request.wants_explanation = wants_explanation;
+    return request;
+}
+
+}  // namespace
+
+TEST_CASE("advisory render: every placeholder resolves from evidence",
+          "[taskmosaic][advisory]")
+{
+    const GuardFixture f = MakeRenderFixture();
+    const SlotMap slots = RenderSlots();
+    TemplateTextGenerator gen(f.cfg);
+    const RenderResult r = gen.Generate(MakeRenderRequest(f, slots));
+    INFO(r.text);
+    REQUIRE(r.ok);
+    // Floats render with two decimals and the configured decimal mark, so a
+    // comparison table reads consistently down the column.
+    CHECK(r.text ==
+          "1 AAA — 0,45% 18,00 60\n2 AA2 — 1,20% 30,00 60\nне рекомендация");
+
+    // By construction the deterministic renderer is guard-clean.
+    const GuardVerdict v = CheckRenderedReply(r.text, f.evidence, slots, f.cfg);
+    INFO(Describe(v));
+    CHECK(v.ok);
+}
+
+TEST_CASE("advisory render: the preamble appears only when asked",
+          "[taskmosaic][advisory]")
+{
+    const GuardFixture f = MakeRenderFixture();
+    const SlotMap slots = RenderSlots();
+    TemplateTextGenerator gen(f.cfg);
+
+    const RenderResult quiet = gen.Generate(MakeRenderRequest(f, slots));
+    CHECK(quiet.text.find("Начнём с основ.") == std::string::npos);
+
+    const RenderResult explained =
+        gen.Generate(MakeRenderRequest(f, slots, RenderKind::kReply, true));
+    INFO(explained.text);
+    CHECK(explained.text.rfind("Начнём с основ.", 0) == 0);
+}
+
+TEST_CASE("advisory render: the objection template carries the configured answer",
+          "[taskmosaic][advisory]")
+{
+    const GuardFixture f = MakeRenderFixture();
+    const SlotMap slots = RenderSlots();
+    TemplateTextGenerator gen(f.cfg);
+    const RenderResult r =
+        gen.Generate(MakeRenderRequest(f, slots, RenderKind::kObjection));
+    INFO(r.text);
+    REQUIRE(r.ok);
+    CHECK(r.text == "падение возможно не рекомендация");
+}
+
+TEST_CASE("advisory render: an unknown placeholder renders empty",
+          "[taskmosaic][advisory]")
+{
+    GuardFixture f = MakeRenderFixture();
+    const SlotMap slots = RenderSlots();
+    f.cfg.render.reply_template = "a{{nope}}b";
+    TemplateTextGenerator gen(f.cfg);
+    const RenderResult r = gen.Generate(MakeRenderRequest(f, slots));
+    REQUIRE(r.ok);
+    CHECK(r.text == "ab");
+}
+
+TEST_CASE("advisory render: the fallback card names every compared item",
+          "[taskmosaic][advisory]")
+{
+    const GuardFixture f = MakeRenderFixture();
+    const SlotMap slots = RenderSlots();
+    TemplateTextGenerator gen(f.cfg);
+    const std::string card = gen.RenderFallback(f.evidence, slots, false);
+    INFO(card);
+    CHECK(card.find("AAA") != std::string::npos);
+    CHECK(card.find("AA2") != std::string::npos);
+    CHECK(card.find("не рекомендация") != std::string::npos);
+    const GuardVerdict v = CheckRenderedReply(card, f.evidence, slots, f.cfg);
+    INFO(Describe(v));
+    CHECK(v.ok);
 }
