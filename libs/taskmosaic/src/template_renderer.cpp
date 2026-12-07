@@ -26,13 +26,24 @@ std::string TemplateTextGenerator::ResolveTag(std::string_view tag,
                                               const RenderContext& ctx) const
 {
     if (tag == "preamble")
-        return ctx.wants_explanation ? cfg_.domain.explanation_preamble
-                                     : std::string();
+    {
+        // The preamble carries its own separator: a template may follow it with
+        // any content, and two sentences must not be glued together.
+        if (!ctx.wants_explanation || cfg_.domain.explanation_preamble.empty())
+            return std::string();
+        return cfg_.domain.explanation_preamble + "\n\n";
+    }
     if (tag == "brief") return cfg_.render.brief;
     if (tag == "disclaimer") return cfg_.guard.required_disclaimer;
     if (tag == "objection_answer")
-        return ctx.allow_objection_answer ? cfg_.objection.answer
-                                          : std::string();
+    {
+        if (!ctx.allow_objection_answer) return std::string();
+        // The configured answer is itself a template (it may cite the user's
+        // own horizon). One nesting level, with the recursion guard closed.
+        RenderContext inner = ctx;
+        inner.allow_objection_answer = false;
+        return Expand(cfg_.objection.answer, inner);
+    }
     if (tag == "eligible_count")
         return std::to_string(ctx.evidence.ranked.size());
     if (tag == "rejected_count")

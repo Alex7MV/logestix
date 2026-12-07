@@ -2,12 +2,33 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <map>
 #include <regex>
 
 #include "taskmosaic/advisory/text.h"
 
 namespace taskmosaic::advisory {
 namespace {
+
+/// Compiled declarative rules, cached per thread. Keyed by the pattern string
+/// itself, so editing a rule invalidates its own entry: extraction runs on every
+/// turn, and compiling an ECMAScript regex costs tens of microseconds — two
+/// orders of magnitude more than the matching it guards.
+const std::regex& CompiledRegex(const std::string& pattern)
+{
+    struct Cache
+    {
+        std::map<std::string, std::regex> by_pattern;
+    };
+    thread_local Cache cache;
+    const auto it = cache.by_pattern.find(pattern);
+    if (it != cache.by_pattern.end()) return it->second;
+    // Bounded: a pathological config cannot grow this without limit.
+    if (cache.by_pattern.size() >= 256) cache.by_pattern.clear();
+    const auto inserted = cache.by_pattern.emplace(
+        pattern, std::regex(pattern, std::regex::ECMAScript));
+    return inserted.first->second;
+}
 
 bool IsNumericType(SlotType type)
 {
@@ -118,7 +139,7 @@ ExtractionResult ExtractSlots(std::string_view utterance, SlotMap& slots,
                 std::regex re;
                 try
                 {
-                    re = std::regex(rule.pattern, std::regex::ECMAScript);
+                    re = CompiledRegex(rule.pattern);
                 }
                 catch (const std::regex_error&)
                 {

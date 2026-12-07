@@ -52,3 +52,22 @@ lsx_copy_arrow_dlls(test_lsx_framer)
 
 add_test(NAME test_lsx_framer COMMAND test_lsx_framer)
 set_tests_properties(test_lsx_framer PROPERTIES LABELS fast)
+
+# Advisory DAG demo CLI parsing (host-only, no config files needed).
+add_executable(test_taskmosaic_advisory_demo_cli
+    test_taskmosaic_advisory_demo_cli.cpp ../src/advisory_demo_cli.cpp)
+target_include_directories(test_taskmosaic_advisory_demo_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(test_taskmosaic_advisory_demo_cli PRIVATE Catch2::Catch2WithMain)
+
+add_test(NAME test_taskmosaic_advisory_demo_cli
+    COMMAND test_taskmosaic_advisory_demo_cli)
+set_tests_properties(test_taskmosaic_advisory_demo_cli PROPERTIES LABELS fast)
+
+# The shipped example must stay valid: --check parses both documents and exits.
+add_test(NAME taskmosaic_advisory_demo_check
+    COMMAND taskmosaic_advisory_demo
+        --config "${CMAKE_SOURCE_DIR}/examples/finmayak_advisor/advisory_dag.json"
+        --catalog "${CMAKE_SOURCE_DIR}/examples/finmayak_advisor/funds_catalog.json"
+        --check)
+set_tests_properties(taskmosaic_advisory_demo_check PROPERTIES
+    LABELS fast TIMEOUT 60)

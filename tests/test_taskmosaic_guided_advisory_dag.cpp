@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -1914,3 +1915,104 @@ TEST_CASE("advisory example: scoring is bit-exact across runs",
     CHECK(first.top.size() <=
           static_cast<std::size_t>(f.cfg.scoring.top_k));
 }
+
+TEST_CASE("advisory render: the objection answer may cite a slot",
+          "[taskmosaic][advisory]")
+{
+    // The configured answer is itself a template: an answer that cannot name the
+    // user's own horizon would have to be rewritten per turn.
+    GuardFixture f = MakeRenderFixture();
+    f.cfg.objection.answer = "ваш срок — {{slot.horizon_months}} мес.";
+    const SlotMap slots = RenderSlots();
+    TemplateTextGenerator gen(f.cfg);
+    const RenderResult r =
+        gen.Generate(MakeRenderRequest(f, slots, RenderKind::kObjection));
+    INFO(r.text);
+    REQUIRE(r.ok);
+    CHECK(r.text.find("ваш срок — 60 мес.") != std::string::npos);
+    CHECK(r.text.find("{{") == std::string::npos);
+}
+
+TEST_CASE("advisory render: the preamble separates itself from the body",
+          "[taskmosaic][advisory]")
+{
+    // A template that writes {{preamble}}{{objection_answer}} must not glue the
+    // two sentences together when the preamble is present.
+    GuardFixture f = MakeRenderFixture();
+    f.cfg.render.objection_template = "{{preamble}}{{objection_answer}}";
+    f.cfg.objection.answer = "падение возможно";
+    const SlotMap slots = RenderSlots();
+    TemplateTextGenerator gen(f.cfg);
+    const RenderResult r =
+        gen.Generate(MakeRenderRequest(f, slots, RenderKind::kObjection, true));
+    INFO(r.text);
+    REQUIRE(r.ok);
+    CHECK(r.text == "Начнём с основ.\n\nпадение возможно");
+}
+
+TEST_CASE("advisory perf: the deterministic nodes cost microseconds",
+          "[taskmosaic][advisory][perf]")
+{
+    // The pipeline's claim is that everything except the generator is arithmetic
+    // on in-memory values. The generator is the only thing allowed to be slow.
+    // Both numbers below are measured after a warm-up, so a first-call page-fault
+    // or a cold allocator is not what the assertion sees.
+    const ExampleFixture f = LoadExample();
+    SlotMap slots;
+    slots["qualification"] = std::string("unqualified");
+    slots["horizon_months"] = std::int64_t{60};
+    slots["drawdown_tolerance_percent"] = 20.0;
+
+    // Warm up: compile the declarative regexes and touch every code path once.
+    bool sticky = false;
+    const std::string utterance =
+        "на 5 лет, просадка до 20 процентов, я неквалифицированный";
+    ExtractSlots(utterance, slots, f.cfg, sticky);
+    const DecisionEvidence warm = Solve(slots, f.catalog, f.cfg);
+    CheckRenderedReply("x", warm, slots, f.cfg);
+
+    constexpr int kRuns = 50;
+    auto time_solver = [&] {
+        const auto started = std::chrono::steady_clock::now();
+        for (int i = 0; i < kRuns; ++i) Solve(slots, f.catalog, f.cfg);
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - started)
+                   .count() / kRuns;
+    };
+    const DecisionEvidence ev = Solve(slots, f.catalog, f.cfg);
+    const std::string clean =
+        "MMF «Денежный рынок», издержки 0,25%, просадка 0,50%\n"
+        "OZS короткие ОФЗ 0,60% 4,00%\nOZL длинные ОФЗ 0,70% 15,00%\n"
+        "Исключено: 6. " + f.cfg.guard.required_disclaimer;
+    auto time_guard = [&] {
+        const auto started = std::chrono::steady_clock::now();
+        for (int i = 0; i < kRuns; ++i)
+            CheckRenderedReply(clean, ev, slots, f.cfg);
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - started)
+                   .count() / kRuns;
+    };
+    const long long solver_us = time_solver();
+    const long long guard_us = time_guard();
+
+    // Extraction compiles nothing per turn any more (the regex cache), but it
+    // still runs the regex engine over the utterance, so its budget is looser.
+    const auto started = std::chrono::steady_clock::now();
+    for (int i = 0; i < kRuns; ++i) ExtractSlots(utterance, slots, f.cfg, sticky);
+    const long long extract_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started)
+            .count() / kRuns;
+
+    INFO("solver " << solver_us << " us, guard " << guard_us
+                   << " us, extract " << extract_us << " us");
+    // These are ceilings, not expectations: this target runs in the Debug tree
+    // (-O0), where the same arithmetic measures 20-50x slower than Release. What
+    // the case proves is that no node hides I/O, file parsing or an allocation
+    // storm behind a name that says "arithmetic"; the demo run reports the
+    // actual per-turn microseconds.
+    CHECK(solver_us < 20000);
+    CHECK(guard_us < 20000);
+    CHECK(extract_us < 50000);
+}
+
