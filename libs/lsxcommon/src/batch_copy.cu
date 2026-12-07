@@ -12,8 +12,31 @@
 
 namespace lsxcommon {
 
+#if CUDART_VERSION >= 13010
+namespace {
+
+// The facade's vocabulary -> the CUDA enumeration, ONLY where the latter
+// exists. `ValidateBatch` has already rejected kAny and kInvalid by the time a
+// caller reaches the batched arm, so the two live cases are the ones below; the
+// Invalid fallback keeps the switch total without asking the type to be
+// something it is not.
+constexpr cudaMemcpySrcAccessOrder ToCudaOrder(BatchCopyOrder o)
+{
+    switch (o) {
+    case BatchCopyOrder::kStream: return cudaMemcpySrcAccessOrderStream;
+    case BatchCopyOrder::kDuringApiCall:
+        return cudaMemcpySrcAccessOrderDuringApiCall;
+    case BatchCopyOrder::kAny: return cudaMemcpySrcAccessOrderAny;
+    case BatchCopyOrder::kInvalid: break;
+    }
+    return cudaMemcpySrcAccessOrderInvalid;
+}
+
+} // namespace
+#endif
+
 cudaError_t RunBatchCopy(cudaStream_t stream, const BatchCopyOp *ops, size_t n,
-                         cudaMemcpySrcAccessOrder order, bool in_capture)
+                         BatchCopyOrder order, bool in_capture)
 {
     // Preconditions first, in BOTH arms. The fallback loop below is equally
     // forbidden from carrying a dependent batch: it would happen to work in
@@ -48,7 +71,7 @@ cudaError_t RunBatchCopy(cudaStream_t stream, const BatchCopyOp *ops, size_t n,
     // grouping here rather than at each caller is what makes "all ops share one
     // attribute set" a single statement instead of a convention.
     cudaMemcpyAttributes attr{};
-    attr.srcAccessOrder = order;
+    attr.srcAccessOrder = ToCudaOrder(order);
     // flags = cudaMemcpyFlagDefault: the overlap-with-compute hint is a platform
     // decision this facade does not take on the caller's behalf. Tegra is where
     // SM-vs-copy-engine matters; a caller that wants it can ask for a dedicated

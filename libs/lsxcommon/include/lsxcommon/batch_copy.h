@@ -66,6 +66,30 @@ struct BatchCopyOp {
     size_t bytes = 0;
 };
 
+// ── The facade's OWN access-order vocabulary, not CUDA's ───────────────────
+//
+// This header is included by TUs that build at the toolkit FLOOR (12.6), where
+// `cudaMemcpySrcAccessOrder` does not exist: the type arrived with the batched
+// copy family (measured 2026-12-07 — absent from the 12.6 headers, present from
+// 12.8 in the driver API and 13.1 in the runtime). Naming it in the interface
+// therefore does not "require 13.1 for the batched path", it breaks every 12.6
+// build that includes the header at all — which is what happened: the guarded
+// body was already correct while `libs/lsxcommon/src/batch_copy.cpp` (plain host
+// code, compiled unconditionally) went red on the Orin.
+//
+// So the vocabulary lives here and the CUDA enumeration appears ONLY inside the
+// `#if CUDART_VERSION >= kFirstBatchedCopyRuntime` arm of batch_copy.cu, which is
+// the same split `topk_backend.h` makes for the CUB arm: compilability gated by
+// the version, dispatch decided over data we own.
+//
+// The values are the four the API documents, named for their meaning:
+enum class BatchCopyOrder : std::uint8_t {
+    kStream,        // the source stays valid in stream order (the r3 path)
+    kDuringApiCall, // the source is fully read before the call returns
+    kAny,           // forbidden: permits an unpinned read after return
+    kInvalid,       // never legal
+};
+
 // "" when the batch may be issued; otherwise a message naming the offending op
 // indices and the rule they broke.
 //
@@ -87,7 +111,7 @@ struct BatchCopyOp {
 //   * `Invalid` is never legal.
 //   * A null pointer with `bytes > 0` is rejected, naming the op index.
 std::string ValidateBatch(const BatchCopyOp *ops, size_t n,
-                          cudaMemcpySrcAccessOrder order, bool in_capture);
+                          BatchCopyOrder order, bool in_capture);
 
 // Issues the batch on `stream`. Validates first, in EVERY arm — the arithmetic
 // fallback is as forbidden from carrying dependent copies as the batched call is.
@@ -106,7 +130,6 @@ std::string ValidateBatch(const BatchCopyOp *ops, size_t n,
 // the error channel, so a caller who needs it calls ValidateBatch itself (the
 // tests do, and so does the staging path in debug).
 cudaError_t RunBatchCopy(cudaStream_t stream, const BatchCopyOp *ops, size_t n,
-                         cudaMemcpySrcAccessOrder order,
-                         bool in_capture = false);
+                         BatchCopyOrder order, bool in_capture = false);
 
 } // namespace lsxcommon
