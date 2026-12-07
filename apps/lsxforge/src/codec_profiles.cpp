@@ -157,6 +157,7 @@ bool PipelineConsumesProfile(Pipeline p)
     case Pipeline::kCosmos:
     case Pipeline::kQwenDense:
     case Pipeline::kGraniteSwitch:
+    case Pipeline::kGemma4Dense:
         return true;
     default:
         return false;
@@ -165,7 +166,7 @@ bool PipelineConsumesProfile(Pipeline p)
 
 bool PipelineImplementsProfile(Pipeline p, CodecProfile resolved)
 {
-    // One family so far implements a strict subset. granite-switch learned
+    // One family implements a strict subset. granite-switch learned
     // `int8-w8a16` (the densest encoding GA10x executes, i.e. the only one an
     // Orin NX's unified pool can hold this checkpoint in) and keeps its
     // historical nvfp4 layout, but it has no bf16 artifact contract: a bf16 tree
@@ -173,6 +174,13 @@ bool PipelineImplementsProfile(Pipeline p, CodecProfile resolved)
     // the board that profile exists for, so writing one would publish an artifact
     // nobody can gate.
     if (p == Pipeline::kGraniteSwitch) return resolved != CodecProfile::kBf16;
+    // gemma-4 dense is the same shape, for the same measured reason: it ships
+    // nvfp4 (the sm_120 artifact) and learns `int8-w8a16` (the only profile
+    // GA10x executes), and a bf16 tree of its smallest member is 14.89 GiB of
+    // text weights against that same 10.55 GiB pool. Refusing it HERE is what
+    // keeps `--codec-profile bf16` from reaching a converter that would
+    // otherwise write an nvfp4 tree under a bf16 flag.
+    if (p == Pipeline::kGemma4Dense) return resolved != CodecProfile::kBf16;
     return true;
 }
 
