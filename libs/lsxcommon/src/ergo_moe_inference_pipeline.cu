@@ -229,8 +229,6 @@ gpu::InferenceResult RunErgoInference(
 
     // ── scratch ──
     const size_t half_sz[] = {
-        static_cast<size_t>(H),         // d_act   (stream, post layer)
-        static_cast<size_t>(H),         // d_act2  (stream, post attention)
         static_cast<size_t>(H),         // d_normed
         static_cast<size_t>(H),         // d_branch
         static_cast<size_t>(QKV),       // d_qkv
@@ -248,9 +246,16 @@ gpu::InferenceResult RunErgoInference(
     half_bytes = (half_bytes + 15) & ~static_cast<size_t>(15);
     // F32: per-route normed parts [K][H], the routed accumulator [H], and the
     // K selected expert ids + coefficients the per-route norm consumes.
+    // The residual stream itself is F32: `d_act` (after a layer) and `d_act2`
+    // (after the attention branch). vllm/models/ergo/nvidia/model.py states the
+    // contract ("the residual stream stays in fp32 and is rounded to the model
+    // dtype only at projection inputs") and it is load-bearing for this
+    // checkpoint, whose layers drive one coordinate to 589x the row mean by
+    // layer 48 — an f16 stream costs a median-magnitude channel 34.5% there.
     size_t float_bytes = static_cast<size_t>(K) * H * sizeof(float) +
                          static_cast<size_t>(H) * sizeof(float) +
-                         static_cast<size_t>(2 * K) * sizeof(float);
+                         static_cast<size_t>(2 * K) * sizeof(float) +
+                         2 * static_cast<size_t>(H) * sizeof(float);
     float_bytes = (float_bytes + 15) & ~static_cast<size_t>(15);
     const size_t arena_need = half_bytes + float_bytes;
     if (!scratch.arena || scratch.arena_bytes < arena_need) {
@@ -286,24 +291,25 @@ gpu::InferenceResult RunErgoInference(
         ph += ((elems + 7) / 8) * 8;
         return r;
     };
-    __half *d_act = adv(half_sz[0]);
-    __half *d_act2 = adv(half_sz[1]);
-    __half *d_normed = adv(half_sz[2]);
-    __half *d_branch = adv(half_sz[3]);
-    __half *d_qkv = adv(half_sz[4]);
-    __half *d_attn = adv(half_sz[5]);
-    __half *d_attn_out = adv(half_sz[6]);
-    __half *d_h = adv(half_sz[7]);
-    __half *d_mlp_out = adv(half_sz[8]);
-    __half *d_shared = adv(half_sz[9]);
-    __half *d_exp_up = adv(half_sz[10]);
-    __half *d_exp_out = adv(half_sz[11]);
+    __half *d_normed = adv(half_sz[0]);
+    __half *d_branch = adv(half_sz[1]);
+    __half *d_qkv = adv(half_sz[2]);
+    __half *d_attn = adv(half_sz[3]);
+    __half *d_attn_out = adv(half_sz[4]);
+    __half *d_h = adv(half_sz[5]);
+    __half *d_mlp_out = adv(half_sz[6]);
+    __half *d_shared = adv(half_sz[7]);
+    __half *d_exp_up = adv(half_sz[8]);
+    __half *d_exp_out = adv(half_sz[9]);
     __half *d_final = adv(half_sz[12]);
     float *d_parts = reinterpret_cast<float *>(
         reinterpret_cast<uint8_t *>(scratch.arena) + half_bytes);
     float *d_routed = d_parts + static_cast<size_t>(K) * H;
     int32_t *d_eids = reinterpret_cast<int32_t *>(d_routed + H);
     float *d_coef = reinterpret_cast<float *>(d_eids + K);
+    // The F32 residual stream, at the tail of the F32 slice.
+    float *d_act = d_coef + K;
+    float *d_act2 = d_act + H;
 
     int32_t *d_ids = scratch.d_ids;
     int32_t *d_argmax = scratch.d_argmax;
@@ -368,6 +374,23 @@ gpu::InferenceResult RunErgoInference(
         std::fwrite(f.data(), sizeof(float), f.size(), fp);
         std::fclose(fp);
     };
+    // The residual stream is f32, so the dumpers need a float source: the f16
+    // versions round it again, which is exactly the loss the stream exists to
+    // avoid.
+    auto dump_f32_from_f32 = [&](const char *name, const float *src, int n) {
+        if (!dumping) return;
+        (void)cudaStreamSynchronize(stream);
+        // `src` is DEVICE memory: it has to be copied out before fwrite. Writing
+        // it directly produced a file of zeros that read as a division by zero.
+        std::vector<float> h(static_cast<size_t>(n));
+        cudaMemcpy(h.data(), src, static_cast<size_t>(n) * sizeof(float),
+                   cudaMemcpyDeviceToHost);
+        std::string path = std::string(dump_dir) + "/" + name + ".f32";
+        FILE *fp = std::fopen(path.c_str(), "wb");
+        if (fp == nullptr) return;
+        std::fwrite(h.data(), sizeof(float), h.size(), fp);
+        std::fclose(fp);
+    };
     auto dump_i32 = [&](const char *name, const int32_t *src, int n) {
         if (!dumping) return;
         (void)cudaStreamSynchronize(stream);
@@ -394,6 +417,19 @@ gpu::InferenceResult RunErgoInference(
                 std::fwrite(zero.data(), sizeof(float), zero.size(), prefill_fp);
         }
     }
+    auto dump_row_f32 = [&](int64_t step, int l, const float *src) {
+        if (prefill_fp == nullptr) return;
+        (void)cudaStreamSynchronize(stream);
+        std::vector<float> h(static_cast<size_t>(H));
+        cudaMemcpy(h.data(), src, static_cast<size_t>(H) * sizeof(float),
+                   cudaMemcpyDeviceToHost);
+        const int64_t off = (step * row_layers + l) * H;
+        if (std::fseek(prefill_fp, static_cast<long>(off * sizeof(float)),
+                       SEEK_SET) != 0)
+            return;
+        std::fwrite(h.data(), sizeof(float), h.size(), prefill_fp);
+        std::fflush(prefill_fp);
+    };
     auto dump_row = [&](int64_t step, int l, const __half *src) {
         if (prefill_fp == nullptr) return;
         (void)cudaStreamSynchronize(stream);
@@ -426,20 +462,27 @@ gpu::InferenceResult RunErgoInference(
         cudaMemcpyAsync(d_ids, &cur, sizeof(int32_t), cudaMemcpyHostToDevice,
                         stream);
         if (std::getenv("LSX_ERGO_DEBUG")) {
-            std::vector<__half> h(static_cast<size_t>(H));
-            cudaMemcpy(h.data(), d_act, static_cast<size_t>(H) * sizeof(__half),
+            std::vector<float> h(static_cast<size_t>(H));
+            cudaMemcpy(h.data(), d_act, static_cast<size_t>(H) * sizeof(float),
                        cudaMemcpyDeviceToHost);
             float mx = 0.0f;
-            for (auto v : h) mx = std::max(mx, std::fabs(__half2float(v)));
+            for (auto v : h) mx = std::max(mx, std::fabs(v));
             std::fprintf(stderr, "[ergo-debug] step %d pos %lld tok %d act_absmax %g\n",
                          step, static_cast<long long>(pos), cur, mx);
         }
 
-        cudaError_t e = qwen::RunAttnEmbed(stream, pw.d_embed, d_ids, d_act, 1, H);
+        // The embed row comes from a BF16 table, so it is materialised as f16
+        // and widened into the f32 stream: nothing above f16 precision exists to
+        // preserve here, and the stream's precision matters for what the 64
+        // layers ACCUMULATE, not for this one row.
+        cudaError_t e = qwen::RunAttnEmbed(stream, pw.d_embed, d_ids, d_final, 1, H);
         if (e != cudaSuccess) return fail(e, "embed");
+        kernels::F16ToF32Kernel<<<Blocks(H), kThreads, 0, stream>>>(d_final, d_act, H);
+        e = cudaGetLastError();
+        if (e != cudaSuccess) return fail(e, "embed widen");
         if (dumping && step == 0) {
             dump_i32("token", &cur, 1);
-            dump_f32("embed", d_act, H);
+            dump_f32_from_f32("embed", d_act, H);
             if (prefill.size() > 0 && prefill.size() < 4096)
                 dump_i32("prompt_ids", prefill.data(),
                          static_cast<int>(prefill.size()));
@@ -450,15 +493,17 @@ gpu::InferenceResult RunErgoInference(
             const bool full_attn = top.full_attention[static_cast<size_t>(l)];
 
             // ── attention branch ──
-            if (step < prompt_steps) dump_row(step, l, d_act);
-            e = NormRows(stream, d_act, lw.attn.d_input_norm, d_normed, 1, H, eps);
+            if (step < prompt_steps) dump_row_f32(step, l, d_act);
+            e = RunErgoNormRowF32(stream, d_act, lw.attn.d_input_norm, d_normed, H,
+                                  eps);
             if (e != cudaSuccess) return fail(e, LayerTag("norm", l));
             if (dumping && l < 1 && step < 2) {
                 dump_f32(("s" + std::to_string(step) + "_l" + std::to_string(l) +
                           "_attn_in").c_str(), d_normed, H);
             }
             if (dumping && step == last_prompt_step && (l < 2 || l >= 62)) {
-                dump_f32(("l" + std::to_string(l) + "_stream_in").c_str(), d_act, H);
+                dump_f32_from_f32(
+                    ("l" + std::to_string(l) + "_stream_in").c_str(), d_act, H);
                 dump_f32(("l" + std::to_string(l) + "_attn_in").c_str(), d_normed,
                          H);
             }
@@ -534,8 +579,8 @@ gpu::InferenceResult RunErgoInference(
             e = NormRows(stream, d_attn_out, lw.attn.d_post_norm, d_branch, 1, H,
                          eps);
             if (e != cudaSuccess) return fail(e, LayerTag("postnorm", l));
-            e = RunErgoResidualGate(stream, d_branch, d_act, lw.attn.d_gate,
-                                    d_act2, H);
+            e = RunErgoResidualGateF32(stream, d_branch, d_act, lw.attn.d_gate,
+                                       d_act2, H);
             if (e != cudaSuccess) return fail(e, LayerTag("res1", l));
 
             // ── feed-forward branch ──
@@ -545,11 +590,13 @@ gpu::InferenceResult RunErgoInference(
                          NH * HD);
                 dump_f32(("l" + std::to_string(l) + "_attn_out").c_str(),
                          d_attn_out, H);
-                dump_f32(("l" + std::to_string(l) + "_post_attn_mix").c_str(),
-                         d_act2, H);
+                dump_f32_from_f32(
+                    ("l" + std::to_string(l) + "_post_attn_mix").c_str(),
+                    d_act2, H);
             }
 
-            e = NormRows(stream, d_act2, lw.d_pre_ffn_norm, d_normed, 1, H, eps);
+            e = RunErgoNormRowF32(stream, d_act2, lw.d_pre_ffn_norm, d_normed, H,
+                                  eps);
             if (e != cudaSuccess) return fail(e, LayerTag("ffnnorm", l));
             if (!lw.is_moe) {
                 e = Relu2Mlp(stream, d_normed, lw.dense_up, lw.dense_down, H, DI,
@@ -639,19 +686,20 @@ gpu::InferenceResult RunErgoInference(
                          d_branch, H);
             }
 
-            e = RunErgoResidualGate(stream, d_branch, d_act2, lw.d_ffn_gate,
-                                    d_act, H);
+            e = RunErgoResidualGateF32(stream, d_branch, d_act2, lw.d_ffn_gate,
+                                       d_act, H);
             if (e != cudaSuccess) return fail(e, LayerTag("res2", l));
             if (dumping && step == last_prompt_step && (l < 2 || l >= 62))
-                dump_f32(("l" + std::to_string(l) + "_residual").c_str(), d_act, H);
-            if (step < prompt_steps) dump_row(step, l + 1, d_act);
+                dump_f32_from_f32(
+                    ("l" + std::to_string(l) + "_residual").c_str(), d_act, H);
+            if (step < prompt_steps) dump_row_f32(step, l + 1, d_act);
 
         }
 
         if (dumping && step == prompt_steps - 1) {
-            dump_f32("final_residual", d_act, H);
+            dump_f32_from_f32("final_residual", d_act, H);
         }
-        e = NormRows(stream, d_act, pw.d_final_norm, d_final, 1, H, eps);
+        e = RunErgoNormRowF32(stream, d_act, pw.d_final_norm, d_final, H, eps);
         if (e != cudaSuccess) return fail(e, "final norm");
         if (dumping && step == prompt_steps - 1) dump_f32("final_normed", d_final, H);
         e = gemv::RunLxGemmVec(stream, pw.d_head, d_final, 1, V, H,

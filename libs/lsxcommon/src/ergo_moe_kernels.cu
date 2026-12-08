@@ -116,6 +116,29 @@ __global__ void ResidualGateKernel(const __half *__restrict__ branch,
     }
 }
 
+// ── residual gate, f32 stream ────────────────────────────────────────────────
+// The reference keeps the residual stream in f32 and rounds only at projection
+// inputs (vllm/models/ergo/nvidia/model.py). That is load-bearing for THIS
+// checkpoint: its layers drive a single coordinate from 1.1x the row mean in the
+// embedding to 589x by layer 48, so an f16 stream loses 34.5% of a
+// median-magnitude channel's value at that depth while the reference keeps 24
+// bits. The branch (a projection output) stays f16; the stream does not.
+__global__ void ResidualGateF32Kernel(const __half *__restrict__ branch,
+                                      const float *__restrict__ residual,
+                                      const float *__restrict__ w,
+                                      float *__restrict__ out, int n)
+{
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        const float wv = w[i];
+        const float b = SigmoidF32(wv);
+        const float softplus = log1pf(expf(wv));
+        const float r = sqrtf(1.0f + b) * expf(-0.5f * softplus);
+        out[i] = __fadd_rn(__fmul_rn(b, __half2float(branch[i])),
+                           __fmul_rn(r, residual[i]));
+    }
+}
+
 // ── router ──────────────────────────────────────────────────────────────────
 // One block per row: E F32 logits in shared memory, sigmoid, top-K of
 // (score + bias) selected on thread 0 (deterministic tie-break: lower id wins),
@@ -283,6 +306,55 @@ cudaError_t RunErgoResidualGate(cudaStream_t stream, const __half *branch,
     if (n <= 0) return cudaSuccess;
     ResidualGateKernel<<<Blocks(n), kThreads, 0, stream>>>(branch, residual, w,
                                                            out, n);
+    return cudaGetLastError();
+}
+
+cudaError_t RunErgoResidualGateF32(cudaStream_t stream, const __half *branch,
+                                   const float *residual, const float *w,
+                                   float *out, int n)
+{
+    if (n <= 0) return cudaSuccess;
+    ResidualGateF32Kernel<<<Blocks(n), kThreads, 0, stream>>>(branch, residual,
+                                                              w, out, n);
+    return cudaGetLastError();
+}
+
+// Plain RMSNorm over one row, reading an f32 stream and writing the f16
+// projection input: `out = (x/rms(x)) * w`, the reference's
+// `norm(residual).to(branch_dtype)`.
+__global__ void NormRowF32ToF16Kernel(const float *__restrict__ x,
+                                      const __half *__restrict__ w,
+                                      __half *__restrict__ out, int n, float eps)
+{
+    // One block, strided over the row; the squared sum reduces through shared
+    // memory, so the result does not depend on the thread count.
+    __shared__ float part[256];
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = x[i];
+        acc = __fadd_rn(acc, v * v);
+    }
+    part[threadIdx.x] = acc;
+    __syncthreads();
+    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (threadIdx.x < off)
+            part[threadIdx.x] =
+                __fadd_rn(part[threadIdx.x], part[threadIdx.x + off]);
+        __syncthreads();
+    }
+    const float rstd = rsqrtf(part[0] / static_cast<float>(n) + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        out[i] = __float2half_rn(
+            __fmul_rn(__fmul_rn(x[i], rstd), __half2float(w[i])));
+}
+
+constexpr int NormRowThreads = 256;
+
+cudaError_t RunErgoNormRowF32(cudaStream_t stream, const float *x,
+                              const __half *w, __half *out, int n, float eps)
+{
+    if (n <= 0) return cudaSuccess;
+    NormRowF32ToF16Kernel<<<1, NormRowThreads, 0, stream>>>(x, w, out, n, eps);
     return cudaGetLastError();
 }
 

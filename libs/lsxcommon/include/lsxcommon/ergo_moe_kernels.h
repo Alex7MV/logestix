@@ -54,6 +54,21 @@ cudaError_t RunErgoResidualGate(cudaStream_t stream, const __half *branch,
                                 const __half *residual, const float *w,
                                 __half *out, int n);
 
+// The same gate with the F32 residual stream this family actually keeps: the
+// branch is a projection output (F16) and the stream is F32, which is what
+// vllm/models/ergo/nvidia/model.py does ("the residual stream stays in fp32 and
+// is rounded to the model dtype only at projection inputs"). Keeping the stream
+// in F16 costs a median-magnitude channel 34.5% by layer 48 on this checkpoint,
+// because its layers drive one coordinate to 589x the row mean.
+cudaError_t RunErgoResidualGateF32(cudaStream_t stream, const __half *branch,
+                                   const float *residual, const float *w,
+                                   float *out, int n);
+
+// RMSNorm over one row of the F32 stream, writing the F16 projection input:
+// `out = (x / rms(x)) * w`, the reference's `norm(residual).to(branch_dtype)`.
+cudaError_t RunErgoNormRowF32(cudaStream_t stream, const float *x,
+                              const __half *w, __half *out, int n, float eps);
+
 // Per-route expert output RMSNorm + coefficient, F32 out:
 //   nrms = rsqrt(mean(y_k^2) + eps)
 //   parts[k][i] = coeff_k * nrms * y_k[i] * scale[eids[k]][i]

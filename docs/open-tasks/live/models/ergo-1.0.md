@@ -97,6 +97,34 @@ from the reference and must be fixed. It is NOT the whole story: the f32
 reference also emits punctuation, so the degeneracy has another cause as well —
 but the engine's deep layers are currently noise-dominated on top of it.
 
+**Measured 2026-12-08 — the multi-position gap is MoE expert-selection
+instability, not a defect.** With an 8-position prefill, layers 0-20 match the
+reference at every position (relL2 0.001). At layer 21 position 4 the gap jumps to
+0.075 and then spreads. The cause is the router's top-8 boundary:
+
+| layer 21, position 4 | 8th pick | 9th pick | gap | picks 7-9 |
+|---|---|---|---|---|
+| reference | 0.45638931 | 0.45435977 | **2.0e-3** | 66, **70**, 59 |
+| engine | 0.45652324 | 0.45413920 | **2.4e-3** | **70**, 66, 59 |
+
+The two experts are 0.2% apart, so the legitimate 1e-3 difference between the
+engine (f16 projection inputs, tensor-core GEMM) and the reference (f32) flips
+which one is selected. Once position 4 carries a different expert set, its K/V
+enters every later attention, and the divergence propagates — which is exactly
+the shape measured (one position at layer 21, several by layer 24). Thin gaps are
+common, not rare: across positions 0-7 at layers 20-24 the relative 8th/9th margin
+is 0.06%-9%.
+
+Confirmed NOT the cause: raising the host-mapping cap from 1024 to 8192
+(`LSX_ERGO_EXPERT_MAX_OPEN`) changes nothing (identical numbers), so the staging
+store's LRU is not evicting under an in-flight copy.
+
+Also measured and fixed-adjacent: the residual stream is now **f32**
+(`d_act`/`d_act2` left the f16 arena). That is what vLLM states the contract is,
+and the runaway-channel measurement above says f16 costs a median channel 34.5%
+at layer 48. It did not move the top-1 (the model still answers `,`), so it is a
+correctness fix, not the blocker's cure.
+
 **Live hypothesis: the published semantics may not be the trained ones.** Every
 instrument in this tree implements the same reading of the architecture, so a
 wrong reading makes them all agree and all be wrong together. Three facts point
