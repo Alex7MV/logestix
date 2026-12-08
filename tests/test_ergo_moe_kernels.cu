@@ -395,3 +395,141 @@ TEST_CASE("Ergo MoE combine adds the shared expert in F32", "[ergo-kernels]")
                   .margin(3e-3));
     }
 }
+
+// ── f32 residual stream ─────────────────────────────────────────────────────
+//
+// The reference keeps the residual stream in f32 and rounds only at projection
+// inputs (vllm/models/ergo/nvidia/model.py). This checkpoint makes that
+// load-bearing rather than cosmetic: its layers drive a single coordinate to
+// ~589x the row mean by layer 48, and at that scale an f16 stream loses most of
+// a median-magnitude channel's mantissa. The two cases below pin both halves:
+// parity where f16 is exact, and the improvement where it is not.
+TEST_CASE("Ergo f32 residual gate matches the f16 form on a benign stream",
+          "[ergo-kernels]")
+{
+    constexpr int n = 257;
+    std::vector<float> w(n), branch(n), residual(n);
+    for (int i = 0; i < n; ++i) {
+        w[static_cast<size_t>(i)] = -6.0f + 12.0f * static_cast<float>(i) /
+                                                  static_cast<float>(n - 1);
+        branch[static_cast<size_t>(i)] = Pat(i, 3.0f);          // |x| <= 3
+        residual[static_cast<size_t>(i)] = Pat(i + 7, 3.0f);
+    }
+    const auto hb = ToHalf(branch);
+    DevBuf dw(n * sizeof(float)), db(hb.size() * sizeof(__half)),
+        dr(n * sizeof(float)), dout(n * sizeof(float));
+    cudaMemcpy(dw.p, w.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(db.p, hb.data(), hb.size() * sizeof(__half),
+               cudaMemcpyHostToDevice);
+    cudaMemcpy(dr.p, residual.data(), n * sizeof(float),
+               cudaMemcpyHostToDevice);
+    LSX_CUDA_OK(lsxcommon::ergo::RunErgoResidualGateF32(
+        nullptr, db.as<__half>(), dr.as<float>(), dw.as<float>(),
+        dout.as<float>(), n));
+    std::vector<float> got(n);
+    cudaMemcpy(got.data(), dout.p, n * sizeof(float), cudaMemcpyDeviceToHost);
+    const auto bf = ToFloat(hb);
+    for (int i = 0; i < n; ++i) {
+        const double wv = w[static_cast<size_t>(i)];
+        const double b = 1.0 / (1.0 + std::exp(-wv));
+        const double r = std::sqrt(1.0 + b) * std::exp(-0.5 * std::log1p(std::exp(wv)));
+        const double want = b * bf[static_cast<size_t>(i)] +
+                            r * residual[static_cast<size_t>(i)];
+        // f32 accumulation: the only error left is the branch's f16 storage and
+        // the gate's own float math, so the margin is far tighter than the f16
+        // path's 3e-3.
+        CHECK(got[static_cast<size_t>(i)] == Catch::Approx(want).margin(1e-4));
+    }
+}
+
+TEST_CASE("Ergo f32 residual gate keeps a small channel that f16 storage loses",
+          "[ergo-kernels]")
+{
+    // The measured shape of the real stream: one huge coordinate and the rest
+    // near a median of ~0.36. f16's ulp at 340 is 0.25, so the small channels
+    // are quantised to a handful of levels; the f32 gate must not be.
+    constexpr int n = 300;
+    std::vector<float> w(n, 0.0f), branch(n, 0.0f), residual(n);
+    for (int i = 0; i < n; ++i)
+        residual[static_cast<size_t>(i)] = 0.36f + 0.001f * static_cast<float>(i);
+    residual[0] = 340.0f;   // the runaway coordinate
+    const auto hb = ToHalf(branch);
+    DevBuf dw(n * sizeof(float)), db(hb.size() * sizeof(__half)),
+        dr(n * sizeof(float)), df16(n * sizeof(__half)),
+        d32(n * sizeof(float));
+    cudaMemcpy(dw.p, w.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(db.p, hb.data(), hb.size() * sizeof(__half),
+               cudaMemcpyHostToDevice);
+    cudaMemcpy(dr.p, residual.data(), n * sizeof(float),
+               cudaMemcpyHostToDevice);
+    // w == 0 -> b = 0.5, r = sqrt(1.5)*exp(-0.5*log 2).
+    LSX_CUDA_OK(lsxcommon::ergo::RunErgoResidualGateF32(
+        nullptr, db.as<__half>(), dr.as<float>(), dw.as<float>(),
+        d32.as<float>(), n));
+
+    std::vector<float> got(n);
+    cudaMemcpy(got.data(), d32.p, n * sizeof(float), cudaMemcpyDeviceToHost);
+    const double r_coef = std::sqrt(1.5) * std::exp(-0.5 * std::log(2.0));
+    double worst_f32 = 0.0, worst_f16 = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const double want = r_coef * residual[static_cast<size_t>(i)];
+        worst_f32 = std::max(worst_f32,
+                             std::abs(got[static_cast<size_t>(i)] - want));
+        // What an f16 stream would have held: the same value rounded twice.
+        const double as_f16 = static_cast<double>(
+            __half2float(__float2half_rn(
+                static_cast<float>(r_coef * residual[static_cast<size_t>(i)]))));
+        worst_f16 = std::max(worst_f16, std::abs(as_f16 - want));
+    }
+    INFO("worst abs error: f32 " << worst_f32 << " vs f16 " << worst_f16);
+    CHECK(worst_f32 < 1e-5);
+    // And the claim that motivates the change: on this row f16 is materially
+    // worse than f32, so the test fails if the gate ever regresses to f16
+    // rounding internally.
+    CHECK(worst_f16 > 100.0 * worst_f32);
+}
+
+TEST_CASE("Ergo f32-row RMSNorm matches the reference and reads the whole row",
+          "[ergo-kernels]")
+{
+    for (const int n : {128, 8192}) {
+        std::vector<float> x(static_cast<size_t>(n));
+        std::vector<float> w(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            // A wide dynamic range, like the real stream: one 340 and the rest
+            // sub-unit values.
+            x[static_cast<size_t>(i)] =
+                (i == 0) ? 340.0f : Pat(i, 1.0f);
+            w[static_cast<size_t>(i)] = 0.5f + 0.01f * static_cast<float>(i % 17);
+        }
+        const auto hw = ToHalf(w);
+        DevBuf dx(static_cast<size_t>(n) * sizeof(float)),
+            dw(hw.size() * sizeof(__half)),
+            dout(hw.size() * sizeof(__half));
+        cudaMemcpy(dx.p, x.data(), static_cast<size_t>(n) * sizeof(float),
+                   cudaMemcpyHostToDevice);
+        cudaMemcpy(dw.p, hw.data(), hw.size() * sizeof(__half),
+                   cudaMemcpyHostToDevice);
+        const float eps = 1e-12f;
+        LSX_CUDA_OK(lsxcommon::ergo::RunErgoNormRowF32(
+            nullptr, dx.as<float>(), dw.as<__half>(), dout.as<__half>(), n, eps));
+        std::vector<__half> ho(static_cast<size_t>(n));
+        cudaMemcpy(ho.data(), dout.p, static_cast<size_t>(n) * sizeof(__half),
+                   cudaMemcpyDeviceToHost);
+        const auto got = ToFloat(ho);
+        double sum = 0.0;
+        for (int i = 0; i < n; ++i) sum += static_cast<double>(x[static_cast<size_t>(i)]) *
+                                          static_cast<double>(x[static_cast<size_t>(i)]);
+        const double rstd = 1.0 / std::sqrt(sum / n + static_cast<double>(eps));
+        const auto wf = ToFloat(hw);
+        for (int i = 0; i < n; ++i) {
+            const double want =
+                static_cast<double>(x[static_cast<size_t>(i)]) * rstd *
+                wf[static_cast<size_t>(i)];
+            INFO("n=" << n << " channel " << i);
+            // The output is f16, so the bound is that rounding, not the math.
+            CHECK(got[static_cast<size_t>(i)] ==
+                  Catch::Approx(want).margin(std::max(2e-3, std::abs(want) * 2e-3)));
+        }
+    }
+}
