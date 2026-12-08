@@ -186,6 +186,30 @@ Ruled out by measurement, each cheap and each negative:
 | the MXFP4 codec's block alignment | for both `up_proj` and `down_proj` every sampled 32-value block decodes with its maximum on the top half of the E2M1 grid (grid points 4, 5 or 6, none lower) and lands on the top point exactly as often as a minimal-exponent MXFP4 quantizer implies (25.0% / 24.6%, expectation ~1/4). A misaligned scale read — the failure this checks for — would spread the block maxima across the whole grid |
 | conversion to NVFP4 | the collapse is prompt-INDEPENDENT, and conversion noise is prompt-dependent: it cannot create a constant output. The report's projection argument already showed this; the DC table above states it directly |
 
+**Chat framing is now confirmed against the authoritative renderer, id for id.**
+vLLM does not use a Jinja template for Ergo: `vllm/tokenizers/ergo.py` maps
+`apply_chat_template` onto `vllm/renderers/ergo.py:encode_ergo_messages`, which
+builds token ids directly. Its generation header is
+
+```python
+ids += enc("\nAssistant")
+ids += [ctrl[INTERACTION_START], ctrl[REASONING_START]]   # <ctrl0>, <ctrl1>
+```
+
+and its default system prompt is character-for-character the one in
+`chat_template.jinja`. This tree's 53-token prompt is the same sequence:
+`System<ctrl0>` at 0-1, `<ctrl100>` at 39, `\n User <ctrl0>` at 40-42, body to 47,
+`<ctrl100>` at 48, and `[108, 70701, 7, 8]` = `\n Assistant <ctrl0> <ctrl1>` at
+50-53. So the framing is witnessed, not assumed.
+
+One trap worth recording, measured directly: SentencePiece does NOT map the literal
+text `<ctrl0>` to id 7 — `sp.encode("System<ctrl0>You…")` yields
+`[4536, 251389, 31131, 251345, 251381, 3630]`, i.e. the marker split into ordinary
+subword pieces. The framing only works because both implementations insert the
+control ids explicitly (this tree via the tokenizer's added-token table, vLLM via
+`ctrl[...]`). Anything that tokenizes a rendered template string without that table
+would frame the prompt wrongly and silently.
+
 **A structural elimination: the FFN branches are scale-invariant, so no
 quantization SCALE error can be the cause.** Both feed-forward branches end in an
 RMSNorm — the routed experts in the per-route norm before the weighted sum, the
