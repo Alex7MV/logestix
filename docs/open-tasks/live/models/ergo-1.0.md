@@ -272,7 +272,12 @@ sublayer, the router and the per-expert output-norm scale stay high precision (a
 4-bit router swaps the expert set; the gate is a nonlinear mix of the whole
 stream), and the embed table and head stay bf16.
 
-**NEW DEFECT, found 2026-12-08: a long prefill produces NaN at step 56.**
+**RESOLVED 2026-12-08: a long prefill produced NaN at step 56.** The routed
+experts' down projection was stored in an F16 buffer, and FP16's ceiling is
+65504 while the true value on this input is 7.45e4. Root cause and the fix are
+below; the same 538-token prompt now runs with zero NaN/inf and zero errors.
+
+**The defect, as found.**
 Reproducible with the 538-token prompt (`/mnt/fast_storage/tmp/ergo/longprompt.txt`),
 deterministic, and it fails the run with `router eid l6 (invalid argument)`:
 
@@ -285,7 +290,16 @@ deterministic, and it fails the run with `router eid l6 (invalid argument)`:
    `score + bias` with `>`, which is never true against NaN), and the pipeline
    reports it as an invalid expert id.
 
-The NaN's origin is still open, and these are excluded:
+The origin turned out to be the OUTPUT TYPE of the down projection: numpy gives
+7.4522e4 for that expert on that input with zero inf, the engine's finite
+channels agree with it to 5.4e-4, and the only 31 channels that differ are the
+ones whose true magnitude exceeds 65504. Fixed by giving the batch expert GEMV
+an F32 twin (`RunLsxNvfp4GemmSeq1GemmVExpertBatchF32`) and a matching F32-input
+per-route norm (`RunErgoExpertNormF32`), with `d_exp_out` moved out of the F16
+slice. Both are templated on the type, so the F16 instantiations keep the exact
+arithmetic the numeric gates were taken on.
+
+Excluded along the way:
 * the data — recomputing layer 5 at position 56 in numpy from the artifact gives
   finite values everywhere (up, down, per-route norm, routed sum, shared, max
   130.9), so the weights and the artifact planes are fine;
