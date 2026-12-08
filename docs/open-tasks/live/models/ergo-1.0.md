@@ -359,6 +359,13 @@ not one. Check `nvidia-smi --query-compute-apps` is empty before starting, and
 run the Ergo targets with `-j 1`. The ctest `RESOURCE_LOCK` cannot help here: it
 is per-process, so two invocations both acquire it (AGENTS.md says the same).
 
+**MCP gate runtime, measured.** `test_ergo_moe_mcp_selfcheck` does not finish
+within 40 minutes on this tree: it asks for several JSON-RPC payloads and each one
+pays the full ~5 minute model load. A 2-hour run is the only way to get a verdict,
+and the verdict is not in doubt by construction — the model answers `,` for every
+prompt, so the payload comparison cannot pass. Recorded as `golden_debt` rather
+than guessed.
+
 **Open due-diligence items.** (1) The slot count is sized from free VRAM at load
 (2 GiB reserve); a decode-step trace would say whether LRU misses or the dense
 side dominates, which the perf row alone cannot. (2) `LSX_ERGO_DEBUG` prints a
