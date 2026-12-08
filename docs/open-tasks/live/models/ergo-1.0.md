@@ -349,6 +349,16 @@ cannot reach them, while positions 0-511 sit downstream of that flip (layer 5's
 5.3e-2 is the accumulated effect). It is the same chaotic amplification measured
 earlier, seen from the other side.
 
+**Running this model's gates: one process at a time, and check first.**
+Recorded because it cost four false failures in one session. The model holds
+~30 GiB of a 32 GiB card, so a SECOND concurrent ctest sweep (or a leftover
+`lsxfabric`) leaves too little for `test_ergo_moe_loader`, `_model`, `_selfcheck`
+and `_mcp_selfcheck` to allocate their expert cache — the loader reports
+`expert cache needs at least one slot`, which reads like a code defect and is
+not one. Check `nvidia-smi --query-compute-apps` is empty before starting, and
+run the Ergo targets with `-j 1`. The ctest `RESOURCE_LOCK` cannot help here: it
+is per-process, so two invocations both acquire it (AGENTS.md says the same).
+
 **Open due-diligence items.** (1) The slot count is sized from free VRAM at load
 (2 GiB reserve); a decode-step trace would say whether LRU misses or the dense
 side dominates, which the perf row alone cannot. (2) `LSX_ERGO_DEBUG` prints a
