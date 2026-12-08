@@ -144,13 +144,19 @@ embedding they are orthogonal (0.007); by layer 48 they are the same vector:
 | mean pairwise cos | 0.007 | 0.361 | 0.458 | 0.408 | 0.465 | 0.426 | **0.952** | **0.996** | 0.966 |
 
 Each token also loses its OWN input direction fast: cosine with its own embedding
-is 0.22-0.41 after layer 1 and 0.02-0.10 after layer 5. The gates are not what
-erases it — sigmoid(scale) averages 0.372 over all 128 gates, so the residual
-coefficient averages 0.892 and each gate keeps ~89% of the identity; `sqrt(1-b^2)`
-with b = 0.83 keeps 55%. The erasure is that the branches are ~orthogonal to the
-residual, so 128 branch additions accumulate ~7e10 of noise while the input decays
-to ~4e-7. A trained model of this shape has branches aligned with the stream —
-that alignment is the trained property whose absence produces exactly this.
+is 0.22-0.41 after layer 1 and 0.02-0.10 after layer 5.
+
+The gates are not what erases it, and the arithmetic says so twice.
+sigmoid(scale) averages 0.372 over the 128 gates, so the residual coefficient
+`sqrt(1-b^2)` averages 0.892 — each gate keeps ~89% of the identity, and the
+product over 128 gates is 0.8919^128 = **4.4e-7**, which is where the input's
+survival goes. The gate is also exactly norm-preserving (`b^2 + r^2 = 1`), so the
+stream's MAGNITUDE cannot accumulate anything: measured rms is 1.00 at the
+embedding and stays in 0.93..7.2 across all 64 layers. What changes is direction.
+
+And it converges: the stream moves 121% and 139% of its own norm at layers 0 and
+8, then 42% at layer 32, **11-13% by layers 40-56**. The model reaches a fixed
+point and stays there, which is why depth adds nothing.
 
 By layer 40 every position carries the same vector. The independent numpy
 reference measures the SAME numbers on its own 8-position dump (56.8 vs 56.8% at
