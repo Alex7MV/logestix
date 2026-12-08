@@ -376,7 +376,8 @@ runs.
 | 2b blocked quantiser + build watchdog | `c025cae2`, `test_int8_quant_blocked` 539 |
 | 4 loader | `a6a33445`, `test_gemma_dense_e4b_loader` 383 / 7 cases |
 | 5 kernels | `a6a33445`, `test_gemma_dense_e4b_kernels` 1296 / 8 cases |
-| 6 dispatcher + model stage | in progress |
+| 6 dispatcher + model stage | `1ee5f9e7`, `test_gemma_dense_e4b_model` 146 assertions / 6 cases |
+| 7 REAL conversion on the board | artifact written (see below) |
 
 ### One defect class, four sites
 
@@ -401,7 +402,53 @@ A fifth, structural: the stored planes needed their own arena, since
 `RunUploadJobs` allocates one per call and two planes cannot share an owner
 without the second `Free()` releasing the first.
 
+### Task 7: the real conversion (2026-12-08)
+
+```
+tree      7 517 314 491 bytes  = 7.00 GiB   (arithmetic from the checkpoint
+                                             header predicted 7.00 GiB)
+planes    45 files, footer_ok=45, deep audit 191 MiB, problems=0
+mask      declared 10, actual 10
+sha256    d77918784cc400e724f2ae3a28002f9b6ea371dfa5c472bfb37d471b21a43244
+artifact.fb 6184 bytes
+layers    42, pinned records 1010, vision 1411 stripped, dead KV-shared 54
+```
+
+**mask is 10 (bf16|int8), not 11.** `DeclaredPlanes(int8-w8a16, kDense)` publishes
+`f32|bf16|int8` because that table serves every dense family, but THIS family
+stores its norms and `layer_scalar` as BF16 and its `.scale` companions are
+companions (a `.scale` suffix establishes no codec bit — `IsCompanionName`), so no
+F32 record exists in the tree. The emitter's check is one-directional
+(`scan ⊆ promised`), which is why it passed; the manifest records the MEASURED
+mask, and `--verify` reports `declared_mask=10 actual_mask=10`.
+
+### The conversion is MEMORY-PRESSURE FLAKY, and the probes say why
+
+The first six attempts failed with `int8 quantisation failed for
+embed_tokens_per_layer.weight`; the seventh succeeded. Same binary, same input.
+Evidence gathered before touching code (three standalone nvcc probes):
+
+* The failing request was 170.6 MiB with **7 675 MiB of device memory free**, from
+  block 0 of a 256 MiB-ceiling block plan. `CmaFree` was 13.9 MiB of a 256 MiB
+  `CmaTotal`, which looked like the answer — and is NOT: a probe allocated 8 MiB
+  through 1 GiB successfully, including 170 MiB while holding 5.25 GiB of host
+  memory. `cudaMalloc` here does not come out of CMA.
+* A second probe reproduced the converter's exact order (host buffer first, then
+  the same three `cudaMalloc` sizes) and **succeeded cold, warm, with and without
+  the host buffer**. So the allocation sizes and the order are both innocent.
+* What differs between a run that fails and one that succeeds is the state of the
+  PAGE CACHE: the checkpoint is 15.99 GB, the board has 15.29 GiB of unified
+  memory, and every tensor read pulls file pages in. With the cache warm from a
+  previous attempt, the 5.25 GiB host copy of the PLE table plus its 2.62 GiB of
+  accumulated codes sit beside ~10 GiB of cached file pages.
+
+This is a real defect and it is NOT yet fixed: the run depends on ambient cache
+state, so "it worked" is not a reproducible claim. The fix recorded for the next
+session is the one the plan already names as contingency — read the tensor in row
+blocks from the shard (5.25 GiB host -> a block window) instead of materialising
+the whole tensor, which removes the host copy entirely.
+
 ### Not yet measured
 
-Everything a real-weight gate needs: SelfCheck, FSI/CODE/DET/MCP, the tool
-round-trip, the perf rows. They come after a converter that fits the board.
+The gates. The artifact now exists, so SelfCheck/FSI/CODE/DET/MCP, the tool
+round-trip and the perf rows can run; nothing is recorded until they do.

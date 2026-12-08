@@ -1240,6 +1240,11 @@ _NON_MODEL_TESTS = frozenset({
     # The per-channel INT8 weight quantizer (plan Task 17): the converter side of
     # the int8-w8a16 profile, shared by every dense family that ships it.
     "test_int8_quant",
+    # The blocked (row-windowed) quantiser entry the converters call instead of
+    # the one-shot one: 5.25 GiB of PLE table in a single cudaMalloc is ENOMEM on
+    # a 16 GB unified-memory board. Host TU and model-neutral — it pins that
+    # blocking changes no CODE and no SCALE, not any family's geometry.
+    "test_int8_quant_blocked",
     # The W8A16 decode GEMV (plan Task 19) and prefill GEMM (Task 20): shared
     # kernel-layer parity tests, owned by no model.
     "test_lsx_gemv_int8",

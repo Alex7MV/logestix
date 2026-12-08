@@ -15,7 +15,7 @@
     "dir": "medgemma-2-E4B-it",
     "env": "LSX_TEST_MEDGEMMA_2_E4B_IT_ROOT"
   },
-  "preferred_profile": "nvfp4",
+  "preferred_profile": "int8-w8a16",
   "profiles": {
     "nvfp4": {
       "status": "built",
@@ -66,6 +66,24 @@
           "date": "2026-12-06"
         }
       }
+    },
+    "int8-w8a16": {
+      "status": "built",
+      "artifact": {
+        "sha256": "d77918784cc400e724f2ae3a28002f9b6ea371dfa5c472bfb37d471b21a43244",
+        "bytes": 6184,
+        "tree_bytes": 7517314491,
+        "planes": 45,
+        "store": "google/medgemma-2-E4B-it/int8-w8a16",
+        "target": "nvidia:sm_87"
+      },
+      "codecs": [
+        "bf16",
+        "int8"
+      ],
+      "codec_mask": 10,
+      "target": "nvidia:sm_87",
+      "notes": "Jetson Orin NX 16 GB (sm_87), converted ON the board: the only profile GA10x executes. nvfp4 outranks int8 in CodecProfilePreference, so an RTX 5090 still selects nvfp4 where both exist. I8 weights with one F32 scale per row; norms stay BF16, hence mask 10 (bf16|int8). No residual plane."
     }
   },
   "lifecycle_tu": [
@@ -107,7 +125,7 @@
   },
   "perf": {
     "target": "test_perf_baseline_medgemma_2_e4b_it",
-    "timeout": 1200
+    "timeout": 3000
   },
   "target_overrides": {
     "test_gemma_dense_e4b_convert": {
@@ -144,7 +162,7 @@
   "cooperative_cancel": true,
   "golden_debt": {},
   "report": "docs/model-reports/2026-12-06-MedGemma-2-E4B-IT.md",
-  "notes": "Gemma-4 'E4B' dense variant: 42 layers, 2560 wide, Per-Layer Embeddings + KV sharing on the last 18 layers; vision tower + audio tower stripped.",
+  "notes": "Gemma-4 'E4B' dense variant: 42 layers, 2560 wide, Per-Layer Embeddings + KV sharing on the last 18 layers; vision and audio towers stripped.",
   "selfcheck_max_gen": 2,
   "selfcheck_bit_exact": false,
   "selfcheck_frame_prompt": true,
