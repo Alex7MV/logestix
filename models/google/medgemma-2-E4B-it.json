@@ -83,7 +83,43 @@
       ],
       "codec_mask": 10,
       "target": "nvidia:sm_87",
-      "notes": "Jetson Orin NX 16 GB (sm_87), converted ON the board: the only profile GA10x executes. nvfp4 outranks int8 in CodecProfilePreference, so an RTX 5090 still selects nvfp4 where both exist. I8 weights with one F32 scale per row; norms stay BF16, hence mask 10 (bf16|int8). No residual plane."
+      "notes": "Jetson Orin NX 16 GB (sm_87), converted ON the board: the only profile GA10x executes. nvfp4 outranks int8 in CodecProfilePreference, so an RTX 5090 still selects nvfp4 where both exist. I8 weights with one F32 scale per row; norms stay BF16, hence mask 10 (bf16|int8). No residual plane.",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 818,
+          "text": "The capital of France is **Paris**.",
+          "logits_hash": "34e0ac94296b2fdb",
+          "date": "2026-12-08",
+          "device": "Jetson Orin NX 16 GB (sm_87), JetPack 6.2.1 / CUDA 12.6, 15 W",
+          "note": "converted and gated ON the target board. The nvfp4 hash 64ba77f179be0934 belongs to a different profile on a different device; the two are not comparable and neither is a regression of the other."
+        },
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-08"
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-08"
+        },
+        "det": {
+          "result": "fail",
+          "cases": "2/3",
+          "deterministic": true,
+          "failing_case": "DET-TEST-02",
+          "date": "2026-12-08",
+          "reason": "expected CATASTROPHIC, answered CRITICAL, deterministic across 3 runs. Source parity, not an engine or profile defect: the SOURCE prefers CRITICAL by +0.750 logits at the fork, both words begin and end with 'C' so both satisfy the prompt's stated constraint, and the nvfp4 row records the same cell. The golden was captured on nvfp4 and is read here through the historical un-suffixed file."
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-08"
+        }
+      }
     }
   },
   "lifecycle_tu": [
