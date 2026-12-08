@@ -359,12 +359,22 @@ not one. Check `nvidia-smi --query-compute-apps` is empty before starting, and
 run the Ergo targets with `-j 1`. The ctest `RESOURCE_LOCK` cannot help here: it
 is per-process, so two invocations both acquire it (AGENTS.md says the same).
 
-**MCP gate runtime, measured.** `test_ergo_moe_mcp_selfcheck` does not finish
-within 40 minutes on this tree: it asks for several JSON-RPC payloads and each one
-pays the full ~5 minute model load. A 2-hour run is the only way to get a verdict,
-and the verdict is not in doubt by construction — the model answers `,` for every
-prompt, so the payload comparison cannot pass. Recorded as `golden_debt` rather
-than guessed.
+**MCP gate: measured verdict, and it is the constant output.** A solo run
+completed in **2964 s (49 min)** — enough to exceed a 40-minute timeout, so earlier
+attempts produced nothing, but not the two hours that was my conservative guess.
+All three payloads (MCP-TEST-01/02/03) extracted the empty string:
+
+| payload | expected | extracted |
+|---|---|---|
+| `tools/call` | `{"id":1,"jsonrpc":"2.0","method":"tools/call",...}` | `''` |
+| `resources/read` | `{"id":2,"jsonrpc":"2.0","method":"resources/read",...}` | `''` |
+| error response | `{"error":{"code":-32602,...}}` | `''` |
+
+The raw text is 250+ tokens of `,` and newlines in every case. That is the same
+constant output the other gates see, so MCP adds no independent information — but
+it does confirm the constant is stable across three differently framed prompts and
+across a 250-token generation, which is worth having. It stays `golden_debt` in the
+manifest because a passing golden cannot be captured from this artifact.
 
 **Open due-diligence items.** (1) The slot count is sized from free VRAM at load
 (2 GiB reserve); a decode-step trace would say whether LRU misses or the dense
