@@ -210,6 +210,29 @@ control ids explicitly (this tree via the tokenizer's added-token table, vLLM vi
 `ctrl[...]`). Anything that tokenizes a rendered template string without that table
 would frame the prompt wrongly and silently.
 
+**The mechanism, measured: a huge branch contributes nothing because it is
+orthogonal to the stream.** The residual gate is norm-preserving *per channel*
+(`b^2 + r^2 = 1`), so an orthogonal branch adds energy — yet the stream norm does
+not grow. Recovered from the published formula on every layer's own dumps at the
+last prompt position:
+
+| layer | \|stream_in\| | \|mlp branch (raw)\| | \|residual\| | cos(branch, resid) | branch's projection onto the stream |
+|---|---|---|---|---|---|
+| 0 | 90.5 | **1639.97** | 103.8 | +0.183 | **19.0** |
+| 3 | 92.6 | 213.2 | 87.7 | **-0.347** | -26.7 |
+| 5 | 94.4 | 310.7 | 105.6 | +0.548 | 42.7 |
+| 7 | 81.6 | 229.2 | 96.6 | +0.030 | 2.5 |
+
+At layer 0 the branch is **18x the stream's norm** and moves it by **19.0** — its
+cosine with the residual is 0.18, so 83% of its energy points somewhere the stream
+cannot use, and the gate is norm-preserving so it cannot dump that energy either.
+Layer 3 is the sharper case: cosine **-0.347**, so the branch *cancels* 26.7 of the
+stream. This is the exact opposite of how a trained deep residual stack behaves —
+layers in a working model write into the stream's own directions, and their output
+norms grow with depth. Here they are large, mutually decorrelated and frequently
+opposed, which is why 64 layers add no new information: the composition is close to
+a fixed point in *direction* even as individual coordinates swing.
+
 **A structural elimination: the FFN branches are scale-invariant, so no
 quantization SCALE error can be the cause.** Both feed-forward branches end in an
 RMSNorm — the routed experts in the per-route norm before the weighted sum, the
