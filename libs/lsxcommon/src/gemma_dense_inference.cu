@@ -39,7 +39,9 @@
 
 #include "lsxcommon/gemma_dense_constants.h"
 #include "lsxcommon/log.h"
+#include "lsxcommon/lsx_gemv.h"
 #include "lsxcommon/lsx_inference_nvfp4.h"
+#include "lsxcommon/lsx_weight_gemm.h"
 
 #include "lsx_kernels_common.cuh"
 #include "lsx_kernels_math.cuh"
@@ -538,6 +540,31 @@ __global__ void gemma_dense_embed_nvfp4_kernel(
     out[static_cast<int64_t>(tok) * hidden + d] = __float2half(v * embed_scale);
 }
 
+// ── `int8-w8a16` gathers ─────────────────────────────────────────────────────
+//
+// Same shape as the NVFP4 gather above, different decode: the weight is a signed
+// int8 code and the multiplier is one F32 per OUTPUT ROW (per-channel symmetric,
+// see lsxcommon/int8_quant.h), not a per-16 block scale times a per-tensor global
+// scale. Everything else — one block per (token, chunk), no workspace, no
+// reduction across threads — is identical, which is what keeps the two encodings
+// in the same numeric class.
+//
+// The row scale is READ ONCE per block and broadcast: it is a property of the
+// table row, so a per-element load would be the same address for every lane.
+__global__ void gemma_dense_embed_int8_kernel(
+    const int8_t *__restrict__ codes, const float *__restrict__ row_scale,
+    const int32_t *__restrict__ ids, __half *__restrict__ out, int width,
+    float embed_scale)
+{
+    const int tok = blockIdx.y;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= width) return;
+    const int row = ids[tok];
+    const float v = static_cast<float>(codes[static_cast<int64_t>(row) * width + d]) *
+                    row_scale[row];
+    out[static_cast<int64_t>(tok) * width + d] = __float2half(v * embed_scale);
+}
+
 // ── Softcapped logits + deterministic argmax ─────────────────────────────────
 // Phase 1: one warp per vocabulary row, strict ascending-column FP32
 // accumulation, then the softcap. Phase 2: block winners over the row in
@@ -906,6 +933,37 @@ cudaError_t RunGemmaDensePleGatherNvfp4(cudaStream_t stream,
     return cudaGetLastError();
 }
 
+// The `int8-w8a16` twin of the gather above. ONE entry serves both tables — the
+// tied head (width = hidden) and the packed PLE table (width = layers*ple) —
+// because the only difference between them is the width and the multiplier, and
+// those are arguments. Their MULTIPLIERS must never converge (16.0 vs 50.5 at the
+// real geometry), which is why they are passed in rather than read from a shared
+// constant.
+cudaError_t RunGemmaDenseEmbedGatherInt8(cudaStream_t stream,
+                                         const std::int8_t *codes,
+                                         const float *row_scale,
+                                         const std::int32_t *ids, __half *out,
+                                         int seq, int width, float embed_scale)
+{
+    if (!codes || !row_scale || !ids || !out || seq <= 0 || width <= 0)
+        return cudaErrorInvalidValue;
+    const dim3 grid(static_cast<unsigned>((width + 255) / 256),
+                    static_cast<unsigned>(seq));
+    gemma_dense_embed_int8_kernel<<<grid, 256, 0, stream>>>(
+        codes, row_scale, ids, out, width, embed_scale);
+    return cudaGetLastError();
+}
+
+cudaError_t RunGemmaDensePleGatherInt8(cudaStream_t stream,
+                                       const std::int8_t *codes,
+                                       const float *row_scale,
+                                       const std::int32_t *ids, __half *out,
+                                       int seq, int total, float embed_scale)
+{
+    return RunGemmaDenseEmbedGatherInt8(stream, codes, row_scale, ids, out, seq,
+                                        total, embed_scale);
+}
+
 __global__ void gemma_dense_ple_combine_kernel(const __half *__restrict__ ctx,
                                                const __half *__restrict__ token,
                                                __half *__restrict__ out,
@@ -967,25 +1025,20 @@ cudaError_t RunGemmaDensePleGate(cudaStream_t stream, const __half *gate,
     return cudaGetLastError();
 }
 
-cudaError_t RunGemmaDenseLogitsArgmax(cudaStream_t stream,
-                                      const std::uint8_t *packed,
-                                      const std::uint8_t *scales,
-                                      float global_scale, const __half *x,
-                                      int vocab, int hidden, float cap,
-                                      std::int32_t *d_argmax, float *d_maxlogit,
-                                      float *d_logits, __half *d_logits_h)
+// The softcap + argmax tail, SHARED by both encodings.
+//
+// It is the same code on purpose: the profile is a storage change, so the
+// post-GEMV contract — `tanh(l/cap)*cap`, then a two-phase argmax whose ties go to
+// the smaller index — must be the SAME contract, and two copies of it would drift
+// the day one of them is tuned. What differs between the encodings is only which
+// GEMV fills @p d_logits_h.
+static cudaError_t FinishLogits(cudaStream_t stream, const __half *d_logits_h,
+                                int vocab, float cap, std::int32_t *d_argmax,
+                                float *d_maxlogit, float *d_logits)
 {
-    if (!packed || !scales || !x || !d_argmax || !d_maxlogit || !d_logits ||
-        !d_logits_h || vocab <= 0 || hidden <= 0 || cap <= 0.f)
-        return cudaErrorInvalidValue;
-    // Warp-per-row GEMV through the neutral layer (the hand-rolled row kernel
-    // measured 308 GB/s; the neutral warp-row path ~670 GB/s), then the cap.
-    cudaError_t e = RunLsxNvfp4Gemm(stream, x, packed, scales, global_scale,
-                                    d_logits_h, 1, hidden, vocab);
-    if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
     gemma_dense_softcap_kernel<<<(vocab + kThreads - 1) / kThreads, kThreads, 0,
                                  stream>>>(d_logits_h, d_logits, vocab, cap);
-    e = cudaGetLastError();
+    cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
 
     const int blocks = (vocab + kThreads - 1) / kThreads;
@@ -999,6 +1052,48 @@ cudaError_t RunGemmaDenseLogitsArgmax(cudaStream_t stream,
     gemma_dense_argmax_reduce_kernel<<<1, kThreads, 0, stream>>>(
         blk_best, blk_idx, d_argmax, d_maxlogit, blocks);
     return cudaGetLastError();
+}
+
+cudaError_t RunGemmaDenseLogitsArgmax(cudaStream_t stream,
+                                      const std::uint8_t *packed,
+                                      const std::uint8_t *scales,
+                                      float global_scale, const __half *x,
+                                      int vocab, int hidden, float cap,
+                                      std::int32_t *d_argmax, float *d_maxlogit,
+                                      float *d_logits, __half *d_logits_h)
+{
+    if (!packed || !scales || !x || !d_argmax || !d_maxlogit || !d_logits ||
+        !d_logits_h || vocab <= 0 || hidden <= 0 || cap <= 0.f)
+        return cudaErrorInvalidValue;
+    // Warp-per-row GEMV through the neutral layer (the hand-rolled row kernel
+    // measured 308 GB/s; the neutral warp-row path ~670 GB/s), then the SHARED
+    // cap/argmax tail.
+    cudaError_t e = RunLsxNvfp4Gemm(stream, x, packed, scales, global_scale,
+                                    d_logits_h, 1, hidden, vocab);
+    if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
+    return FinishLogits(stream, d_logits_h, vocab, cap, d_argmax, d_maxlogit,
+                        d_logits);
+}
+
+cudaError_t RunGemmaDenseLogitsArgmaxInt8(cudaStream_t stream,
+                                          const std::int8_t *codes,
+                                          const float *row_scale, const __half *x,
+                                          int vocab, int hidden, float cap,
+                                          std::int32_t *d_argmax,
+                                          float *d_maxlogit, float *d_logits,
+                                          __half *d_logits_h)
+{
+    if (!codes || !row_scale || !x || !d_argmax || !d_maxlogit || !d_logits ||
+        !d_logits_h || vocab <= 0 || hidden <= 0 || cap <= 0.f)
+        return cudaErrorInvalidValue;
+    // Same fixed-geometry GEMV the dispatcher uses at seq == 1, so the int8 route
+    // is bit-reproducible for the same reason the projection path is.
+    cudaError_t e = gemv::RunLxGemmVecInt8(
+        stream, codes, row_scale, x, 1, vocab, hidden, gemv::LxDtype::kF16,
+        1.0f, d_logits_h, gemv::LxDtype::kF16, 0.0f);
+    if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
+    return FinishLogits(stream, d_logits_h, vocab, cap, d_argmax, d_maxlogit,
+                        d_logits);
 }
 
 // ── Layer / generation ───────────────────────────────────────────────────────
@@ -1067,28 +1162,45 @@ cudaError_t ForwardLayer(cudaStream_t stream,
     // (base rounds to F16, then the residual adds and rounds again), which is
     // the composition pinned by "residual plane accumulates after the base dot".
     // A legacy 4-bit-only tree leaves the plane null and the pass is skipped.
+    // One projection = whichever encoding the tree holds, plus the residual plane
+    // as a SECOND GEMV with acc=true when it carries one.
+    //
+    // `RunWeightGemm` is the neutral dispatcher (NVFP4, or int8 at seq == 1 and
+    // W8A16 above it), so this family cannot invent its own encoding branch — and
+    // a tree that holds one encoding cannot reach the other's kernel by mistake.
+    // The residual pass runs only off an NVFP4 base: an int8 tree has no residual
+    // plane by construction (8-bit codes do not need one), so `base.d_packed ==
+    // nullptr` there and the accumulate is skipped.
+    // The axis names are the projection's, NOT the backend's. `RunLsxNvfp4Gemm`
+    // takes (seq, K, N) and `WeightGemmShape` names the same two axes `k`/`n`, so
+    // this lambda says k and n and lets each call site translate. It used to say
+    // `rows`/`cols` (the NVFP4 pair's spelling) and the neutral dispatcher was
+    // then handed them in the other order — a transposed read that no kernel test
+    // can see, because those call `RunWeightGemm` directly with a correct shape.
+    // Measured 2026-12-08: it failed the end-to-end model stage on BOTH encodings.
     auto project = [&](const lsx_nvfp4::LsxNvfp4Weight &base,
-                       const lsx_nvfp4::LsxNvfp4Weight &res, const __half *in,
-                       __half *out, int rows, int cols) -> cudaError_t {
-        cudaError_t pe = RunLsxNvfp4Gemm(stream, in, base.d_packed,
-                                         base.d_scales, base.global_scale, out,
-                                         seq, rows, cols);
-        if (pe != cudaSuccess) return pe;
-        if (res.d_packed == nullptr) return cudaSuccess;
+                       const lsx_nvfp4::LsxNvfp4Weight &res,
+                       const gemv::DenseWeight &dense, const __half *in,
+                       __half *out, int k, int n) -> cudaError_t {
+        cudaError_t pe = RunWeightGemm(stream, in, base, dense, out,
+                                       {seq, k, n});
+        if (pe != cudaSuccess) { GD_FAIL_LINE(pe); return pe; }
+        if (base.d_packed == nullptr || res.d_packed == nullptr)
+            return cudaSuccess;
         return RunLsxNvfp4Gemm(stream, in, res.d_packed, res.d_scales,
-                               res.global_scale, out, seq, rows, cols, true);
+                               res.global_scale, out, seq, k, n, true);
     };
 
     // q / k / v projections (all NVFP4 through the neutral layer).
-    e = project(lw.attn_q, lw.attn_q_res, ws.normed, ws.q,
+    e = project(lw.attn_q, lw.attn_q_res, lw.attn_q_dense, ws.normed, ws.q,
                 static_cast<int>(H), q_rows);
     if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
     if (!kv_shared) {
-        e = project(lw.attn_k, lw.attn_k_res, ws.normed, ws.k,
+        e = project(lw.attn_k, lw.attn_k_res, lw.attn_k_dense, ws.normed, ws.k,
                     static_cast<int>(H), kv_rows);
         if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
         if (lw.HasV()) {
-            e = project(lw.attn_v, lw.attn_v_res, ws.normed, ws.v,
+            e = project(lw.attn_v, lw.attn_v_res, lw.attn_v_dense, ws.normed, ws.v,
                         static_cast<int>(H), kv_rows);
             if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
         } else if (top.attention_k_eq_v) {
@@ -1182,7 +1294,7 @@ cudaError_t ForwardLayer(cudaStream_t stream,
     if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
 
     // o_proj + the sandwich post-norm + residual.
-    e = project(lw.attn_o, lw.attn_o_res, ws.attn, ws.proj, q_rows,
+    e = project(lw.attn_o, lw.attn_o_res, lw.attn_o_dense, ws.attn, ws.proj, q_rows,
                 static_cast<int>(H));
     if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
     e = RunGemmaDenseRMSNorm(stream, ws.proj, lw.d_post_norm, ws.normed, seq,
@@ -1204,10 +1316,10 @@ cudaError_t ForwardLayer(cudaStream_t stream,
     // gate and up project the SAME row; they are kept in two [seq, I] buffers
     // because the neutral GEMM writes contiguous rows (the GeGLU kernel takes
     // the two projections separately).
-    e = project(lw.mlp_gate, lw.mlp_gate_res, ws.normed, ws.gate_up,
+    e = project(lw.mlp_gate, lw.mlp_gate_res, lw.mlp_gate_dense, ws.normed, ws.gate_up,
                 static_cast<int>(H), static_cast<int>(I));
     if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
-    e = project(lw.mlp_up, lw.mlp_up_res, ws.normed, ws.act,
+    e = project(lw.mlp_up, lw.mlp_up_res, lw.mlp_up_dense, ws.normed, ws.act,
                 static_cast<int>(H), static_cast<int>(I));
     if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
     e = RunGemmaDenseGeGLU(stream, ws.gate_up, ws.act, ws.gate_up,
@@ -1215,7 +1327,7 @@ cudaError_t ForwardLayer(cudaStream_t stream,
     if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
     // The down projection consumes the GeGLU result (written back into
     // ws.gate_up), NOT the raw up projection.
-    e = project(lw.mlp_down, lw.mlp_down_res, ws.gate_up, ws.ffn,
+    e = project(lw.mlp_down, lw.mlp_down_res, lw.mlp_down_dense, ws.gate_up, ws.ffn,
                 static_cast<int>(I), static_cast<int>(H));
     if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
     e = RunGemmaDenseRMSNorm(stream, ws.ffn, lw.d_post_ffn, ws.proj, seq,
@@ -1244,9 +1356,8 @@ cudaError_t ForwardLayer(cudaStream_t stream,
         // gate: hidden -> ple. The output is [seq][ple]; ws.ple holds every
         // layer side by side ([seq][layers*ple]) and PleGate takes the layer
         // index instead of a contiguous slice.
-        e = RunLsxNvfp4Gemm(stream, ws.x, lw.ple_gate.d_packed,
-                            lw.ple_gate.d_scales, lw.ple_gate.global_scale,
-                            ws.ple_gate, seq, static_cast<int>(H), ple);
+        e = RunWeightGemm(stream, ws.x, lw.ple_gate, lw.ple_gate_dense,
+                          ws.ple_gate, {seq, static_cast<int>(H), ple});
         if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
         if (lw.ple_gate_res.d_packed != nullptr) {
             e = RunLsxNvfp4Gemm(stream, ws.x, lw.ple_gate_res.d_packed,
@@ -1262,9 +1373,8 @@ cudaError_t ForwardLayer(cudaStream_t stream,
                                  ws.ple_gate, seq, ple, total);
         if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
         // expansion: ple -> hidden.
-        e = RunLsxNvfp4Gemm(stream, ws.ple_gate, lw.ple_proj.d_packed,
-                            lw.ple_proj.d_scales, lw.ple_proj.global_scale,
-                            ws.ple_proj, seq, ple, static_cast<int>(H));
+        e = RunWeightGemm(stream, ws.ple_gate, lw.ple_proj, lw.ple_proj_dense,
+                          ws.ple_proj, {seq, ple, static_cast<int>(H)});
         if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
         if (lw.ple_proj_res.d_packed != nullptr) {
             e = RunLsxNvfp4Gemm(stream, ws.ple_gate, lw.ple_proj_res.d_packed,
@@ -1305,6 +1415,26 @@ cudaError_t ForwardLayer(cudaStream_t stream,
 }
 
 // Final norm + tied softcapped head + argmax; returns the sampled token.
+// Token embedding lookup from whichever table the tree keeps resident. ONE
+// helper, because the prefill and decode call sites differ only in `seq` and a
+// second copy is how the two get different multipliers one day.
+cudaError_t GatherEmbed(cudaStream_t stream,
+                        const GemmaDensePinnedWeights &pw,
+                        const std::int32_t *ids, __half *out, int seq, int vocab,
+                        int hidden)
+{
+    if (pw.embed_dense.valid()) {
+        return RunGemmaDenseEmbedGatherInt8(
+            stream, static_cast<const std::int8_t *>(pw.embed_dense.d_data),
+            pw.embed_dense.d_scale, ids, out, seq, hidden,
+            pw.embed_scale);
+    }
+    return RunGemmaDenseEmbedGatherNvfp4(stream, pw.embed.d_packed,
+                                         pw.embed.d_scales,
+                                         pw.embed.global_scale, ids, out, seq,
+                                         vocab, hidden, pw.embed_scale);
+}
+
 cudaError_t SampleNext(cudaStream_t stream,
                        GemmaDenseGenContext::Workspace &ws,
                        const GemmaDensePinnedWeights &pw, int seq, float softcap)
@@ -1316,6 +1446,13 @@ cudaError_t SampleNext(cudaStream_t stream,
                                          pw.top.rms_norm_eps);
     if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
     const __half *last = ws.normed + static_cast<std::int64_t>(seq - 1) * H;
+    if (pw.embed_dense.valid()) {
+        return RunGemmaDenseLogitsArgmaxInt8(
+            stream, static_cast<const std::int8_t *>(pw.embed_dense.d_data),
+            pw.embed_dense.d_scale, last, static_cast<int>(V),
+            static_cast<int>(H), softcap, ws.argmax, ws.maxv, ws.logits,
+            ws.logits_h);
+    }
     e = RunGemmaDenseLogitsArgmax(stream, pw.embed.d_packed,
                                   pw.embed.d_scales, pw.embed.global_scale,
                                   last, static_cast<int>(V),
@@ -1351,7 +1488,13 @@ cudaError_t RunGemmaDenseGeneration(
         out.error_msg = "model has no loaded layers";
         return cudaErrorInvalidValue;
     }
-    if (!pw.embed.d_packed || !pw.d_final_norm) {
+    // Encoding-agnostic, like every other completeness question in this family:
+    // an int8 tree has NO `embed.d_packed` at all — its tied table is a stored
+    // I8 plane with per-row f32 scales — so asking for the NVFP4 handle marks a
+    // fully loaded tree as empty and the decode refuses to start. Both gathers
+    // below already dispatch on `embed_dense.valid()`, so the gate has to ask the
+    // same question they do.
+    if ((!pw.embed.d_packed && !pw.embed_dense.valid()) || !pw.d_final_norm) {
         out.error_msg = "embed/head/final-norm missing";
         return cudaErrorInvalidValue;
     }
@@ -1403,22 +1546,44 @@ cudaError_t RunGemmaDenseGeneration(
     // not over the flat layers*ple row.
     auto compute_ple = [&](int seq) -> cudaError_t {
         if (ple_total <= 0) return cudaSuccess;
-        if (!pw.has_ple || !pw.ple.embed.d_packed ||
-            !pw.ple.model_proj.d_packed || !pw.ple.d_proj_norm) {
+        // Same rule one level down: the PLE's two tables are an NVFP4 pair on a
+        // 4-bit tree and a stored pair on an int8 one, and the packed token table
+        // is the tensor this profile exists FOR (5.25 GiB in BF16). A check on
+        // `d_packed` alone refused every int8 tree at the first layer.
+        const bool have_embed =
+            pw.ple.embed.d_packed != nullptr || pw.ple.embed_dense.valid();
+        const bool have_proj =
+            pw.ple.model_proj.d_packed != nullptr ||
+            pw.ple.model_proj_dense.valid();
+        if (!pw.has_ple || !have_embed || !have_proj || !pw.ple.d_proj_norm) {
             return cudaErrorInvalidValue;
         }
-        cudaError_t e = RunGemmaDensePleGatherNvfp4(
-            stream, pw.ple.embed.d_packed, pw.ple.embed.d_scales,
-            pw.ple.embed.global_scale, ws.ids, ws.ple_tok, seq,
-            static_cast<int>(ple_total), pw.ple_embed_scale);
+        // The token-identity table, in whichever encoding the tree holds. The
+        // multiplier is the PLE's OWN (bf16(sqrt(ple_dim)) = 16.0), never the main
+        // table's: sharing one constant is a silent 3x on the signal.
+        cudaError_t e;
+        if (pw.ple.embed_dense.valid()) {
+            e = RunGemmaDensePleGatherInt8(
+                stream, static_cast<const std::int8_t *>(
+                            pw.ple.embed_dense.d_data),
+                pw.ple.embed_dense.d_scale, ws.ids, ws.ple_tok, seq,
+                static_cast<int>(ple_total), pw.ple_embed_scale);
+        } else {
+            e = RunGemmaDensePleGatherNvfp4(
+                stream, pw.ple.embed.d_packed, pw.ple.embed.d_scales,
+                pw.ple.embed.global_scale, ws.ids, ws.ple_tok, seq,
+                static_cast<int>(ple_total), pw.ple_embed_scale);
+        }
         if (e != cudaSuccess) return e;
         // context projection: hidden -> layers*ple, then the projector's own
         // fp32 scale (hidden^-0.5), then the per-slice RMSNorm.
-        e = RunLsxNvfp4Gemm(stream, ws.x, pw.ple.model_proj.d_packed,
-                            pw.ple.model_proj.d_scales,
-                            pw.ple.model_proj.global_scale, ws.ple_ctx, seq,
-                            static_cast<int>(H), static_cast<int>(ple_total));
-        if (e != cudaSuccess) return e;
+        // The output width is ple_total (layers*ple), which is the NVFP4 handle's
+        // row count on a 4-bit tree and the stored handle's on an int8 one — hence
+        // the question is asked of `ple_total`, which the topology already knows.
+        e = RunWeightGemm(stream, ws.x, pw.ple.model_proj,
+                          pw.ple.model_proj_dense, ws.ple_ctx,
+                          {seq, static_cast<int>(H), static_cast<int>(ple_total)});
+        if (e != cudaSuccess) { GD_FAIL_LINE(e); return e; }
         // Upstream multiplies BEFORE normalising. An RMSNorm is scale-invariant
         // apart from eps, so folding the scale elsewhere would agree to within
         // rounding — and disagree with the reference at the one place a parity
@@ -1487,11 +1652,7 @@ cudaError_t RunGemmaDenseGeneration(
                                             static_cast<size_t>(seq),
                                         cudaMemcpyHostToDevice, stream);
         if (e == cudaSuccess)
-            e = RunGemmaDenseEmbedGatherNvfp4(stream, pw.embed.d_packed,
-                                              pw.embed.d_scales,
-                                              pw.embed.global_scale, ws.ids,
-                                              ws.x, seq, V, H,
-                                              pw.embed_scale);
+            e = GatherEmbed(stream, pw, ws.ids, ws.x, seq, V, H);
         // PLE consumes the MAIN embedding (ws.x) as its context input, so it
         // must run after the gather and before the first layer.
         if (e == cudaSuccess) e = compute_ple(seq);
@@ -1533,11 +1694,7 @@ cudaError_t RunGemmaDenseGeneration(
         cudaError_t e = cudaMemcpyAsync(ws.ids, &next, sizeof(std::int32_t),
                                         cudaMemcpyHostToDevice, stream);
         if (e == cudaSuccess)
-            e = RunGemmaDenseEmbedGatherNvfp4(stream, pw.embed.d_packed,
-                                              pw.embed.d_scales,
-                                              pw.embed.global_scale, ws.ids,
-                                              ws.x, 1, V, H,
-                                              pw.embed_scale);
+            e = GatherEmbed(stream, pw, ws.ids, ws.x, 1, V, H);
         if (e == cudaSuccess) e = compute_ple(1);
         if (e == cudaSuccess) e = run_layers(1, pos_base);
         std::int32_t tok = -1;

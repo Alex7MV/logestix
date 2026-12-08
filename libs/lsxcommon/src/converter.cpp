@@ -539,6 +539,108 @@ TensorReadResult ReadTensorDataChecked(const std::filesystem::path &input_dir,
     return result;
 }
 
+TensorReadResult ReadTensorRowRangeChecked(
+    const std::filesystem::path &input_dir, const SafetensorsModel::Shard &shard,
+    const TensorInfo &info, int64_t row_bytes, int64_t first_row,
+    int64_t n_rows)
+{
+    TensorReadResult result;
+    if (row_bytes <= 0 || first_row < 0 || n_rows <= 0 ||
+        info.shape.size() != 2) {
+        result.error = TensorReadError::kInvalidDescriptor;
+        result.detail = absl::StrCat("tensor '", info.name,
+                                     "': row-range read needs rank 2 and a "
+                                     "positive window");
+        return result;
+    }
+    const int64_t rows = info.shape[0];
+    if (first_row + n_rows > rows) {
+        result.error = TensorReadError::kOutOfBounds;
+        result.detail = absl::StrCat("tensor '", info.name, "': rows [",
+                                     first_row, ",", first_row + n_rows,
+                                     ") exceed ", rows);
+        return result;
+    }
+
+    // Everything the whole-tensor reader validates, in the same order and with
+    // the same messages: this is a second window onto one descriptor, not a
+    // second reader.
+    const TensorInfoError descriptor = ValidateTensorInfo(info);
+    if (descriptor != TensorInfoError::kOk) {
+        result.error = TensorReadError::kInvalidDescriptor;
+        result.detail = absl::StrCat("tensor '", info.name, "': ",
+                                     TensorInfoErrorMessage(descriptor));
+        return result;
+    }
+    const std::filesystem::path path = input_dir / shard.filename;
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        result.error = TensorReadError::kOpenFailed;
+        result.detail = absl::StrCat(path.string(), ": cannot open");
+        return result;
+    }
+    file.seekg(0, std::ios::end);
+    const std::streamoff end = file.tellg();
+    file.seekg(0, std::ios::beg);
+    if (!file || end < 8) {
+        result.error = TensorReadError::kShortHeader;
+        result.detail = absl::StrCat(path.string(), ": shorter than 8 bytes");
+        return result;
+    }
+    const int64_t file_size = static_cast<int64_t>(end);
+    uint64_t header_len = 0;
+    file.read(reinterpret_cast<char *>(&header_len), 8);
+    if (!file || file.gcount() != 8) {
+        result.error = TensorReadError::kShortHeader;
+        result.detail = absl::StrCat(path.string(), ": cannot read header length");
+        return result;
+    }
+    if (header_len > static_cast<uint64_t>(file_size) - 8) {
+        result.error = TensorReadError::kHeaderTooLarge;
+        result.detail = absl::StrFormat(
+            "%s: header length %d exceeds file size %d", path.string(),
+            static_cast<int64_t>(header_len), file_size);
+        return result;
+    }
+    const int64_t data_off = 8 + static_cast<int64_t>(header_len);
+    const int64_t payload_size = file_size - data_off;
+    if (info.data_end > payload_size) {
+        result.error = TensorReadError::kOutOfBounds;
+        result.detail = absl::StrFormat(
+            "%s: tensor '%s' exceeds the %d-byte payload (ends at %d)",
+            path.string(), info.name, payload_size, info.data_end);
+        return result;
+    }
+
+    const int64_t want = n_rows * row_bytes;
+    // The window must stay inside THIS tensor: a descriptor whose shape and byte
+    // span disagree would otherwise read a neighbour's bytes and quantise them.
+    if (first_row * row_bytes + want > info.byte_size()) {
+        result.error = TensorReadError::kOutOfBounds;
+        result.detail = absl::StrFormat(
+            "%s: tensor '%s': rows [%d, %d) need %d bytes, the tensor holds %d",
+            path.string(), info.name, first_row, first_row + n_rows, want,
+            info.byte_size());
+        return result;
+    }
+
+    std::vector<uint8_t> bytes(static_cast<size_t>(want));
+    file.seekg(data_off + info.data_begin + first_row * row_bytes, std::ios::beg);
+    file.read(reinterpret_cast<char *>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+    if (file.gcount() != static_cast<std::streamsize>(bytes.size())) {
+        result.error = TensorReadError::kShortRead;
+        result.detail = absl::StrFormat(
+            "%s: tensor '%s' rows [%d, %d): expected %d bytes, got %d",
+            path.string(), info.name, first_row, first_row + n_rows,
+            static_cast<int64_t>(bytes.size()),
+            static_cast<int64_t>(file.gcount()));
+        return result;
+    }
+    result.bytes = std::move(bytes);
+    return result;
+}
+
 std::vector<uint8_t> ReadTensorData(const std::filesystem::path &input_dir,
                                     const SafetensorsModel::Shard &shard,
                                     const TensorInfo &info)

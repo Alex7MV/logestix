@@ -16,6 +16,7 @@
 #include <absl/strings/str_cat.h>
 
 #include "fast_load_internal.h"
+#include "lsxcommon/schema.h"
 #include "lsxcommon/gemma_dense_convert.h"
 #include "lsxcommon/log.h"
 #include "lsxcommon/schema.h"
@@ -210,14 +211,26 @@ cudaError_t LoadGlobal(const fs::path &pinned_dir, GemmaDensePinnedWeights &pw,
 
     // Tied NVFP4 embed / lm_head table (global_nvfp4.arrow, the shared
     // 6-column DenseNvfp4 schema).
+    //
+    // ABSENT on an `int8-w8a16` tree by design: that profile writes its tables
+    // into global.arrow as I8 codes with per-row F32 scales and has no 4-bit
+    // layout at all. Requiring the file "because every tree has one" would make
+    // the profile unloadable — which is exactly what the loader test caught.
+    bool have_embed = false;
     auto nv_res = LoadDenseNvfp4BatchViews(pinned_dir / "global_nvfp4.arrow");
     if (!nv_res.ok()) {
-        log::error("[gemma_dense_load] ERROR loading global_nvfp4.arrow: " +
-                   nv_res.status().ToString());
-        return cudaErrorInvalidValue;
+        const bool absent = !fs::exists(pinned_dir / "global_nvfp4.arrow");
+        if (!absent) {
+            log::error("[gemma_dense_load] ERROR loading global_nvfp4.arrow: " +
+                       nv_res.status().ToString());
+            return cudaErrorInvalidValue;
+        }
+        log::info("[gemma_dense_load] no global_nvfp4.arrow: this is a stored-"
+                  "encoding tree (int8-w8a16), reading its tables from "
+                  "global.arrow");
     }
-    bool have_embed = false;
-    for (const auto &r : nv_res->records) {
+    for (const auto &r : nv_res.ok() ? nv_res->records
+                                     : std::vector<DenseNvfp4View>{}) {
         // Exact names: `embed_tokens_per_layer.weight` is a DIFFERENT table and
         // must not satisfy the tied-head lookup (nor be overwritten by it).
         if (r.name == "model.language_model.embed_tokens.weight") {
@@ -245,9 +258,75 @@ cudaError_t LoadGlobal(const fs::path &pinned_dir, GemmaDensePinnedWeights &pw,
             if (e != cudaSuccess) return e;
         }
     }
+    // ── The stored (non-NVFP4) globals ─────────────────────────────────────
+    //
+    // An `int8-w8a16` tree holds the tied table, the packed PLE table and the
+    // PLE context projection as I8 codes plus a per-row F32 scale, all in
+    // `global.arrow`, and there is no `global_nvfp4.arrow` at all. Reading them
+    // here is what makes the profile loadable; the shared helper refuses a pair
+    // whose companion is missing, so a half-written tree fails loudly instead of
+    // decoding `code * garbage`.
+    //
+    // One RunUploadJobs for all three: they are the tree's largest tensors, and
+    // one arena keeps Free() a single release.
     if (!have_embed) {
-        log::error("[gemma_dense_load] embed_tokens.weight missing in "
-                   "global_nvfp4.arrow");
+        // `*tensors_res` is the TensorBatchViews the Arrow mapping owns, so the
+        // policy and the views stay alive for the duration of the upload.
+        const auto &raw_globals = *tensors_res;
+        std::vector<fastload::UploadJob> dense_jobs;
+        if (fastload::AppendStoredPlaneJobs(
+                raw_globals, "model.language_model.embed_tokens.weight",
+                &pw.embed_dense, dense_jobs))
+            have_embed = true;
+        if (fastload::AppendStoredPlaneJobs(
+                raw_globals,
+                "model.language_model.embed_tokens_per_layer.weight",
+                &pw.ple.embed_dense, dense_jobs))
+            pw.has_ple = true;
+        fastload::AppendStoredPlaneJobs(
+            raw_globals,
+            "model.language_model.per_layer_model_projection.weight",
+            &pw.ple.model_proj_dense, dense_jobs);
+        if (!dense_jobs.empty()) {
+            void *arena = nullptr;
+            size_t arena_bytes = 0;
+            std::string uerr;
+            const cudaError_t ge = fastload::RunUploadJobs(
+                std::move(dense_jobs), &arena, &arena_bytes, stream, ring,
+                bytes_acc, &uerr);
+            if (ge != cudaSuccess) {
+                // `uerr` carries the byte counts the helper measured; a bare
+                // cudaGetErrorString here cost a probe cycle to recover
+                // (2026-12-08: "out of memory (arena 0 MiB)" says nothing about
+                // WHAT was requested or how much was free).
+                log::error(std::string("[gemma_dense_load] stored global upload "
+                                       "failed: ") + cudaGetErrorString(ge) +
+                           " (arena " + std::to_string(arena_bytes >> 20) +
+                           " MiB)" + (uerr.empty() ? "" : "; " + uerr));
+                return ge;
+            }
+            pw.d_arena_dense = arena;
+            pw.arena_bytes_dense = arena_bytes;
+            // The globals are the LARGEST tensors of the tree (the packed PLE
+            // table alone is 2.63 GiB of codes). Their pages are now redundant:
+            // the weights are on the device, and this file is mmap'd, read-only.
+            // Without this the loader asks for the artifact TWICE — once as page
+            // cache, once as device memory — which is the whole reason this
+            // board cannot load a tree that fits on paper (see the measured note
+            // on ReleaseFilePages in schema.h, and the same call in
+            // granite_switch/qwen/phi, the three profiles that already ship on
+            // this hardware).
+            ReleaseFilePages(pinned_dir / "global.arrow");
+        }
+        if (have_embed) {
+            pw.vocab_size = pw.embed_dense.rows;
+            pw.hidden = pw.embed_dense.cols;
+        }
+    }
+    if (!have_embed) {
+        log::error("[gemma_dense_load] embed_tokens.weight missing from BOTH "
+                   "encodings (global_nvfp4.arrow has no triple and "
+                   "global.arrow has no I8 plane with its <name>.scale)");
         return cudaErrorInvalidValue;
     }
 
@@ -310,11 +389,12 @@ cudaError_t LoadGlobal(const fs::path &pinned_dir, GemmaDensePinnedWeights &pw,
     return cudaSuccess;
 }
 
-cudaError_t LoadLayer(const std::vector<lsxcommon::TensorView> &tensors,
+cudaError_t LoadLayer(const lsxcommon::TensorBatchViews &raw,
                       GemmaDenseLayerWeights &lw, float *h_layer_scalar,
                       bool kv_shared_layer, cudaStream_t stream,
                       std::uint64_t &bytes_acc)
 {
+    const auto &tensors = raw.tensors;
     PinnedStagingRing ring;
     if (!ring.ok()) return cudaErrorMemoryAllocation;
 
@@ -397,43 +477,127 @@ cudaError_t LoadLayer(const std::vector<lsxcommon::TensorView> &tensors,
     const Nvfp4Recs ple_gate = gather("per_layer_input_gate.weight");
     const Nvfp4Recs ple_proj = gather("per_layer_projection.weight");
 
+    // ── The stored (non-NVFP4) encoding ────────────────────────────────────
+    //
+    // An `int8-w8a16` tree holds I8 codes plus a `<name>.scale` F32 companion and
+    // no `*.packed` triple, so every upload above was a no-op and the projections
+    // must be read here. One shared helper picks the encoding the tree holds
+    // (AppendStoredPlaneJobs), so this family cannot disagree with phi/qwen/
+    // cosmos about what "stored" means — and it REFUSES a pair whose scale
+    // companion is missing, which is what keeps `code * garbage` out of a kernel.
+    {
+        struct Plane {
+            const char *suffix;
+            gemv::DenseWeight *out;
+        };
+        const Plane planes[] = {
+            {"self_attn.q_proj.weight", &lw.attn_q_dense},
+            // k/v are skipped on a KV-shared layer: it ships neither, and a
+            // suffix lookup that found one would resurrect ballast the converter
+            // deliberately stripped.
+            {"self_attn.o_proj.weight", &lw.attn_o_dense},
+            {"mlp.gate_proj.weight", &lw.mlp_gate_dense},
+            {"mlp.up_proj.weight", &lw.mlp_up_dense},
+            {"mlp.down_proj.weight", &lw.mlp_down_dense},
+            {"per_layer_input_gate.weight", &lw.ple_gate_dense},
+            {"per_layer_projection.weight", &lw.ple_proj_dense},
+        };
+        std::vector<fastload::UploadJob> dense_jobs;
+        bool any = false;
+        for (const auto &pl : planes) {
+            if (fastload::AppendStoredPlaneJobs(raw, pl.suffix, pl.out,
+                                                dense_jobs))
+                any = true;
+        }
+        if (!kv_shared_layer) {
+            if (fastload::AppendStoredPlaneJobs(raw, "self_attn.k_proj.weight",
+                                                &lw.attn_k_dense, dense_jobs))
+                any = true;
+            // v is optional even off a shared layer (a tree that ties V to K
+            // ships none), so a false return here is not an error.
+            fastload::AppendStoredPlaneJobs(raw, "self_attn.v_proj.weight",
+                                            &lw.attn_v_dense, dense_jobs);
+        }
+        if (any) {
+            void *arena = nullptr;
+            size_t arena_bytes = 0;
+            std::string uerr;
+            const cudaError_t de = fastload::RunUploadJobs(
+                std::move(dense_jobs), &arena, &arena_bytes, stream, ring,
+                bytes_acc, &uerr);
+            if (de != cudaSuccess) {
+                log::error(std::string("[gemma_dense_load] stored-plane upload "
+                                       "failed: ") + cudaGetErrorString(de) +
+                           " (arena " + std::to_string(arena_bytes >> 20) +
+                           " MiB)" + (uerr.empty() ? "" : "; " + uerr));
+                return de;
+            }
+            lw.d_arena_dense = arena;
+            lw.arena_bytes_dense = arena_bytes;
+        }
+    }
+
     // k_proj is REQUIRED on a layer that owns its K/V and FORBIDDEN on a
     // KV-shared one: a shared layer transports the producer's cache, so a
     // k_proj here would be a weight the engine silently ignores.
     const bool kv_shared = kv_shared_layer;
-    if (!complete(q) || !complete(o) || !complete(gate) || !complete(up) ||
-        !complete(down) || (kv_shared ? false : !complete(k))) {
-        log::error("[gemma_dense_load] layer is missing an NVFP4 projection "
-                   "triple (packed + scales + global_scale)");
+
+    // Completeness is a question about ENCODINGS, not about NVFP4: a projection
+    // is resident when either its triple or its stored plane is present, and the
+    // stored-plane pass below fills the second. Testing only the triple is what
+    // once left every layer of a bf16 tree marked incomplete while the weights
+    // were in fact on the device.
+    const bool have_nvfp4_core = complete(q) && complete(o) && complete(gate) &&
+                                 complete(up) && complete(down) &&
+                                 (kv_shared || complete(k));
+    // Read off the handles the upload above just filled. A pair whose `.scale`
+    // companion was missing was refused by AppendStoredPlaneJobs, so its handle
+    // is invalid here and the layer fails LOUDLY instead of decoding
+    // `code * garbage`.
+    const bool have_stored_core =
+        lw.attn_q_dense.valid() && lw.attn_o_dense.valid() &&
+        lw.mlp_gate_dense.valid() && lw.mlp_up_dense.valid() &&
+        lw.mlp_down_dense.valid() &&
+        (kv_shared || lw.attn_k_dense.valid());
+    if (!have_nvfp4_core && !have_stored_core) {
+        log::error("[gemma_dense_load] layer has no complete encoding for q/o/"
+                   "gate/up/down (need either an NVFP4 triple or an I8 plane with "
+                   "its <name>.scale companion in every one of them)");
         return cudaErrorInvalidValue;
     }
+    // A KV-shared layer ships no k_proj/v_proj in ANY encoding; one that does is
+    // a tree whose sharing was mis-declared.
     if (kv_shared && (complete(k) || complete(v))) {
         log::error("[gemma_dense_load] a KV-shared layer carries a k_proj or "
                    "v_proj; the converted tree claims to share K/V and does "
                    "not");
         return cudaErrorInvalidValue;
     }
-    cudaError_t e = upload_nv(q, lw.attn_q);
-    if (e == cudaSuccess && !kv_shared) e = upload_nv(k, lw.attn_k);
-    // v is optional: a full-attention layer ties V to K and ships no triple.
-    if (e == cudaSuccess && !kv_shared && complete(v)) e = upload_nv(v, lw.attn_v);
-    if (e == cudaSuccess) e = upload_nv(o, lw.attn_o);
-    if (e == cudaSuccess) e = upload_nv(gate, lw.mlp_gate);
-    if (e == cudaSuccess) e = upload_nv(up, lw.mlp_up);
-    if (e == cudaSuccess) e = upload_nv(down, lw.mlp_down);
-    // PLE is all-or-nothing per layer: a layer with one half of the triple and
-    // not the other is a tree the converter cannot have written.
-    if (e == cudaSuccess && complete(ple_gate) != complete(ple_proj)) {
-        log::error("[gemma_dense_load] layer has one PLE projection and not "
-                   "the other");
-        return cudaErrorInvalidValue;
-    }
-    if (e == cudaSuccess && complete(ple_gate)) {
-        e = upload_nv(ple_gate, lw.ple_gate);
-        if (e == cudaSuccess) e = upload_nv(ple_proj, lw.ple_proj);
-    }
-    if (e != cudaSuccess) return e;
 
+    cudaError_t e = cudaSuccess;
+    if (have_nvfp4_core) {
+        e = upload_nv(q, lw.attn_q);
+        if (e == cudaSuccess && !kv_shared) e = upload_nv(k, lw.attn_k);
+        // v is optional: a full-attention layer ties V to K and ships no triple.
+        if (e == cudaSuccess && !kv_shared && complete(v))
+            e = upload_nv(v, lw.attn_v);
+        if (e == cudaSuccess) e = upload_nv(o, lw.attn_o);
+        if (e == cudaSuccess) e = upload_nv(gate, lw.mlp_gate);
+        if (e == cudaSuccess) e = upload_nv(up, lw.mlp_up);
+        if (e == cudaSuccess) e = upload_nv(down, lw.mlp_down);
+        // PLE is all-or-nothing per layer: a layer with one half of the triple
+        // and not the other is a tree the converter cannot have written.
+        if (e == cudaSuccess && complete(ple_gate) != complete(ple_proj)) {
+            log::error("[gemma_dense_load] layer has one PLE projection and not "
+                       "the other");
+            return cudaErrorInvalidValue;
+        }
+        if (e == cudaSuccess && complete(ple_gate)) {
+            e = upload_nv(ple_gate, lw.ple_gate);
+            if (e == cudaSuccess) e = upload_nv(ple_proj, lw.ple_proj);
+        }
+        if (e != cudaSuccess) return e;
+    }
 
     // Residual planes. Optional by construction: a tree converted before the
     // residual existed has none, and the decode must keep working at 4 bits
@@ -481,10 +645,24 @@ cudaError_t LoadLayer(const std::vector<lsxcommon::TensorView> &tensors,
         log::error("[gemma_dense_load] layer missing norm tensors");
         return cudaErrorInvalidValue;
     }
+    // "Does this layer carry PLE" is an ENCODING-AGNOSTIC question, and asking it
+    // of the NVFP4 triple alone is how an int8 layer kept `d_ple_post_norm` null:
+    // the norm was never looked up, never uploaded, and the decode refused the
+    // first layer with a bare `invalid argument` at the post-norm check. The
+    // dense handles were filled by the stored-plane pass above, so both halves of
+    // the answer are available here.
+    const bool ple_layer = complete(ple_gate) || lw.ple_gate_dense.valid();
+    const bool ple_proj_layer =
+        complete(ple_proj) || lw.ple_proj_dense.valid();
+    if (ple_layer != ple_proj_layer) {
+        log::error("[gemma_dense_load] layer has one PLE projection and not the "
+                   "other (in whichever encoding it holds)");
+        return cudaErrorInvalidValue;
+    }
     const lsxcommon::TensorView *ple_post_norm =
-        complete(ple_gate) ? FindTensor(tensors, "post_per_layer_input_norm.weight")
-                           : nullptr;
-    if (complete(ple_gate) && !ple_post_norm) {
+        ple_layer ? FindTensor(tensors, "post_per_layer_input_norm.weight")
+                  : nullptr;
+    if (ple_layer && !ple_post_norm) {
         log::error("[gemma_dense_load] PLE layer missing "
                    "post_per_layer_input_norm.weight");
         return cudaErrorInvalidValue;
@@ -552,6 +730,9 @@ cudaError_t LoadLayer(const std::vector<lsxcommon::TensorView> &tensors,
 void GemmaDenseLayerWeights::Free()
 {
     if (d_arena) cudaFree(d_arena);
+    // The stored (int8/bf16) planes live in their own arena. A leaked arena is
+    // invisible on one load and shows up as an OOM on the NEXT model.
+    if (d_arena_dense) cudaFree(d_arena_dense);
     if (d_layer_scalar) cudaFree(d_layer_scalar);
     attn_q.Free();
     attn_k.Free();
@@ -584,9 +765,14 @@ void GemmaDensePleWeights::Free()
     if (arena) cudaFree(arena);
     arena = nullptr;
     arena_bytes = 0;
+    if (d_arena_dense) cudaFree(d_arena_dense);
+    d_arena_dense = nullptr;
+    arena_bytes_dense = 0;
     d_proj_norm = nullptr;
     embed.Free();
     model_proj.Free();
+    embed_dense = gemv::DenseWeight{};
+    model_proj_dense = gemv::DenseWeight{};
 }
 
 void GemmaDensePinnedWeights::Free()
@@ -594,8 +780,12 @@ void GemmaDensePinnedWeights::Free()
     if (final_norm_arena) cudaFree(final_norm_arena);
     final_norm_arena = nullptr;
     final_norm_arena_bytes = 0;
+    if (d_arena_dense) cudaFree(d_arena_dense);
+    d_arena_dense = nullptr;
+    arena_bytes_dense = 0;
     d_final_norm = nullptr;
     embed.Free();
+    embed_dense = gemv::DenseWeight{};
     ple.Free();
     has_ple = false;
     vocab_size = 0;
@@ -674,17 +864,32 @@ cudaError_t LoadGemmaDensePinnedWeights(const std::string &model_path,
     for (int l = 0; l <= max_layer; ++l) {
         const auto path = pinned_dir / absl::StrCat("layer_", l, ".arrow");
         if (!fs::exists(path)) continue;
-        auto tensors_res = LoadArrowFile(path.string());
-        if (!tensors_res.ok()) {
-            log::error("[gemma_dense_load] ERROR loading " + path.string() +
-                       ": " + tensors_res.status().ToString());
-            return cudaErrorInvalidValue;
-        }
-        const bool kv_shared = pw.top.IsKvShared(l);
-        e = LoadLayer(tensors_res->tensors, pw.layers[static_cast<size_t>(l)],
-                      &pw.h_layer_scalar[static_cast<size_t>(l)], kv_shared,
-                      stream, bytes_acc);
-        if (e != cudaSuccess) return e;
+        bool layer_ok = false;
+        {
+            // Scoped so the Arrow VIEWS die before the pages are dropped: a
+            // release while a caller is still reading the same mapping would
+            // simply fault them back in, and the point is to stop holding them.
+            auto tensors_res = LoadArrowFile(path.string());
+            if (!tensors_res.ok()) {
+                log::error("[gemma_dense_load] ERROR loading " + path.string() +
+                           ": " + tensors_res.status().ToString());
+                return cudaErrorInvalidValue;
+            }
+            const bool kv_shared = pw.top.IsKvShared(l);
+            e = LoadLayer(*tensors_res, pw.layers[static_cast<size_t>(l)],
+                          &pw.h_layer_scalar[static_cast<size_t>(l)], kv_shared,
+                          stream, bytes_acc);
+            layer_ok = e == cudaSuccess;
+        }   // <- the mapping dies here, so the release below can drop the pages
+        if (!layer_ok) return e;
+        // 92-101 MiB per layer, 42 layers: on this board the device pool and the
+        // page cache are one physical memory, so holding the file's pages after
+        // its weights are uploaded makes the loader ask for the artifact twice.
+        // The failure it produces is not an obvious one — `out of memory
+        // requesting 90561536 B with 7577350144 B free` — because the request is
+        // small and the pool the allocator can actually use is not the number
+        // cudaMemGetInfo reports.
+        ReleaseFilePages(path);
     }
 
     pw.resident_bytes = bytes_acc;

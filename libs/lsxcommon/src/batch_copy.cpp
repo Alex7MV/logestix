@@ -36,31 +36,31 @@ std::string PairMessage(size_t i, size_t j, const char *what)
 } // namespace
 
 std::string ValidateBatch(const BatchCopyOp *ops, size_t n,
-                          cudaMemcpySrcAccessOrder order, bool in_capture)
+                          BatchCopyOrder order, bool in_capture)
 {
     // Access order first: it is a property of the whole call, and a caller that
     // passed `Any` on the bit-exact path has a design error that no amount of
     // range checking would surface.
     switch (order) {
-    case cudaMemcpySrcAccessOrderStream:
+    case BatchCopyOrder::kStream:
         break;
-    case cudaMemcpySrcAccessOrderDuringApiCall:
+    case BatchCopyOrder::kDuringApiCall:
         if (in_capture)
-            return "cudaMemcpySrcAccessOrderDuringApiCall is not usable inside a "
+            return "kDuringApiCall is not usable inside a "
                    "stream capture region: capture records rather than executes, "
                    "so 'the source is read while this call runs' has no meaning "
                    "at replay time (the API rejects it with "
                    "cudaErrorInvalidValue; measured 2026-12-05). Use "
-                   "cudaMemcpySrcAccessOrderStream inside capture.";
+                   "kStream inside capture.";
         break;
-    case cudaMemcpySrcAccessOrderAny:
-        return "cudaMemcpySrcAccessOrderAny is forbidden on the bit-exact path: "
+    case BatchCopyOrder::kAny:
+        return "kAny is forbidden on the bit-exact path: "
                "it permits the driver to read the source after the call returns, "
                "and CUDA documents that the choice can change across releases — "
                "an unpinned read. Use Stream (source valid in stream order) or "
                "DuringApiCall (read completed before the call returns).";
     default:
-        return "cudaMemcpySrcAccessOrder is not a valid access order (Invalid / "
+        return "the access order is not valid (Invalid / "
                "out of range): every copy in the batch must carry a valid order";
     }
 

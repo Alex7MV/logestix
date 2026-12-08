@@ -392,3 +392,70 @@ converted tree at `hidden 64` and the class now validates against its frozen pas
 (2816), which is the `test_model_independence_guard` geometry freeze doing its job —
 so the fix belongs in the fixture (use the passport's geometry, or declare the row a
 geometry probe), not in the validator.
+
+## `A3.16` the batched-copy facade did not compile at the CUDA 12.6 floor
+
+Measured 2026-12-08 on the Jetson Orin NX 16 GB (CUDA 12.6, nvcc V12.6.68). Every
+build died in `libs/lsxcommon/src/batch_copy.cpp`:
+
+```
+libs/lsxcommon/include/lsxcommon/batch_copy.h:90:27: error:
+    'cudaMemcpySrcAccessOrder' has not been declared
+```
+
+**Root cause.** `d7bd6f37` (2026-12-05, authored on CUDA 13.5) guarded the *body* of
+`RunBatchCopy` with `#if CUDART_VERSION >= 13010` and left the comment "Anything
+older — the Orin's 12.6 — takes the loop below", i.e. the fallback was designed. But
+the CUDA-13-only type stayed in the facade's **interface** (`batch_copy.h:90,109`,
+`batch_copy.cpp:39`), and `batch_copy.cpp` is plain host code compiled
+unconditionally, so the whole `lsxcommon` library went red. Measured:
+`cudaMemcpySrcAccessOrder` is absent from `/usr/local/cuda-12.6/include`, present
+from the 12.8 driver API and the 13.1 runtime.
+
+**Why nothing caught it.** `test_cuda_toolkit_guard` never included
+`batch_copy.h`, and the tree had not been built on this board since 2026-12-04. The
+second layer was the same class: that guard drove `cudaMemcpyBatchAsync` behind a
+*runtime* `SKIP`, and a runtime skip cannot protect a body that does not compile.
+
+**CLOSED** in the same session (`9219d8c5`): the facade owns its vocabulary
+(`enum class BatchCopyOrder {kStream, kDuringApiCall, kAny, kInvalid}`), the CUDA
+type appears only inside the versioned arm, mapped by a total `ToCudaOrder`, and the
+guard includes `batch_copy.h` **unguarded** — that include is the regression test.
+`RunBatchCopy` has no production call site, so the blast radius was the facade and
+its two tests.
+
+## `A3.17` `test_int8_quant.cu` hangs nvcc on aarch64 — a device-free TU given to the device compiler
+
+Measured 2026-12-08: `cudafe++` at 99 % CPU on `tests/test_int8_quant.cu` for
+**8 h 40 min** with no output, on a 4-core board. `ninja` prints a progress line only
+when a step FINISHES, so a hung build and a slow build are indistinguishable from the
+outside; the session that hit it had no way to tell which target was stuck. Confirmed
+pre-existing: the file at `HEAD` reproduces it (`timeout 180 nvcc … orig_int8_quant.cu`
+→ Terminated).
+
+**Root cause.** The file contains **zero** device code (`grep -c
+'__global__\|<<<\|__device__'` → 0); it exercises `cudaMalloc`/`cudaMemcpy` and calls
+the launch wrapper `RunInt8QuantizePerChannel`. It is a `.cu`, so nvcc runs its device
+front end on it — once per architecture in `LSX_CUDA_ARCH` (`86;87` = twice).
+
+**This rule is already written down.** The comment above `test_muse_kernels_cu` in
+`tests/CMakeLists.txt` records the identical failure (>900 s per `--generate-code`
+pass, against 6 s through the host compiler) and ends with the rule: *"a device-free
+test TU belongs to the host compiler."* `tests/test_muse_dense_kernels.cpp` proves it
+works — it uses `__float2half`/`__float2bfloat16` from a `.cpp`.
+
+**Open.** The fix is a rename plus a CMake line, and it is blocked on nothing but
+build time. It is listed here rather than fixed silently because the same shape may
+sit in other families: a text scan for device tokens flags 91 `.cu` files whose only
+device code is reached through a launch wrapper in a header, so "does this TU need
+nvcc?" cannot be answered by grep — only the compiler answers it. The instrument that
+does answer it is `tools/build_guard.py`, which distinguishes a stall from a slow
+build and names the TU:
+
+```
+tools/build_guard.py --preset jetson-orin-release --target <t> \
+    --tu-seconds 420 --max-seconds 3600
+```
+
+Exit 124 = the stall watchdog fired, 125 = wall clock. Both print the offending
+translation unit and its age.

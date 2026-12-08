@@ -2,6 +2,7 @@
 #include "lsxcommon/config_json.h"
 
 #include "lsxcommon/converter.h"
+#include "lsxcommon/int8_quant.h"
 #include "lsxcommon/model_integrity.h"
 #include "lsxcommon/safetensors.h"
 #include "lsxcommon/safetensors_gpu.h"
@@ -543,9 +544,23 @@ arrow::Status WriteGemmaDenseModelIndex(const std::string &output_root,
 
 arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
                                      const std::string &output_root,
-                                     const GemmaDenseConvertOptions &opts)
+                                     const GemmaDenseConvertOptions &opts,
+                                     GemmaDenseConversionStats *stats)
 {
     namespace fs = std::filesystem;
+
+    // One profile per tree, resolved HERE so the branch is a property of the
+    // conversion rather than of every tensor. `kDefault` is a flagless run, and
+    // every artifact measured before profiles existed is nvfp4.
+    const lsxcommon::CodecProfile profile =
+        opts.profile == lsxcommon::CodecProfile::kDefault
+            ? lsxcommon::CodecProfile::kNvFp4
+            : opts.profile;
+    const bool int8_weights = profile == lsxcommon::CodecProfile::kInt8W8A16;
+    if (profile != lsxcommon::CodecProfile::kNvFp4 && !int8_weights)
+        return arrow::Status::Invalid(
+            "gemma-4 dense writes nvfp4 or int8-w8a16; profile '",
+            lsxcommon::CodecProfileName(profile), "' has no converted form");
 
     auto model = lsxcommon::scan_directory(input_path);
     if (model.shards.empty())
@@ -753,6 +768,34 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
         {"hidden_size", {top.hidden_size, static_cast<int>(embed_h)}},
     }));
 
+    // ── Staging pre-pass: how many tensors each group will produce ─────────
+    //
+    // The converter writes a group (the globals, or one layer) the moment it is
+    // complete and releases its records, so the bytes it holds are bounded by
+    // "globals + the layers still in flight" instead of by the model. What makes
+    // that order-independent is counting the members up front: the same loop that
+    // classified the tensors already walks every one of them.
+    //
+    // Measured motivation (2026-12-02, qwen3.5-9b on this board): the converter
+    // accumulated every layer and wrote at the end, so the peak was "whole model
+    // + one Arrow copy of it" and the run was SIGKILLed (exit 137) while writing
+    // `global.arrow`.
+    int64_t expected_global = 0;
+    absl::btree_map<int, int64_t> expected_per_layer;
+    for (auto &shard : model.shards)
+        for (auto &t : shard.tensors) {
+            auto p = classify_gemma_dense_tensor_for(t.name, top);
+            if (p.kind == TensorKind::Unknown || p.kind == TensorKind::Visual ||
+                p.kind == TensorKind::SharedKvBallast)
+                continue;
+            if (p.layer < 0) ++expected_global;
+            else ++expected_per_layer[p.layer];
+        }
+    int64_t seen_global = 0;
+    absl::btree_map<int, int64_t> seen_per_layer;
+    int64_t peak_staged = 0;
+    int layers_flushed = 0;
+
     // Dense weights are emitted as a triple of pinned records
     // (<name>.packed E2M1 nibbles | <name>.scales E4M3 per 16 | <name>.
     // global_scale F32); the loader detects the triple and uploads an
@@ -791,6 +834,99 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
         dst.push_back(std::move(gs));
     };
 
+    // `int8-w8a16`: one I8 plane plus its `<name>.scale` F32 companion (one
+    // scale per OUTER row), as two sibling records in the same PinnedSchema file
+    // the NVFP4 triple would have lived in. The arithmetic is
+    // lsxcommon/int8_quant.h; this only chooses the record layout, which is the
+    // one `fastload::AppendStoredPlaneJobs` reads back on the load side.
+    //
+    // No residual plane: the residual exists to recover 4-bit body error, and
+    // 8-bit codes do not need it (granite-switch records the same decision).
+    // The device window is a MEMORY knob and never a numeric one: the quantizer
+    // is per row, so blocking changes no code and no scale (pinned by
+    // tests/test_int8_quant.cu). 256 MiB holds a block of rows comfortably while
+    // leaving the pool to the page cache and the decode arena — measured
+    // 2026-12-08, the one-shot upload of the PLE table is 5.62 GiB of source plus
+    // 2.81 GiB of codes and fails as cudaMalloc ENOMEM on this board.
+    // ── The int8 plane, STREAMED from the shard ──────────────────────────
+    //
+    // This deliberately does NOT take the tensor's bytes. The packed PLE table is
+    // 5.25 GiB of BF16 source; holding it beside the 2.62 GiB of codes it becomes
+    // measured 9.69 GiB peak RSS for one conversion, which on a 15.29 GiB unified
+    // pool (page cache and device memory are the SAME physical memory) is what
+    // made this conversion fail six times and succeed on the seventh at identical
+    // input.
+    //
+    // So: read one row block at a time and hand it to the quantiser. Rows are
+    // independent — one scale per row, reduced within the row — so the split
+    // changes no code and no scale; `test_int8_quant_blocked` pins blocked ==
+    // one-shot and `test_gemma_dense_e4b_convert` pins the record layout.
+    auto append_int8_records = [&](const std::string &base,
+                                   const SafetensorsModel::Shard &shard,
+                                   const TensorInfo &t,
+                                   std::vector<TensorRecord> &dst) -> bool {
+        if (t.shape.size() != 2) return false;
+        const int64_t rows = t.shape[0];
+        const int64_t cols = t.shape[1];
+        int64_t row_bytes = 0;
+        if (rows <= 0 || cols <= 0 ||
+            !int8q::Int8SourceRowBytes(cols, t.dtype, &row_bytes))
+            return false;
+        int8q::Int8BlockPlan plan;
+        const int64_t block_rows =
+            std::min(int8q::Int8BlockRows(cols, t.dtype, plan.max_block_bytes),
+                     rows);
+        if (block_rows <= 0) {
+            spdlog::error("[gemma_dense_convert] {}: the block window cannot "
+                          "hold one row of {} columns — refusing rather than "
+                          "allocating past the requested ceiling",
+                          base, cols);
+            return false;
+        }
+
+        std::vector<uint8_t> codes, scale_bytes;
+        // Reserve what the plane will be: a 5.25 GiB reallocation storm mid-table
+        // would double the peak the streaming is here to avoid.
+        codes.reserve(static_cast<size_t>(rows * cols));
+        scale_bytes.reserve(static_cast<size_t>(rows) * sizeof(float));
+
+        for (int64_t first = 0; first < rows; first += block_rows) {
+            const int64_t n = std::min(block_rows, rows - first);
+            auto blk = ReadTensorRowRangeChecked(input_path, shard, t, row_bytes,
+                                                 first, n);
+            if (!blk.ok()) {
+                spdlog::error("[gemma_dense_convert] {}", blk.detail);
+                return false;
+            }
+            if (!int8q::QuantizeRowBlockToPlane(blk.bytes.data(), n, cols, t.dtype,
+                                                codes, scale_bytes))
+                return false;
+            ++plan.blocks_used;
+        }
+
+        TensorRecord w, sc;
+        w.name = base;
+        w.dtype = "I8";
+        w.shape = t.shape;
+        w.data = std::move(codes);
+        sc.name = base + ".scale";
+        sc.dtype = "F32";
+        sc.shape = {rows};
+        sc.data = std::move(scale_bytes);
+        dst.push_back(std::move(w));
+        dst.push_back(std::move(sc));
+        // Only the SPLIT case is worth a line: a plane that went in as one block
+        // says nothing a reader needs, and there are hundreds of them. The split
+        // case is the 5 GiB table, and the number to state is the realised
+        // window, not the requested ceiling.
+        if (block_rows < rows)
+            spdlog::info("[gemma_dense_convert] {}: {}x{} int8 streamed in {} "
+                         "block(s) of {} rows (window {} MiB)",
+                         base, rows, cols, plan.blocks_used, block_rows,
+                         (block_rows * (row_bytes + cols + 4)) >> 20);
+        return true;
+    };
+
     const auto pinned_dir = fs::path(output_root) / "pinned";
     // ── Tokenizer, BEFORE the first write (design §6.2.2) ────────────────
     // This ran after the last write until 2026-12-03, so a missing or
@@ -820,6 +956,82 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
     std::vector<lsxcommon::DenseNvfp4Record> global_nvfp4;
     absl::btree_map<int, std::vector<TensorRecord>> raw_by_layer;
     int64_t total_pinned = 0;
+    // The shard the layer currently being staged was read from: `flush_layer`
+    // drops ITS cached pages, and the flush happens before the loop reaches the
+    // next shard. Empty until the first tensor sets it.
+    std::string source_shard_in_flight;
+
+    // Bytes currently staged, measured by walking the groups rather than by
+    // hand-maintained deltas: a missed `-=` would report a peak that never came
+    // down, and the number is the whole point of the exercise.
+    auto staged_size = [](const std::vector<TensorRecord> &recs) {
+        int64_t b = 0;
+        for (const auto &r : recs) b += static_cast<int64_t>(r.data.size());
+        return b;
+    };
+    auto staged_size_nvfp4 = [](const std::vector<DenseNvfp4Record> &recs) {
+        int64_t b = 0;
+        for (const auto &r : recs)
+            b += static_cast<int64_t>(r.packed.size() + r.scales.size());
+        return b;
+    };
+    auto staged_now = [&]() {
+        int64_t b = staged_size(global_raw) + staged_size_nvfp4(global_nvfp4);
+        for (const auto &kv : raw_by_layer) b += staged_size(kv.second);
+        return b;
+    };
+    auto note_peak = [&]() {
+        const int64_t b = staged_now();
+        if (b > peak_staged) peak_staged = b;
+    };
+
+    // Writes and releases one layer's records. The draining batch appends each
+    // record into the column it reserved once and hands the record's bytes back,
+    // so the column is not built beside a second copy of itself.
+    auto flush_layer = [&](int layer) -> arrow::Status {
+        auto it = raw_by_layer.find(layer);
+        if (it == raw_by_layer.end() || it->second.empty())
+            return arrow::Status::OK();
+        auto batch = PinnedSchema::MakeBatchDraining(&it->second);
+        if (!batch.ok()) return batch.status();
+        // Drop the SOURCE shard's cached pages at the layer boundary. Reading
+        // 15.99 GB of safetensors through std::ifstream fills the page cache with
+        // bytes that have already been consumed, and on this board that cache is
+        // the same physical memory the quantiser's cudaMalloc has to come out of.
+        // Once per layer (42 times) is the balance: often enough to bound the
+        // cache, rare enough that the re-reads it causes stay trivial.
+        if (int8_weights && !source_shard_in_flight.empty())
+            ReleaseFilePages(fs::path(input_path) / source_shard_in_flight);
+        ARROW_RETURN_NOT_OK(WriteRecordBatchToFile(
+            *batch, pinned_dir / absl::StrCat("layer_", layer, ".arrow")));
+        raw_by_layer.erase(it);
+        ++layers_flushed;
+        return arrow::Status::OK();
+    };
+
+    auto flush_globals = [&]() -> arrow::Status {
+        if (global_raw.empty()) return arrow::Status::OK();
+        auto batch = PinnedSchema::MakeBatchDraining(&global_raw);
+        if (!batch.ok()) return batch.status();
+        ARROW_RETURN_NOT_OK(
+            WriteRecordBatchToFile(*batch, pinned_dir / "global.arrow"));
+        global_raw.clear();
+        global_raw.shrink_to_fit();
+        return arrow::Status::OK();
+    };
+
+    // A group is complete when every tensor the pre-pass counted for it has been
+    // processed. This family has no fused pairs, so there is no "parked waiting
+    // for a partner" condition.
+    auto maybe_flush = [&](int layer) -> arrow::Status {
+        if (layer < 0)
+            return seen_global == expected_global ? flush_globals()
+                                                  : arrow::Status::OK();
+        const auto it = expected_per_layer.find(layer);
+        if (it == expected_per_layer.end()) return arrow::Status::OK();
+        if (seen_per_layer[layer] < it->second) return arrow::Status::OK();
+        return flush_layer(layer);
+    };
 
     for (auto &shard : model.shards)
         for (auto &t : shard.tensors) {
@@ -830,16 +1042,28 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
                 p.kind == TensorKind::SharedKvBallast)
                 continue;
 
-            auto data = ReadTensorData(input_path, shard, t);
-            if (data.empty())
-                return arrow::Status::IOError("failed to read tensor data: ",
-                                              t.name);
+            // Reading is DEFERRED: the int8 branches stream their tensor block by
+            // block and never materialise it, so an eager read here would undo
+            // the streaming (and is exactly the 5.25 GiB copy that made this
+            // conversion non-deterministic). Everything else reads as it always
+            // did, through the same helper, at the same point.
+            source_shard_in_flight = fs::path(shard.filename).string();
 
             TensorRecord r;
             r.name = t.name;
             r.dtype = t.dtype;
             r.shape = t.shape;
-            r.data = std::move(data);
+            auto ensure_raw = [&]() {
+                if (!r.data.empty()) return true;
+                r.data = ReadTensorData(input_path, shard, t);
+                return !r.data.empty();
+            };
+
+            // Every processed tensor belongs to the globals or to exactly one
+            // layer, so counting HERE (outside the branches) is what makes the
+            // flush below order-independent.
+            if (p.layer < 0) ++seen_global;
+            else ++seen_per_layer[p.layer];
 
             // Tied embed/lm_head table + the PLE packed table + any global
             // (layer < 0) projection: NVFP4 in global_nvfp4.arrow (6-column
@@ -852,7 +1076,27 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
             const bool global_nvfp4_plane =
                 p.kind == TensorKind::Embed || p.kind == TensorKind::PleEmbed ||
                 (gemma_dense_tensor_is_nvfp4(p.kind) && p.layer < 0);
+            if (global_nvfp4_plane && int8_weights) {
+                // Both gather tables and the PLE context projection are int8,
+                // for the same reason the projections are: on GA10x W8A16 is
+                // the densest encoding that exists. The tied head is the widest
+                // GEMV of every step and the PLE table is the largest tensor of
+                // the checkpoint, so leaving either in BF16 costs resident read
+                // volume (head) or does not fit at all (PLE: 10.33 GiB of a
+                // 10.55 GiB pool).
+                if (!append_int8_records(t.name, shard, t, global_raw))
+                    return arrow::Status::IOError(
+                        "int8 quantisation failed for ", t.name);
+                total_pinned += 2;
+                // Nothing to clear: this branch streamed the tensor and never
+                // held its bytes. The comment that used to sit here described
+                // the 5.25 GiB transient this path no longer creates.
+                continue;
+            }
             if (global_nvfp4_plane) {
+                if (!ensure_raw())
+                    return arrow::Status::IOError("failed to read tensor data: ",
+                                                  t.name);
                 lsxcommon::DenseNvfp4Record rec;
                 rec.name = t.name;
                 rec.shape = t.shape;
@@ -871,7 +1115,19 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
                 continue;
             }
 
+            if (gemma_dense_tensor_is_nvfp4(p.kind) && int8_weights) {
+                if (!append_int8_records(t.name, shard, t,
+                                         raw_by_layer[p.layer]))
+                    return arrow::Status::IOError(
+                        "int8 quantisation failed for ", t.name);
+                total_pinned += 2;   // the codes and their row scale are one plane
+                continue;
+            }
+
             if (gemma_dense_tensor_is_nvfp4(p.kind)) {
+                if (!ensure_raw())
+                    return arrow::Status::IOError("failed to read tensor data: ",
+                                                  t.name);
                 std::vector<uint8_t> packed, scales;
                 float gs = 1.0f;
                 if (!gpu::quantize_tensor_gpu(
@@ -912,37 +1168,55 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
                 continue;
             }
 
+            // Everything that reaches here is stored as-is (norms, layer
+            // scalars, the PLE norms): it needs its bytes.
+            if (!ensure_raw())
+                return arrow::Status::IOError("failed to read tensor data: ",
+                                              t.name);
             if (p.layer < 0) {
                 global_raw.push_back(std::move(r));
             } else {
                 raw_by_layer[p.layer].push_back(std::move(r));
             }
             ++total_pinned;
+
+            // Peak BEFORE the flush: the number that matters is what the
+            // converter actually had to hold, which includes the moment a group
+            // became complete. Measuring after would report zero for the globals
+            // and make the counter meaningless.
+            note_peak();
+            ARROW_RETURN_NOT_OK(maybe_flush(p.layer));
         }
 
-    if (!global_raw.empty()) {
-        auto batch = PinnedSchema::MakeBatch(global_raw);
-        if (!batch.ok()) return batch.status();
-        ARROW_RETURN_NOT_OK(
-            WriteRecordBatchToFile(*batch, pinned_dir / "global.arrow"));
-    }
+    // Everything should already be on disk: `maybe_flush` released each group as
+    // it completed. This block is the safety net for a group the pre-pass did not
+    // anticipate, and it writes through the SAME draining path so a fallback
+    // never reintroduces the whole-model peak it exists to avoid.
+    ARROW_RETURN_NOT_OK(flush_globals());
     if (!global_nvfp4.empty()) {
         auto batch = lsxcommon::DenseNvfp4Schema::MakeBatch(global_nvfp4);
         if (!batch.ok()) return batch.status();
         ARROW_RETURN_NOT_OK(
             WriteRecordBatchToFile(*batch, pinned_dir / "global_nvfp4.arrow"));
+        global_nvfp4.clear();
+        global_nvfp4.shrink_to_fit();
     }
-    for (auto &[layer, recs] : raw_by_layer) {
-        auto batch = PinnedSchema::MakeBatch(recs);
-        if (!batch.ok()) return batch.status();
-        ARROW_RETURN_NOT_OK(WriteRecordBatchToFile(
-            *batch, pinned_dir / absl::StrCat("layer_", layer, ".arrow")));
+    while (!raw_by_layer.empty())
+        ARROW_RETURN_NOT_OK(flush_layer(raw_by_layer.begin()->first));
+
+    if (stats != nullptr) {
+        stats->peak_staged_host_bytes = peak_staged;
+        stats->layers_flushed = layers_flushed;
     }
     spdlog::info("gemma-4 dense: {} layers converted, {} vision tensors and {} "
                  "dead KV-shared weights stored and counted, {} pinned records, "
-                 "residual plane: {}",
+                 "profile: {}, residual plane: {}",
                  top.num_layers, skipped_visual, skipped_shared_kv, total_pinned,
-                 opts.residual_plane ? "attn+mlp" : "none (4-bit only)");
+                 lsxcommon::CodecProfileName(profile),
+                 opts.residual_plane && !int8_weights
+                     ? "attn+mlp"
+                     : (int8_weights ? "n/a (int8 tree)"
+                                     : "none (4-bit only)"));
 
     top.total_pinned_tensors = static_cast<int>(total_pinned);
     top.skipped_visual_tensors = static_cast<int>(skipped_visual);
@@ -971,20 +1245,43 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
                 if (k == TensorKind::Visual ||
                     k == TensorKind::SharedKvBallast)
                     continue;
-                vram_inventory.push_back({t.name, t.numel(), t.byte_size()});
+                // `rows` is the OUTPUT-channel count, and an int8 plane bills
+                // one F32 scale per output row on top of its codes. Leaving it 0
+                // makes the estimate under-bill by rows*4 bytes — measured
+                // 2026-12-08: 1,879,040 rows = 7.2 MiB on this checkpoint,
+                // small against 7.0 GiB but exactly the kind of "the artifact
+                // never had that number" the policy comment warns about, and
+                // free to get right (shape[0] is right here).
+                const int64_t vram_rows =
+                    t.shape.size() == 2 ? t.shape[0] : 0;
+                vram_inventory.push_back(
+                    {t.name, t.numel(), t.byte_size(), vram_rows});
             }
 
         // The policy is consulted only for tensors still IN the inventory, so
         // the name-only classifier is exact here: the ballast (including the
         // dead KV-shared K/V) was filtered out above.
-        top.vram = EstimateVram(
-            vram_inventory,
-            {+[](const std::string &n) {
-                 return gemma_dense_tensor_is_nvfp4(
-                     classify_gemma_dense_tensor(n).kind);
-             },
-             +[](const std::string &) { return VramTensorClass::Resident; }},
-            vg);
+        //
+        // The estimate follows the tree's OWN encoding: int8 codes cost
+        // numel + 4 bytes per output row, NVFP4 nibbles numel/2 + numel/16. A
+        // policy that always said nvfp4 would advertise 7.0 GiB for a tree that
+        // is 3.5 GiB of planes, and the governor would size the KV cache and
+        // slots against a number the artifact never had.
+        VramTensorPolicy vram_policy;
+        vram_policy.is_nvfp4 = +[](const std::string &n) {
+            return gemma_dense_tensor_is_nvfp4(
+                classify_gemma_dense_tensor(n).kind);
+        };
+        vram_policy.mem_class = +[](const std::string &) {
+            return VramTensorClass::Resident;
+        };
+        if (int8_weights) {
+            // Same set of tensors: the predicate answers "is this a quantized
+            // linear/table", and this tree encodes that set as int8.
+            vram_policy.is_int8 = vram_policy.is_nvfp4;
+            vram_policy.is_nvfp4 = nullptr;
+        }
+        top.vram = EstimateVram(vram_inventory, vram_policy, vg);
         spdlog::info("VRAM profile: min={} optimal={} max={} (ctx={})",
                      FormatBytesHuman(top.vram.min_bytes),
                      FormatBytesHuman(top.vram.optimal_bytes),
@@ -993,7 +1290,8 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
     }
 
     ARROW_RETURN_NOT_OK(
-        WriteGemmaDenseModelIndex(output_root, top, opts.residual_plane));
+        WriteGemmaDenseModelIndex(output_root, top,
+                                  opts.residual_plane && !int8_weights));
 
 
     return arrow::Status::OK();

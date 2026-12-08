@@ -7,8 +7,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -18,8 +21,11 @@
 #include "test_manifest_query_root.h"
 
 #include "lsxcommon/gemma_dense_convert.h"
+#include "lsxcommon/hardware_target.h"
 #include "lsxcommon/model_integrity.h"
 #include "lsxcommon/schema.h"
+
+#include "lsxstorage/artifact.h"
 
 using lsxcommon::gemma_dense::classify_gemma_dense_tensor;
 using lsxcommon::gemma_dense::gemma_dense_tensor_is_nvfp4;
@@ -380,6 +386,328 @@ TEST_CASE("gemma e4b classifier covers every tensor of the real checkpoint",
     CHECK(visual == 1411);
     CHECK(shared_kv == 54);
     CHECK(live > 600);
+}
+
+// ── `int8-w8a16`: the second product of this row ───────────────────────────
+//
+// The dense Gemma-4 pipeline writes `nvfp4` (the artifact gated on sm_120) and,
+// with this profile, `int8-w8a16` (the only encoding GA10x executes, i.e. the
+// only one a Jetson Orin NX can run). The profile is a STORAGE change: per-row
+// symmetric INT8 codes with one F32 scale per output row, everything else
+// (norms, layer_scalar, the quantizer's own arithmetic) untouched.
+//
+// What these cases pin is the storage contract the W8A16 kernel and the verifier
+// both read: the weight record's dtype is "I8" and its data is rows*cols bytes,
+// the sibling "<name>.scale" record is F32 with rows*4 bytes, the verifier counts
+// I8 (not the companion) as the plane's codec, and the nvfp4 arm still writes
+// what it wrote before.
+
+namespace {
+
+struct Int8PlanePair {
+    const lsxcommon::TensorView *weight = nullptr;
+    const lsxcommon::TensorView *scale = nullptr;
+};
+
+Int8PlanePair FindInt8Pair(const lsxcommon::TensorBatchViews &b,
+                           const std::string &base)
+{
+    Int8PlanePair out;
+    for (const auto &t : b.tensors) {
+        if (t.name == base) out.weight = &t;
+        if (t.name == base + ".scale") out.scale = &t;
+    }
+    return out;
+}
+
+// Source values of one BF16 tensor, widened to f32.
+std::vector<float> Bf16SourceValues(
+    const std::vector<synthtest::FakeTensor> &ts, const std::string &name)
+{
+    for (const auto &t : ts) {
+        if (t.name != name || t.dtype != "BF16") continue;
+        std::vector<float> out(t.data.size() / 2);
+        for (size_t i = 0; i < out.size(); ++i) {
+            const uint16_t bits = static_cast<uint16_t>(
+                t.data[2 * i] | (static_cast<uint16_t>(t.data[2 * i + 1]) << 8));
+            const uint32_t f32 = static_cast<uint32_t>(bits) << 16;
+            std::memcpy(&out[i], &f32, sizeof(float));
+        }
+        return out;
+    }
+    return {};
+}
+
+// Worst |dequant(q) - source| over one plane, in units of the row's half step
+// (max_abs/254). The quantizer's contract is <= 1.0 plus one f32 ulp; this is
+// measured, not assumed.
+double WorstErrorInHalfSteps(const lsxcommon::TensorView &w,
+                             const lsxcommon::TensorView &s,
+                             const std::vector<float> &src)
+{
+    const auto *scales = reinterpret_cast<const float *>(s.data);
+    const int64_t rows = static_cast<int64_t>(s.bytes) / 4;
+    double worst = 0.0;
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t cols = static_cast<int64_t>(w.bytes) / rows;
+        const double half_step = static_cast<double>(scales[r]) * 0.5;
+        if (half_step <= 0.0) continue;
+        for (int64_t k = 0; k < cols; ++k) {
+            const int64_t i = r * cols + k;
+            if (i >= static_cast<int64_t>(src.size())) break;
+            const double deq = static_cast<double>(
+                                   reinterpret_cast<const int8_t *>(w.data)[i]) *
+                               static_cast<double>(scales[r]);
+            worst = std::max(worst,
+                             std::fabs(deq - src[static_cast<size_t>(i)]) /
+                                 half_step);
+        }
+    }
+    return worst;
+}
+
+} // namespace
+
+TEST_CASE("gemma e4b int8-w8a16: I8 codes with per-row F32 scales, verified",
+          "[gemma_e4b][convert][profile]")
+{
+    using namespace std::filesystem;
+    auto tmp = temp_directory_path() / "gemma4e4b_conv_int8";
+    remove_all(tmp);
+    create_directories(tmp);
+    auto tensors = gemma_e4b_test::BuildSyntheticGemmaE4BModel();
+    synthtest::WriteSafetensors(tmp, "model.safetensors", tensors);
+    gemma_e4b_test::WriteConfig(tmp);
+    copy_file(TOKENIZER_TEST_DATA_DIR "/synthetic_gemma_tok.json",
+              tmp / "tokenizer.json");
+    const auto out = tmp / "out";
+
+    lsxcommon::gemma_dense::GemmaDenseConvertOptions opts;
+    opts.profile = lsxcommon::CodecProfile::kInt8W8A16;
+    // Deliberately ask for the residual plane: an int8 tree has none, and the
+    // index must record "none" rather than claim a plane the tree does not hold
+    // (the VRAM estimate and a later re-conversion act on that field).
+    opts.residual_plane = true;
+    auto st = lsxcommon::gemma_dense::ConvertGemmaDenseModel(
+        tmp.string(), out.string(), opts);
+    REQUIRE(st.ok());
+
+    // No NVFP4 layout anywhere in an int8 tree.
+    CHECK_FALSE(exists(out / "pinned" / "global_nvfp4.arrow"));
+
+    // Every projection of a non-shared layer is one I8 plane with its F32
+    // companion, and the reconstruction is inside the quantizer's bound.
+    {
+        auto lb =
+            lsxcommon::LoadTensorBatchViews(out / "pinned" / "layer_0.arrow");
+        REQUIRE(lb.ok());
+        for (const char *base :
+             {"self_attn.q_proj.weight", "self_attn.k_proj.weight",
+              "self_attn.o_proj.weight", "mlp.gate_proj.weight",
+              "mlp.up_proj.weight", "mlp.down_proj.weight",
+              "per_layer_input_gate.weight", "per_layer_projection.weight"}) {
+            const std::string name =
+                "model.language_model.layers.0." + std::string(base);
+            const auto pair = FindInt8Pair(*lb, name);
+            INFO(name);
+            REQUIRE(pair.weight != nullptr);
+            REQUIRE(pair.scale != nullptr);
+            CHECK(pair.weight->dtype == "I8");
+            CHECK(pair.scale->dtype == "F32");
+            CHECK(pair.weight->bytes ==
+                  static_cast<size_t>(pair.weight->shape[0] *
+                                      pair.weight->shape[1]));
+            CHECK(pair.scale->shape[0] == pair.weight->shape[0]);
+            CHECK(pair.scale->bytes ==
+                  static_cast<size_t>(pair.weight->shape[0] * 4));
+            // The recorded dstrides are real: an int8 plane whose codes were
+            // written but whose scale companion is a zero row decodes to zeros,
+            // which is finite, plausible and wrong.
+            const auto src = Bf16SourceValues(tensors, name);
+            REQUIRE(!src.empty());
+            const double worst =
+                WorstErrorInHalfSteps(*pair.weight, *pair.scale, src);
+            INFO("worst error in half-steps: " << worst);
+            CHECK(worst <= 1.0 + 1e-3);
+        }
+    }
+
+    // The globals are int8 too — the tied head AND the PLE table, which are the
+    // two largest tensors in the checkpoint.
+    {
+        auto gb =
+            lsxcommon::LoadTensorBatchViews(out / "pinned" / "global.arrow");
+        REQUIRE(gb.ok());
+        for (const char *name :
+             {"model.language_model.embed_tokens.weight",
+              "model.language_model.embed_tokens_per_layer.weight",
+              "model.language_model.per_layer_model_projection.weight"}) {
+            const auto pair = FindInt8Pair(*gb, name);
+            INFO(name);
+            REQUIRE(pair.weight != nullptr);
+            REQUIRE(pair.scale != nullptr);
+            CHECK(pair.weight->dtype == "I8");
+            CHECK(pair.scale->dtype == "F32");
+            CHECK(pair.scale->bytes ==
+                  static_cast<size_t>(pair.weight->shape[0] * 4));
+        }
+    }
+
+    // The mask the verifier computes is i8 + bf16 + f32, and never nvfp4.
+    {
+        auto scan = lsx::storage::ScanArtifactTree(out);
+        if (!scan.ok && !scan.problems.empty()) INFO(scan.problems[0]);
+        REQUIRE(scan.ok);
+        CHECK((scan.mask & lsxcommon::hw::Mask(lsxcommon::hw::PlaneCodec::kI8Sym)) != 0);
+        CHECK((scan.mask & lsxcommon::hw::Mask(lsxcommon::hw::PlaneCodec::kNvFp4)) == 0);
+    }
+
+    // The index records "no residual": an int8 tree carries no second plane.
+    {
+        std::ifstream f(out / "model.index.json");
+        std::string js((std::istreambuf_iterator<char>(f)),
+                       std::istreambuf_iterator<char>());
+        CHECK(js.find("\"residual\": \"none\"") != std::string::npos);
+    }
+
+    remove_all(tmp);
+}
+
+TEST_CASE("gemma e4b convert: the nvfp4 tree is still the nvfp4 tree",
+          "[gemma_e4b][convert][profile]")
+{
+    // Same checkpoint, two trees. `nvfp4` is not the legacy path it stopped
+    // being when int8 landed: it is the artifact gated on sm_120, so a branch
+    // that "now does int8" by replacing it is the regression this pins.
+    using namespace std::filesystem;
+    auto tmp = temp_directory_path() / "gemma4e4b_conv_dual";
+    remove_all(tmp);
+    create_directories(tmp);
+    auto tensors = gemma_e4b_test::BuildSyntheticGemmaE4BModel();
+    synthtest::WriteSafetensors(tmp, "model.safetensors", tensors);
+    gemma_e4b_test::WriteConfig(tmp);
+    copy_file(TOKENIZER_TEST_DATA_DIR "/synthetic_gemma_tok.json",
+              tmp / "tokenizer.json");
+
+    const auto out_nv = tmp / "nv";
+    const auto out_i8 = tmp / "i8";
+    REQUIRE(lsxcommon::gemma_dense::ConvertGemmaDenseModel(tmp.string(),
+                                                           out_nv.string())
+                .ok());
+    lsxcommon::gemma_dense::GemmaDenseConvertOptions i8;
+    i8.profile = lsxcommon::CodecProfile::kInt8W8A16;
+    REQUIRE(lsxcommon::gemma_dense::ConvertGemmaDenseModel(
+                tmp.string(), out_i8.string(), i8)
+                .ok());
+
+    {
+        auto g = lsxcommon::LoadDenseNvfp4BatchViews(out_nv / "pinned" /
+                                                    "global_nvfp4.arrow");
+        REQUIRE(g.ok());
+        CHECK(g->records.size() >= 2);
+        CHECK_FALSE(exists(out_i8 / "pinned" / "global_nvfp4.arrow"));
+    }
+    {
+        auto lb =
+            lsxcommon::LoadTensorBatchViews(out_nv / "pinned" / "layer_0.arrow");
+        REQUIRE(lb.ok());
+        auto has = [&](std::string_view n, std::string_view dt) {
+            for (const auto &t : lb->tensors)
+                if (t.name == n) return t.dtype == dt;
+            return false;
+        };
+        const std::string lp = "model.language_model.layers.0.self_attn.";
+        CHECK(has(lp + "q_proj.weight.packed", "NVFP4"));
+        CHECK(has(lp + "q_proj.weight.scales", "F8_E4M3"));
+        CHECK(has(lp + "q_proj.weight.global_scale", "F32"));
+    }
+
+    // Different products, different masks.
+    auto scan_nv = lsx::storage::ScanArtifactTree(out_nv);
+    auto scan_i8 = lsx::storage::ScanArtifactTree(out_i8);
+    REQUIRE(scan_nv.ok);
+    REQUIRE(scan_i8.ok);
+    CHECK((scan_nv.mask & lsxcommon::hw::Mask(lsxcommon::hw::PlaneCodec::kNvFp4)) != 0);
+    CHECK((scan_i8.mask & lsxcommon::hw::Mask(lsxcommon::hw::PlaneCodec::kNvFp4)) == 0);
+    CHECK(scan_nv.mask != scan_i8.mask);
+
+    remove_all(tmp);
+}
+
+// ── The converter must not need host RAM proportional to the model ─────────
+//
+// Measured 2026-12-02 on this board: converting Qwen3.5-9B to `int8-w8a16` was
+// SIGKILLed (exit 137) while building `global.arrow`, because the converter
+// accumulated EVERY layer's records and only started writing once the whole
+// checkpoint had been read — "whole model + one Arrow copy of it". The same
+// shape here is fatal by arithmetic rather than by accident: ~7.0 GiB of int8
+// records plus a 5.25 GiB transient read of the PLE table, against a 15.29 GiB
+// unified pool that is simultaneously the device pool.
+//
+// The property, stated so that it can fail: the bytes the converter holds
+// between reading a tensor and writing it must be bounded by the globals plus a
+// CONSTANT number of layers, never by the layer count.
+TEST_CASE("gemma e4b int8 conversion stages one layer at a time, not the whole "
+          "model", "[gemma_e4b][convert][profile]")
+{
+    using namespace std::filesystem;
+    auto tmp = temp_directory_path() / "gemma4e4b_conv_mem";
+    remove_all(tmp);
+    create_directories(tmp);
+    auto tensors = gemma_e4b_test::BuildSyntheticGemmaE4BModel();
+    synthtest::WriteSafetensors(tmp, "model.safetensors", tensors);
+    gemma_e4b_test::WriteConfig(tmp);
+    copy_file(TOKENIZER_TEST_DATA_DIR "/synthetic_gemma_tok.json",
+              tmp / "tokenizer.json");
+    const auto out = tmp / "out";
+
+    // What the source holds, counted in the INT8 terms the converter stages:
+    // one byte per element plus one f32 per output row for a 2-D weight, and
+    // the checkpoint's own bytes for a 1-D norm / scalar.
+    const auto top = lsxcommon::gemma_dense::load_gemma_dense_topology(
+        (tmp / "config.json").string());
+    int64_t global_bytes = 0, largest_layer = 0;
+    std::map<int, int64_t> per_layer;
+    for (const auto &t : tensors) {
+        const auto p =
+            lsxcommon::gemma_dense::classify_gemma_dense_tensor_for(t.name, top);
+        if (p.kind == K::Unknown || p.kind == K::Visual ||
+            p.kind == K::SharedKvBallast)
+            continue;
+        const int64_t staged =
+            t.shape.size() == 2
+                ? static_cast<int64_t>(t.shape[0]) * t.shape[1] +
+                      4 * static_cast<int64_t>(t.shape[0])
+                : static_cast<int64_t>(t.data.size());
+        if (p.layer < 0) global_bytes += staged;
+        else per_layer[p.layer] += staged;
+    }
+    REQUIRE(!per_layer.empty());
+    for (const auto &kv : per_layer)
+        largest_layer = std::max(largest_layer, kv.second);
+
+    lsxcommon::gemma_dense::GemmaDenseConversionStats stats;
+    lsxcommon::gemma_dense::GemmaDenseConvertOptions opts;
+    opts.profile = lsxcommon::CodecProfile::kInt8W8A16;
+    auto st = lsxcommon::gemma_dense::ConvertGemmaDenseModel(
+        tmp.string(), out.string(), opts, &stats);
+    REQUIRE(st.ok());
+
+    INFO("peak staged " << stats.peak_staged_host_bytes << " B; globals "
+                        << global_bytes << " B; largest layer " << largest_layer
+                        << " B; flushed " << stats.layers_flushed);
+    // "At most the globals plus two layers", not "less than the model": the
+    // globals are unavoidable (they are written as one batch at the end), and
+    // two layers is a ceiling generous enough for the record being quantized
+    // while the previous flush is still in flight, yet far below the 8-layer
+    // accumulation this replaces.
+    CHECK(stats.peak_staged_host_bytes <= global_bytes + 2 * largest_layer);
+    CHECK(stats.layers_flushed == gemma_e4b_test::TestCfg().num_layers);
+    // And the bound is not vacuous: the globals alone must be staged, because a
+    // converter that staged nothing would also satisfy the ceiling above.
+    CHECK(stats.peak_staged_host_bytes >= global_bytes / 2);
+
+    remove_all(tmp);
 }
 
 TEST_CASE("gemma e4b convert synthetic E2E", "[gemma_e4b][convert]")

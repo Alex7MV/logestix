@@ -53,6 +53,17 @@
 #include "lsxcommon/topk_backend.h"
 #endif
 
+// ── The batched-copy facade must COMPILE at the toolkit floor ──────────────
+//
+// `kBatchedCopyFloor` is CUDA 13.1 in its own body, but the facade's INTERFACE
+// is used by 12.6 TUs (the expert-slot staging path), so the header is compiled
+// unconditionally here rather than behind __has_include: on 12.6 it must fall
+// back, not vanish. Included WITHOUT a guard on purpose — that is the assertion.
+// Measured 2026-12-07: `cudaMemcpySrcAccessOrder` is absent from the 12.6
+// headers, so an interface that names it turns the whole 12.6 tree red at
+// `libs/lsxcommon/src/batch_copy.cpp` while every 13.5 build stays green.
+#include "lsxcommon/batch_copy.h"
+
 namespace {
 
 // "toolkit=13.5 cudart=13050 nvcc=13.5" -> "13.5"
@@ -277,6 +288,13 @@ TEST_CASE("cuda_toolkit_guard: the 13.5 batched-copy surface is usable",
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0)
         SKIP("no CUDA device to drive a batched copy");
 
+    // COMPILE-TIME gate, then the runtime one above. A runtime SKIP cannot
+    // protect a body that names a type the headers do not declare, and this
+    // body used to be exactly that: on the Orin's 12.6 headers it failed to
+    // compile before any SKIP could run, so the guard target was red at the very
+    // floor it exists to defend (measured 2026-12-07).
+#if CUDART_VERSION >= 13010
+
     // MEASURED (P4, 2026-12-05): the RUNTIME declaration is 8 parameters —
     //   (dsts, srcs, sizes, count, attrs, attrsIdxs, numAttrs, stream)
     // `failIdx` exists in the DRIVER API (cuMemcpyBatchAsync) only, despite the
@@ -333,6 +351,13 @@ TEST_CASE("cuda_toolkit_guard: the 13.5 batched-copy surface is usable",
     REQUIRE(cudaFree(a) == cudaSuccess);
     REQUIRE(cudaFree(b) == cudaSuccess);
     REQUIRE(cudaStreamDestroy(stream) == cudaSuccess);
+#else
+    // Below the floor the surface does not exist, so there is nothing to drive.
+    // The SKIP above already reported it at run time; this arm exists so the
+    // translation unit compiles at 12.6 instead of failing on the identifiers.
+    SUCCEED("batched-copy surface absent: CUDART_VERSION " << CUDART_VERSION
+            << " < " << cuda_toolkit::kFirstBatchedCopyRuntime);
+#endif
 }
 
 // ── CUDA 13.5: the top-k surface, and what the gate says about it ──────────

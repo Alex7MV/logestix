@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "arrow/api.h"
+#include "lsxcommon/codec_profile.h"
 #include "lsxcommon/gemma_dense_constants.h"
 
 namespace lsxcommon {
@@ -97,6 +98,20 @@ struct GemmaDenseConvertOptions {
     // projection bytes). Measured on the 12B: host relL2 0.0926 -> 0.0049 and
     // FSI 1/3 -> 2/3.
     bool residual_plane = false;
+
+    // Which storage encoding this tree is written in. ONE converter serves both
+    // products of the row, and the two are not interchangeable:
+    //
+    //   nvfp4       nibbles + per-16 E4M3 scales + a per-tensor global scale —
+    //               the artifact every sm_120 measurement was taken on;
+    //   int8-w8a16  per-row symmetric INT8 codes + one F32 scale per output row
+    //               (lsxcommon/int8_quant.h) — the densest encoding GA10x
+    //               executes, so the only one an Orin NX can run.
+    //
+    // `kDefault` resolves to nvfp4 at the top of the conversion, so a flagless
+    // caller (and every synthetic fixture written before this field existed)
+    // keeps producing exactly the tree it produced before.
+    lsxcommon::CodecProfile profile = lsxcommon::CodecProfile::kDefault;
 };
 
 // Parses text_config out of <config_path>. config.json is mandatory; a missing
@@ -112,6 +127,20 @@ arrow::Status WriteGemmaDenseModelIndex(const std::string &output_root,
                                        const GemmaDenseTopology &top,
                                        bool residual_plane);
 
+// What the conversion actually had to hold, measured by the converter rather
+// than estimated: the peak of "bytes staged between reading a tensor and writing
+// it", and how many layer groups it released as they completed.
+//
+// This is not instrumentation for its own sake. A converter that accumulates
+// every layer and writes at the end has a peak proportional to the MODEL, and on
+// a 16 GB unified-memory board that is the difference between an artifact and a
+// SIGKILL (measured 2026-12-02 on qwen3.5-9b, exit 137). The bound the tests pin
+// is "globals + a constant number of layers".
+struct GemmaDenseConversionStats {
+    int64_t peak_staged_host_bytes = 0;
+    int layers_flushed = 0;
+};
+
 // Full conversion pipeline: safetensors -> pinned layout
 //   pinned/global.arrow         raw BF16 (final norm)
 //   pinned/global_nvfp4.arrow   the tied NVFP4 embed/lm_head table
@@ -124,7 +153,8 @@ arrow::Status WriteGemmaDenseModelIndex(const std::string &output_root,
 // describes.
 arrow::Status ConvertGemmaDenseModel(
     const std::string &input_path, const std::string &output_root,
-    const GemmaDenseConvertOptions &opts = GemmaDenseConvertOptions{});
+    const GemmaDenseConvertOptions &opts = GemmaDenseConvertOptions{},
+    GemmaDenseConversionStats *stats = nullptr);
 
 } // namespace gemma_dense
 } // namespace lsxcommon

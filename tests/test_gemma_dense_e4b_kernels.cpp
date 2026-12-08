@@ -30,7 +30,10 @@
 namespace {
 
 using lsxcommon::gemma_dense::RunGemmaDenseAttention;
+using lsxcommon::gemma_dense::RunGemmaDenseEmbedGatherInt8;
 using lsxcommon::gemma_dense::RunGemmaDenseEmbedGatherNvfp4;
+using lsxcommon::gemma_dense::RunGemmaDenseLogitsArgmaxInt8;
+using lsxcommon::gemma_dense::RunGemmaDensePleGatherInt8;
 using lsxcommon::gemma_dense::RunGemmaDensePleCombine;
 using lsxcommon::gemma_dense::RunGemmaDensePleGatherNvfp4;
 using lsxcommon::gemma_dense::RunGemmaDensePleGate;
@@ -524,4 +527,268 @@ TEST_CASE("e4b kernel: a shared layer attends the producer's cache rows",
     cudaFree(d_v);
     cudaFree(d_q);
     cudaFree(d_out);
+}
+
+// ── The `int8-w8a16` gathers and logits path ────────────────────────────────
+//
+// Same shape as the NVFP4 cases above, different decode: a signed int8 code times
+// ONE F32 scale per output row. Two things must be true and neither is visible
+// from "the kernel ran": the row scale is applied (not a global one), and the
+// table's own multiplier reaches every element (16.0 for the PLE table, 50.5 for
+// the main one — one copy-paste apart, which is why both are pinned).
+
+namespace {
+
+// A per-channel int8 table with a DELIBERATELY distinct scale per row, so a
+// dropped or mis-indexed scale cannot look right by accident.
+struct HostInt8 {
+    std::vector<int8_t> codes;
+    std::vector<float> scale;
+};
+
+HostInt8 QuantizeInt8Host(const std::vector<float> &w, int rows, int cols)
+{
+    HostInt8 q;
+    q.codes.assign(static_cast<size_t>(rows) * cols, 0);
+    q.scale.assign(static_cast<size_t>(rows), 0.0f);
+    for (int r = 0; r < rows; ++r) {
+        float amax = 0.0f;
+        for (int k = 0; k < cols; ++k)
+            amax = std::max(amax, std::abs(w[static_cast<size_t>(r) * cols + k]));
+        const float s = amax > 0.0f ? amax / 127.0f : 0.0f;
+        q.scale[static_cast<size_t>(r)] = s;
+        if (s <= 0.0f) continue;
+        for (int k = 0; k < cols; ++k) {
+            const float v = w[static_cast<size_t>(r) * cols + k] / s;
+            int c = static_cast<int>(std::lround(v));
+            c = std::max(-127, std::min(127, c));
+            q.codes[static_cast<size_t>(r) * cols + k] = static_cast<int8_t>(c);
+        }
+    }
+    return q;
+}
+
+double DecodeInt8(const HostInt8 &q, int row, int col, int cols)
+{
+    return static_cast<double>(
+               q.codes[static_cast<size_t>(row) * cols + col]) *
+           static_cast<double>(q.scale[static_cast<size_t>(row)]);
+}
+
+} // namespace
+
+TEST_CASE("e4b kernel: the int8 embed gather applies the row scale and the "
+          "table multiplier", "[gemma_e4b][kernels]")
+{
+    const int vocab = 96;
+    const int width = 64;
+    const int seq = 3;
+
+    std::vector<float> table(static_cast<size_t>(vocab) * width);
+    for (auto &v : table) v = g_nd(g_rng) * 0.5f;
+    const HostInt8 q = QuantizeInt8Host(table, vocab, width);
+    // Rows must NOT share a scale: a global-scale kernel would still pass a
+    // fixture where every row quantized identically.
+    int distinct = 0;
+    for (int r = 1; r < vocab; ++r)
+        if (q.scale[static_cast<size_t>(r)] != q.scale[0]) ++distinct;
+    REQUIRE(distinct > vocab / 2);
+
+    const std::vector<int32_t> ids = {5, 0, 71};
+    const float embed_scale = 50.5f;   // bf16(sqrt(2560)): the main table's
+
+    int8_t *d_codes = nullptr;
+    float *d_scale = nullptr;
+    int32_t *d_ids = nullptr;
+    __half *d_out = nullptr;
+    REQUIRE(cudaMalloc(&d_codes, q.codes.size()) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_scale, q.scale.size() * sizeof(float)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_ids, ids.size() * sizeof(int32_t)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_out,
+                       static_cast<size_t>(seq) * width * sizeof(__half)) ==
+            cudaSuccess);
+    REQUIRE(cudaMemcpy(d_codes, q.codes.data(), q.codes.size(),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(d_scale, q.scale.data(), q.scale.size() * sizeof(float),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(d_ids, ids.data(), ids.size() * sizeof(int32_t),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+
+    REQUIRE(RunGemmaDenseEmbedGatherInt8(nullptr, d_codes, d_scale, d_ids, d_out,
+                                         seq, width, embed_scale) ==
+            cudaSuccess);
+    std::vector<__half> got(static_cast<size_t>(seq) * width);
+    REQUIRE(cudaMemcpy(got.data(), d_out, got.size() * sizeof(__half),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    const auto f = ToFloat(got);
+    for (int t = 0; t < seq; ++t)
+        for (int d = 0; d < width; ++d) {
+            const double want =
+                DecodeInt8(q, ids[static_cast<size_t>(t)], d, width) *
+                embed_scale;
+            INFO("t=" << t << " d=" << d);
+            CHECK(Close(f[static_cast<size_t>(t) * width + d], want, 0.05));
+        }
+
+    // The multiplier must reach every element, and 1.0 is a real case: a kernel
+    // that ignores embed_scale passes a 1.0 fixture.
+    REQUIRE(RunGemmaDenseEmbedGatherInt8(nullptr, d_codes, d_scale, d_ids, d_out,
+                                         seq, width, 1.0f) == cudaSuccess);
+    std::vector<__half> got1(got.size());
+    REQUIRE(cudaMemcpy(got1.data(), d_out, got1.size() * sizeof(__half),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    const auto f1 = ToFloat(got1);
+    for (size_t i = 0; i < f.size(); ++i) {
+        INFO("i=" << i);
+        CHECK(Close(f[i], static_cast<double>(f1[i]) * embed_scale, 0.05));
+    }
+
+    cudaFree(d_codes);
+    cudaFree(d_scale);
+    cudaFree(d_ids);
+    cudaFree(d_out);
+}
+
+TEST_CASE("e4b kernel: the int8 PLE gather keeps its own 16.0 multiplier",
+          "[gemma_e4b][kernels]")
+{
+    // The packed PLE table is [vocab_ple, layers*ple]; its multiplier is
+    // bf16(sqrt(ple_dim)) = 16.0 at the real 256-wide PLE, NOT the main table's
+    // 50.5. The two must never converge, so this case runs the SAME kernel at
+    // both and asserts the outputs differ by exactly the ratio.
+    const int vocab = 64;
+    const int layers = 4;
+    const int ple = 16;
+    const int total = layers * ple;
+    const int seq = 2;
+
+    std::vector<float> table(static_cast<size_t>(vocab) * total);
+    for (auto &v : table) v = g_nd(g_rng) * 0.5f;
+    const HostInt8 q = QuantizeInt8Host(table, vocab, total);
+    const std::vector<int32_t> ids = {3, 60};
+
+    int8_t *d_codes = nullptr;
+    float *d_scale = nullptr;
+    int32_t *d_ids = nullptr;
+    __half *d_out = nullptr;
+    REQUIRE(cudaMalloc(&d_codes, q.codes.size()) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_scale, q.scale.size() * sizeof(float)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_ids, ids.size() * sizeof(int32_t)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_out,
+                       static_cast<size_t>(seq) * total * sizeof(__half)) ==
+            cudaSuccess);
+    REQUIRE(cudaMemcpy(d_codes, q.codes.data(), q.codes.size(),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(d_scale, q.scale.data(), q.scale.size() * sizeof(float),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(d_ids, ids.data(), ids.size() * sizeof(int32_t),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+
+    const float ple_scale = lsxcommon::gemma_dense::GemmaDenseEmbedScale(256);
+    REQUIRE(ple_scale == 16.0f);
+    REQUIRE(RunGemmaDensePleGatherInt8(nullptr, d_codes, d_scale, d_ids, d_out,
+                                       seq, total, ple_scale) == cudaSuccess);
+    std::vector<__half> got(static_cast<size_t>(seq) * total);
+    REQUIRE(cudaMemcpy(got.data(), d_out, got.size() * sizeof(__half),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    const auto f = ToFloat(got);
+    for (int t = 0; t < seq; ++t)
+        for (int d = 0; d < total; ++d) {
+            const double want =
+                DecodeInt8(q, ids[static_cast<size_t>(t)], d, total) * ple_scale;
+            INFO("t=" << t << " d=" << d);
+            CHECK(Close(f[static_cast<size_t>(t) * total + d], want, 0.05));
+        }
+
+    cudaFree(d_codes);
+    cudaFree(d_scale);
+    cudaFree(d_ids);
+    cudaFree(d_out);
+}
+
+TEST_CASE("e4b kernel: int8 logits go through the same softcap and argmax",
+          "[gemma_e4b][kernels]")
+{
+    // The profile is a storage change, so the post-GEMV contract is the same
+    // contract: tanh(l/30)*30, then a deterministic argmax with the smaller index
+    // winning a tie. Both entries share one tail, and this case is what says so.
+    const int vocab = 512;
+    const int hidden = 64;
+    const float cap = 30.0f;
+
+    std::vector<float> table(static_cast<size_t>(vocab) * hidden);
+    for (auto &v : table) v = g_nd(g_rng) * 0.5f;
+    const HostInt8 q = QuantizeInt8Host(table, vocab, hidden);
+
+    // A hidden-state row whose largest projection is at a known vocabulary index,
+    // so the argmax is a value this test can state rather than observe.
+    std::vector<float> x(static_cast<size_t>(hidden));
+    for (auto &v : x) v = g_nd(g_rng) * 0.25f;
+
+    int8_t *d_codes = nullptr;
+    float *d_scale = nullptr;
+    __half *d_x = nullptr, *d_logits_h = nullptr;
+    int32_t *d_argmax = nullptr;
+    float *d_max = nullptr, *d_logits = nullptr;
+    const int blocks = (vocab + 127) / 128;
+    REQUIRE(cudaMalloc(&d_codes, q.codes.size()) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_scale, q.scale.size() * sizeof(float)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_x, x.size() * sizeof(__half)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_logits_h, static_cast<size_t>(vocab) * sizeof(__half)) ==
+            cudaSuccess);
+    REQUIRE(cudaMalloc(&d_argmax, sizeof(int32_t)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_max, sizeof(float)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_logits,
+                       (static_cast<size_t>(vocab) + 2 * blocks) *
+                           sizeof(float)) == cudaSuccess);
+    std::vector<__half> xh(x.size());
+    for (size_t i = 0; i < x.size(); ++i) xh[i] = __float2half(x[i]);
+    REQUIRE(cudaMemcpy(d_codes, q.codes.data(), q.codes.size(),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(d_scale, q.scale.data(), q.scale.size() * sizeof(float),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(d_x, xh.data(), xh.size() * sizeof(__half),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+
+    // Host reference: the same two multiplies the kernel does, in f64.
+    int want_idx = 0;
+    double want_max = -1e30;
+    std::vector<double> raw(static_cast<size_t>(vocab));
+    for (int n = 0; n < vocab; ++n) {
+        double acc = 0.0;
+        for (int k = 0; k < hidden; ++k)
+            acc += DecodeInt8(q, n, k, hidden) *
+                   static_cast<double>(__half2float(xh[static_cast<size_t>(k)]));
+        raw[static_cast<size_t>(n)] = acc;
+        const double capped = std::tanh(acc / cap) * cap;
+        // Strict > so the SMALLER index wins a tie, which is the contract.
+        if (capped > want_max) {
+            want_max = capped;
+            want_idx = n;
+        }
+    }
+
+    for (int run = 0; run < 3; ++run) {
+        REQUIRE(RunGemmaDenseLogitsArgmaxInt8(nullptr, d_codes, d_scale, d_x,
+                                              vocab, hidden, cap, d_argmax,
+                                              d_max, d_logits, d_logits_h) ==
+                cudaSuccess);
+        int32_t got_idx = -1;
+        float got_max = 0.0f;
+        REQUIRE(cudaMemcpy(&got_idx, d_argmax, sizeof(int32_t),
+                           cudaMemcpyDeviceToHost) == cudaSuccess);
+        REQUIRE(cudaMemcpy(&got_max, d_max, sizeof(float),
+                           cudaMemcpyDeviceToHost) == cudaSuccess);
+        INFO("run " << run << ": idx " << got_idx << " max " << got_max);
+        CHECK(got_idx == want_idx);
+        CHECK(Close(got_max, want_max, 0.01));
+    }
+
+    cudaFree(d_codes);
+    cudaFree(d_scale);
+    cudaFree(d_x);
+    cudaFree(d_logits_h);
+    cudaFree(d_argmax);
+    cudaFree(d_max);
+    cudaFree(d_logits);
 }
