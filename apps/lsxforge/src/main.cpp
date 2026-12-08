@@ -35,6 +35,7 @@
 #include "lsxcommon/xing_moe_convert.h"
 #include "lsxcommon/mistral_moe_convert.h"
 #include "lsxcommon/mistral_moe_large4_convert.h"
+#include "lsxcommon/ergo_moe_convert.h"
 #include "lsxcommon/hy_moe_convert.h"
 #include "lsxcommon/hy_moe_flash_convert.h"
 #include "lsxcommon/hy_moe_simulmt_convert.h"
@@ -211,6 +212,9 @@ ABSL_FLAG(bool, hy4_flash, false,
           "ViT and the DFly2 drafter stripped) to logestix-hy4-nvfp4");
 ABSL_FLAG(bool, hy, false,
           "convert Hy-Memory-30B-A3B (GQA + sigmoid-router MoE) to logestix-hy-nvfp4");
+ABSL_FLAG(bool, ergo, false,
+          "convert Amazon Ergo (1.1T-A55B hybrid sliding/full relu2 MoE, MXFP4 "
+          "source) to the ergo NVFP4 layout");
 ABSL_FLAG(bool, hy_simulmt, false,
           "convert Hy-SimulMT-30B-A3B (same text backbone, audio tower "
           "stripped) to logestix-hy-simulmt-nvfp4");
@@ -323,6 +327,7 @@ int main(int argc, char* argv[]) {
     bool hy = absl::GetFlag(FLAGS_hy);
     bool hy_simulmt = absl::GetFlag(FLAGS_hy_simulmt);
     bool hy4_flash = absl::GetFlag(FLAGS_hy4_flash);
+    bool ergo = absl::GetFlag(FLAGS_ergo);
     bool flint = absl::GetFlag(FLAGS_flint);
     bool mellum = absl::GetFlag(FLAGS_mellum);
     bool ling = absl::GetFlag(FLAGS_ling);
@@ -453,6 +458,7 @@ int main(int argc, char* argv[]) {
     flags.hy = hy;
     flags.hy_simulmt = hy_simulmt;
     flags.hy4_flash = hy4_flash;
+    flags.ergo = ergo;
     flags.flint = flint;
     flags.mellum = mellum;
     flags.ling = ling;
@@ -1509,6 +1515,18 @@ int main(int argc, char* argv[]) {
             return finish(1);
         }
         lsxcommon::log::info("Hy-SimulMT conversion complete");
+        return finish(0);
+    }
+
+    case lsxforge::Pipeline::kErgo: {
+        lsxcommon::log::info("Ergo pipeline (ergo NVFP4 layout)");
+        auto st = lsxcommon::ergo::ConvertErgoModel(input_path, output_path);
+        if (!st.ok()) {
+            lsxcommon::log::error(
+                absl::StrFormat("Ergo conversion failed: %s", st.ToString()));
+            return finish(1);
+        }
+        lsxcommon::log::info("Ergo conversion complete");
         return finish(0);
     }
 

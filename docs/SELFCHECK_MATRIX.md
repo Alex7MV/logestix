@@ -172,6 +172,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | **inkling-2-mini** | PASS (x3, `12e684ecd27e40d7`, framed) | 3/3 (source) | 3/3 (source) | 3/3 | — |
 | **tml-d24-varloop-research** | PASS (x3, `98a2c3c532c9b013`, framed, 3 passes) | 3/3 (source) | 3/3 (source) | **2/3** (DET-02: source AND engine resolve the prompt echo `DET-Validation-Core-02`, so both extract `DET`) | — |
 | **muse-glimmer-30b** | PASS (x3, `3374b7bc94231955`, raw) | 3/3 | 3/3 | 3/3 | — |
+| **ergo-1.0** | (pending real-weight run) | **debt** (§2) | **debt** (§2) | **debt** (§2) | (pending) |
 
 - **The MCP column is read like the other three.** `3/3` = the gate ran on that
   row's converted artifact and all three JSON-RPC 2.0 payloads matched as

@@ -106,6 +106,22 @@ TensorReadResult ReadTensorDataChecked(const std::filesystem::path &input_dir,
                                        const SafetensorsModel::Shard &shard,
                                        const TensorInfo &info);
 
+// Range variant: reads [offset, offset + length) INSIDE @p info's payload, with
+// the same descriptor validation, header re-derivation and bounds checks. This
+// is what a converter uses to walk a 3-D packed tensor one expert at a time
+// (Ergo's routed experts are stored as [E, out, in/2] in ONE tensor per layer:
+// reading the whole tensor would need 4.3 GB of host RAM per projection and
+// would make the expert pass unparallelizable).
+TensorReadResult ReadTensorRangeChecked(
+    const SafetensorsModel::Shard &shard, const TensorInfo &info, int64_t offset,
+    int64_t length, const std::filesystem::path &input_dir);
+
+// Compatibility wrapper: empty vector on any failure (logged).
+std::vector<uint8_t> ReadTensorRange(const SafetensorsModel::Shard &shard,
+                                    const TensorInfo &info, int64_t offset,
+                                    int64_t length,
+                                    const std::filesystem::path &input_dir);
+
 // Compatibility wrapper with the converters' contract: zeros bytes on any
 // failure (callers treat an empty vector as a hard read error) and logs the
 // reason from ReadTensorDataChecked.

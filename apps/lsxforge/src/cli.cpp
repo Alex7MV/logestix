@@ -78,6 +78,7 @@ Resolution ResolvePipeline(const Flags &flags)
             {"--inkling_varloop",
              {Pipeline::kInklingVarloop, flags.inkling_varloop}},
             {"--muse", {Pipeline::kMuse, flags.muse}},
+            {"--ergo", {Pipeline::kErgo, flags.ergo}},
         };
 
     // Any action flag at all means the user asked for work, so an empty

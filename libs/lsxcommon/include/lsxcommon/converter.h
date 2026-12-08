@@ -12,6 +12,31 @@ namespace lsxcommon {
 
 arrow::Result<PackedExpert> PackExpertNVFP4(const ExpertData &raw);
 
+// MXFP4 (E2M1 nibbles + one F8_E8M0 exponent per 32 elements) -> NVFP4 (the
+// same nibbles + one pow2-E4M3 byte per 16 elements + a per-tensor float
+// global_scale). Exact, host-only, no GPU work: every per-32 E8M0 byte maps to
+// TWO identical per-16 E4M3 bytes through E8m0ToE4m3Pow2Pair, and the shift
+// ChooseE8m0ScaleShift folds out is stored as global_scale = 2^m.
+//
+// Returns TRUE when the repack was performed exactly (the outputs are filled),
+// FALSE when the tensor's E8M0 byte spread exceeds the 13-step window the
+// pow2-E4M3 grid can represent and the outputs are left untouched — the caller
+// must then dequantize and re-quantize instead of shifting whole blocks by a
+// power of two. An error status means the input itself is malformed (a payload
+// whose scale count does not match one exponent per 32 elements).
+//
+// A source whose spread fits is repacked EXACTLY (nibbles verbatim, exponent
+// arithmetic only), which is free; that is why the caller tries this first and
+// falls back per tensor, not per model.
+//
+// @p packed_bytes must be exactly numel/2 and @p e8m0_bytes exactly numel/32,
+// i.e. e8m0_bytes == packed_bytes / 16.
+arrow::Result<bool> RepackMxfp4ToNvfp4(const uint8_t *packed,
+                                       int64_t packed_bytes, const uint8_t *e8m0,
+                                       int64_t e8m0_bytes,
+                                       std::vector<uint8_t> &out_scales,
+                                       float &global_scale);
+
 arrow::Status SaveExpertToArrow(
     const PackedExpert &expert,
     int layer_idx,

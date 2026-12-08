@@ -59,6 +59,7 @@ enum class Pipeline {
     kHy,
     kHySimulMT,
     kHy4Flash,
+    kErgo,
     kFlint,
     kMellum,
     kLing,
@@ -121,6 +122,7 @@ struct Flags {
     bool hy = false;
     bool hy_simulmt = false;
     bool hy4_flash = false;
+    bool ergo = false;
     bool flint = false;
     bool mellum = false;
     bool ling = false;

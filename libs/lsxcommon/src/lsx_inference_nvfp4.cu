@@ -563,10 +563,10 @@ __global__ void lsx_nvfp4_gemv_expert_batch_ids_kernel(
                                  lane);
 }
 
-template <int KP>
+template <int KP, typename YT>
 __global__ void lsx_nvfp4_gemv_expert_batch_kernel(
     const __half *__restrict__ x, LsxExpertBatchPtrs ptrs,
-    __half *__restrict__ y, int K, int N, int x_stride, bool acc_in)
+    YT *__restrict__ y, int K, int N, int x_stride, bool acc_in)
 {
     constexpr int WARPS = 8;
     constexpr int ROWS = WARPS / KP;
@@ -577,10 +577,10 @@ __global__ void lsx_nvfp4_gemv_expert_batch_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int e = blockIdx.y;
-    LsxExpertRowGemv<KP, __half>(x + static_cast<int64_t>(e) * x_stride,
-                                 ptrs.packed[e], ptrs.scales[e], ptrs.gs[e], y,
-                                 K, N, acc_in, sp,
-                                 blockIdx.x * ROWS + (warp / KP), warp, lane);
+    LsxExpertRowGemv<KP, YT>(x + static_cast<int64_t>(e) * x_stride,
+                             ptrs.packed[e], ptrs.scales[e], ptrs.gs[e], y, K,
+                             N, acc_in, sp,
+                             blockIdx.x * ROWS + (warp / KP), warp, lane);
 
 }
 
@@ -869,8 +869,59 @@ cudaError_t RunLsxNvfp4GemmSeq1GemmVExpertBatch(
         constexpr int KPc = decltype(kp_tag)::value;
         constexpr int ROWS = WARPS / KPc;
         const dim3 grid((N + ROWS - 1) / ROWS, count);
-        lsx_nvfp4_gemv_expert_batch_kernel<KPc><<<grid, WARPS * 32, 0, stream>>>(
-            x, ptrs, y, K, N, x_stride, acc);
+        lsx_nvfp4_gemv_expert_batch_kernel<KPc, __half>
+            <<<grid, WARPS * 32, 0, stream>>>(x, ptrs, y, K, N, x_stride,
+                                              acc);
+        return cudaGetLastError();
+    };
+    switch (kp) {
+    case 8:  return launch(std::integral_constant<int, 8>{});
+    case 4:  return launch(std::integral_constant<int, 4>{});
+    case 2:  return launch(std::integral_constant<int, 2>{});
+    default: return launch(std::integral_constant<int, 1>{});
+    }
+}
+
+// F32 twin of the batched expert GEMV. Same kernel, same k-order, same
+// per-row reduction, so the only difference from the F16 entry is the store:
+// it does not go through __float2half and therefore cannot overflow at 65504.
+// Ergo needs this for the routed experts' down projection, whose true output
+// reaches 7.45e4 on real prompt positions (measured 2026-12-08).
+cudaError_t RunLsxNvfp4GemmSeq1GemmVExpertBatchF32(
+    cudaStream_t stream, const __half *x, const uint8_t *const *packed,
+    const uint8_t *const *scales, const float *gs, int count, int x_stride,
+    float *y, int K, int N, bool acc)
+{
+    if (!x || !y || !packed || !scales || !gs || count <= 0 || count > 8 ||
+        K <= 0 || N <= 0)
+        return cudaErrorInvalidValue;
+    // A shape below the streaming kernel's K % 32 contract falls back to the
+    // single-expert F32 GEMV once per expert, the same way the F16 entry falls
+    // back to the per-expert F16 call.
+    if ((K & 31) != 0 || !(LsxTcFastMath() && LsxSeq1Gemv())) {
+        for (int e = 0; e < count; ++e) {
+            cudaError_t er = RunLsxNvfp4GemmSeq1GemmVF32(
+                stream, x + static_cast<int64_t>(e) * x_stride, packed[e],
+                scales[e], gs[e], y + static_cast<int64_t>(e) * N, K, N, acc);
+            if (er != cudaSuccess) return er;
+        }
+        return cudaSuccess;
+    }
+    LsxExpertBatchPtrs ptrs{};
+    for (int e = 0; e < count; ++e) {
+        if (!packed[e] || !scales[e]) return cudaErrorInvalidValue;
+        ptrs.packed[e] = packed[e];
+        ptrs.scales[e] = scales[e];
+        ptrs.gs[e] = gs[e];
+    }
+    const int kp = PickGemvKp(K, N);
+    constexpr int WARPS = 8;
+    auto launch = [&](auto kp_tag) -> cudaError_t {
+        constexpr int KPc = decltype(kp_tag)::value;
+        constexpr int ROWS = WARPS / KPc;
+        const dim3 grid((N + ROWS - 1) / ROWS, count);
+        lsx_nvfp4_gemv_expert_batch_kernel<KPc, float>
+            <<<grid, WARPS * 32, 0, stream>>>(x, ptrs, y, K, N, x_stride, acc);
         return cudaGetLastError();
     };
     switch (kp) {

@@ -117,6 +117,8 @@ def _tokenizer(model, opts):
     from transformers import AutoTokenizer
     if opts.get("tokenizer") == "fast":
         tok = fsi_capture._load_dory_tokenizer(model)
+    elif opts.get("tokenizer") == "json":
+        tok = fsi_capture._load_json_tokenizer(model)
     else:
         # Git-style checkpoints may keep the byte-level BPE in a subdirectory
         # while the root carries a reference encoder that AutoTokenizer would

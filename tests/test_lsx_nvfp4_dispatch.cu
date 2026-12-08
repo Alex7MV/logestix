@@ -20,6 +20,7 @@
 
 #include "lsxcommon/lsx_inference_nvfp4.h"
 #include "lsxcommon/schema.h"
+#include "lsxcommon/safetensors_gpu.h"
 
 namespace lsx_nvfp4 = lsxcommon::lsx_nvfp4;
 
@@ -720,5 +721,84 @@ TEST_CASE("Warp-per-row GEMV activation guard tests uint4 (16B) alignment",
     lsx_nvfp4::SetLsxTcFastMath(false);
     REQUIRE(ce == cudaSuccess);
     cudaFree(raw);
+    b.Free();
+}
+
+TEST_CASE("Expert-batch GEMV can write F32, which a large dot product needs",
+          "[lsxnvfp4][gemv][f32]")
+{
+    // The F16 entry truncates every output through __float2half, and FP16's
+    // maximum is 65504. That is not hypothetical: an Ergo routed expert's
+    // down-projection legitimately reaches 7.45e4 on one prompt position
+    // (measured 2026-12-08, artifact plane layer 5 expert 206, engine input
+    // |x| = 64.8), and the F16 store turned 31 of its channels into +inf while
+    // the finite ones matched the reference to 5.4e-4. The per-route RMSNorm
+    // that consumes the row then computed rstd = 1/sqrt(mean(inf^2)) = 0 and
+    // every channel became NaN, which failed the whole prefill.
+    //
+    // So the batch path needs an F32 store for the same reason
+    // RunLsxNvfp4GemmSeq1GemmVF32 exists for the single-expert path.
+    constexpr int K = 512, N = 64;
+    // 500 * 500 * 512 = 1.28e8: far above FP16's range, exactly representable
+    // in F32, and the reference is one exact product so the check is tight.
+    const float w_value = 500.0f, x_value = 500.0f;
+    Bufs b;
+    b.Init(1, K, N);
+    float gs_value = 0.0f;
+    // Overwrite the harness weights with a constant, via the same quantizer the
+    // real converter uses, so the dequantized plane is the constant.
+    {
+        std::vector<uint8_t> raw((size_t)K * N * 2);
+        std::vector<__half> src((size_t)K * N);
+        for (auto &h : src) h = __float2half(w_value);
+        std::memcpy(raw.data(), src.data(), raw.size());
+        std::vector<uint8_t> packed, scales;
+        float gs = 0.0f;
+        REQUIRE(lsxcommon::gpu::quantize_tensor_gpu(raw.data(), (int64_t)K * N,
+                                                   "BF16", nullptr, {N, K}, {},
+                                                   packed, scales, gs));
+        cudaMemcpy(b.dp, packed.data(), packed.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(b.ds, scales.data(), scales.size(), cudaMemcpyHostToDevice);
+        gs_value = gs;
+    }
+    std::vector<__half> hx(K);
+    for (auto &v : hx) v = __float2half(x_value);
+    cudaMemcpy(b.dx, hx.data(), K * sizeof(__half), cudaMemcpyHostToDevice);
+
+    lsx_nvfp4::SetLsxTcFastMath(true);
+    lsx_nvfp4::SetLsxSeq1Gemv(true);
+    const uint8_t *packed[1] = {b.dp};
+    const uint8_t *scales[1] = {b.ds};
+    const float gs[1] = {gs_value};
+
+    float *d_f32 = nullptr;
+    cudaMalloc(&d_f32, (size_t)N * sizeof(float));
+    REQUIRE(lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatchF32(
+                nullptr, b.dx, packed, scales, gs, 1, /*x_stride=*/0, d_f32, K,
+                N) == cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<float> got(N);
+    cudaMemcpy(got.data(), d_f32, N * sizeof(float), cudaMemcpyDeviceToHost);
+
+    // The single-expert F32 entry is the same math; it is the reference.
+    float *d_ref = nullptr;
+    cudaMalloc(&d_ref, (size_t)N * sizeof(float));
+    REQUIRE(lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVF32(
+                nullptr, b.dx, b.dp, b.ds, gs_value, d_ref, K, N) ==
+                cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<float> ref(N);
+    cudaMemcpy(ref.data(), d_ref, N * sizeof(float), cudaMemcpyDeviceToHost);
+
+    for (int i = 0; i < N; ++i) CHECK(got[i] == ref[i]);
+    // And it is genuinely beyond F16, so a F16 store cannot express it.
+    REQUIRE(std::isfinite(got[0]));
+    CHECK(got[0] > 65504.0f);
+    CHECK(std::isinf(__half2float(__float2half_rn(got[0]))));
+
+    cudaFree(d_f32);
+    cudaFree(d_ref);
+    lsx_nvfp4::SetLsxTcFastMath(false);
+    lsx_nvfp4::SetLsxSeq1Gemv(false);
     b.Free();
 }

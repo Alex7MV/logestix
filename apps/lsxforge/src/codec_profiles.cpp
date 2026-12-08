@@ -77,6 +77,7 @@ const char *PipelineLabel(Pipeline p)
     case Pipeline::kHy: return "hy";
     case Pipeline::kHySimulMT: return "hy-simulmt";
     case Pipeline::kHy4Flash: return "hy4-flash";
+    case Pipeline::kErgo: return "ergo";
     case Pipeline::kFlint: return "flint";
     case Pipeline::kMellum: return "mellum";
     case Pipeline::kLing: return "ling";
@@ -131,6 +132,7 @@ PipelineKind PipelineKindOf(Pipeline p)
     case Pipeline::kHy:
     case Pipeline::kHySimulMT:
     case Pipeline::kHy4Flash:
+    case Pipeline::kErgo:
     case Pipeline::kFlint:
     case Pipeline::kMellum:
     case Pipeline::kLing:

@@ -277,3 +277,84 @@ TEST_CASE("UploadNvfp4Weight uploads packed+scales and fills metadata",
     CHECK(UploadNvfp4Weight(nullptr, w2, 0, ring, acc, &err) == cudaSuccess);
 }
 
+
+// ── RunUploadJobs: a converted small tensor must survive its own upload ──────
+//
+// kF32ToHalf / kBf16ToF32 convert into a HOST staging buffer before the H2D
+// copy. That buffer used to be a scoped `std::vector` inside the job loop, freed
+// while the `cudaMemcpyAsync` that reads it was still in flight — so the NEXT
+// job's allocation recycled the same heap block and the two tensors received
+// each other's bytes.
+//
+// The window is small when a loader submits ONE such job per batch (every other
+// family does: a single router gate, a single conv kernel), which is why it went
+// unnoticed. Ergo's norm payload submits SIX consecutive ones per layer, and the
+// corruption becomes deterministic: the model loaded, ran, and emitted
+// ",,,,,,,,,,,,,,,,,,,," because every norm held a neighbour's weight.
+//
+// This case is the regression: several small converts in ONE job list, each
+// verified against its own source values.
+TEST_CASE("RunUploadJobs keeps every converted tensor's own bytes",
+          "[fastload][upload]")
+{
+    using lsxcommon::fastload::CvKind;
+    using lsxcommon::fastload::PinnedStagingRing;
+    using lsxcommon::fastload::RunUploadJobs;
+    using lsxcommon::fastload::UploadJob;
+
+    constexpr int kTensors = 7;
+    constexpr int64_t kElems = 8192;  // the real width of an Ergo norm row
+
+    // Seven DISTINCT F32 patterns that no two of which share a first value, so a
+    // swapped payload is unmissable.
+    std::vector<std::vector<uint8_t>> host(kTensors);
+    std::vector<std::vector<int64_t>> shapes(kTensors);
+    std::vector<lsxcommon::TensorView> views(kTensors);
+    for (int t = 0; t < kTensors; ++t) {
+        host[static_cast<size_t>(t)].resize(static_cast<size_t>(kElems) * 4);
+        auto *f = reinterpret_cast<float *>(host[static_cast<size_t>(t)].data());
+        for (int64_t i = 0; i < kElems; ++i)
+            f[i] = static_cast<float>(t + 1) * 0.25f + static_cast<float>(i % 7);
+        shapes[static_cast<size_t>(t)] = {kElems};
+        auto &v = views[static_cast<size_t>(t)];
+        v.name = "norm." + std::to_string(t);
+        v.dtype = "F32";
+        v.shape = shapes[static_cast<size_t>(t)].data();
+        v.rank = 1;
+        v.data = host[static_cast<size_t>(t)].data();
+        v.bytes = host[static_cast<size_t>(t)].size();
+    }
+
+    PinnedStagingRing ring;
+    REQUIRE(ring.ok());
+    std::vector<__half *> dst(kTensors, nullptr);
+    std::vector<UploadJob> jobs;
+    for (int t = 0; t < kTensors; ++t)
+        jobs.push_back({&views[static_cast<size_t>(t)],
+                        reinterpret_cast<void **>(&dst[static_cast<size_t>(t)]),
+                        CvKind::kF32ToHalf, nullptr, nullptr});
+
+    void *arena = nullptr;
+    size_t arena_bytes = 0;
+    std::uint64_t acc = 0;
+    std::string err;
+    REQUIRE(RunUploadJobs(std::move(jobs), &arena, &arena_bytes, /*stream=*/0,
+                          ring, acc, &err) == cudaSuccess);
+    REQUIRE(arena != nullptr);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+
+    for (int t = 0; t < kTensors; ++t) {
+        INFO("tensor " << t);
+        REQUIRE(dst[static_cast<size_t>(t)] != nullptr);
+        std::vector<__half> back(static_cast<size_t>(kElems));
+        REQUIRE(cudaMemcpy(back.data(), dst[static_cast<size_t>(t)],
+                           static_cast<size_t>(kElems) * sizeof(__half),
+                           cudaMemcpyDeviceToHost) == cudaSuccess);
+        const auto *want =
+            reinterpret_cast<const float *>(host[static_cast<size_t>(t)].data());
+        for (int64_t i = 0; i < kElems; i += 61)
+            CHECK(__half2float(back[static_cast<size_t>(i)]) ==
+                  __half2float(__float2half_rn(want[i])));
+    }
+    cudaFree(arena);
+}

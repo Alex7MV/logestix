@@ -362,6 +362,44 @@ inline cudaError_t RunUploadJobs(std::vector<UploadJob> jobs,
     *arena_out = arena;
     *arena_bytes_out = total;
 
+    // A host staging region for the scalar-conversion jobs of this batch, with a
+    // SEPARATE slice per job and freed only after the stream has drained.
+    //
+    // Two distinct bugs live here, both of which produce a model that loads and
+    // runs with wrong weights instead of an error:
+    //   1. a scoped buffer freed while the async copy that reads it is in
+    //      flight (the heap reuses the block for the next job);
+    //   2. ONE shared buffer for several queued async copies (the later job
+    //      overwrites the earlier one's bytes before the driver has read them).
+    // Both went unnoticed because every other family submits at most one such
+    // job per batch. Ergo's per-layer norm payload submits six, and the model
+    // then emitted ",,,,,,,," because every norm held a neighbour's weights.
+    size_t stage_total = 0;
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        if (!jobs[i].t) continue;
+        const CvKind k = jobs[i].kind;
+        if (k == CvKind::kF32ToHalf || k == CvKind::kBf16ToF32)
+            stage_total += AlignUp(static_cast<size_t>(numels[i]) *
+                                       OutElemSize(k),
+                                   kArenaAlign);
+    }
+    uint8_t *h_stage = nullptr;
+    size_t stage_used = 0;
+    struct StageRelease {
+        uint8_t *&buf;
+        cudaStream_t stream;
+        ~StageRelease()
+        {
+            if (buf == nullptr) return;
+            // The copies reading it were enqueued on `stream`; order the release
+            // behind them. A null stream means the default stream, which the
+            // synchronize below covers too.
+            (void)cudaStreamSynchronize(stream);
+            (void)cudaFreeHost(buf);
+            buf = nullptr;
+        }
+    } stage_release{h_stage, stream};
+
     size_t off = 0;
     for (size_t i = 0; i < jobs.size(); ++i) {
         const UploadJob &j = jobs[i];
@@ -394,25 +432,57 @@ inline cudaError_t RunUploadJobs(std::vector<UploadJob> jobs,
                                static_cast<size_t>(n) * 4, stream, bytes_acc);
             break;
         default: {
+            // The scalar-conversion kinds need a HOST staging buffer, and it
+            // must outlive the async copy that reads it. It used to be a scoped
+            // `std::vector` INSIDE this loop, freed the moment the job ended
+            // while the `cudaMemcpyAsync` below was still in flight: the next
+            // job's allocation recycled the same heap block, so consecutive
+            // converted tensors received each other's bytes.
+            //
+            // The window is invisible when a loader submits one such job per
+            // batch (every other family does — a single router gate, a single
+            // conv kernel), which is why it survived: nothing failed, the values
+            // were just wrong. Ergo's per-layer norm payload submits six in a
+            // row and the model then emitted ",,,,,,,," because every norm held
+            // a neighbour's weights.
+            //
+            // Pinned, because a pageable source is staged through the driver's
+            // internal buffer anyway and pinning removes the extra copy; released
+            // after the stream has drained.
+            if (h_stage == nullptr && stage_total > 0 &&
+                cudaHostAlloc(reinterpret_cast<void **>(&h_stage), stage_total,
+                              cudaHostAllocDefault) != cudaSuccess) {
+                (void)cudaGetLastError();
+                set_err("upload staging alloc failed for '" +
+                        std::string(j.t->name) + "'");
+                return cudaErrorMemoryAllocation;
+            }
+            if (h_stage == nullptr) {
+                set_err("upload staging alloc failed for '" +
+                        std::string(j.t->name) + "'");
+                return cudaErrorMemoryAllocation;
+            }
             size_t bytes = static_cast<size_t>(n) * OutElemSize(j.kind);
-            std::vector<uint8_t> h(bytes);
+            // This job's own slice: no other queued copy reads these bytes.
+            uint8_t *slice = h_stage + stage_used;
+            stage_used = AlignUp(stage_used + bytes, kArenaAlign);
             if (j.kind == CvKind::kF32ToHalf) {
                 const float *src =
                     reinterpret_cast<const float *>(j.t->data);
-                __half *dst = reinterpret_cast<__half *>(h.data());
+                __half *dst = reinterpret_cast<__half *>(slice);
                 for (int64_t k = 0; k < n; ++k)
                     dst[k] = __float2half(src[k]);
             } else {
                 const uint16_t *src =
                     reinterpret_cast<const uint16_t *>(j.t->data);
-                float *dst = reinterpret_cast<float *>(h.data());
+                float *dst = reinterpret_cast<float *>(slice);
                 for (int64_t k = 0; k < n; ++k) {
                     uint32_t bits = static_cast<uint32_t>(src[k]) << 16;
                     std::memcpy(&dst[k], &bits, sizeof(bits));
                 }
             }
-            e = cudaMemcpyAsync(view, h.data(), bytes,
-                                cudaMemcpyHostToDevice, stream);
+            e = cudaMemcpyAsync(view, slice, bytes, cudaMemcpyHostToDevice,
+                                stream);
             if (e == cudaSuccess) bytes_acc += bytes;
             break;
         }

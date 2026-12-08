@@ -312,6 +312,16 @@ cudaError_t RunLsxNvfp4GemmSeq1GemmVExpertBatch(
     const uint8_t *const *scales, const float *gs, int count, int x_stride,
     __half *y, int K, int N, bool acc = false);
 
+// Same batched entry writing F32. The F16 store is not always expressible: a
+// routed expert's down-projection can legitimately exceed FP16's 65504 and the
+// store turns the overflow into +inf, which the next consumer (a per-route
+// RMSNorm) turns into a whole-row NaN. Same per-row math and k-order as the F16
+// entry, so this is a tolerance-class variant, not a different computation.
+cudaError_t RunLsxNvfp4GemmSeq1GemmVExpertBatchF32(
+    cudaStream_t stream, const __half *x, const uint8_t *const *packed,
+    const uint8_t *const *scales, const float *gs, int count, int x_stride,
+    float *y, int K, int N, bool acc = false);
+
 // Fused gate/up streaming GEMV for seq==1: W is the contiguous
 // [2*n_half, K] NVFP4 pack ([n_half, K] gate rows followed by [n_half, K]
 // up rows; E4M3 scale rows follow the same split). Rows < n_half scale by

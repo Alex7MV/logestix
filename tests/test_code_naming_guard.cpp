@@ -24,7 +24,7 @@ bool StartsWith(const std::string& s, const std::string& p)
 
 std::regex SchemeRegex()
 {
-    const std::string fam    = "(?:glm|qwen|gemma|kimi|deepseek|nemotron|gigachat|ornith|granite|mimo|phi|dory|alice|xing|mistral|minimax|hy|flint|ling|beam|step|inkling|muse|cosmos|mellum)";
+    const std::string fam    = "(?:glm|qwen|gemma|kimi|deepseek|nemotron|gigachat|ornith|granite|mimo|phi|dory|alice|xing|mistral|minimax|hy|flint|ling|beam|step|inkling|muse|cosmos|mellum|ergo)";
     const std::string type   = "(?:moe|dense)";
     const std::string var    = "(?:27b|12b|31b|37b|708b|8b|e4b|med2|flash|36|v41|pro|nvfp4|switch|simulmt|large4|k3|ultra|base|loop|varloop|1017|v4|omni)";
     const std::string subsys = "(?:attn|csa|head|moe|pipeline|exp|indexer)";
@@ -59,7 +59,7 @@ const std::vector<std::string>& FamilyStems()
         {"glm", "qwen", "gemma", "kimi", "deepseek", "nemotron", "gigachat",
          "ornith", "granite", "mimo", "phi", "dory", "alice", "xing",
          "mistral", "minimax", "hy", "flint", "ling", "beam", "step", "muse",
-         "cosmos", "mellum"};
+         "cosmos", "mellum", "ergo"};
     return v;
 }
 
@@ -98,6 +98,7 @@ bool AllowedCommon(const std::string& stem)
         "nemotron_ultra_tool_format", // Nemotron-Ultra ChatML + <function=> codec
         "granite_switch_tool_format", // Granite-4.1 role markers + aLoRA codec
         "muse_tool_format",           // Muse-Glimmer ATEM channel + XML codec
+        "ergo_tool_format",          // Ergo <ctrl> marker + JSON tool codec
         "hy_moe_flash_tool_format",    // Hy4-flash Hunyuan <｜hy_*｜> + <arg_key> codec
     };
     return std::find(kAllowed.begin(), kAllowed.end(), stem) != kAllowed.end();
