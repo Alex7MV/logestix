@@ -186,6 +186,22 @@ Ruled out by measurement, each cheap and each negative:
 | the MXFP4 codec's block alignment | for both `up_proj` and `down_proj` every sampled 32-value block decodes with its maximum on the top half of the E2M1 grid (grid points 4, 5 or 6, none lower) and lands on the top point exactly as often as a minimal-exponent MXFP4 quantizer implies (25.0% / 24.6%, expectation ~1/4). A misaligned scale read — the failure this checks for — would spread the block maxima across the whole grid |
 | conversion to NVFP4 | the collapse is prompt-INDEPENDENT, and conversion noise is prompt-dependent: it cannot create a constant output. The report's projection argument already showed this; the DC table above states it directly |
 
+**A structural elimination: the FFN branches are scale-invariant, so no
+quantization SCALE error can be the cause.** Both feed-forward branches end in an
+RMSNorm — the routed experts in the per-route norm before the weighted sum, the
+shared expert in its own — and an RMSNorm divides the row's magnitude out. Measured
+on real engine data (layer 5, a finite routed route with max 25.16, and the layer's
+shared expert), rescaling the row by 2, 0.5, 16 or 2^-10 changes the normalized
+output by **exactly 0.0** in all four cases.
+
+So the failure cannot be an MXFP4 or NVFP4 *scale* error — not the per-tensor
+global scale, not the E8M0/E4M3 block exponents, not any power-of-two offset in
+the decode. Those are all invisible downstream. What such an error cannot hide is
+a *pattern* error (nibble order within a byte, block alignment), because that
+changes directions rather than magnitudes — and those are checked separately
+(block maxima land on the E2M1 grid's top half, and the per-32 grid max reaches the
+top point in 25.0%/24.6% of blocks, as a minimal-exponent quantizer implies).
+
 **The published semantics are no longer "unwitnessed" — they are witnessed twice
 and we match both.** `transformers` 5.15.1 (installed here) ships
 `models/ergo/{configuration,modeling}_ergo.py`, and vLLM ships
