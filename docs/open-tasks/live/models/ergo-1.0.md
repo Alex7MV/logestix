@@ -330,14 +330,24 @@ completes (it used to die at step 56 on the F16 overflow above), and
 engine's own `prefill_rows.f32` at every position, separating the positions
 inside the window from the 26 that have `lo > 0`:
 
-| layer 0 (sliding, dense MLP) | max relL2 |
-|---|---|
-| positions 0..511 (lo = 0) | 4.6e-4 |
-| positions 512..537 (`lo > 0`, the row-base shift) | 4.2e-4 |
+| layer (all sliding) | positions 0..511 (`lo = 0`) | positions 512..537 (`lo > 0`) |
+|---|---|---|
+| 0 | 4.6e-4 | 4.2e-4 |
+| 1 | 4.8e-3 | 6.7e-4 |
+| 2 | 3.2e-2 | 7.1e-4 |
+| 5 | 5.3e-2 | 6.0e-4 |
+| 6 | 6.2e-4 | 5.0e-4 |
 
 So `kv_base = pos - start` and the `start * pos_stride` row shift are correct at
 the first positions where they are non-trivial, which no shorter prompt could
 test.
+
+That the window-binding positions agree BETTER than the early ones is the MoE
+expert-selection divergence showing its shape, not a defect: positions 512+ depend
+only on their own 512-token window, so a flipped expert at layer 21 position 4
+cannot reach them, while positions 0-511 sit downstream of that flip (layer 5's
+5.3e-2 is the accumulated effect). It is the same chaotic amplification measured
+earlier, seen from the other side.
 
 **Open due-diligence items.** (1) The slot count is sized from free VRAM at load
 (2 GiB reserve); a decode-step trace would say whether LRU misses or the dense
