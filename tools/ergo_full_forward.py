@@ -176,6 +176,11 @@ class Layer:
         self._experts.clear()
 
 
+def f16(x):
+    """Round to f16 and back, the boundary the engine's __half buffers impose."""
+    return np.asarray(x, dtype=np.float16).astype(np.float32)
+
+
 def compare_only(args):
     """Diff a reference stage dump against the engine's prefill map.
 
@@ -231,6 +236,9 @@ def main():
     ap.add_argument('--engine-rows',
                     help='prefill_rows.f32 from LSX_ERGO_DUMP, to diff the '
                          'trajectories layer by layer')
+    ap.add_argument('--fp16-stream', action='store_true',
+                    help="round the residual stream to f16 each layer, as the "
+                         "engine's __half buffers do; the reference keeps f32")
     ap.add_argument('--stop-after', type=int, default=0,
                     help='run only the first N layers (0 = all); a prefix is '
                          'enough to check that the attention path agrees')
@@ -340,8 +348,11 @@ def main():
                 p /= p.sum()
                 attn[t, h, :] = p @ v[lo:t + 1, kv, :]
         a = attn.reshape(S, NH * HD) @ lw.nv['attention.wo.weight'].T
-        mixed = residual_gate(rms_norm(a, lw.raw['post_attention_norm.weight'], eps),
-                              residual, lw.raw['post_attention_residual.scale'])
+        mixed = residual_gate(
+            rms_norm(a, lw.raw['post_attention_norm.weight'], eps),
+            residual, lw.raw['post_attention_residual.scale'])
+        if args.fp16_stream:
+            mixed = f16(mixed)
 
         # ── feed-forward branch ──
         xn = rms_norm(mixed, lw.raw['ffn_norm.weight'], eps)
@@ -376,6 +387,8 @@ def main():
             lw.drop_experts()
         residual = residual_gate(rms_norm(out, lw.raw['post_ffn_norm.weight'], eps),
                                  mixed, lw.raw['post_ffn_residual.scale'])
+        if args.fp16_stream:
+            residual = f16(residual)
         if dump:
             np.asarray(residual, dtype=np.float32).tofile(
                 f'{dump}/residual_{l:02d}.f32')
