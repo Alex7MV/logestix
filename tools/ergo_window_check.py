@@ -37,16 +37,19 @@ def window_attention(q, k, v, positions, window, full, heads, kv_heads):
     seq, head_dim = q.shape[0], q.shape[-1]
     group = heads // kv_heads
     scale = 1.0 / np.sqrt(head_dim)
+    # Head h reads kv head h//group; expand once so the inner loop is a single
+    # matmul over all heads at position t (538 positions x 64 heads of Python
+    # matvecs is minutes, and this check needs to be cheap enough to run).
+    kg = np.repeat(k, group, axis=1)          # [seq, heads, head_dim]
+    vg = np.repeat(v, group, axis=1)
     out = np.zeros_like(q)
     for t in range(seq):
         lo = 0 if full else max(0, t + 1 - window)
-        for h in range(heads):
-            kvh = h // group
-            s = (k[lo:t + 1, kvh, :] @ q[t, h, :]) * scale
-            s = s - s.max()
-            p = np.exp(s)
-            p /= p.sum()
-            out[t, h, :] = p @ v[lo:t + 1, kvh, :]
+        s = np.einsum('khd,hd->hk', kg[lo:t + 1], q[t]) * scale
+        s = s - s.max(axis=1, keepdims=True)
+        p = np.exp(s)
+        p /= p.sum(axis=1, keepdims=True)
+        out[t] = np.einsum('hk,khd->hd', p, vg[lo:t + 1])
     return out
 
 
@@ -81,9 +84,34 @@ def layer_pass(residual, l, idx, lw):
         F.rms_norm(a, lw.raw['post_attention_norm.weight'], eps), residual,
         lw.raw['post_attention_residual.scale'])
     xn2 = F.rms_norm(mixed, lw.raw['ffn_norm.weight'], eps)
-    up = xn2 @ lw.nv['feed_forward.up.weight'].T
-    branch = F.rms_norm(F.relu2(up) @ lw.nv['feed_forward.down.weight'].T,
-                        lw.raw['post_ffn_norm.weight'], eps)
+    if 'feed_forward.up.weight' in lw.nv:
+        up = xn2 @ lw.nv['feed_forward.up.weight'].T
+        out = F.relu2(up) @ lw.nv['feed_forward.down.weight'].T
+    else:
+        # MoE: shared expert (relu2 MLP + its own output norm) plus the routed
+        # experts, each normalised per route BEFORE the weighted sum.
+        su = xn2 @ lw.nv['feed_forward.shared_up_proj'].T
+        shared = F.rms_norm(
+            F.relu2(su) @ lw.nv['feed_forward.shared_down_proj'].T,
+            lw.raw['feed_forward.shared_expert_output_norm.scale'], eps)
+        k_top = int(idx['num_experts_per_tok'])
+        rst = float(idx['router_scaling_factor'])
+        scores = 1.0 / (1.0 + np.exp(-(xn2 @ lw.router[0].T)))
+        out = np.zeros_like(xn2)
+        for t in range(seq):
+            pick = np.argsort(-(scores[t] + lw.router[1]))[:k_top]
+            w = scores[t, pick]
+            w = w / (w.sum() + 1e-20) * rst
+            acc = np.zeros(xn2.shape[1], dtype=np.float32)
+            for slot, eid in enumerate(pick):
+                up_w, dn_w = lw.expert(int(eid))
+                y = F.relu2(xn2[t] @ up_w.T) @ dn_w.T
+                y = F.rms_norm(y, lw.raw['feed_forward.expert_output_norm.scale'][
+                    int(eid)], eps)
+                acc += w[slot] * y
+            out[t] = acc + shared[t]
+        lw.drop_experts()
+    branch = F.rms_norm(out, lw.raw['post_ffn_norm.weight'], eps)
     return F.residual_gate(branch, mixed, lw.raw['post_ffn_residual.scale'])
 
 
