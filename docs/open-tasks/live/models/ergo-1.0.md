@@ -216,18 +216,21 @@ orthogonal to the stream.** The residual gate is norm-preserving *per channel*
 not grow. Recovered from the published formula on every layer's own dumps at the
 last prompt position:
 
-| layer | \|stream_in\| | \|mlp branch (raw)\| | \|residual\| | cos(branch, resid) | branch's projection onto the stream |
-|---|---|---|---|---|---|
-| 0 | 90.5 | **1639.97** | 103.8 | +0.183 | **19.0** |
-| 3 | 92.6 | 213.2 | 87.7 | **-0.347** | -26.7 |
-| 5 | 94.4 | 310.7 | 105.6 | +0.548 | 42.7 |
-| 7 | 81.6 | 229.2 | 96.6 | +0.030 | 2.5 |
+| layer | \|stream_in\| | \|normed branch\| | cos(branch, resid) | branch's projection onto the stream |
+|---|---|---|---|---|
+| 0 | 90.5 | 104.0 | +0.183 | **19.0** |
+| 3 | 92.6 | 77.1 | **-0.347** | -26.7 |
+| 5 | 94.4 | 77.9 | +0.548 | 42.7 |
+| 7 | 81.6 | 85.0 | +0.030 | 2.5 |
 
-At layer 0 the branch is **18x the stream's norm** and moves it by **19.0** — its
-cosine with the residual is 0.18, so 83% of its energy points somewhere the stream
-cannot use, and the gate is norm-preserving so it cannot dump that energy either.
-Layer 3 is the sharper case: cosine **-0.347**, so the branch *cancels* 26.7 of the
-stream. This is the exact opposite of how a trained deep residual stack behaves —
+The gate multiplies the **normed** branch (post-FFN RMSNorm), not the raw MLP
+output — that raw output is 1639.97 at layer 0 and the norm brings it to 104.0,
+which is the value that actually enters the mix. So the branch is comparable in
+magnitude to the stream (104 vs 90), and the informative number is the alignment:
+at layer 0 the cosine is 0.183, so only **19.0** of a 104-magnitude branch lands
+along the stream — 82% of its energy points where the stream cannot use it, and
+the gate is norm-preserving so it cannot dump that energy either. Layer 3 is the
+sharper case: cosine **-0.347**, so the branch *cancels* 26.7 of the stream. This is the exact opposite of how a trained deep residual stack behaves —
 layers in a working model write into the stream's own directions, and their output
 norms grow with depth. Here they are large, mutually decorrelated and frequently
 opposed, which is why 64 layers add no new information: the composition is close to
