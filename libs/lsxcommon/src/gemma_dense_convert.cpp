@@ -842,14 +842,21 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
     //
     // No residual plane: the residual exists to recover 4-bit body error, and
     // 8-bit codes do not need it (granite-switch records the same decision).
+    // The device window is a MEMORY knob and never a numeric one: the quantizer
+    // is per row, so blocking changes no code and no scale (pinned by
+    // tests/test_int8_quant.cu). 256 MiB holds a block of rows comfortably while
+    // leaving the pool to the page cache and the decode arena — measured
+    // 2026-12-08, the one-shot upload of the PLE table is 5.62 GiB of source plus
+    // 2.81 GiB of codes and fails as cudaMalloc ENOMEM on this board.
     auto append_int8_records = [](const std::string &base,
                                   const std::vector<uint8_t> &raw,
                                   int64_t numel, const std::string &dtype,
                                   const std::vector<int64_t> &shape,
                                   std::vector<TensorRecord> &dst) -> bool {
         std::vector<uint8_t> codes, scale_bytes;
-        if (!int8q::QuantizeWeightToPlane(raw.data(), numel, dtype, shape,
-                                          codes, scale_bytes))
+        int8q::Int8BlockPlan plan;
+        if (!int8q::QuantizeWeightToPlaneBlocked(raw.data(), numel, dtype, shape,
+                                                 plan, codes, scale_bytes))
             return false;
         TensorRecord w, sc;
         w.name = base;

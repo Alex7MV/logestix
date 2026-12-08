@@ -10,6 +10,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -107,6 +108,109 @@ bool QuantizeWeightToPlane(const uint8_t *raw_data, int64_t numel,
         scale_f32.clear();
     }
     return ok;
+}
+
+// ── Row-blocked conversion ────────────────────────────────────────────────
+//
+// One matrix, quantized a few rows at a time. The one-shot entry above uploads
+// the WHOLE tensor; for the two >1 GiB tables of a text checkpoint that is
+// 5.62 GiB of source plus 2.81 GiB of codes in flight, which does not fit
+// beside the page cache of a 15.29 GiB unified pool (measured 2026-12-08).
+//
+// The arithmetic is per row, so the window is a MEMORY knob: `scale[r]`
+// depends only on row r, and `RunInt8QuantizePerChannel` reduces within a row.
+// `tests/test_int8_quant.cu` pins blocked == one-shot, bit for bit.
+bool QuantizeWeightToPlaneBlocked(const uint8_t *raw_data, int64_t numel,
+                                  const std::string &dtype,
+                                  const std::vector<int64_t> &shape,
+                                  Int8BlockPlan &plan, std::vector<uint8_t> &q,
+                                  std::vector<uint8_t> &scale_f32)
+{
+    if (raw_data == nullptr || shape.size() != 2) return false;
+    const int64_t rows = shape[0];
+    const int64_t cols = shape[1];
+    if (rows <= 0 || cols <= 0 || rows * cols != numel) return false;
+    LxDtype dt{};
+    size_t elem = 0;
+    if (!DtypeOf(dtype, &dt, &elem)) return false;
+
+    // A row needs its source bytes + its codes + its scale. A ceiling below that
+    // cannot be honoured for even one row, and exceeding it silently is the
+    // failure this function exists to prevent, so refuse instead.
+    const int64_t per_row = cols * static_cast<int64_t>(elem) + cols +
+                            static_cast<int64_t>(sizeof(float));
+    int64_t budget = plan.max_block_bytes > 0 ? plan.max_block_bytes : (256 << 20);
+    if (budget < per_row) return false;
+    int64_t block_rows = budget / per_row;
+    if (block_rows > rows) block_rows = rows;
+
+    q.clear();
+    scale_f32.clear();
+    q.reserve(static_cast<size_t>(rows * cols));
+    scale_f32.reserve(static_cast<size_t>(rows * sizeof(float)));
+    plan.blocks_used = 0;
+    plan.peak_device_bytes = 0;
+
+    for (int64_t first = 0; first < rows; first += block_rows) {
+        const int64_t n = std::min(block_rows, rows - first);
+        const int64_t src_bytes = n * cols * static_cast<int64_t>(elem);
+        const int64_t q_bytes = n * cols;
+        const int64_t s_bytes = n * static_cast<int64_t>(sizeof(float));
+
+        void *d_src = nullptr;
+        int8_t *d_q = nullptr;
+        float *d_scale = nullptr;
+        bool ok = cudaMalloc(&d_src, static_cast<size_t>(src_bytes)) ==
+                  cudaSuccess;
+        if (ok)
+            ok = cudaMalloc(reinterpret_cast<void **>(&d_q),
+                            static_cast<size_t>(q_bytes)) == cudaSuccess;
+        if (ok)
+            ok = cudaMalloc(reinterpret_cast<void **>(&d_scale),
+                            static_cast<size_t>(s_bytes)) == cudaSuccess;
+        if (ok) {
+            const int64_t window = src_bytes + q_bytes + s_bytes;
+            if (window > plan.peak_device_bytes) plan.peak_device_bytes = window;
+            ok = cudaMemcpy(d_src, raw_data + first * cols * elem,
+                            static_cast<size_t>(src_bytes),
+                            cudaMemcpyHostToDevice) == cudaSuccess;
+        }
+        if (ok) {
+            Int8Plane plane;
+            plane.q = d_q;
+            plane.scale = d_scale;
+            plane.rows = static_cast<int>(n);
+            plane.cols = static_cast<int>(cols);
+            plane.q_bytes = q_bytes;
+            plane.scale_bytes = s_bytes;
+            ok = RunInt8QuantizePerChannel(nullptr, d_src, static_cast<int>(n),
+                                           static_cast<int>(cols), dt,
+                                           plane) == cudaSuccess;
+        }
+        if (ok) ok = cudaDeviceSynchronize() == cudaSuccess;
+        if (ok) {
+            const size_t at = q.size();
+            q.resize(at + static_cast<size_t>(q_bytes));
+            const size_t sat = scale_f32.size();
+            scale_f32.resize(sat + static_cast<size_t>(s_bytes));
+            ok = cudaMemcpy(q.data() + at, d_q, static_cast<size_t>(q_bytes),
+                            cudaMemcpyDeviceToHost) == cudaSuccess;
+            if (ok)
+                ok = cudaMemcpy(scale_f32.data() + sat, d_scale,
+                                static_cast<size_t>(s_bytes),
+                                cudaMemcpyDeviceToHost) == cudaSuccess;
+        }
+        cudaFree(d_src);
+        cudaFree(d_q);
+        cudaFree(d_scale);
+        if (!ok) {
+            q.clear();
+            scale_f32.clear();
+            return false;
+        }
+        ++plan.blocks_used;
+    }
+    return true;
 }
 
 } // namespace int8q

@@ -144,12 +144,17 @@ Consequences that are requirements, not trivia:
   from the preferred profile; this board's gate can only be pinned to a hash it
   can reproduce. The `qwen3.5-9b` row has exactly this shape (three built
   profiles, `preferred_profile: "int8-w8a16"`).
-- **The rank has a consequence worth stating.** `CodecProfilePreference()` lists
-  `int8-w8a16` before `nvfp4`, so a store that holds *both* artifacts makes a
-  Blackwell box select int8 too. The two artifacts live in different stores here
-  (this board's `~/lsx_store/artifacts`, the 5090's `/mnt/fast_storage/...`), so
-  neither machine's auto-selection moves. Copying the int8 tree onto the 5090
-  store *would* change what the 5090 loads, and that is policy, not a defect.
+- **The rank puts `nvfp4` first, so a Blackwell box selects it even when both
+  artifacts exist.** `CodecProfilePreference()` is the one place that order is
+  decided (`hardware_target.h`); it currently leads with `int8-w8a16`, on the
+  argument that the densest executable profile also wins on throughput. That
+  argument is wrong for this pair: on sm_120 `nvfp4` runs on the FP4 tensor cores
+  and is the profile every gate and perf row of the sm_120 tree was measured on,
+  so it is the more desirable profile there and `int8-w8a16` is the GA10x
+  fallback that must rank below it. The change is model-neutral (one vector, one
+  comment) and lands with a test that pins both halves: `nvfp4` on sm_120 from a
+  store holding both, `int8-w8a16` on sm_87 because the capability mask excludes
+  `nvfp4` before the rank is consulted at all.
 
 ### D1. Clip the profile at everything 2-D — measured, not assumed
 

@@ -959,17 +959,25 @@ TEST_CASE("medgemma-2-e4b-it: nvfp4 is refused on sm_87, int8-w8a16 runs, and "
     REQUIRE(on_orin.has_value());
     CHECK(on_orin->profile == "int8-w8a16");
 
-    // Blackwell runs both; the rank decides, and int8-w8a16 leads the table.
-    const auto sm120 = lsxcommon::hw::TargetFromComputeCapability(12, 0);
-    CHECK(lsxcommon::hw::CheckCodecs(kNvfp4Mask, sm120).allowed);
-    CHECK(lsxcommon::hw::CheckCodecs(kInt8Mask, sm120).allowed);
+    // Blackwell runs both; the rank decides, and nvfp4 leads it: it is the
+    // profile the sm_120 tree's gates and perf rows were measured on and it
+    // executes on the FP4 tensor cores. int8-w8a16 is the GA10x fallback.
+    const auto sm120 = TargetFromComputeCapability(12, 0);
+    CHECK(CheckCodecs(kNvfp4Mask, sm120).allowed);
+    CHECK(CheckCodecs(kInt8Mask, sm120).allowed);
     const auto on_5090 = SelectProfile(
-        "google", "medgemma-2-E4B-it", lsxcommon::hw::SupportedCodecs(sm120),
+        "google", "medgemma-2-E4B-it", SupportedCodecs(sm120),
         lsxcommon::hw::CodecProfilePreference());
     REQUIRE(on_5090.has_value());
-    CHECK(on_5090->profile == "int8-w8a16");   // rank, not capability
+    CHECK(on_5090->profile == "nvfp4");   // rank, not capability
 }
 ```
+
+**Note:** this case needs the rank table itself to lead with `nvfp4`, which is
+its own change in `libs/lsxcommon/include/lsxcommon/hardware_target.h` (one
+vector + its comment) with this test as its RED. If the ledger shows that change
+already landed, this step only confirms it; if not, make it here, before running
+this case.
 
 Run: `ctest --test-dir build/linux-debug -R test_storage_select_profile --output-on-failure`.
 Expected: PASS. If the artifact store is later consolidated onto one box, this

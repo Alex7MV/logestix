@@ -3513,6 +3513,16 @@ lsx_add_test(NAME test_index_codec_rule LABEL fast LINK lsxstorage)
 lsx_add_test(NAME test_storage_select_profile LABEL fast
     LINK lsxstorage lsxcommon)
 
+# Converter-side INT8 quantisation — the one-shot entry and the row-blocked one.
+# A HOST TU on purpose: this is converter logic, and the board that needs the
+# blocked path cannot compile `tests/test_int8_quant.cu` at all (nvcc 12.6 hangs
+# in cudafe++; pre-existing, see docs/OPEN_TASKS.md). Device work happens inside
+# lsxcommon, so the target is `convert` and holds the GPU lock like every other
+# consumer of the quantizer.
+lsx_add_test(NAME test_int8_quant_blocked LABEL convert LINK lsxcommon)
+set_tests_properties(test_int8_quant_blocked PROPERTIES
+    TIMEOUT 300 RESOURCE_LOCK "gpu")
+
 # ── Required index fields: registry guard (see libs/lsxcommon/index_fields.h) ──
 lsx_add_test(NAME test_index_fields LABEL fast LINK lsxcommon
     DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
