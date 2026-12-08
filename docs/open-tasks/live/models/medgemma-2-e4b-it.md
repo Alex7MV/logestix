@@ -317,3 +317,62 @@ anything:
 
 **Not run at capture time:** the label sweeps (`convert`/`inference`), per the
 ingestion protocol — this is a model-local change.
+
+## `int8-w8a16` on the Orin NX (2026-12-08)
+
+The sm_120 row above is unchanged. This section is the SECOND product of the same
+checkpoint: the profile GA10x executes, because `SupportedCodecs(sm_87)` is
+`f32|bf16|f16|i8` — no FP4 and no FP8 tensor core, so the nvfp4 artifact is
+refused here by the codec gate and that is the gate working, not a gap.
+
+Branch `feat/medgemma-2-e4b-int8-orin`. Design
+`docs/superpowers/specs/2026-12-07-medgemma-2-e4b-int8-orin-design.md`, plan
+`docs/superpowers/plans/2026-12-07-medgemma-2-e4b-int8-orin.md`.
+
+### What the board forced, before any gate ran
+
+**`int8q::QuantizeWeightToPlane` uploaded the whole tensor.**
+Measured on the first real conversion (exit 1, 11 s, host peak 6.09 GiB — well
+inside the design's 9.5 GiB ceiling, so the host budget was NOT the wall):
+
+```
+NvMapMemAllocInternalTagged: 1075072515 error 12          (ENOMEM)
+[error] IOError: int8 quantisation failed for
+        model.language_model.embed_tokens_per_layer.weight
+```
+
+The gemma-4 PLE table is `[262144, 10752]` BF16 = 5.62 GiB of source plus 2.81 GiB
+of codes plus scales in ONE `cudaMalloc` set, against a 15.29 GiB unified pool the
+page cache already shares ~6 GiB of. The tied head (1.25 GiB) would have gone
+through, so the failure would have looked like "the PLE table is special" instead
+of "the wrapper is one-shot".
+
+Fixed by `int8q::QuantizeWeightToPlaneBlocked` (256 MiB ceiling, `Int8BlockPlan`
+carrying the block count and the REALISED peak). The quantizer's arithmetic is per
+row (`scale[r] = max_abs(row r)/127`), so blocking is a memory knob and changes no
+bit — pinned by `test_int8_quant_blocked`: blocked output is bit-identical to
+one-shot, every scale included, at a one-row window.
+
+### Stage log
+
+| stage | state |
+|---|---|
+| 1 converter `--codec-profile` | `5d706f4d`, `test_forge_codec_profile` 122 assertions |
+| 2 converter int8 records | `bed3fcc2`, `test_gemma_dense_e4b_convert` 319 |
+| 3 bounded host staging | `6a3ce7b7`, 324 |
+| 2b blocked quantiser + build watchdog | `c025cae2`, `test_int8_quant_blocked` 539 |
+| 4 loader | `a6a33445`, `test_gemma_dense_e4b_loader` 383 / 7 cases |
+| 5 kernels | `a6a33445`, `test_gemma_dense_e4b_kernels` 1296 / 8 cases |
+| 6 dispatcher + model stage | in progress |
+
+Three defects the LOADER tests found rather than a review (all "the tree claims
+what it does not hold"): `LoadGlobal` required a `global_nvfp4.arrow` an int8 tree
+never has (the profile was unloadable while looking complete); layer completeness
+asked "is the NVFP4 triple there" instead of "is either encoding resident"; and
+the stored planes needed their own arena, since `RunUploadJobs` allocates one per
+call and two planes cannot share an owner.
+
+### Not yet measured
+
+Everything a real-weight gate needs: SelfCheck, FSI/CODE/DET/MCP, the tool
+round-trip, the perf rows. They come after a converter that fits the board.
