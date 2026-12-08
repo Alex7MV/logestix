@@ -2,18 +2,6 @@
   "_note": "Contradictions between the registry and the store that have been LOOKED AT and are accepted until someone closes them. Read by `--check-store`; a stale entry (one that no longer matches anything on disk) is itself a failure, so landing the fix forces the entry's removal. `built_with_nothing` cannot be declared here - that verdict says a row claims a tree that does not exist, which is a registry defect, not an undecided download.",
   "entries": [
     {
-      "kind": "artifact",
-      "path": "Amazon-FMR/Ergo/nvfp4",
-      "reason": "converted 2026-12-02 (586 GB) before this branch had the model; the registry row exists on feat/ergo-1-0-ingest and this entry must go when that branch lands",
-      "owner": "feat/ergo-1-0-ingest"
-    },
-    {
-      "kind": "source",
-      "path": "Amazon-FMR/Ergo",
-      "reason": "584 GiB checkpoint downloaded for that conversion; same branch supplies the row",
-      "owner": "feat/ergo-1-0-ingest"
-    },
-    {
       "kind": "source",
       "path": "JetBrains/Mellum2.1-12B-A2.5B-Instruct",
       "reason": "22.6 GiB, 5 shards: downloaded but never catalogued. Manifest it (its unquantized sibling IS ingested as mellum2-12b-a2.5b-thinking) or delete it - an operator decision, see docs/OPEN_TASKS.md I4",
