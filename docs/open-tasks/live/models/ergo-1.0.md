@@ -264,17 +264,25 @@ in the perf row is therefore a function of slot residency, not of arithmetic, an
 the same class of model reports 1.04 t/s (Mistral-Large-4) to 5.1 t/s
 (Kimi-K2.7-Code) on this card at much smaller expert sets.
 
-**Numerical deviation, recorded.** The reference keeps the residual stream in
-FP32; this engine keeps its FP16-stream / F32-accumulate contract. The two
-residual gates, both norms per sublayer, the router and the per-expert
-output-norm scale stay high precision (a 4-bit router swaps the expert set; the
-gate is a nonlinear mix of the whole stream), and the embed table and head stay
-FP16.
+**Numerical deviation, retired.** The reference keeps the residual stream in
+FP32 and so does this engine now: `d_act`/`d_act2` left the f16 arena, with
+`RunErgoResidualGateF32` and `RunErgoNormRowF32` doing the stream-side math and
+rounding only at projection inputs. The two residual gates, both norms per
+sublayer, the router and the per-expert output-norm scale stay high precision (a
+4-bit router swaps the expert set; the gate is a nonlinear mix of the whole
+stream), and the embed table and head stay bf16.
 
 **Open due-diligence items.** (1) The slot count is sized from free VRAM at load
 (2 GiB reserve); a decode-step trace would say whether LRU misses or the dense
 side dominates, which the perf row alone cannot. (2) The 512-position sliding
-window is exercised at short context only — a >512-token run would confirm the
-window arithmetic end to end (`kv_base` shifts the row base the neutral attention
-kernel reads). (3) `LSX_ERGO_DEBUG` prints a per-step `act_absmax` trace; a
-nsys attribution pass is the next lever if the number is worth improving.
+window is STILL exercised at short context only. Two attempts at a 538-token
+prompt both died inside prefill — the dump holds 56 of the 538 positions with
+zero rows from position 56 on — but both were run while a `ctest --preset
+linux-debug` sweep held the GPU, and the card has 32 GB against this model's
+30 GB, so contention (not the window code) is the leading explanation and the
+branch remains UNVERIFIED rather than broken. Re-running it alone is the first
+item for the next session; the check is a CPU parity pass over positions
+512..537 against the engine's own `prefill_rows.f32`, since only those positions
+have `lo > 0` and so only they touch `kv_base`. (3) `LSX_ERGO_DEBUG` prints a
+per-step `act_absmax` trace; a nsys attribution pass is the next lever if the
+number is worth improving.
