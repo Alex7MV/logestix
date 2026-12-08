@@ -31,6 +31,11 @@ Usage:
 
     # reproduce a capture without re-framing
     python3 tools/ergo_full_forward.py --ids-file prompt_ids.i32
+
+    # THE DECISIVE ONE: read the SOURCE safetensors, not the converted artifact.
+    # If the source gives coherent text the conversion is the defect; if it also
+    # answers with punctuation, the reading of the published semantics is wrong.
+    python3 tools/ergo_full_forward.py --planes source --prompt "..."
 """
 import argparse
 import json
@@ -72,6 +77,105 @@ def nvfp4(packed, scales, gs, shape):
     return (mag * np.repeat(sc, 16)[:n] * gs).reshape(shape).astype(np.float32)
 
 
+def mxfp4(packed, scales, shape):
+    """OCP MXFP4: E2M1 nibbles, one F8_E8M0 exponent per 32 values, low nibble
+    first. This is the SOURCE's format (no global scale), unlike the artifact's
+    NVFP4/16 (E4M3 per-16 plus a tensor-wide scale)."""
+    p = np.frombuffer(packed, dtype=np.uint8)
+    nib = np.empty(p.size * 2, dtype=np.uint8)
+    nib[0::2] = p & 0x0F
+    nib[1::2] = p >> 4
+    n = int(np.prod(shape))
+    mag = E2M1[nib[:n] & 7] * np.where(nib[:n] & 8, -1.0, 1.0)
+    ex = np.frombuffer(scales, dtype=np.uint8).astype(np.int32) - 127
+    return (mag * np.repeat(np.ldexp(np.float32(1.0), ex), 32)[:n]).reshape(
+        shape).astype(np.float32)
+
+
+class Source:
+    """Direct safetensors reader (numpy has no bfloat16), with per-expert
+    slicing out of the layer-wide [E, out, in/2] MXFP4 tensors.
+
+    Reads go through pread on a held descriptor: the expert payloads are
+    multi-gigabyte tensors in 9 GB shards, so nothing is mmapped whole and no
+    seek state is shared between concurrent readers.
+    """
+
+    def __init__(self, root):
+        self.root = root
+        self.map = json.load(open(
+            f'{root}/model.safetensors.index.json'))['weight_map']
+        self.hdr = {}
+        self.fd = {}
+
+    def has(self, name):
+        return name in self.map
+
+    def info(self, name):
+        shard = self.map[name]
+        if shard not in self.hdr:
+            with open(f'{self.root}/{shard}', 'rb') as f:
+                n = int.from_bytes(f.read(8), 'little')
+                self.hdr[shard] = (json.loads(f.read(n)), 8 + n)
+        hdr, base = self.hdr[shard]
+        return hdr[name], base
+
+    def _fd(self, name):
+        shard = self.map[name]
+        if shard not in self.fd:
+            self.fd[shard] = os.open(f'{self.root}/{shard}', os.O_RDONLY)
+        return self.fd[shard]
+
+    # A single pread() cannot return more than 0x7ffff000 bytes: the kernel
+    # truncates silently, which for the 8.6 GB embedding table looked like a
+    # reshape error rather than a short read. So read in chunks and join.
+    READ_CHUNK = 1 << 30
+
+    def _read(self, name, offset, count):
+        info, base = self.info(name)
+        lo, hi = info['data_offsets']
+        if offset < 0 or count < 0 or offset + count > hi - lo:
+            raise ValueError(f'{name}: read {offset}+{count} outside tensor')
+        fd = self._fd(name)
+        at = base + lo + offset
+        parts = []
+        while count > 0:
+            n = min(count, self.READ_CHUNK)
+            buf = os.pread(fd, n, at)
+            if len(buf) != n:
+                raise IOError(f'{name}: short read {len(buf)} of {n} at {at}')
+            parts.append(buf)
+            at += n
+            count -= n
+        return parts[0] if len(parts) == 1 else b''.join(parts)
+
+    def load(self, name):
+        info, _ = self.info(name)
+        lo, hi = info['data_offsets']
+        buf = self._read(name, 0, hi - lo)
+        dt = info['dtype']
+        if dt == 'F32':
+            return np.frombuffer(buf, dtype=np.float32).reshape(info['shape'])
+        if dt == 'BF16':
+            return (np.frombuffer(buf, dtype=np.uint16).astype(np.uint32)
+                    << 16).view(np.float32).reshape(info['shape'])
+        raise ValueError(f'{name}: unsupported dtype {dt}')
+
+    def expert_planes(self, name, eid):
+        """(packed [out, in/2] uint8, scales [out, in/32] uint8) for one id."""
+        info, _ = self.info(name)
+        _, out, half = info['shape']
+        packed = np.frombuffer(self._read(name, eid * out * half, out * half),
+                               dtype=np.uint8).reshape(out, half)
+        sinfo, _ = self.info(name + '_scale')
+        _, sout, nb = sinfo['shape']
+        assert sout == out, (name, sout, out)
+        scales = np.frombuffer(self._read(name + '_scale', eid * out * nb,
+                                          out * nb),
+                               dtype=np.uint8).reshape(out, nb)
+        return packed, scales
+
+
 def arrow(path):
     return pa.ipc.open_file(pa.memory_map(path, 'r')).read_all()
 
@@ -110,13 +214,33 @@ def rope_interleaved(x, theta, positions):
     return out.astype(np.float32)
 
 
+GATE_VARIANT = 'hf'
+
+
 def residual_gate(branch, resid, w):
-    """out = sigmoid(w)*branch + sqrt(1-sigmoid(w)^2)*resid  (norm preserving)."""
+    """out = sigmoid(w)*branch + sqrt(1-sigmoid(w)^2)*resid  (norm preserving).
+
+    `--gate` can flip which coefficient multiplies which term. The checkpoint
+    only stores ONE number per channel (`post_attention_residual.scale`), and
+    which of the two norm-preserving coefficients it names is not visible in the
+    tensor: a reading that makes the trained weights a coherent schedule is
+    evidence for that reading. All published implementations agree with the
+    default, so they are a single witness, not three.
+    """
     b = 1.0 / (1.0 + np.exp(-w))
     # The large-scale form avoids the cancellation vLLM's ErgoResidual documents.
     r = np.where(w < 1.0,
                  np.sqrt(1.0 - b * b),
                  b * np.sqrt(2.0 * np.exp(-w) + np.exp(-2.0 * w)))
+    if GATE_VARIANT == 'swap':
+        # The plane is named `..._residual.scale`: read it as the RESIDUAL's
+        # coefficient and derive the branch's. Early layers then keep the
+        # residual (sigmoid(+3.2) = 0.96) instead of discarding it.
+        return r * branch + b * resid
+    if GATE_VARIANT == 'plain':
+        return branch + resid
+    if GATE_VARIANT == 'noresid':
+        return b * branch + resid
     return b * branch + r * resid
 
 
@@ -170,6 +294,62 @@ class Layer:
             dn = nvfp4(bytes(t.column(1)[0].as_py()), bytes(t.column(4)[0].as_py()),
                        float(t.column(7)[0].as_py()), (8192, 4096))
             self._experts[eid] = (up, dn)
+        return self._experts[eid]
+
+    def drop_experts(self):
+        self._experts.clear()
+
+
+class SourceLayer:
+    """The same interface as `Layer`, reading the SOURCE checkpoint.
+
+    Nothing here is quantised beyond what the checkpoint shipped: the attention
+    and shared-expert projections are BF16, the norms/scales are F32, and the
+    routed experts are the published MXFP4. That is the point of this mode — it
+    removes the conversion from the experiment, so a wrong answer cannot be the
+    converter's.
+    """
+
+    def __init__(self, l, idx, src):
+        self.l = l
+        self.p = f'layers.{l}.'
+        self.raw = {}
+        for n in ('attention_norm.weight', 'ffn_norm.weight',
+                  'post_attention_norm.weight', 'post_ffn_norm.weight',
+                  'post_attention_residual.scale', 'post_ffn_residual.scale',
+                  'attention.q_norm.weight', 'attention.k_norm.weight'):
+            self.raw[n] = src.load(self.p + n)
+        self.nv = {
+            'attention.wqkv.weight': src.load(self.p + 'attention.wqkv.weight'),
+            'attention.wo.weight': src.load(self.p + 'attention.wo.weight'),
+        }
+        self.sparse = src.has(self.p + 'feed_forward.up_proj')
+        self.router = None
+        if self.sparse:
+            self.raw['feed_forward.expert_output_norm.scale'] = src.load(
+                self.p + 'feed_forward.expert_output_norm.scale')
+            self.raw['feed_forward.shared_expert_output_norm.scale'] = src.load(
+                self.p + 'feed_forward.shared_expert_output_norm.scale')
+            for n in ('feed_forward.shared_up_proj',
+                      'feed_forward.shared_down_proj'):
+                self.nv[n] = src.load(self.p + n)
+            # The source stores the router TRANSPOSED [hidden, experts].
+            self.router = (src.load(self.p + 'feed_forward.gate_kernel').T.copy(),
+                           src.load(self.p + 'feed_forward.router_bias'))
+        else:
+            for n in ('feed_forward.up.weight', 'feed_forward.down.weight'):
+                self.nv[n] = src.load(self.p + n)
+        self._src = src
+        self._experts = {}
+
+    def expert(self, eid):
+        if eid not in self._experts:
+            up_p, up_s = self._src.expert_planes(
+                self.p + 'feed_forward.up_proj', eid)
+            dn_p, dn_s = self._src.expert_planes(
+                self.p + 'feed_forward.down_proj', eid)
+            self._experts[eid] = (mxfp4(up_p, up_s, (4096, 8192)),
+                                  mxfp4(dn_p, dn_s, (8192, 4096)))
         return self._experts[eid]
 
     def drop_experts(self):
@@ -245,9 +425,19 @@ def main():
     ap.add_argument('--compare-only', action='store_true',
                     help='skip the forward; diff --dump-stages against '
                          '--engine-rows (both must already exist)')
+    ap.add_argument('--gate', choices=('hf', 'swap', 'plain', 'noresid'),
+                    default='hf',
+                    help='which residual-gate reading to use; `hf` is the one '
+                         'transformers and vLLM both implement')
+    ap.add_argument('--planes', choices=('artifact', 'source'), default='artifact',
+                    help='read the converted artifact (default) or the SOURCE '
+                         'safetensors; source removes the conversion from the '
+                         'experiment, so a wrong answer cannot be its fault')
     ap.add_argument('--out', default=None,
                     help='where to write the final logits (default: a temp file)')
     args = ap.parse_args()
+    global GATE_VARIANT
+    GATE_VARIANT = args.gate
 
     if args.compare_only:
         return compare_only(args)
@@ -282,22 +472,43 @@ def main():
                                  encoding='utf-8').read()
         enc = tok.apply_chat_template([{'role': 'user', 'content': args.prompt}],
                                       tokenize=True, add_generation_prompt=True)
-        ids = list(enc['input_ids']) if isinstance(enc, dict) else list(enc)
+        # Recent transformers returns a BatchEncoding (a UserDict, NOT a dict)
+        # whose input_ids is [[ids]] — one row per conversation. Testing
+        # `isinstance(enc, dict)` failed and iterated the KEYS, which then
+        # indexed the embedding table with the string 'input_ids'.
+        ids = getattr(enc, 'input_ids', enc)
+        if not isinstance(ids, (list, tuple)):
+            ids = list(ids)
+        while isinstance(ids, (list, tuple)) and ids and isinstance(
+                ids[0], (list, tuple)):
+            if len(ids) != 1:
+                raise ValueError(f'expected one conversation, got {len(ids)}')
+            ids = ids[0]
+        ids = [int(i) for i in ids]
     S = len(ids)
     print(f'prompt: {S} tokens')
 
-    g = arrow(f'{ART}/pinned/global.arrow')
-    gm = {g.column(0)[i].as_py(): i for i in range(g.num_rows)}
+    src = Source(SRC) if args.planes == 'source' else None
+    if src is not None:
+        # The source keeps the embedding table in F32 and the head in BF16 —
+        # i.e. MORE precision than the artifact's bf16 pair, so if the two
+        # disagree the conversion did it.
+        emb = src.load('tok_embeddings.weight')
+        head = src.load('output.weight')
+        final_norm = src.load('norm.weight')
+    else:
+        g = arrow(f'{ART}/pinned/global.arrow')
+        gm = {g.column(0)[i].as_py(): i for i in range(g.num_rows)}
 
-    def glob(name, dtype, shape):
-        b = bytes(g.column(3)[gm[name]].as_py())
-        return np.frombuffer(b, dtype=dtype).reshape(shape)
+        def glob(name, dtype, shape):
+            b = bytes(g.column(3)[gm[name]].as_py())
+            return np.frombuffer(b, dtype=dtype).reshape(shape)
 
-    emb = glob('tok_embeddings.weight', np.uint16, (V, H))
-    emb = (emb.astype(np.uint32) << 16).view(np.float32)
-    head = glob('output.weight', np.uint16, (V, H))
-    head = (head.astype(np.uint32) << 16).view(np.float32)
-    final_norm = glob('norm.weight', np.float32, (H,))
+        emb = glob('tok_embeddings.weight', np.uint16, (V, H))
+        emb = (emb.astype(np.uint32) << 16).view(np.float32)
+        head = glob('output.weight', np.uint16, (V, H))
+        head = (head.astype(np.uint32) << 16).view(np.float32)
+        final_norm = glob('norm.weight', np.float32, (H,))
 
     # The reference keeps the residual stream in f32.
     residual = emb[np.asarray(ids)].copy()
@@ -312,7 +523,7 @@ def main():
 
     last = args.stop_after if args.stop_after > 0 else L
     for l in range(last):
-        lw = Layer(l, idx)
+        lw = (SourceLayer(l, idx, src) if src is not None else Layer(l, idx))
         full = bool(idx['full_attention'][l])
         sp = 'sparse' == idx['mlp_layer_types'][l]
 

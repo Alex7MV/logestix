@@ -125,6 +125,64 @@ and the runaway-channel measurement above says f16 costs a median channel 34.5%
 at layer 48. It did not move the top-1 (the model still answers `,`), so it is a
 correctness fix, not the blocker's cure.
 
+**Measured 2026-12-08 — the model is a constant function under EVERY reading we
+can implement, and the collapse is in the semantics, not the port.** The residual
+stream loses its dependence on the token monotonically with depth. Share of the
+stream's energy that is the position-independent (DC) component, over the
+engine's 53-position prefill:
+
+| depth | embedding | L1 | L32 | L40 | L48 | L64 |
+|---|---|---|---|---|---|---|
+| DC share | 4.6% | 41.2% | 95.5% | **99.1%** | **99.6%** | 97.2% |
+
+By layer 40 every position carries the same vector. The independent numpy
+reference measures the SAME numbers on its own 8-position dump (56.8 vs 56.8% at
+layer 0, 98.4 vs 98.4% at layer 32, 99.6 vs 99.6% at layer 48), so this is not an
+engine defect. Consequences, measured on the model's own prompt:
+
+| teacher forcing, 52 positions | value |
+|---|---|
+| top-1 accuracy | **1/52 = 1.9%** |
+| median rank of the true token | **50 683 / 262 144** |
+| distinct top-1 tokens | **4** (`\n`, `\n\n`, `.`, `,`) |
+| true token in the top-10 | **0%** |
+
+Attention is NOT the collapse: per-head entropy 1.4-1.9 nats against ln(53) =
+3.97, position 0 (the sink) takes 5-30% of the mass, and no layer 0-4 attention
+looks past its own position. The loss of information happens in the FFN path,
+whose per-route output RMSNorm discards each route's magnitude and leaves the
+expert's own `expert_output_norm.scale` vector as the dominant term.
+
+Ruled out by measurement, each cheap and each negative:
+
+| candidate | why it is not the cause |
+|---|---|
+| the residual gate's coefficient assignment (`--gate`) | layer 0 keeps 0.259 of the input under the published reading vs 0.658 with the coefficients swapped, but at layer 1 the published reading is BETTER (0.407 vs 0.305), and `plain`/`noresid` beat both to no end. No single sign-flip of the gate rescues the stream, and all 64 layers use the same formula |
+| the head/embedding orientation | `output.weight` rows are at INITIALISATION scale (rms 0.0115 = 1/sqrt(8192)) while `tok_embeddings` rows are pre-normalised to exactly rms 1.0. Using the embedding as the head gives 0.0% top-1 / 9 distinct tokens, the sum the same, and an 87x rescale of `output.weight` is rank-invariant: 1.9% / 4 tokens |
+| a missing `<bos>` | `tokenizer.json` has **no post-processor**, so nothing inserts the id-2 `<bos>`; the engine's and the tool's framing both start at `System` (4536) and agree token for token |
+| the MXFP4 codec's block alignment | for both `up_proj` and `down_proj` every sampled 32-value block decodes with its maximum on the top half of the E2M1 grid (grid points 4, 5 or 6, none lower) and lands on the top point exactly as often as a minimal-exponent MXFP4 quantizer implies (25.0% / 24.6%, expectation ~1/4). A misaligned scale read — the failure this checks for — would spread the block maxima across the whole grid |
+| conversion to NVFP4 | the collapse is prompt-INDEPENDENT, and conversion noise is prompt-dependent: it cannot create a constant output. The report's projection argument already showed this; the DC table above states it directly |
+
+**The published semantics are no longer "unwitnessed" — they are witnessed twice
+and we match both.** `transformers` 5.15.1 (installed here) ships
+`models/ergo/{configuration,modeling}_ergo.py`, and vLLM ships
+`vllm/models/ergo/nvidia/{model,attention,moe,norm}.py` plus `ops/{norm,moe}.py`.
+Both implement exactly this tree's reading: the four norm roles, the gate
+`out = sigmoid(w)*branch + sqrt(1-sigmoid(w)^2)*resid` (vLLM's large-scale
+`residual_coefficient` is algebraically identical to HF's), the per-route output
+norm applied BEFORE the top-k sum, the shared expert added before the post-FFN
+norm, `relu2`, no RoPE on global layers, interleaved (GPT-J) RoPE on sliding
+ones, the window counting the current token, `moe_routed_scaling_factor` as the
+routed scale, and pre-quantised experts stored `[E, out, in]`. vLLM's weight
+loader names the checkpoint's own modules (`attention_norm`, `post_attention_norm`,
+`post_attention_residual`, `ffn_norm`, `post_ffn_residual`), so the tensor roles
+are a witnessed mapping, not an inference.
+
+That closes the hypothesis this file previously carried as live: the semantics
+are not a guess. What remains is the one thing no local instrument can produce —
+a logit vector for a known `input_ids` from a working deployment. Everything else
+on the path is now measured.
+
 **Live hypothesis: the published semantics may not be the trained ones.** Every
 instrument in this tree implements the same reading of the architecture, so a
 wrong reading makes them all agree and all be wrong together. Three facts point
