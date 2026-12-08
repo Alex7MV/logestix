@@ -17,6 +17,10 @@
 #include "lsxstorage/roots.h"
 #include "lsxstorage/resolve.h"
 
+// The rank table and the codec gate live in lsxcommon: storage takes both as
+// parameters and has no hardware opinion, so the one place they meet is a test.
+#include "lsxcommon/hardware_target.h"
+
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -159,9 +163,48 @@ TEST_CASE("selection prefers the compressed profile the target can execute",
     CHECK(ampere->profile == "bf16");
 }
 
-TEST_CASE("no compatible profile is nullopt, never the first one on disk",
+TEST_CASE("both profiles are products: nvfp4 outranks int8-w8a16 where both "
+          "execute, and GA10x falls back to int8-w8a16",
           "[select][profile]") {
+    // medgemma-2-E4B-it is the row that made the rank question concrete: the
+    // SAME checkpoint ships as an nvfp4 artifact gated on sm_120 and an
+    // int8-w8a16 artifact gated on sm_87. The real rank table has to do two
+    // things at once:
+    //   * Blackwell, where both execute -> nvfp4: it is the profile the sm_120
+    //     tree's gates and perf rows were measured on, and it runs on the FP4
+    //     tensor cores;
+    //   * GA10x, which has no FP4 and no FP8 tensor core -> int8-w8a16, because
+    //     the capability mask excludes nvfp4 before the rank is consulted.
+    const uint64_t kNvfp4Mask = kF32 | kBF16 | kNvFp4;
+    const uint64_t kInt8Mask = kF32 | kBF16 | kI8Sym;
     TempDir root;
+    ScopedEnv env("LSX_ARTIFACT_ROOT", root.path().c_str());
+    MakeProfile(root.path(), "google", "medgemma-2-E4B-it", "nvfp4", kNvfp4Mask);
+    MakeProfile(root.path(), "google", "medgemma-2-E4B-it", "int8-w8a16",
+                kInt8Mask);
+
+    const auto &rank = lsxcommon::hw::CodecProfilePreference();
+    const auto sm120 = lsxcommon::hw::TargetFromComputeCapability(12, 0);
+    const auto on_blackwell = SelectProfile(
+        "google", "medgemma-2-E4B-it",
+        lsxcommon::hw::SupportedCodecs(sm120), rank);
+    REQUIRE(on_blackwell.has_value());
+    INFO("chosen on sm_120: " << on_blackwell->profile);
+    CHECK(on_blackwell->profile == "nvfp4");
+
+    const auto ampere = lsxcommon::hw::TargetFromComputeCapability(8, 7);
+    CHECK_FALSE(lsxcommon::hw::CheckCodecs(kNvfp4Mask, ampere).allowed);
+    CHECK(lsxcommon::hw::CheckCodecs(kInt8Mask, ampere).allowed);
+    const auto on_orin = SelectProfile(
+        "google", "medgemma-2-E4B-it",
+        lsxcommon::hw::SupportedCodecs(ampere), rank);
+    REQUIRE(on_orin.has_value());
+    INFO("chosen on sm_87: " << on_orin->profile);
+    CHECK(on_orin->profile == "int8-w8a16");
+}
+
+TEST_CASE("no compatible profile is nullopt, never the first one on disk",
+          "[select][profile]") {    TempDir root;
     ScopedEnv env("LSX_ARTIFACT_ROOT", root.path().c_str());
     MakeProfile(root.path(), "microsoft", "phi-4", "nvfp4",
                 kF32 | kBF16 | kNvFp4);

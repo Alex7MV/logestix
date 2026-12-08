@@ -317,3 +317,182 @@ anything:
 
 **Not run at capture time:** the label sweeps (`convert`/`inference`), per the
 ingestion protocol — this is a model-local change.
+
+## `int8-w8a16` on the Orin NX (2026-12-08)
+
+The sm_120 row above is unchanged. This section is the SECOND product of the same
+checkpoint: the profile GA10x executes, because `SupportedCodecs(sm_87)` is
+`f32|bf16|f16|i8` — no FP4 and no FP8 tensor core, so the nvfp4 artifact is
+refused here by the codec gate and that is the gate working, not a gap.
+
+Branch `feat/medgemma-2-e4b-int8-orin`. Design
+`docs/superpowers/specs/2026-12-07-medgemma-2-e4b-int8-orin-design.md`, plan
+`docs/superpowers/plans/2026-12-07-medgemma-2-e4b-int8-orin.md`.
+
+### What the board forced, before any gate ran
+
+**`int8q::QuantizeWeightToPlane` uploaded the whole tensor.**
+Measured on the first real conversion (exit 1, 11 s, host peak 6.09 GiB — well
+inside the design's 9.5 GiB ceiling, so the host budget was NOT the wall):
+
+```
+NvMapMemAllocInternalTagged: 1075072515 error 12          (ENOMEM)
+[error] IOError: int8 quantisation failed for
+        model.language_model.embed_tokens_per_layer.weight
+```
+
+The gemma-4 PLE table is `[262144, 10752]` BF16 = 5.62 GiB of source plus 2.81 GiB
+of codes plus scales in ONE `cudaMalloc` set, against a 15.29 GiB unified pool the
+page cache already shares ~6 GiB of. The tied head (1.25 GiB) would have gone
+through, so the failure would have looked like "the PLE table is special" instead
+of "the wrapper is one-shot".
+
+Fixed by `int8q::QuantizeWeightToPlaneBlocked` (256 MiB ceiling, `Int8BlockPlan`
+carrying the block count and the REALISED peak). The quantizer's arithmetic is per
+row (`scale[r] = max_abs(row r)/127`), so blocking is a memory knob and changes no
+bit — pinned by `test_int8_quant_blocked`: blocked output is bit-identical to
+one-shot, every scale included, at a one-row window.
+
+### Two more sites (found by auditing the class, not by a failing run)
+
+| site | asked | consequence |
+|---|---|---|
+| `post_per_layer_input_norm` lookup | `complete(ple_gate)` — the NVFP4 triple | the norm was never uploaded on an int8 tree, so the decode refused the FIRST layer with a bare `invalid argument` |
+| `VramTensorInfo.rows` (converter) | left 0 | an int8 plane bills one F32 scale per output row; the estimate under-billed by 1 879 040 x 4 = 7.2 MiB |
+
+The second one is small against 7.0 GiB and is recorded anyway, because it is the
+failure mode the struct's own comment names ("leave it 0 and the estimate cannot
+bill the scales"): a number the artifact never had. Both were found by grepping
+the defect class, after five rounds of finding them one at a time through failing
+runs.
+
+### Stage log
+
+| stage | state |
+|---|---|
+| 1 converter `--codec-profile` | `5d706f4d`, `test_forge_codec_profile` 122 assertions |
+| 2 converter int8 records | `bed3fcc2`, `test_gemma_dense_e4b_convert` 319 |
+| 3 bounded host staging | `6a3ce7b7`, 324 |
+| 2b blocked quantiser + build watchdog | `c025cae2`, `test_int8_quant_blocked` 539 |
+| 4 loader | `a6a33445`, `test_gemma_dense_e4b_loader` 383 / 7 cases |
+| 5 kernels | `a6a33445`, `test_gemma_dense_e4b_kernels` 1296 / 8 cases |
+| 6 dispatcher + model stage | `1ee5f9e7`, `test_gemma_dense_e4b_model` 146 assertions / 6 cases |
+| 7 REAL conversion on the board | artifact written (see below) |
+
+### One defect class, four sites
+
+Every defect found so far answers the WRONG question: "is there an NVFP4 handle"
+where the question was "are the weights resident". None of them fails to
+compile, and none is visible on an nvfp4 artifact — they only exist on a tree of
+another encoding.
+
+| site | asked | found by |
+|---|---|---|
+| `LoadGlobal` | required `global_nvfp4.arrow`, which an int8 tree never has | loader test |
+| layer completeness | "is the NVFP4 triple there" instead of "is either encoding resident" | loader test |
+| `RunGemmaDenseGeneration` entry | `pw.embed.d_packed` — so a fully loaded int8 tree was refused at startup with `embed/head/final-norm missing` | model-stage test |
+| `compute_ple` | `ple.embed.d_packed` / `ple.model_proj.d_packed` — the packed PLE table is the tensor this profile exists for (5.25 GiB in BF16) | model-stage test |
+
+The third and fourth are the ones that matter as evidence: the GATHERS
+(`GatherEmbed`, `SampleNext`, the PLE gather) already dispatched on
+`embed_dense.valid()`, so the gate disagreed with the code it was guarding. That
+is invisible to a unit test of either half.
+
+A fifth, structural: the stored planes needed their own arena, since
+`RunUploadJobs` allocates one per call and two planes cannot share an owner
+without the second `Free()` releasing the first.
+
+### Task 7: the real conversion (2026-12-08)
+
+```
+tree      7 517 314 491 bytes  = 7.00 GiB   (arithmetic from the checkpoint
+                                             header predicted 7.00 GiB)
+planes    45 files, footer_ok=45, deep audit 191 MiB, problems=0
+mask      declared 10, actual 10
+sha256    d77918784cc400e724f2ae3a28002f9b6ea371dfa5c472bfb37d471b21a43244
+artifact.fb 6184 bytes
+layers    42, pinned records 1010, vision 1411 stripped, dead KV-shared 54
+```
+
+**mask is 10 (bf16|int8), not 11.** `DeclaredPlanes(int8-w8a16, kDense)` publishes
+`f32|bf16|int8` because that table serves every dense family, but THIS family
+stores its norms and `layer_scalar` as BF16 and its `.scale` companions are
+companions (a `.scale` suffix establishes no codec bit — `IsCompanionName`), so no
+F32 record exists in the tree. The emitter's check is one-directional
+(`scan ⊆ promised`), which is why it passed; the manifest records the MEASURED
+mask, and `--verify` reports `declared_mask=10 actual_mask=10`.
+
+### The conversion is MEMORY-PRESSURE FLAKY, and the probes say why
+
+The first six attempts failed with `int8 quantisation failed for
+embed_tokens_per_layer.weight`; the seventh succeeded. Same binary, same input.
+Evidence gathered before touching code (three standalone nvcc probes):
+
+* The failing request was 170.6 MiB with **7 675 MiB of device memory free**, from
+  block 0 of a 256 MiB-ceiling block plan. `CmaFree` was 13.9 MiB of a 256 MiB
+  `CmaTotal`, which looked like the answer — and is NOT: a probe allocated 8 MiB
+  through 1 GiB successfully, including 170 MiB while holding 5.25 GiB of host
+  memory. `cudaMalloc` here does not come out of CMA.
+* A second probe reproduced the converter's exact order (host buffer first, then
+  the same three `cudaMalloc` sizes) and **succeeded cold, warm, with and without
+  the host buffer**. So the allocation sizes and the order are both innocent.
+* What differs between a run that fails and one that succeeds is the state of the
+  PAGE CACHE: the checkpoint is 15.99 GB, the board has 15.29 GiB of unified
+  memory, and every tensor read pulls file pages in. With the cache warm from a
+  previous attempt, the 5.25 GiB host copy of the PLE table plus its 2.62 GiB of
+  accumulated codes sit beside ~10 GiB of cached file pages.
+
+This is a real defect and it is NOT yet fixed: the run depends on ambient cache
+state, so "it worked" is not a reproducible claim. The fix recorded for the next
+session is the one the plan already names as contingency — read the tensor in row
+blocks from the shard (5.25 GiB host -> a block window) instead of materialising
+the whole tensor, which removes the host copy entirely.
+
+### Task 8: the gates on real weights (2026-12-08)
+
+All on the Orin NX, artifact `int8-w8a16`, goldens read through the historical
+un-suffixed file (logged by every gate as `profile 'int8-w8a16', no
+profile-specific file: using the historical golden`):
+
+| gate | result |
+|---|---|
+| SelfCheck | **PASS**, `The capital of France is **Paris**.`, top-1 818, 3 cycles bit-exact, `logits_hash=34e0ac94296b2fdb` |
+| tool round-trip | **PASS**, `get_weather{"city":"Paris"}` |
+| FSI | **3/3** |
+| CODE | **3/3** |
+| MCP | **3/3**, `exact=true` on all three payloads |
+| DET | **2/3**, DET-02 `expected='CATASTROPHIC' extracted='CRITICAL'`, `deterministic=true` |
+
+The int8 hash is NOT the nvfp4 one (`64ba77f179be0934`), and must not be: another
+profile and another device. DET-02 is the same cell the nvfp4 row records — the
+SOURCE prefers `CRITICAL` where the prompt template says `CATASTROPHIC` (+0.750
+logits at the fork), both words satisfy the stated C..C constraint, and the engine
+reproduces the source. Source parity, recorded debt, golden never rewritten.
+
+### The load defect this stage exposed (fixed here, not papered over)
+
+`LoadGemmaDensePinnedWeights` never called `ReleaseFilePages`, which the three
+int8 profiles that already ship on this hardware (granite-switch, qwen, phi) all
+do. On a Jetson the device pool and the page cache are the SAME physical memory,
+so a loader that mmaps a 7.00 GiB artifact and then cudaMallocs its weights asks
+for the tree twice. Measured failure, with the diagnostic that made it findable:
+
+    arena alloc failed: out of memory requesting 90561536 B with 7577350144 B free
+
+90.5 MiB refused against 7.06 GiB "free" is not a size problem — it is the pool
+the allocator can actually reach. Two fixes, both mirroring granite-switch:
+
+* `ReleaseFilePages(pinned_dir / "global.arrow")` after the three global tables
+  are uploaded (that file is 2.63 GiB of codes plus its source).
+* per layer, the Arrow views are SCOPED so the mapping dies before
+  `ReleaseFilePages(path)` — releasing pages a live view still reads would simply
+  fault them back in, which is why granite-switch writes the scope and says so.
+
+Why four green synthetic stages missed it: the fixture tree is 281 KB. "Asking
+for the artifact twice" is free at that size and fatal at 7.00 GiB against a
+15.29 GiB pool.
+
+Also fixed: both `RunUploadJobs` call sites passed `nullptr` for the error sink,
+discarding the message the helper already builds ("requesting N B with M B free
+of T"). The information existed and the log did not show it — that cost a probe
+cycle.

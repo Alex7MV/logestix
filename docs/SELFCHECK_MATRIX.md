@@ -138,6 +138,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | **gemma-4-31b-it** | PASS | **2/3** (FSI-01) | 3/3 | 3/3 | — |
 | **gemma-4-12b-it** | PASS (x3, `31d7a1672d89ccdc`) | **2/3** (FSI-02) | 3/3 | 3/3 | 3/3 |
 | **medgemma-2-e4b-it** | PASS (x3, `64ba77f179be0934`) | 3/3 | 3/3 | **2/3** (DET-02) | 3/3 |
+| **medgemma-2-e4b-it** **`int8-w8a16`** (Orin NX) | PASS (x3, `34e0ac94296b2fdb`) | 3/3 | 3/3 | **2/3** (DET-02) | 3/3 (exact) |
 | **medgemma-2-26b-a4b-it** | PASS (x3, `603e69a5ecf42d05`, framed) | **2/3** (FSI-02) | 3/3 | 3/3 | 3/3 (exact) |
 | **mellum2-12b-a2.5b-thinking** | PASS (x3, `6554bd3ed7f0d227`) | 3/3 | 3/3 | 3/3 | 3/3 |
 | granite-4.2-30b | PASS | 3/3 | 3/3 | 3/3 | — |
@@ -347,6 +348,13 @@ one in a ctest summary, which is why the debt rows are called out below.
   `CATASTROPHIC` (capture logged the disagreement); source and converted agree
   3/3 deterministically, so this is a source/prompt mismatch, not a 4-bit flip.
   See `docs/OPEN_TASKS.md` §R10.
+- **medgemma-2-e4b-it DET-TEST-02 is the same cell on BOTH profiles.** The `int8-w8a16`
+  row (Orin NX, `34e0ac94296b2fdb`) reproduces what the nvfp4 row records:
+  `CRITICAL` where the template says `CATASTROPHIC`, deterministic across 3 runs.
+  The fork is a source preference (+0.750 logits), both words satisfy the prompt's
+  own "begins and ends with C" constraint, and the golden was not rewritten. Two
+  profiles on two devices answering the same way is evidence about the SOURCE, not
+  about the encoding.
 - The Pro FSI-02 red is an instruction-following deviation, not a
   numeric one: the prompt requires the symbolic form
   `Balance_Alpha=(((100000000*Rate_A)-Slip_A)*Rate_B-Slip_B)*Rate_C-Slip_C`,

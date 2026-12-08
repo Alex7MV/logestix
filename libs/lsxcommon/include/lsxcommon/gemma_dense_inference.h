@@ -99,6 +99,28 @@ cudaError_t RunGemmaDenseEmbedGatherNvfp4(cudaStream_t stream,
                                           int seq, int vocab, int hidden,
                                           float embed_scale);
 
+// ── `int8-w8a16` gathers ────────────────────────────────────────────────────
+//
+// The same two gathers as the NVFP4 entries above, over per-channel symmetric
+// int8 codes and one F32 scale per OUTPUT ROW (lsxcommon/int8_quant.h). One entry
+// serves both tables: the tied head is the `width == hidden` case and the packed
+// PLE table is the `width == layers*ple` case. The multiplier is an ARGUMENT
+// because the two tables' multipliers must never converge — bf16(sqrt(256)) = 16.0
+// against bf16(sqrt(2560)) = 50.5 at the real geometry.
+cudaError_t RunGemmaDenseEmbedGatherInt8(cudaStream_t stream,
+                                         const std::int8_t *codes,
+                                         const float *row_scale,
+                                         const std::int32_t *ids, __half *out,
+                                         int seq, int width, float embed_scale);
+
+// Alias of the entry above, with the PLE naming so the call site reads as the
+// mechanism it is. `total` is layers * ple_dim.
+cudaError_t RunGemmaDensePleGatherInt8(cudaStream_t stream,
+                                       const std::int8_t *codes,
+                                       const float *row_scale,
+                                       const std::int32_t *ids, __half *out,
+                                       int seq, int total, float embed_scale);
+
 // ── Per-Layer Embeddings (gemma-4 "E4B" variant) ────────────────────────────
 // Stage 1: the token-identity component. Gathers @p seq rows out of the PACKED
 // NVFP4 [vocab_ple, layers * ple_dim] table and scales them by its OWN
@@ -141,6 +163,17 @@ cudaError_t RunGemmaDenseLogitsArgmax(cudaStream_t stream,
                                       int vocab, int hidden, float cap,
                                       std::int32_t *d_argmax, float *d_maxlogit,
                                       float *d_logits, __half *d_logits_h);
+
+// The `int8-w8a16` twin of the entry above. Only the GEMV differs: the softcap
+// and the two-phase argmax are the SAME code (one shared tail), so the profile
+// cannot drift the post-GEMV contract. Same workspace contract as the NVFP4 entry.
+cudaError_t RunGemmaDenseLogitsArgmaxInt8(cudaStream_t stream,
+                                          const std::int8_t *codes,
+                                          const float *row_scale, const __half *x,
+                                          int vocab, int hidden, float cap,
+                                          std::int32_t *d_argmax,
+                                          float *d_maxlogit, float *d_logits,
+                                          __half *d_logits_h);
 
 // ── Generation ──────────────────────────────────────────────────────────────
 struct GemmaDenseGenerationResult {

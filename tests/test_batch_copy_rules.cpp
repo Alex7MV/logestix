@@ -18,6 +18,7 @@
 #include <vector>
 
 using lsxcommon::BatchCopyOp;
+using lsxcommon::BatchCopyOrder;
 using lsxcommon::ValidateBatch;
 
 namespace {
@@ -34,10 +35,10 @@ TEST_CASE("batch_copy: an empty batch and a zero-byte op are accepted",
     // The degenerate shapes a caller hits on the first token. A zero-length copy
     // is a legal copy of nothing, and a caller that builds a batch per slot will
     // produce one the moment a slot is empty.
-    CHECK(ValidateBatch(nullptr, 0, cudaMemcpySrcAccessOrderStream, false).empty());
+    CHECK(ValidateBatch(nullptr, 0, BatchCopyOrder::kStream, false).empty());
 
     const BatchCopyOp one{At(0), At(1024), 0};
-    CHECK(ValidateBatch(&one, 1, cudaMemcpySrcAccessOrderStream, false).empty());
+    CHECK(ValidateBatch(&one, 1, BatchCopyOrder::kStream, false).empty());
 
     // A zero-byte op mixed into a non-empty batch is still just a copy of
     // nothing; it must not be treated as "no op" (that would let a caller think
@@ -45,7 +46,7 @@ TEST_CASE("batch_copy: an empty batch and a zero-byte op are accepted",
     const BatchCopyOp ops[3] = {{At(0), At(1024), 64},
                                 {At(2048), At(3072), 0},
                                 {At(4096), At(5120), 64}};
-    CHECK(ValidateBatch(ops, 3, cudaMemcpySrcAccessOrderStream, false).empty());
+    CHECK(ValidateBatch(ops, 3, BatchCopyOrder::kStream, false).empty());
 }
 
 TEST_CASE("batch_copy: overlapping source ranges are rejected",
@@ -55,7 +56,7 @@ TEST_CASE("batch_copy: overlapping source ranges are rejected",
     const BatchCopyOp ops[2] = {{At(0), At(4096), 256},
                                 {At(2048), At(4224), 256}};
     const std::string why =
-        ValidateBatch(ops, 2, cudaMemcpySrcAccessOrderStream, false);
+        ValidateBatch(ops, 2, BatchCopyOrder::kStream, false);
     REQUIRE_FALSE(why.empty());
     // The message must name the offenders: "a batch is invalid" sends the
     // operator to a disassembler.
@@ -69,7 +70,7 @@ TEST_CASE("batch_copy: overlapping destination ranges are rejected",
     const BatchCopyOp ops[2] = {{At(0), At(4096), 256},
                                 {At(64), At(8192), 256}};
     const std::string why =
-        ValidateBatch(ops, 2, cudaMemcpySrcAccessOrderStream, false);
+        ValidateBatch(ops, 2, BatchCopyOrder::kStream, false);
     REQUIRE_FALSE(why.empty());
     CHECK(why.find("destination") != std::string::npos);
 }
@@ -81,7 +82,7 @@ TEST_CASE("batch_copy: a destination that overlaps another op's source is reject
     const BatchCopyOp ops[2] = {{At(4096), At(0), 256},
                                 {At(8192), At(4096), 256}};
     const std::string why =
-        ValidateBatch(ops, 2, cudaMemcpySrcAccessOrderStream, false);
+        ValidateBatch(ops, 2, BatchCopyOrder::kStream, false);
     REQUIRE_FALSE(why.empty());
     CHECK(why.find("source") != std::string::npos);
     CHECK(why.find("destination") != std::string::npos);
@@ -93,12 +94,12 @@ TEST_CASE("batch_copy: adjacent (touching but disjoint) ranges are independent",
     // the most common contiguous-slot layout in the tree.
     const BatchCopyOp ops[2] = {{At(4096), At(0), 256},
                                 {At(8192), At(256), 256}};
-    CHECK(ValidateBatch(ops, 2, cudaMemcpySrcAccessOrderStream, false).empty());
+    CHECK(ValidateBatch(ops, 2, BatchCopyOrder::kStream, false).empty());
 
     // The same adjacency on the destination side.
     const BatchCopyOp dst_adj[2] = {{At(4096), At(0), 256},
                                     {At(8192), At(256), 256}};
-    CHECK(ValidateBatch(dst_adj, 2, cudaMemcpySrcAccessOrderStream, false)
+    CHECK(ValidateBatch(dst_adj, 2, BatchCopyOrder::kStream, false)
               .empty());
 }
 
@@ -111,13 +112,13 @@ TEST_CASE("batch_copy: Any is rejected on the bit-exact path",
     // unpinned reads.
     const BatchCopyOp ops[1] = {{At(4096), At(0), 256}};
     const std::string why =
-        ValidateBatch(ops, 1, cudaMemcpySrcAccessOrderAny, false);
+        ValidateBatch(ops, 1, BatchCopyOrder::kAny, false);
     REQUIRE_FALSE(why.empty());
     CHECK(why.find("Any") != std::string::npos);
 
     // ... and it stays rejected inside capture too, so a caller cannot reach it
     // by wrapping the same batch in a graph.
-    CHECK_FALSE(ValidateBatch(ops, 1, cudaMemcpySrcAccessOrderAny, true).empty());
+    CHECK_FALSE(ValidateBatch(ops, 1, BatchCopyOrder::kAny, true).empty());
 }
 
 TEST_CASE("batch_copy: DuringApiCall is rejected inside a capture region",
@@ -128,24 +129,24 @@ TEST_CASE("batch_copy: DuringApiCall is rejected inside a capture region",
     // has no meaning at replay. Outside capture it is legitimate and fast (it
     // removes the need to synchronize afterwards).
     const BatchCopyOp ops[1] = {{At(4096), At(0), 256}};
-    CHECK(ValidateBatch(ops, 1, cudaMemcpySrcAccessOrderDuringApiCall, false)
+    CHECK(ValidateBatch(ops, 1, BatchCopyOrder::kDuringApiCall, false)
               .empty());
 
     const std::string why =
-        ValidateBatch(ops, 1, cudaMemcpySrcAccessOrderDuringApiCall, true);
+        ValidateBatch(ops, 1, BatchCopyOrder::kDuringApiCall, true);
     REQUIRE_FALSE(why.empty());
     CHECK(why.find("capture") != std::string::npos);
 
     // Stream is the only order that survives capture, and it must stay legal
     // there or the facade would have no capturable mode at all.
-    CHECK(ValidateBatch(ops, 1, cudaMemcpySrcAccessOrderStream, true).empty());
+    CHECK(ValidateBatch(ops, 1, BatchCopyOrder::kStream, true).empty());
 }
 
 TEST_CASE("batch_copy: an invalid access order is rejected",
           "[batch_copy][rules]") {
     const BatchCopyOp ops[1] = {{At(4096), At(0), 256}};
     CHECK_FALSE(
-        ValidateBatch(ops, 1, cudaMemcpySrcAccessOrderInvalid, false).empty());
+        ValidateBatch(ops, 1, BatchCopyOrder::kInvalid, false).empty());
 }
 
 TEST_CASE("batch_copy: a null pointer with a non-zero size is rejected",
@@ -155,17 +156,17 @@ TEST_CASE("batch_copy: a null pointer with a non-zero size is rejected",
     // op index, which the API's error code cannot.
     const BatchCopyOp bad_dst[1] = {{nullptr, At(0), 64}};
     const std::string dst_why =
-        ValidateBatch(bad_dst, 1, cudaMemcpySrcAccessOrderStream, false);
+        ValidateBatch(bad_dst, 1, BatchCopyOrder::kStream, false);
     REQUIRE_FALSE(dst_why.empty());
     CHECK(dst_why.find("0") != std::string::npos);
 
     const BatchCopyOp bad_src[1] = {{At(0), nullptr, 64}};
     CHECK_FALSE(
-        ValidateBatch(bad_src, 1, cudaMemcpySrcAccessOrderStream, false)
+        ValidateBatch(bad_src, 1, BatchCopyOrder::kStream, false)
             .empty());
 
     // A null pointer with zero bytes copies nothing, so it is not a defect.
     const BatchCopyOp null_zero[1] = {{nullptr, nullptr, 0}};
-    CHECK(ValidateBatch(null_zero, 1, cudaMemcpySrcAccessOrderStream, false)
+    CHECK(ValidateBatch(null_zero, 1, BatchCopyOrder::kStream, false)
               .empty());
 }

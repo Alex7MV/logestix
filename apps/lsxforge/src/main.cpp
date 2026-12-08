@@ -1553,9 +1553,14 @@ int main(int argc, char* argv[]) {
         lsxcommon::gemma_dense::GemmaDenseConvertOptions gd_opts;
         if (const auto ident = lsxforge::ModelIdentityFor(input_path))
             gd_opts.residual_plane = ident->convert_residual_plane;
+        // The profile is the one resolved and validated above (`kDefault`
+        // resolves to nvfp4, so a flagless run is unchanged). One converter
+        // writes both products of the row; `bf16` was refused before this point.
+        gd_opts.profile = codec_profile;
         lsxcommon::log::info(absl::StrFormat(
-            "Gemma-4 dense pipeline (logestix-gemma-dense layout), residual "
-            "plane: %s",
+            "Gemma-4 dense pipeline (logestix-gemma-dense layout), profile: %s, "
+            "residual plane: %s",
+            lsxforge::CodecProfileName(codec_profile),
             gd_opts.residual_plane ? "attn+mlp" : "none (4-bit only)"));
         auto st = lsxcommon::gemma_dense::ConvertGemmaDenseModel(
             input_path, output_path, gd_opts);

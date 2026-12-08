@@ -19,6 +19,7 @@
 #include <vector>
 
 using lsxcommon::BatchCopyOp;
+using lsxcommon::BatchCopyOrder;
 using lsxcommon::RunBatchCopy;
 using lsxcommon::ValidateBatch;
 
@@ -67,7 +68,7 @@ std::vector<size_t> SizesFor(const char *name)
 
 // Builds both arms from the same host bytes and compares every destination
 // against the sequential result, byte for byte.
-void RunCase(const char *name, cudaMemcpySrcAccessOrder order, bool in_capture)
+void RunCase(const char *name, BatchCopyOrder order, bool in_capture)
 {
     const auto sizes = SizesFor(name);
     Fixture f;
@@ -160,7 +161,7 @@ TEST_CASE("batch_copy: every size class is byte-identical to sequential",
           "[batch_copy][device]") {
     for (const char *name : {"empty", "one", "page", "misaligned", "mixed",
                              "even"})
-        RunCase(name, cudaMemcpySrcAccessOrderStream, false);
+        RunCase(name, BatchCopyOrder::kStream, false);
 }
 
 TEST_CASE("batch_copy: the attribute machinery does not alter data",
@@ -169,8 +170,8 @@ TEST_CASE("batch_copy: the attribute machinery does not alter data",
     // attributes reached the data at all, these would diverge from sequential —
     // and from each other.
     for (const char *name : {"misaligned", "mixed"}) {
-        RunCase(name, cudaMemcpySrcAccessOrderStream, false);
-        RunCase(name, cudaMemcpySrcAccessOrderDuringApiCall, false);
+        RunCase(name, BatchCopyOrder::kStream, false);
+        RunCase(name, BatchCopyOrder::kDuringApiCall, false);
     }
 }
 
@@ -180,7 +181,7 @@ TEST_CASE("batch_copy: a captured batch replays byte-identically",
     // stream capture only (there is no batched-memcpy graph node). Stream is the
     // only order the facade permits here, and probe P6 measured that it is
     // accepted while DuringApiCall is not.
-    RunCase("mixed", cudaMemcpySrcAccessOrderStream, true);
+    RunCase("mixed", BatchCopyOrder::kStream, true);
 }
 
 TEST_CASE("batch_copy: host-to-device batches are byte-identical too",
@@ -214,10 +215,10 @@ TEST_CASE("batch_copy: host-to-device batches are byte-identical too",
     }
 
     REQUIRE(lsxcommon::ValidateBatch(ops.data(), n_ops,
-                                     cudaMemcpySrcAccessOrderStream, false)
+                                     BatchCopyOrder::kStream, false)
                 .empty());
     REQUIRE(RunBatchCopy(stream, ops.data(), n_ops,
-                         cudaMemcpySrcAccessOrderStream) == cudaSuccess);
+                         BatchCopyOrder::kStream) == cudaSuccess);
     for (int i = 0; i < n_ops; ++i)
         REQUIRE(cudaMemcpyAsync(dst_seq[i], srcs[i], sizes[i],
                                 cudaMemcpyHostToDevice, stream) == cudaSuccess);
@@ -240,7 +241,7 @@ TEST_CASE("batch_copy: host-to-device batches are byte-identical too",
     for (int i = 0; i < n_ops; ++i)
         REQUIRE(cudaMemset(dst_batch[i], 0x5A, sizes[i]) == cudaSuccess);
     REQUIRE(RunBatchCopy(stream, ops.data(), n_ops,
-                         cudaMemcpySrcAccessOrderDuringApiCall) == cudaSuccess);
+                         BatchCopyOrder::kDuringApiCall) == cudaSuccess);
     REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
     for (int i = 0; i < n_ops; ++i) {
         std::vector<uint8_t> got(sizes[i]);
@@ -279,10 +280,10 @@ TEST_CASE("batch_copy: a batch larger than the inline buffer is still exact",
     }
     REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
     REQUIRE(lsxcommon::ValidateBatch(ops.data(), n_ops,
-                                     cudaMemcpySrcAccessOrderStream, false)
+                                     BatchCopyOrder::kStream, false)
                 .empty());
     REQUIRE(RunBatchCopy(stream, ops.data(), n_ops,
-                         cudaMemcpySrcAccessOrderStream) == cudaSuccess);
+                         BatchCopyOrder::kStream) == cudaSuccess);
     REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
 
     for (int i = 0; i < n_ops; ++i) {
@@ -329,7 +330,7 @@ TEST_CASE("batch_copy: a batch is not slower than the sequential loop it replace
     // Warm both paths.
     for (int i = 0; i < 5; ++i) {
         REQUIRE(RunBatchCopy(stream, ops.data(), n_ops,
-                             cudaMemcpySrcAccessOrderStream) == cudaSuccess);
+                             BatchCopyOrder::kStream) == cudaSuccess);
         for (int k = 0; k < n_ops; ++k)
             REQUIRE(cudaMemcpyAsync(dst[k], host[k].data(), bytes,
                                     cudaMemcpyHostToDevice, stream) ==
@@ -340,7 +341,7 @@ TEST_CASE("batch_copy: a batch is not slower than the sequential loop it replace
     REQUIRE(cudaEventRecord(a, stream) == cudaSuccess);
     for (int i = 0; i < iters; ++i)
         REQUIRE(RunBatchCopy(stream, ops.data(), n_ops,
-                             cudaMemcpySrcAccessOrderStream) == cudaSuccess);
+                             BatchCopyOrder::kStream) == cudaSuccess);
     REQUIRE(cudaEventRecord(b, stream) == cudaSuccess);
     REQUIRE(cudaEventSynchronize(b) == cudaSuccess);
     float batch_ms = 0.f;
@@ -362,7 +363,7 @@ TEST_CASE("batch_copy: a batch is not slower than the sequential loop it replace
     // it removes the need to synchronize afterwards; `Any` is excluded from the
     // bit-exact paths on principle (unpinned read) and is measured only to show
     // what forgoing it costs.
-    auto time_batch = [&](cudaMemcpySrcAccessOrder order) {
+    auto time_batch = [&](BatchCopyOrder order) {
       float ms = 0.f;
       REQUIRE(cudaEventRecord(a, stream) == cudaSuccess);
       for (int i = 0; i < iters; ++i)
@@ -372,7 +373,7 @@ TEST_CASE("batch_copy: a batch is not slower than the sequential loop it replace
       REQUIRE(cudaEventElapsedTime(&ms, a, b) == cudaSuccess);
       return ms / iters;
     };
-    const float during = time_batch(cudaMemcpySrcAccessOrderDuringApiCall);
+    const float during = time_batch(BatchCopyOrder::kDuringApiCall);
 
     // `Any` is deliberately NOT timed: the facade refuses it, so there is no
     // path to measure. That refusal is the design (an unpinned read), and the
@@ -401,7 +402,7 @@ TEST_CASE("batch_copy: a batch is not slower than the sequential loop it replace
       for (int i = 0; i < iters; ++i) {
         if (batched) {
           REQUIRE(RunBatchCopy(stream, dops.data(), n_ops,
-                               cudaMemcpySrcAccessOrderStream) == cudaSuccess);
+                               BatchCopyOrder::kStream) == cudaSuccess);
         } else {
           for (int k = 0; k < n_ops; ++k)
             REQUIRE(cudaMemcpyAsync(dst[k], dsrc[k], bytes,
@@ -439,27 +440,27 @@ TEST_CASE("batch_copy: the facade refuses what it cannot do", "[batch_copy][devi
 
     // No stream: the API rejects the legacy default stream, so the facade does
     // too, with the same error rather than a downstream surprise.
-    CHECK(RunBatchCopy(nullptr, one, 1, cudaMemcpySrcAccessOrderStream) ==
+    CHECK(RunBatchCopy(nullptr, one, 1, BatchCopyOrder::kStream) ==
           cudaErrorInvalidValue);
 
     // Any: forbidden on the bit-exact path.
-    CHECK(RunBatchCopy(stream, one, 1, cudaMemcpySrcAccessOrderAny) ==
+    CHECK(RunBatchCopy(stream, one, 1, BatchCopyOrder::kAny) ==
           cudaErrorInvalidValue);
 
     // DuringApiCall inside capture.
-    CHECK(RunBatchCopy(stream, one, 1, cudaMemcpySrcAccessOrderDuringApiCall,
+    CHECK(RunBatchCopy(stream, one, 1, BatchCopyOrder::kDuringApiCall,
                        true) == cudaErrorInvalidValue);
 
     // A dependent batch: op 1 reads what op 0 writes.
     const BatchCopyOp dependent[2] = {{b, a, 128}, {a, b, 128}};
-    CHECK(RunBatchCopy(stream, dependent, 2, cudaMemcpySrcAccessOrderStream) ==
+    CHECK(RunBatchCopy(stream, dependent, 2, BatchCopyOrder::kStream) ==
           cudaErrorInvalidValue);
-    CHECK_FALSE(ValidateBatch(dependent, 2, cudaMemcpySrcAccessOrderStream, false)
+    CHECK_FALSE(ValidateBatch(dependent, 2, BatchCopyOrder::kStream, false)
                     .empty());
 
     // The refusals above must not have issued anything: the stream is still
     // usable and a legal batch succeeds on it.
-    CHECK(RunBatchCopy(stream, one, 1, cudaMemcpySrcAccessOrderStream) ==
+    CHECK(RunBatchCopy(stream, one, 1, BatchCopyOrder::kStream) ==
           cudaSuccess);
     CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
 
@@ -474,7 +475,7 @@ TEST_CASE("batch_copy: an empty batch is a successful no-op", "[batch_copy][devi
             cudaSuccess);
     // The first-token shape: a caller that builds a batch per slot produces one
     // with zero ops. It must not be an error.
-    CHECK(RunBatchCopy(stream, nullptr, 0, cudaMemcpySrcAccessOrderStream) ==
+    CHECK(RunBatchCopy(stream, nullptr, 0, BatchCopyOrder::kStream) ==
           cudaSuccess);
     CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
     REQUIRE(cudaStreamDestroy(stream) == cudaSuccess);

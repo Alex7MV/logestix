@@ -229,7 +229,14 @@ with message: model alice-foundation-80b-a3b -> …/models/yandex/AliceAI-Founda
 
 and stops on the first absent row (alphabetical by row order). Nothing in an
 ingestion diff can change this: the failing rows' `vault` blocks are untouched,
-and the check fails identically on `main` with the same store. It is recorded here
+and the check fails identically on `main` with the same store.
+
+Re-measured 2026-12-08 (same board, while gating the medgemma-2-e4b-it int8 row):
+4 org dirs (`Qwen`, `google`, `ibm-granite`, `nvidia`), **5 of 54 rows** with a
+source directory, 49 absent. Same assertion, same first row. Confirmed on `main`
+too — there it is WORSE (3 failures) only because the checked-out binary and the
+manifests disagree, which is the expected skew and not a second defect. The other
+11 cases in that file pass, including every compiled-table-vs-manifest check. It is recorded here
 rather than "fixed" because the fix is a decision, not a patch:
 
 - **treat an absent row as SKIP-per-row and require a minimum checked count**

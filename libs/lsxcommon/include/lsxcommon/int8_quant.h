@@ -71,6 +71,75 @@ cudaError_t RunInt8QuantizePerChannel(cudaStream_t stream, const void *src,
                                       int rows, int cols, LxDtype src_dtype,
                                       Int8Plane out);
 
+// ── Row-blocked conversion: a bounded DEVICE window ────────────────────────
+//
+// The arithmetic above is PER ROW, so rows are independent and a tensor can be
+// quantized in row blocks without changing a single output bit. That matters
+// because the one-shot path uploads the whole tensor: the gemma-4 PLE table is
+// [262144, 10752] BF16 = 5.62 GiB, plus 2.81 GiB of codes, in one call — which
+// on a Jetson Orin NX 16 GB (a 15.29 GiB pool the page cache already shares)
+// fails as `cudaMalloc` ENOMEM (measured 2026-12-08, NvMapMemAllocInternalTagged
+// error 12). The window is a MEMORY knob only; `tests/test_int8_quant.cu` pins
+// that blocked output is bit-identical to one-shot, scales included, so a
+// caller can size it down until it fits and change no number.
+struct Int8BlockPlan {
+    // Ceiling on the device bytes ONE block may hold (source + codes + scales).
+    // 0 selects a default (256 MiB), which fits even the smallest board here
+    // with room for the decode arena beside it.
+    int64_t max_block_bytes = 0;
+    // Filled in by the call: how many blocks ran, and the largest window any of
+    // them actually held. Reported so a conversion log can state the realised
+    // number instead of the requested ceiling.
+    int blocks_used = 0;
+    int64_t peak_device_bytes = 0;
+};
+
+// Converter-side, row-blocked: reads a 2-D weight of @p dtype, quantizes it in
+// blocks sized to @p plan, and appends the codes to @p q and the per-row scales
+// (fp32, host byte order) to @p scale_f32. Returns false on a malformed shape,
+// an unsupported dtype, or a block that cannot make progress (a single row
+// larger than the ceiling — the caller's budget is then too small to honour, and
+// silently exceeding it is the failure this exists to prevent).
+bool QuantizeWeightToPlaneBlocked(const uint8_t *raw_data, int64_t numel,
+                                  const std::string &dtype,
+                                  const std::vector<int64_t> &shape,
+                                  Int8BlockPlan &plan, std::vector<uint8_t> &q,
+                                  std::vector<uint8_t> &scale_f32);
+
+// ── Streaming a source that does not fit in host memory ────────────────────
+//
+// The three entries above take the WHOLE tensor in host memory. On a board whose
+// page cache and device pool are one physical memory that is the dominant cost:
+// the packed PLE table of gemma-4 E4B is 5.25 GiB of BF16 source, and holding it
+// beside the 2.62 GiB of codes it becomes measured 9.69 GiB peak RSS for one
+// conversion — over the 15.29 GiB pool's comfortable margin, and the reason that
+// conversion failed six times and succeeded on the seventh at identical input.
+//
+// These three let a caller that OWNS the source plumbing read the tensor one row
+// block at a time and hand each block over. The quantiser stays a pure function
+// of host bytes — no file I/O enters this TU — and the arithmetic is identical
+// because every scale is derived from ONE row and is therefore independent of how
+// the rows are grouped. `tests/test_int8_quant_blocked.cpp` pins that identity.
+
+// Bytes one source row occupies. False for a dtype this profile does not accept.
+bool Int8SourceRowBytes(int64_t cols, const std::string &dtype,
+                        int64_t *row_bytes);
+
+// Rows one block may hold under `max_block_bytes` (source + codes + scales, the
+// same accounting QuantizeWeightToPlaneBlocked uses). 0 when not even one row
+// fits, which a caller must treat as a refusal rather than as "keep going".
+int64_t Int8BlockRows(int64_t cols, const std::string &dtype,
+                      int64_t max_block_bytes);
+
+// Quantizes one block the CALLER already read: rows [first, first+n) of a
+// [rows, cols] tensor, `n * cols` elements of `dtype`. Appends to @p q and
+// @p scale_f32 exactly as the whole-tensor entry would, so a caller may loop and
+// concatenate.
+bool QuantizeRowBlockToPlane(const uint8_t *raw_block, int64_t n_rows,
+                             int64_t cols, const std::string &dtype,
+                             std::vector<uint8_t> &q,
+                             std::vector<uint8_t> &scale_f32);
+
 // Bound on |dequant(q) - w| for a row whose maximum absolute weight is
 // `max_abs_per_channel`: half a quantisation step plus one ulp of the f32
 // dequant multiply, i.e. max_abs_per_channel * (1/254 + 2^-23). The exact

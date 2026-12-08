@@ -2775,6 +2775,11 @@ target_include_directories(test_gemma_dense_e4b_model PRIVATE
     "${LSX_MANIFEST_GENERATED_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}"
 )
+# The model stage converts its own synthetic checkpoint in-tree and decodes it,
+# so it needs the shared tokenizer fixture (test_gemma_dense_e4b_convert has the
+# same define for the same reason).
+target_compile_definitions(test_gemma_dense_e4b_model PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 target_link_libraries(test_gemma_dense_e4b_model PRIVATE lsxcommon Catch2::Catch2WithMain)
 
 lsx_copy_arrow_dlls(test_gemma_dense_e4b_model)
@@ -3517,7 +3522,20 @@ lsx_add_test(NAME test_index_codec_rule LABEL fast LINK lsxstorage)
 # ── Target-aware profile selection (design §2.7, invariant I4) ─────────────
 # With one profile per model the choice was directory-iteration order; with two
 # it decides which artifact loads. Host-only: the capability arrives as a mask.
-lsx_add_test(NAME test_storage_select_profile LABEL fast LINK lsxstorage)
+# The codec gate and the rank table live in lsxcommon and storage takes both as
+# parameters, so this test links both: it is the one place they meet.
+lsx_add_test(NAME test_storage_select_profile LABEL fast
+    LINK lsxstorage lsxcommon)
+
+# Converter-side INT8 quantisation — the one-shot entry and the row-blocked one.
+# A HOST TU on purpose: this is converter logic, and the board that needs the
+# blocked path cannot compile `tests/test_int8_quant.cu` at all (nvcc 12.6 hangs
+# in cudafe++; pre-existing, see docs/OPEN_TASKS.md). Device work happens inside
+# lsxcommon, so the target is `convert` and holds the GPU lock like every other
+# consumer of the quantizer.
+lsx_add_test(NAME test_int8_quant_blocked LABEL convert LINK lsxcommon)
+set_tests_properties(test_int8_quant_blocked PROPERTIES
+    TIMEOUT 300 RESOURCE_LOCK "gpu")
 
 # ── Required index fields: registry guard (see libs/lsxcommon/index_fields.h) ──
 lsx_add_test(NAME test_index_fields LABEL fast LINK lsxcommon

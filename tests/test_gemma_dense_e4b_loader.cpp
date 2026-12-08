@@ -18,7 +18,9 @@
 
 namespace {
 
-std::filesystem::path MakeConvertedSynthetic(bool residual_plane = false)
+std::filesystem::path MakeConvertedSynthetic(
+    bool residual_plane = false,
+    lsxcommon::CodecProfile profile = lsxcommon::CodecProfile::kDefault)
 {
     namespace fs = std::filesystem;
     auto tmp = fs::temp_directory_path() / "gemma4e4b_loader_test";
@@ -31,10 +33,12 @@ std::filesystem::path MakeConvertedSynthetic(bool residual_plane = false)
     fs::copy_file(TOKENIZER_TEST_DATA_DIR "/synthetic_gemma_tok.json",
                   tmp / "tokenizer.json");
     auto out = tmp / "out";
-    const auto st = lsxcommon::gemma_dense::ConvertGemmaDenseModel(
-        tmp.string(), out.string(),
-        lsxcommon::gemma_dense::GemmaDenseConvertOptions{
-            .residual_plane = residual_plane});
+    lsxcommon::gemma_dense::GemmaDenseConvertOptions opts;
+    opts.residual_plane = residual_plane;
+    opts.profile = profile;
+    const auto st =
+        lsxcommon::gemma_dense::ConvertGemmaDenseModel(tmp.string(),
+                                                       out.string(), opts);
     REQUIRE(st.ok());
     return out;
 }
@@ -214,4 +218,160 @@ TEST_CASE("e4b loader: residual planes reach the PLE projections too",
         CHECK(lw.ple_proj_res.d_packed == nullptr);
     }
     pw4.Free();
+}
+
+// ── The `int8-w8a16` tree ──────────────────────────────────────────────────
+//
+// The profile is a STORAGE change, so the lifecycle contract is unchanged — but
+// every handle the decode reads is now a different object, and a missed one is a
+// null plane (crash) or an un-uploaded one (fluent garbage). A tree holds exactly
+// ONE encoding per projection, which is what makes `d_packed == nullptr` a
+// meaningful assertion rather than a coincidence.
+
+TEST_CASE("e4b loader: an int8-w8a16 tree uploads stored planes, not nvfp4 "
+          "triples", "[gemma_e4b][loader]")
+{
+    const auto out = MakeConvertedSynthetic(/*residual_plane=*/false,
+                                            lsxcommon::CodecProfile::kInt8W8A16);
+    lsxcommon::gemma_dense::GemmaDensePinnedWeights pw;
+    REQUIRE(lsxcommon::gemma_dense::LoadGemmaDensePinnedWeights(
+                out.string(), pw, nullptr) == cudaSuccess);
+    const auto &top = pw.top;
+
+    // A producer layer: every projection is an int8 plane WITH its scale, and
+    // the nvfp4 handle is empty.
+    for (int l = 0; l < top.FirstKvSharedLayer(); ++l) {
+        INFO("layer " << l);
+        const auto &lw = pw.layers[static_cast<size_t>(l)];
+        REQUIRE(lw.attn_q_dense.is_int8());
+        CHECK(lw.attn_q_dense.rows == top.QRows(l));
+        CHECK(lw.attn_q_dense.cols == top.hidden_size);
+        // A code plane without its scale is the failure that decodes to finite
+        // garbage: `code * garbage_scale` is not a crash, it is a wrong model.
+        CHECK(lw.attn_q_dense.d_scale != nullptr);
+        CHECK(lw.attn_q.d_packed == nullptr);   // one encoding per tree
+        CHECK(lw.attn_o_dense.is_int8());
+        CHECK(lw.mlp_gate_dense.is_int8());
+        CHECK(lw.mlp_up_dense.is_int8());
+        CHECK(lw.mlp_down_dense.is_int8());
+        CHECK(lw.mlp_down_dense.rows == top.hidden_size);
+        CHECK(lw.mlp_down_dense.cols == top.intermediate_size);
+        // PLE pair, with the swap that makes the mechanism: gate is
+        // [ple, hidden], proj is [hidden, ple].
+        REQUIRE(lw.ple_gate_dense.is_int8());
+        CHECK(lw.ple_gate_dense.rows == top.hidden_size_per_layer_input);
+        CHECK(lw.ple_gate_dense.cols == top.hidden_size);
+        REQUIRE(lw.ple_proj_dense.is_int8());
+        CHECK(lw.ple_proj_dense.rows == top.hidden_size);
+        CHECK(lw.ple_proj_dense.cols == top.hidden_size_per_layer_input);
+        // Norms are NEVER quantized, on any profile.
+        CHECK(lw.d_input_norm != nullptr);
+        CHECK(lw.d_q_norm != nullptr);
+    }
+
+    // The two tables: the tied head and the packed PLE table, both int8 and both
+    // distinguishable by their own widths (a merge of the two is the classic
+    // 10752-wide rows read out of a 2560-wide table).
+    REQUIRE(pw.embed_dense.is_int8());
+    CHECK(pw.embed_dense.rows == top.vocab_size);
+    CHECK(pw.embed_dense.cols == top.hidden_size);
+    CHECK(pw.embed.d_packed == nullptr);
+    REQUIRE(pw.ple.embed_dense.is_int8());
+    CHECK(pw.ple.embed_dense.rows == top.vocab_size_per_layer_input);
+    CHECK(pw.ple.embed_dense.cols ==
+          top.num_layers * top.hidden_size_per_layer_input);
+    REQUIRE(pw.ple.model_proj_dense.is_int8());
+    CHECK(pw.ple.model_proj_dense.rows ==
+          top.num_layers * top.hidden_size_per_layer_input);
+    CHECK(pw.ple.model_proj_dense.cols == top.hidden_size);
+    CHECK(pw.has_ple);
+
+    // The scales the two gathers use are still the checkpoint's own, not a
+    // sibling's: reading them from the tree is the point.
+    CHECK(pw.embed_scale ==
+          lsxcommon::gemma_dense::GemmaDenseEmbedScale(top.hidden_size));
+    CHECK(pw.ple_embed_scale == lsxcommon::gemma_dense::GemmaDenseEmbedScale(
+                                    top.hidden_size_per_layer_input));
+    CHECK(pw.ple_embed_scale != pw.embed_scale);
+
+    CHECK(pw.resident_bytes > 0);
+    const std::uint64_t resident = pw.resident_bytes;
+    pw.Free();
+    // Free() releases every arena the loader added — including the new stored
+    // one. A leak here is invisible on one load and is an OOM on the next.
+    CHECK(pw.embed_dense.d_data == nullptr);
+    CHECK(pw.ple.embed_dense.d_data == nullptr);
+    CHECK(pw.resident_bytes == 0);
+    (void)resident;
+}
+
+TEST_CASE("e4b loader: a KV-shared layer stays projection-free on an int8 tree",
+          "[gemma_e4b][loader]")
+{
+    const auto out = MakeConvertedSynthetic(false,
+                                            lsxcommon::CodecProfile::kInt8W8A16);
+    lsxcommon::gemma_dense::GemmaDensePinnedWeights pw;
+    REQUIRE(lsxcommon::gemma_dense::LoadGemmaDensePinnedWeights(
+                out.string(), pw, nullptr) == cudaSuccess);
+    const auto &top = pw.top;
+    REQUIRE(top.FirstKvSharedLayer() > 0);
+
+    for (int l = top.FirstKvSharedLayer(); l < top.num_layers; ++l) {
+        INFO("shared layer " << l);
+        const auto &lw = pw.layers[static_cast<size_t>(l)];
+        // The 54 dead K/V tensors the checkpoint ships are stripped at
+        // conversion, so nothing may resurrect them here — and V is NOT tied to
+        // K (attention_k_eq_v is false), so "no v_proj" means no V at all.
+        CHECK(lw.attn_k_dense.d_data == nullptr);
+        CHECK(lw.attn_v_dense.d_data == nullptr);
+        CHECK(lw.d_k_norm == nullptr);
+        CHECK_FALSE(lw.HasV());
+        // Q and O are still its own.
+        CHECK(lw.attn_q_dense.is_int8());
+        CHECK(lw.attn_o_dense.is_int8());
+    }
+
+    pw.Free();
+}
+
+TEST_CASE("e4b loader: an int8 tree whose scale companion is missing fails "
+          "loudly", "[gemma_e4b][loader]")
+{
+    // Codes without their row scale must not reach a kernel. The shared
+    // AppendStoredPlaneJobs refuses the pair (it requires the `.scale` sibling,
+    // F32, at least rows*4 bytes), so the handle stays invalid and the layer is
+    // visibly incomplete instead of decoding `code * garbage`.
+    const auto out = MakeConvertedSynthetic(false,
+                                            lsxcommon::CodecProfile::kInt8W8A16);
+    const auto layer0 = out / "pinned" / "layer_0.arrow";
+    {
+        // Read the file the way a converter repair would: mmap it, unpack the
+        // records (transient — they are rewritten in this same scope, so the
+        // owned byte copies UnpackBatch makes are legitimate here), drop one, and
+        // write it back.
+        auto batch_in = lsxcommon::ReadRecordBatchFromFile(layer0);
+        REQUIRE(batch_in.ok());
+        auto recs = lsxcommon::PinnedSchema::UnpackBatch(*batch_in);
+        REQUIRE(recs.ok());
+        const std::string victim =
+            "model.language_model.layers.0.self_attn.o_proj.weight.scale";
+        std::vector<lsxcommon::TensorRecord> kept;
+        bool dropped = false;
+        for (auto &r : recs.ValueUnsafe()) {
+            if (r.name == victim) {
+                dropped = true;
+                continue;
+            }
+            kept.push_back(std::move(r));
+        }
+        REQUIRE(dropped);
+        auto batch = lsxcommon::PinnedSchema::MakeBatch(kept);
+        REQUIRE(batch.ok());
+        REQUIRE(lsxcommon::WriteRecordBatchToFile(*batch, layer0).ok());
+    }
+
+    lsxcommon::gemma_dense::GemmaDensePinnedWeights pw;
+    CHECK(lsxcommon::gemma_dense::LoadGemmaDensePinnedWeights(
+              out.string(), pw, nullptr) != cudaSuccess);
+    pw.Free();
 }

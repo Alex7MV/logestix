@@ -1,5 +1,8 @@
 #include "lsxcommon/lsx_weight_gemm.h"
 
+#include <absl/strings/str_format.h>
+
+#include "lsxcommon/log.h"
 #include "lsxcommon/lsx_tc_gemm.h"
 
 namespace lsxcommon {
@@ -22,15 +25,30 @@ cudaError_t RunWeightGemm(cudaStream_t stream, const __half *x,
         // silently trusting `shape` is how a transposed read reaches the kernel.
         const int k = nv.cols > 0 ? nv.cols : shape.k;
         const int n = nv.rows > 0 ? nv.rows : shape.n;
-        if (k != shape.k || n != shape.n) return cudaErrorInvalidValue;
+        if (k != shape.k || n != shape.n) {
+            log::error(absl::StrFormat(
+                "[weight_gemm] nvfp4 plane is %dx%d but the call is seq=%d k=%d n=%d: "
+                "the plane and the projection disagree",
+                n, k, shape.seq, shape.k, shape.n));
+            return cudaErrorInvalidValue;
+        }
         return lsx_nvfp4::RunLsxNvfp4Gemm(stream, x, nv.d_packed,
                                           nv.d_scales, nv.global_scale, y,
                                           shape.seq, k, n, acc);
     }
 
     if (dense.valid() && dense.is_int8()) {
-        if (dense.cols != shape.k || dense.rows != shape.n)
+        // A shape disagreement is `invalid argument`, and the caller's log line
+        // says only that. Name WHICH plane and which numbers: a transposed or
+        // mis-sliced upload looks like a generic cudaErrorInvalidValue at the
+        // call site, and finding it there once cost a full rebuild cycle.
+        if (dense.cols != shape.k || dense.rows != shape.n) {
+            log::error(absl::StrFormat(
+                "[weight_gemm] int8 plane is %dx%d but the call is seq=%d k=%d n=%d: "
+                "the plane and the projection disagree",
+                dense.rows, dense.cols, shape.seq, shape.k, shape.n));
             return cudaErrorInvalidValue;
+        }
         // seq == 1 is the decode step: the fixed-geometry GEMV keeps the
         // run-to-run and shape-to-shape bit identity the gates rely on. A wider
         // call goes to the tile GEMM, which is deterministic per run but has the
@@ -47,8 +65,13 @@ cudaError_t RunWeightGemm(cudaStream_t stream, const __half *x,
     }
 
     if (dense.valid()) {
-        if (dense.cols != shape.k || dense.rows != shape.n)
+        if (dense.cols != shape.k || dense.rows != shape.n) {
+            log::error(absl::StrFormat(
+                "[weight_gemm] stored plane is %dx%d but the call is seq=%d k=%d n=%d: "
+                "the plane and the projection disagree",
+                dense.rows, dense.cols, shape.seq, shape.k, shape.n));
             return cudaErrorInvalidValue;
+        }
         // gemv computes y = alpha*sum + beta*y, so acc folds into beta. alpha=1
         // and beta∈{0,1} reproduce the NVFP4 contract's two modes exactly.
         return gemv::RunLxGemmVec(stream, dense.d_data, x, shape.seq, dense.rows,

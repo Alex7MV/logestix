@@ -206,6 +206,37 @@ TEST_CASE("granite-switch accepts int8-w8a16 and refuses a bf16 tree it cannot m
     CHECK(why.find("granite-switch") != std::string::npos);
 }
 
+TEST_CASE("gemma4-dense consumes --codec-profile and implements both encodings "
+          "it can produce",
+          "[forge_profile]") {
+    // The row is DUAL-PROFILE: `nvfp4` stays a product (that is the artifact
+    // measured on the sm_120 workstation) and `int8-w8a16` joins it (the only
+    // profile GA10x executes, i.e. the only one an Orin NX can run). The
+    // pipeline must accept both; a converter taught int8 by REPLACING nvfp4 is
+    // the regression this pins.
+    CHECK(PipelineConsumesProfile(Pipeline::kGemma4Dense));
+    CHECK(PipelineImplementsProfile(Pipeline::kGemma4Dense,
+                                    CodecProfile::kNvFp4));
+    CHECK(PipelineImplementsProfile(Pipeline::kGemma4Dense,
+                                    CodecProfile::kInt8W8A16));
+    CHECK(ProfileRefusal(Pipeline::kGemma4Dense, CodecProfile::kNvFp4).empty());
+    CHECK(ProfileRefusal(Pipeline::kGemma4Dense, CodecProfile::kDefault).empty());
+    CHECK(ProfileRefusal(Pipeline::kGemma4Dense,
+                         CodecProfile::kInt8W8A16).empty());
+
+    // `bf16` is the one the family does not implement, and the refusal has to
+    // happen here — before a byte is read — instead of in a converter that would
+    // otherwise write an NVFP4 tree under a bf16 flag. It is not a capability
+    // gap either: the smallest dense Gemma-4 member is 14.89 GiB of BF16 text
+    // weights against a measured 10.55 GiB allocatable pool on the only board
+    // that needs a non-nvfp4 profile, and neither store holds one.
+    const std::string why =
+        ProfileRefusal(Pipeline::kGemma4Dense, CodecProfile::kBf16);
+    CHECK_FALSE(why.empty());
+    CHECK(why.find("gemma4-dense") != std::string::npos);
+    CHECK(why.find("int8-w8a16") != std::string::npos);
+}
+
 // The FP8-passthrough families. DeepSeek-V4-Pro ships its MLA projections as
 // F8_E4M3 with their own E8M0 tile scales and the converter preserves them
 // verbatim, so the nvfp4 profile must DECLARE that plane. Measured on the real

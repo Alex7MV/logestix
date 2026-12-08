@@ -1814,6 +1814,38 @@
       "avg_power_w": 356.81,
       "peak_power_w": 380.63,
       "power_samples": 836
+    },
+    {
+      "model_type": "medgemma-2-e4b-it",
+      "gpu_key": "orin",
+      "os": "linux",
+      "mode": "perf",
+      "tokens_per_sec": 3.91,
+      "max_gen": 2048,
+      "prompt": "Write a detailed long essay about the history of computing, from Babbage to modern GPUs.",
+      "date": "2026-12-08",
+      "commit": "-",
+      "gen_tokens": 2048,
+      "ttft_ms": 1428.58,
+      "avg_power_w": 0.00,
+      "peak_power_w": 0.00,
+      "power_samples": 0
+    },
+    {
+      "model_type": "medgemma-2-e4b-it",
+      "gpu_key": "orin",
+      "os": "linux",
+      "mode": "r3",
+      "tokens_per_sec": 3.91,
+      "max_gen": 2048,
+      "prompt": "Write a detailed long essay about the history of computing, from Babbage to modern GPUs.",
+      "date": "2026-12-08",
+      "commit": "-",
+      "gen_tokens": 2048,
+      "ttft_ms": 1404.69,
+      "avg_power_w": 0.00,
+      "peak_power_w": 0.00,
+      "power_samples": 0
     }
   ]
 }

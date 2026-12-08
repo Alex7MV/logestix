@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "lsxcommon/gemma_dense_constants.h"
+#include "lsxcommon/lsx_gemv.h"
 #include "lsxcommon/lsx_inference_nvfp4.h"
 #include "lsxcommon/lsx_kv_cache.h"
 
@@ -61,13 +62,41 @@ struct GemmaDenseLayerWeights {
     lsx_nvfp4::LsxNvfp4Weight mlp_gate_res, mlp_up_res, mlp_down_res;
     lsx_nvfp4::LsxNvfp4Weight ple_gate_res, ple_proj_res;
 
+    // ── The SAME projections in the `int8-w8a16` encoding ──────────────────
+    //
+    // A tree holds exactly ONE encoding per projection: an nvfp4 tree leaves
+    // these invalid, an int8 tree leaves the NVFP4 handles above null. `valid()`
+    // is how the decode decides which it has, so a half-loaded tree is visibly
+    // incomplete rather than silently reading a null plane.
+    //
+    // An int8 tree has no residual plane (the residual exists to recover 4-bit
+    // body error, and 8-bit codes do not need it), so these carry no `.res`
+    // sibling and `Res()` is always empty.
+    gemv::DenseWeight attn_q_dense, attn_k_dense, attn_v_dense, attn_o_dense;
+    gemv::DenseWeight mlp_gate_dense, mlp_up_dense, mlp_down_dense;
+    gemv::DenseWeight ple_gate_dense, ple_proj_dense;
+
     // Non-null when the norms came from one arena allocation; Free() releases
     // it as a whole.
     void *d_arena = nullptr;
     size_t arena_bytes = 0;
+    // The stored (int8/bf16) planes get their OWN arena: RunUploadJobs allocates
+    // one per call, and two planes cannot share a single owner without the second
+    // Free() releasing the first.
+    void *d_arena_dense = nullptr;
+    size_t arena_bytes_dense = 0;
 
-    bool HasV() const { return attn_v.d_packed != nullptr; }
-    bool HasPle() const { return ple_gate.d_packed != nullptr; }
+    // Encoding-agnostic: "does this layer project V / carry PLE", not "is the
+    // handle nvfp4". Testing only d_packed is what once left every layer of a
+    // bf16 tree marked incomplete while the weights were on the device.
+    bool HasV() const
+    {
+        return attn_v.d_packed != nullptr || attn_v_dense.valid();
+    }
+    bool HasPle() const
+    {
+        return ple_gate.d_packed != nullptr || ple_gate_dense.valid();
+    }
 
     void Free();
 };
@@ -77,9 +106,16 @@ struct GemmaDenseLayerWeights {
 struct GemmaDensePleWeights {
     lsx_nvfp4::LsxNvfp4Weight embed;      // [vocab_ple, layers*ple_dim]
     lsx_nvfp4::LsxNvfp4Weight model_proj; // [layers*ple_dim, hidden]
+    // The same two tables on an `int8-w8a16` tree. The packed table is the
+    // largest tensor of the checkpoint (5.25 GiB in BF16), which is why this
+    // profile cannot leave it unquantized on a 16 GB board.
+    gemv::DenseWeight embed_dense;
+    gemv::DenseWeight model_proj_dense;
     __half *d_proj_norm = nullptr;        // [ple_dim]
     void *arena = nullptr;
     size_t arena_bytes = 0;
+    void *d_arena_dense = nullptr;
+    size_t arena_bytes_dense = 0;
 
     void Free();
 };
@@ -90,10 +126,17 @@ struct GemmaDensePinnedWeights {
     // measured experiment (2026-11-28) added one, cost 0.6 GiB and left the FSI
     // gate byte-identical, so the projections' planes are the whole recipe.
     lsx_nvfp4::LsxNvfp4Weight embed;
+    // The tied table on an `int8-w8a16` tree: [vocab, hidden] int8 codes plus one
+    // f32 scale per row. Both gathers read this one plane, so no FP16 copy of the
+    // vocabulary is ever made (the defect the qwen int8 row had to fix).
+    gemv::DenseWeight embed_dense;
     __half *d_final_norm = nullptr;
     // Arena holding the final norm (released by Free() as a whole).
     void *final_norm_arena = nullptr;
     size_t final_norm_arena_bytes = 0;
+    // Arena holding the stored (int8/bf16) global tables, released as a whole.
+    void *d_arena_dense = nullptr;
+    size_t arena_bytes_dense = 0;
     int vocab_size = 0;
     int hidden = 0;
     std::vector<GemmaDenseLayerWeights> layers;
