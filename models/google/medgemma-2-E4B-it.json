@@ -70,7 +70,7 @@
     "int8-w8a16": {
       "status": "built",
       "artifact": {
-        "sha256": "d77918784cc400e724f2ae3a28002f9b6ea371dfa5c472bfb37d471b21a43244",
+        "sha256": "27e865102d317d6dfdd961b28d09a7691582bf251f8cff7449a6abe6cf0d51f8",
         "bytes": 6184,
         "tree_bytes": 7517314491,
         "planes": 45,

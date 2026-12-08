@@ -193,7 +193,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - geometry: `libs/lsxcommon/include/lsxcommon/gemma_dense_e4b_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--gemma4dense`
 - tokenizer kind 11
-- store `google/medgemma-2-E4B-it` (env `LSX_TEST_MEDGEMMA_2_E4B_IT_ROOT`); `nvfp4` — built for `nvidia:sm_120`, codecs bf16|nvfp4, sha256 `6ef3f9c45c4c…`, selfcheck pass, fsi pass, code pass, det fail, mcp pass; `int8-w8a16` (preferred) — built for `nvidia:sm_87`, codecs bf16|int8, sha256 `d77918784cc4…`, selfcheck pass, fsi pass, code pass, det fail, mcp pass
+- store `google/medgemma-2-E4B-it` (env `LSX_TEST_MEDGEMMA_2_E4B_IT_ROOT`); `nvfp4` — built for `nvidia:sm_120`, codecs bf16|nvfp4, sha256 `6ef3f9c45c4c…`, selfcheck pass, fsi pass, code pass, det fail, mcp pass; `int8-w8a16` (preferred) — built for `nvidia:sm_87`, codecs bf16|int8, sha256 `27e865102d31…`, selfcheck pass, fsi pass, code pass, det fail, mcp pass
 - lifecycle TUs: `gemma_dense_e4b_model.cpp`, `gemma_dense_model.cpp`, `gemma_dense_inference.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
 - perf: 3.91 t/s (r3, 2026-12-08)
