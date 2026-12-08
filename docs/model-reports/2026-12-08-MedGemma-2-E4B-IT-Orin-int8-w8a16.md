@@ -147,14 +147,29 @@ scoping the Arrow views so the mapping dies before the pages are dropped.
 for the artifact twice is free at that size and fatal at 7.00 GiB against a
 15.29 GiB pool.
 
-**The conversion itself is memory-pressure flaky and this is NOT fixed.** Six
-attempts failed with `int8 quantisation failed for embed_tokens_per_layer.weight`;
-the seventh succeeded, same binary and same input. The host copy of the PLE table
-(5.25 GiB BF16) plus its accumulated codes (2.62 GiB) sit beside the page cache of
-a 15.99 GB checkpoint on a 15.29 GiB board. Because "it worked" is not a
-reproducible claim, this is recorded as an open defect. The fix is the plan's own
-contingency: read the tensor in row blocks from the shard so the source is never
-materialised (5.25 GiB → a block window).
+**The conversion's memory behaviour, before and after the streaming fix.**
+Originally: six attempts failed with `int8 quantisation failed for
+embed_tokens_per_layer.weight`, the seventh succeeded, same binary and same input.
+A successful run measured **9.69 GiB peak RSS** — over the design's own 9.5 GiB
+ceiling, which is what made the outcome a coin flip.
+
+The source is now streamed instead of materialised: `Int8SourceRowBytes` /
+`Int8BlockRows` / `QuantizeRowBlockToPlane` split the quantiser so a caller that
+owns the file plumbing never holds the tensor, `ReadTensorRowRangeChecked` reads one
+row window with the whole-tensor reader's own validation, and the converter defers
+its read, streams the int8 branches (the PLE table goes in 32 blocks of 8 320 rows,
+255 MiB window each), and drops the source shard's cached pages once per layer.
+
+Measured after: **9.54 and 9.67 GiB on two consecutive successful runs**; all 45
+Arrow planes byte-identical to the previous tree, and the logits unchanged
+(`34e0ac94296b2fdb`). `artifact.fb` differs only by build timestamp.
+
+Stated plainly, because the numbers are not a clean win: the peak barely moved.
+Removing the 5.25 GiB source copy removed a real CAUSE OF INSTABILITY, but not the
+dominant term, which is the OUTPUT — the codes for both gather tables must be held
+before an Arrow batch can be written. That is a different fix (a block-wise writer
+or a chunked column) and it is NOT done. Two successes after six failures is a
+plausible improvement, not a demonstrated one.
 
 ---
 
@@ -221,8 +236,9 @@ entry written from those measurements.
 
 Open, in priority order:
 
-1. **Conversion OOM is not deterministic** — row-blocked tensor read is the
-   recorded fix (§3).
+1. **The conversion's peak is still ~9.6 GiB** — the source copy is gone, the
+   OUTPUT vectors are not. A block-wise writer for the codes column is the next
+   step; the flakiness it causes is reduced (2/2 runs) but not demonstrated gone.
 2. **DET-02** stays red as source parity; it is the same cell the nvfp4 row
    records.
 3. **No release note yet** for the two device-side diagnostics added here
