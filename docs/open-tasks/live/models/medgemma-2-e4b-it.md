@@ -448,7 +448,51 @@ session is the one the plan already names as contingency — read the tensor in 
 blocks from the shard (5.25 GiB host -> a block window) instead of materialising
 the whole tensor, which removes the host copy entirely.
 
-### Not yet measured
+### Task 8: the gates on real weights (2026-12-08)
 
-The gates. The artifact now exists, so SelfCheck/FSI/CODE/DET/MCP, the tool
-round-trip and the perf rows can run; nothing is recorded until they do.
+All on the Orin NX, artifact `int8-w8a16`, goldens read through the historical
+un-suffixed file (logged by every gate as `profile 'int8-w8a16', no
+profile-specific file: using the historical golden`):
+
+| gate | result |
+|---|---|
+| SelfCheck | **PASS**, `The capital of France is **Paris**.`, top-1 818, 3 cycles bit-exact, `logits_hash=34e0ac94296b2fdb` |
+| tool round-trip | **PASS**, `get_weather{"city":"Paris"}` |
+| FSI | **3/3** |
+| CODE | **3/3** |
+| MCP | **3/3**, `exact=true` on all three payloads |
+| DET | **2/3**, DET-02 `expected='CATASTROPHIC' extracted='CRITICAL'`, `deterministic=true` |
+
+The int8 hash is NOT the nvfp4 one (`64ba77f179be0934`), and must not be: another
+profile and another device. DET-02 is the same cell the nvfp4 row records — the
+SOURCE prefers `CRITICAL` where the prompt template says `CATASTROPHIC` (+0.750
+logits at the fork), both words satisfy the stated C..C constraint, and the engine
+reproduces the source. Source parity, recorded debt, golden never rewritten.
+
+### The load defect this stage exposed (fixed here, not papered over)
+
+`LoadGemmaDensePinnedWeights` never called `ReleaseFilePages`, which the three
+int8 profiles that already ship on this hardware (granite-switch, qwen, phi) all
+do. On a Jetson the device pool and the page cache are the SAME physical memory,
+so a loader that mmaps a 7.00 GiB artifact and then cudaMallocs its weights asks
+for the tree twice. Measured failure, with the diagnostic that made it findable:
+
+    arena alloc failed: out of memory requesting 90561536 B with 7577350144 B free
+
+90.5 MiB refused against 7.06 GiB "free" is not a size problem — it is the pool
+the allocator can actually reach. Two fixes, both mirroring granite-switch:
+
+* `ReleaseFilePages(pinned_dir / "global.arrow")` after the three global tables
+  are uploaded (that file is 2.63 GiB of codes plus its source).
+* per layer, the Arrow views are SCOPED so the mapping dies before
+  `ReleaseFilePages(path)` — releasing pages a live view still reads would simply
+  fault them back in, which is why granite-switch writes the scope and says so.
+
+Why four green synthetic stages missed it: the fixture tree is 281 KB. "Asking
+for the artifact twice" is free at that size and fatal at 7.00 GiB against a
+15.29 GiB pool.
+
+Also fixed: both `RunUploadJobs` call sites passed `nullptr` for the error sink,
+discarding the message the helper already builds ("requesting N B with M B free
+of T"). The information existed and the log did not show it — that cost a probe
+cycle.

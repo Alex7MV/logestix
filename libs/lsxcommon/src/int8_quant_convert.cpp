@@ -8,6 +8,9 @@
 
 #include "lsxcommon/int8_quant.h"
 
+#include "lsxcommon/log.h"
+
+#include <absl/strings/str_format.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -160,20 +163,53 @@ bool QuantizeWeightToPlaneBlocked(const uint8_t *raw_data, int64_t numel,
         void *d_src = nullptr;
         int8_t *d_q = nullptr;
         float *d_scale = nullptr;
-        bool ok = cudaMalloc(&d_src, static_cast<size_t>(src_bytes)) ==
-                  cudaSuccess;
-        if (ok)
-            ok = cudaMalloc(reinterpret_cast<void **>(&d_q),
-                            static_cast<size_t>(q_bytes)) == cudaSuccess;
-        if (ok)
-            ok = cudaMalloc(reinterpret_cast<void **>(&d_scale),
-                            static_cast<size_t>(s_bytes)) == cudaSuccess;
+        // WHICH allocation failed, and against what headroom. A bare
+        // `NvMapMemAllocInternalTagged error 12` says only "ENOMEM" and nothing
+        // about the request; on a unified-memory board the answer is usually the
+        // HOST copy beside it, not the block itself, and that distinction is the
+        // difference between shrinking the window and streaming from disk.
+        const char *stage = "src";
+        auto fail = [&](cudaError_t e) {
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            log::error(absl::StrFormat(
+                "[int8] block %d (rows %d of %lld) failed at %s: %s; wanted "
+                "src=%lld q=%lld scale=%lld bytes; device free %lld MiB of "
+                "%lld MiB",
+                plan.blocks_used, static_cast<int>(n),
+                static_cast<long long>(rows), stage, cudaGetErrorString(e),
+                static_cast<long long>(src_bytes),
+                static_cast<long long>(q_bytes),
+                static_cast<long long>(s_bytes),
+                static_cast<long long>(free_b >> 20),
+                static_cast<long long>(total_b >> 20)));
+        };
+        cudaError_t ce = cudaMalloc(&d_src, static_cast<size_t>(src_bytes));
+        bool ok = ce == cudaSuccess;
+        if (!ok) fail(ce);
+        if (ok) {
+            stage = "codes";
+            ce = cudaMalloc(reinterpret_cast<void **>(&d_q),
+                            static_cast<size_t>(q_bytes));
+            ok = ce == cudaSuccess;
+            if (!ok) fail(ce);
+        }
+        if (ok) {
+            stage = "scales";
+            ce = cudaMalloc(reinterpret_cast<void **>(&d_scale),
+                            static_cast<size_t>(s_bytes));
+            ok = ce == cudaSuccess;
+            if (!ok) fail(ce);
+        }
         if (ok) {
             const int64_t window = src_bytes + q_bytes + s_bytes;
             if (window > plan.peak_device_bytes) plan.peak_device_bytes = window;
-            ok = cudaMemcpy(d_src, raw_data + first * cols * elem,
+            stage = "host-to-device copy";
+            ce = cudaMemcpy(d_src, raw_data + first * cols * elem,
                             static_cast<size_t>(src_bytes),
-                            cudaMemcpyHostToDevice) == cudaSuccess;
+                            cudaMemcpyHostToDevice);
+            ok = ce == cudaSuccess;
+            if (!ok) fail(ce);
         }
         if (ok) {
             Int8Plane plane;
@@ -183,22 +219,36 @@ bool QuantizeWeightToPlaneBlocked(const uint8_t *raw_data, int64_t numel,
             plane.cols = static_cast<int>(cols);
             plane.q_bytes = q_bytes;
             plane.scale_bytes = s_bytes;
-            ok = RunInt8QuantizePerChannel(nullptr, d_src, static_cast<int>(n),
-                                           static_cast<int>(cols), dt,
-                                           plane) == cudaSuccess;
+            stage = "quantize kernel";
+            ce = RunInt8QuantizePerChannel(nullptr, d_src, static_cast<int>(n),
+                                           static_cast<int>(cols), dt, plane);
+            ok = ce == cudaSuccess;
+            if (!ok) fail(ce);
         }
-        if (ok) ok = cudaDeviceSynchronize() == cudaSuccess;
+        if (ok) {
+            stage = "device synchronise";
+            ce = cudaDeviceSynchronize();
+            ok = ce == cudaSuccess;
+            if (!ok) fail(ce);
+        }
         if (ok) {
             const size_t at = q.size();
             q.resize(at + static_cast<size_t>(q_bytes));
             const size_t sat = scale_f32.size();
             scale_f32.resize(sat + static_cast<size_t>(s_bytes));
-            ok = cudaMemcpy(q.data() + at, d_q, static_cast<size_t>(q_bytes),
-                            cudaMemcpyDeviceToHost) == cudaSuccess;
-            if (ok)
-                ok = cudaMemcpy(scale_f32.data() + sat, d_scale,
+            stage = "codes back to host";
+            ce = cudaMemcpy(q.data() + at, d_q, static_cast<size_t>(q_bytes),
+                            cudaMemcpyDeviceToHost);
+            ok = ce == cudaSuccess;
+            if (!ok) fail(ce);
+            if (ok) {
+                stage = "scales back to host";
+                ce = cudaMemcpy(scale_f32.data() + sat, d_scale,
                                 static_cast<size_t>(s_bytes),
-                                cudaMemcpyDeviceToHost) == cudaSuccess;
+                                cudaMemcpyDeviceToHost);
+                ok = ce == cudaSuccess;
+                if (!ok) fail(ce);
+            }
         }
         cudaFree(d_src);
         cudaFree(d_q);

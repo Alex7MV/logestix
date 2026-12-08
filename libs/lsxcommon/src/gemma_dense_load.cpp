@@ -16,6 +16,7 @@
 #include <absl/strings/str_cat.h>
 
 #include "fast_load_internal.h"
+#include "lsxcommon/schema.h"
 #include "lsxcommon/gemma_dense_convert.h"
 #include "lsxcommon/log.h"
 #include "lsxcommon/schema.h"
@@ -289,18 +290,33 @@ cudaError_t LoadGlobal(const fs::path &pinned_dir, GemmaDensePinnedWeights &pw,
         if (!dense_jobs.empty()) {
             void *arena = nullptr;
             size_t arena_bytes = 0;
+            std::string uerr;
             const cudaError_t ge = fastload::RunUploadJobs(
                 std::move(dense_jobs), &arena, &arena_bytes, stream, ring,
-                bytes_acc, nullptr);
+                bytes_acc, &uerr);
             if (ge != cudaSuccess) {
+                // `uerr` carries the byte counts the helper measured; a bare
+                // cudaGetErrorString here cost a probe cycle to recover
+                // (2026-12-08: "out of memory (arena 0 MiB)" says nothing about
+                // WHAT was requested or how much was free).
                 log::error(std::string("[gemma_dense_load] stored global upload "
                                        "failed: ") + cudaGetErrorString(ge) +
                            " (arena " + std::to_string(arena_bytes >> 20) +
-                           " MiB)");
+                           " MiB)" + (uerr.empty() ? "" : "; " + uerr));
                 return ge;
             }
             pw.d_arena_dense = arena;
             pw.arena_bytes_dense = arena_bytes;
+            // The globals are the LARGEST tensors of the tree (the packed PLE
+            // table alone is 2.63 GiB of codes). Their pages are now redundant:
+            // the weights are on the device, and this file is mmap'd, read-only.
+            // Without this the loader asks for the artifact TWICE — once as page
+            // cache, once as device memory — which is the whole reason this
+            // board cannot load a tree that fits on paper (see the measured note
+            // on ReleaseFilePages in schema.h, and the same call in
+            // granite_switch/qwen/phi, the three profiles that already ship on
+            // this hardware).
+            ReleaseFilePages(pinned_dir / "global.arrow");
         }
         if (have_embed) {
             pw.vocab_size = pw.embed_dense.rows;
@@ -505,14 +521,15 @@ cudaError_t LoadLayer(const lsxcommon::TensorBatchViews &raw,
         if (any) {
             void *arena = nullptr;
             size_t arena_bytes = 0;
+            std::string uerr;
             const cudaError_t de = fastload::RunUploadJobs(
                 std::move(dense_jobs), &arena, &arena_bytes, stream, ring,
-                bytes_acc, nullptr);
+                bytes_acc, &uerr);
             if (de != cudaSuccess) {
                 log::error(std::string("[gemma_dense_load] stored-plane upload "
                                        "failed: ") + cudaGetErrorString(de) +
                            " (arena " + std::to_string(arena_bytes >> 20) +
-                           " MiB)");
+                           " MiB)" + (uerr.empty() ? "" : "; " + uerr));
                 return de;
             }
             lw.d_arena_dense = arena;
@@ -847,17 +864,32 @@ cudaError_t LoadGemmaDensePinnedWeights(const std::string &model_path,
     for (int l = 0; l <= max_layer; ++l) {
         const auto path = pinned_dir / absl::StrCat("layer_", l, ".arrow");
         if (!fs::exists(path)) continue;
-        auto tensors_res = LoadArrowFile(path.string());
-        if (!tensors_res.ok()) {
-            log::error("[gemma_dense_load] ERROR loading " + path.string() +
-                       ": " + tensors_res.status().ToString());
-            return cudaErrorInvalidValue;
-        }
-        const bool kv_shared = pw.top.IsKvShared(l);
-        e = LoadLayer(*tensors_res, pw.layers[static_cast<size_t>(l)],
-                      &pw.h_layer_scalar[static_cast<size_t>(l)], kv_shared,
-                      stream, bytes_acc);
-        if (e != cudaSuccess) return e;
+        bool layer_ok = false;
+        {
+            // Scoped so the Arrow VIEWS die before the pages are dropped: a
+            // release while a caller is still reading the same mapping would
+            // simply fault them back in, and the point is to stop holding them.
+            auto tensors_res = LoadArrowFile(path.string());
+            if (!tensors_res.ok()) {
+                log::error("[gemma_dense_load] ERROR loading " + path.string() +
+                           ": " + tensors_res.status().ToString());
+                return cudaErrorInvalidValue;
+            }
+            const bool kv_shared = pw.top.IsKvShared(l);
+            e = LoadLayer(*tensors_res, pw.layers[static_cast<size_t>(l)],
+                          &pw.h_layer_scalar[static_cast<size_t>(l)], kv_shared,
+                          stream, bytes_acc);
+            layer_ok = e == cudaSuccess;
+        }   // <- the mapping dies here, so the release below can drop the pages
+        if (!layer_ok) return e;
+        // 92-101 MiB per layer, 42 layers: on this board the device pool and the
+        // page cache are one physical memory, so holding the file's pages after
+        // its weights are uploaded makes the loader ask for the artifact twice.
+        // The failure it produces is not an obvious one — `out of memory
+        // requesting 90561536 B with 7577350144 B free` — because the request is
+        // small and the pool the allocator can actually use is not the number
+        // cudaMemGetInfo reports.
+        ReleaseFilePages(path);
     }
 
     pw.resident_bytes = bytes_acc;
