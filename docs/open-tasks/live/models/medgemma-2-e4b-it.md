@@ -353,6 +353,19 @@ row (`scale[r] = max_abs(row r)/127`), so blocking is a memory knob and changes 
 bit — pinned by `test_int8_quant_blocked`: blocked output is bit-identical to
 one-shot, every scale included, at a one-row window.
 
+### Two more sites (found by auditing the class, not by a failing run)
+
+| site | asked | consequence |
+|---|---|---|
+| `post_per_layer_input_norm` lookup | `complete(ple_gate)` — the NVFP4 triple | the norm was never uploaded on an int8 tree, so the decode refused the FIRST layer with a bare `invalid argument` |
+| `VramTensorInfo.rows` (converter) | left 0 | an int8 plane bills one F32 scale per output row; the estimate under-billed by 1 879 040 x 4 = 7.2 MiB |
+
+The second one is small against 7.0 GiB and is recorded anyway, because it is the
+failure mode the struct's own comment names ("leave it 0 and the estimate cannot
+bill the scales"): a number the artifact never had. Both were found by grepping
+the defect class, after five rounds of finding them one at a time through failing
+runs.
+
 ### Stage log
 
 | stage | state |
@@ -365,12 +378,28 @@ one-shot, every scale included, at a one-row window.
 | 5 kernels | `a6a33445`, `test_gemma_dense_e4b_kernels` 1296 / 8 cases |
 | 6 dispatcher + model stage | in progress |
 
-Three defects the LOADER tests found rather than a review (all "the tree claims
-what it does not hold"): `LoadGlobal` required a `global_nvfp4.arrow` an int8 tree
-never has (the profile was unloadable while looking complete); layer completeness
-asked "is the NVFP4 triple there" instead of "is either encoding resident"; and
-the stored planes needed their own arena, since `RunUploadJobs` allocates one per
-call and two planes cannot share an owner.
+### One defect class, four sites
+
+Every defect found so far answers the WRONG question: "is there an NVFP4 handle"
+where the question was "are the weights resident". None of them fails to
+compile, and none is visible on an nvfp4 artifact — they only exist on a tree of
+another encoding.
+
+| site | asked | found by |
+|---|---|---|
+| `LoadGlobal` | required `global_nvfp4.arrow`, which an int8 tree never has | loader test |
+| layer completeness | "is the NVFP4 triple there" instead of "is either encoding resident" | loader test |
+| `RunGemmaDenseGeneration` entry | `pw.embed.d_packed` — so a fully loaded int8 tree was refused at startup with `embed/head/final-norm missing` | model-stage test |
+| `compute_ple` | `ple.embed.d_packed` / `ple.model_proj.d_packed` — the packed PLE table is the tensor this profile exists for (5.25 GiB in BF16) | model-stage test |
+
+The third and fourth are the ones that matter as evidence: the GATHERS
+(`GatherEmbed`, `SampleNext`, the PLE gather) already dispatched on
+`embed_dense.valid()`, so the gate disagreed with the code it was guarding. That
+is invisible to a unit test of either half.
+
+A fifth, structural: the stored planes needed their own arena, since
+`RunUploadJobs` allocates one per call and two planes cannot share an owner
+without the second `Free()` releasing the first.
 
 ### Not yet measured
 

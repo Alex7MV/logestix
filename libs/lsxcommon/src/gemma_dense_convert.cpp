@@ -1166,7 +1166,17 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
                 if (k == TensorKind::Visual ||
                     k == TensorKind::SharedKvBallast)
                     continue;
-                vram_inventory.push_back({t.name, t.numel(), t.byte_size()});
+                // `rows` is the OUTPUT-channel count, and an int8 plane bills
+                // one F32 scale per output row on top of its codes. Leaving it 0
+                // makes the estimate under-bill by rows*4 bytes — measured
+                // 2026-12-08: 1,879,040 rows = 7.2 MiB on this checkpoint,
+                // small against 7.0 GiB but exactly the kind of "the artifact
+                // never had that number" the policy comment warns about, and
+                // free to get right (shape[0] is right here).
+                const int64_t vram_rows =
+                    t.shape.size() == 2 ? t.shape[0] : 0;
+                vram_inventory.push_back(
+                    {t.name, t.numel(), t.byte_size(), vram_rows});
             }
 
         // The policy is consulted only for tensors still IN the inventory, so

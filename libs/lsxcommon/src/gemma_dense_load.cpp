@@ -628,10 +628,24 @@ cudaError_t LoadLayer(const lsxcommon::TensorBatchViews &raw,
         log::error("[gemma_dense_load] layer missing norm tensors");
         return cudaErrorInvalidValue;
     }
+    // "Does this layer carry PLE" is an ENCODING-AGNOSTIC question, and asking it
+    // of the NVFP4 triple alone is how an int8 layer kept `d_ple_post_norm` null:
+    // the norm was never looked up, never uploaded, and the decode refused the
+    // first layer with a bare `invalid argument` at the post-norm check. The
+    // dense handles were filled by the stored-plane pass above, so both halves of
+    // the answer are available here.
+    const bool ple_layer = complete(ple_gate) || lw.ple_gate_dense.valid();
+    const bool ple_proj_layer =
+        complete(ple_proj) || lw.ple_proj_dense.valid();
+    if (ple_layer != ple_proj_layer) {
+        log::error("[gemma_dense_load] layer has one PLE projection and not the "
+                   "other (in whichever encoding it holds)");
+        return cudaErrorInvalidValue;
+    }
     const lsxcommon::TensorView *ple_post_norm =
-        complete(ple_gate) ? FindTensor(tensors, "post_per_layer_input_norm.weight")
-                           : nullptr;
-    if (complete(ple_gate) && !ple_post_norm) {
+        ple_layer ? FindTensor(tensors, "post_per_layer_input_norm.weight")
+                  : nullptr;
+    if (ple_layer && !ple_post_norm) {
         log::error("[gemma_dense_load] PLE layer missing "
                    "post_per_layer_input_norm.weight");
         return cudaErrorInvalidValue;

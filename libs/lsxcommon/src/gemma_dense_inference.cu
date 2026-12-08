@@ -1171,17 +1171,24 @@ cudaError_t ForwardLayer(cudaStream_t stream,
     // The residual pass runs only off an NVFP4 base: an int8 tree has no residual
     // plane by construction (8-bit codes do not need one), so `base.d_packed ==
     // nullptr` there and the accumulate is skipped.
+    // The axis names are the projection's, NOT the backend's. `RunLsxNvfp4Gemm`
+    // takes (seq, K, N) and `WeightGemmShape` names the same two axes `k`/`n`, so
+    // this lambda says k and n and lets each call site translate. It used to say
+    // `rows`/`cols` (the NVFP4 pair's spelling) and the neutral dispatcher was
+    // then handed them in the other order — a transposed read that no kernel test
+    // can see, because those call `RunWeightGemm` directly with a correct shape.
+    // Measured 2026-12-08: it failed the end-to-end model stage on BOTH encodings.
     auto project = [&](const lsx_nvfp4::LsxNvfp4Weight &base,
                        const lsx_nvfp4::LsxNvfp4Weight &res,
                        const gemv::DenseWeight &dense, const __half *in,
-                       __half *out, int rows, int cols) -> cudaError_t {
+                       __half *out, int k, int n) -> cudaError_t {
         cudaError_t pe = RunWeightGemm(stream, in, base, dense, out,
-                                       {seq, cols, rows});
+                                       {seq, k, n});
         if (pe != cudaSuccess) { GD_FAIL_LINE(pe); return pe; }
         if (base.d_packed == nullptr || res.d_packed == nullptr)
             return cudaSuccess;
         return RunLsxNvfp4Gemm(stream, in, res.d_packed, res.d_scales,
-                               res.global_scale, out, seq, rows, cols, true);
+                               res.global_scale, out, seq, k, n, true);
     };
 
     // q / k / v projections (all NVFP4 through the neutral layer).
@@ -1481,7 +1488,13 @@ cudaError_t RunGemmaDenseGeneration(
         out.error_msg = "model has no loaded layers";
         return cudaErrorInvalidValue;
     }
-    if (!pw.embed.d_packed || !pw.d_final_norm) {
+    // Encoding-agnostic, like every other completeness question in this family:
+    // an int8 tree has NO `embed.d_packed` at all — its tied table is a stored
+    // I8 plane with per-row f32 scales — so asking for the NVFP4 handle marks a
+    // fully loaded tree as empty and the decode refuses to start. Both gathers
+    // below already dispatch on `embed_dense.valid()`, so the gate has to ask the
+    // same question they do.
+    if ((!pw.embed.d_packed && !pw.embed_dense.valid()) || !pw.d_final_norm) {
         out.error_msg = "embed/head/final-norm missing";
         return cudaErrorInvalidValue;
     }
@@ -1533,8 +1546,16 @@ cudaError_t RunGemmaDenseGeneration(
     // not over the flat layers*ple row.
     auto compute_ple = [&](int seq) -> cudaError_t {
         if (ple_total <= 0) return cudaSuccess;
-        if (!pw.has_ple || !pw.ple.embed.d_packed ||
-            !pw.ple.model_proj.d_packed || !pw.ple.d_proj_norm) {
+        // Same rule one level down: the PLE's two tables are an NVFP4 pair on a
+        // 4-bit tree and a stored pair on an int8 one, and the packed token table
+        // is the tensor this profile exists FOR (5.25 GiB in BF16). A check on
+        // `d_packed` alone refused every int8 tree at the first layer.
+        const bool have_embed =
+            pw.ple.embed.d_packed != nullptr || pw.ple.embed_dense.valid();
+        const bool have_proj =
+            pw.ple.model_proj.d_packed != nullptr ||
+            pw.ple.model_proj_dense.valid();
+        if (!pw.has_ple || !have_embed || !have_proj || !pw.ple.d_proj_norm) {
             return cudaErrorInvalidValue;
         }
         // The token-identity table, in whichever encoding the tree holds. The

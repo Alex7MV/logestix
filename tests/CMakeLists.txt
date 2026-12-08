@@ -2766,6 +2766,11 @@ target_include_directories(test_gemma_dense_e4b_model PRIVATE
     "${LSX_MANIFEST_GENERATED_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}"
 )
+# The model stage converts its own synthetic checkpoint in-tree and decodes it,
+# so it needs the shared tokenizer fixture (test_gemma_dense_e4b_convert has the
+# same define for the same reason).
+target_compile_definitions(test_gemma_dense_e4b_model PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 target_link_libraries(test_gemma_dense_e4b_model PRIVATE lsxcommon Catch2::Catch2WithMain)
 
 lsx_copy_arrow_dlls(test_gemma_dense_e4b_model)
