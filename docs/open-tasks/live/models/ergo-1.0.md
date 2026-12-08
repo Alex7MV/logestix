@@ -230,11 +230,15 @@ magnitude to the stream (104 vs 90), and the informative number is the alignment
 at layer 0 the cosine is 0.183, so only **19.0** of a 104-magnitude branch lands
 along the stream — 82% of its energy points where the stream cannot use it, and
 the gate is norm-preserving so it cannot dump that energy either. Layer 3 is the
-sharper case: cosine **-0.347**, so the branch *cancels* 26.7 of the stream. This is the exact opposite of how a trained deep residual stack behaves —
-layers in a working model write into the stream's own directions, and their output
-norms grow with depth. Here they are large, mutually decorrelated and frequently
-opposed, which is why 64 layers add no new information: the composition is close to
-a fixed point in *direction* even as individual coordinates swing.
+sharper case: cosine **-0.347**, so the branch *cancels* 26.7 of the stream. That the numbers above are diagnostic rests on a general property of trained deep
+residual stacks rather than a measurement made on this host: their layer outputs
+tend to grow with depth and to align with the stream, which is what lets depth
+accumulate information. Stated separately so the provenance is clear — the Ergo
+numbers are measured, the "healthy" comparison is background knowledge, not a
+baseline taken here. What IS measured here is the consequence: the branches are
+mutually decorrelated and frequently opposed, so 64 layers add no new information,
+and the composition sits close to a fixed point in *direction* even while
+individual coordinates swing by factors of hundreds.
 
 **A structural elimination: the FFN branches are scale-invariant, so no
 quantization SCALE error can be the cause.** Both feed-forward branches end in an
