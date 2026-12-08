@@ -45,6 +45,24 @@ attention kinds and both MLP kinds reproduce `transformers`' own
 and every sampled routed expert is nearer to its own source slice than to either
 neighbour, by a 24x margin (`tools/ergo_expert_audit.py`).
 
+**Measured 2026-12-08 — the port is not the problem.** `tools/ergo_full_forward.py`
+runs the whole 64-layer stack from prompt ids to logits with no engine
+intermediate in the loop (the routed experts are streamed per layer: the router
+needs only `gate_kernel`, so the layer's experts are known before a weight is
+read). Against the engine, at position 0 of the framed prompt:
+
+| | value |
+|---|---|
+| residual, all 64 layers | worst rel L2 **0.0020** (layer 63) |
+| final logits | rel L2 **0.00079**, cos **0.99999964** |
+| top-8 / top-1 | **identical, in order** (108, `\n`) |
+
+The reference emits the SAME punctuation (`\n` 18.525 vs `,` 18.473). So every
+earlier layer check — which fed the reference an input the engine produced and
+therefore could not see a wrong trajectory — is now backed by a whole-stack
+comparison that could. The engine takes the published implementation's exact
+path to its exact logits.
+
 **Live hypothesis: the published semantics may not be the trained ones.** Every
 instrument in this tree implements the same reading of the architecture, so a
 wrong reading makes them all agree and all be wrong together. Three facts point
