@@ -94,14 +94,14 @@ def main():
     ap.add_argument("--max-seconds", type=int, default=3600,
                     help="hard wall clock for the whole build")
     ap.add_argument("-j", "--jobs", default=str(max(2, os.cpu_count() or 2)))
-    ap.add_argument("rest", nargs=argparse.REMAINDER)
+    # No REMAINDER: it swallows the options that follow it, which silently sent a
+    # --log to the default path once. Everything this wrapper needs is a flag.
     args = ap.parse_args()
 
     if args.preset:
         cmd = ["cmake", "--build", "--preset", args.preset, "-j", args.jobs]
     else:
-        rest = [a for a in args.rest if a != "--"]
-        cmd = ["cmake", "--build", "."] + rest
+        cmd = ["cmake", "--build", "."]
     for t in args.target:
         cmd += ["--target", t]
 
