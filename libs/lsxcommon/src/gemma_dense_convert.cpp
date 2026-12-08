@@ -848,27 +848,82 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
     // leaving the pool to the page cache and the decode arena — measured
     // 2026-12-08, the one-shot upload of the PLE table is 5.62 GiB of source plus
     // 2.81 GiB of codes and fails as cudaMalloc ENOMEM on this board.
-    auto append_int8_records = [](const std::string &base,
-                                  const std::vector<uint8_t> &raw,
-                                  int64_t numel, const std::string &dtype,
-                                  const std::vector<int64_t> &shape,
-                                  std::vector<TensorRecord> &dst) -> bool {
-        std::vector<uint8_t> codes, scale_bytes;
-        int8q::Int8BlockPlan plan;
-        if (!int8q::QuantizeWeightToPlaneBlocked(raw.data(), numel, dtype, shape,
-                                                 plan, codes, scale_bytes))
+    // ── The int8 plane, STREAMED from the shard ──────────────────────────
+    //
+    // This deliberately does NOT take the tensor's bytes. The packed PLE table is
+    // 5.25 GiB of BF16 source; holding it beside the 2.62 GiB of codes it becomes
+    // measured 9.69 GiB peak RSS for one conversion, which on a 15.29 GiB unified
+    // pool (page cache and device memory are the SAME physical memory) is what
+    // made this conversion fail six times and succeed on the seventh at identical
+    // input.
+    //
+    // So: read one row block at a time and hand it to the quantiser. Rows are
+    // independent — one scale per row, reduced within the row — so the split
+    // changes no code and no scale; `test_int8_quant_blocked` pins blocked ==
+    // one-shot and `test_gemma_dense_e4b_convert` pins the record layout.
+    auto append_int8_records = [&](const std::string &base,
+                                   const SafetensorsModel::Shard &shard,
+                                   const TensorInfo &t,
+                                   std::vector<TensorRecord> &dst) -> bool {
+        if (t.shape.size() != 2) return false;
+        const int64_t rows = t.shape[0];
+        const int64_t cols = t.shape[1];
+        int64_t row_bytes = 0;
+        if (rows <= 0 || cols <= 0 ||
+            !int8q::Int8SourceRowBytes(cols, t.dtype, &row_bytes))
             return false;
+        int8q::Int8BlockPlan plan;
+        const int64_t block_rows =
+            std::min(int8q::Int8BlockRows(cols, t.dtype, plan.max_block_bytes),
+                     rows);
+        if (block_rows <= 0) {
+            spdlog::error("[gemma_dense_convert] {}: the block window cannot "
+                          "hold one row of {} columns — refusing rather than "
+                          "allocating past the requested ceiling",
+                          base, cols);
+            return false;
+        }
+
+        std::vector<uint8_t> codes, scale_bytes;
+        // Reserve what the plane will be: a 5.25 GiB reallocation storm mid-table
+        // would double the peak the streaming is here to avoid.
+        codes.reserve(static_cast<size_t>(rows * cols));
+        scale_bytes.reserve(static_cast<size_t>(rows) * sizeof(float));
+
+        for (int64_t first = 0; first < rows; first += block_rows) {
+            const int64_t n = std::min(block_rows, rows - first);
+            auto blk = ReadTensorRowRangeChecked(input_path, shard, t, row_bytes,
+                                                 first, n);
+            if (!blk.ok()) {
+                spdlog::error("[gemma_dense_convert] {}", blk.detail);
+                return false;
+            }
+            if (!int8q::QuantizeRowBlockToPlane(blk.bytes.data(), n, cols, t.dtype,
+                                                codes, scale_bytes))
+                return false;
+            ++plan.blocks_used;
+        }
+
         TensorRecord w, sc;
         w.name = base;
         w.dtype = "I8";
-        w.shape = shape;
+        w.shape = t.shape;
         w.data = std::move(codes);
         sc.name = base + ".scale";
         sc.dtype = "F32";
-        sc.shape = {shape[0]};
+        sc.shape = {rows};
         sc.data = std::move(scale_bytes);
         dst.push_back(std::move(w));
         dst.push_back(std::move(sc));
+        // Only the SPLIT case is worth a line: a plane that went in as one block
+        // says nothing a reader needs, and there are hundreds of them. The split
+        // case is the 5 GiB table, and the number to state is the realised
+        // window, not the requested ceiling.
+        if (block_rows < rows)
+            spdlog::info("[gemma_dense_convert] {}: {}x{} int8 streamed in {} "
+                         "block(s) of {} rows (window {} MiB)",
+                         base, rows, cols, plan.blocks_used, block_rows,
+                         (block_rows * (row_bytes + cols + 4)) >> 20);
         return true;
     };
 
@@ -901,6 +956,10 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
     std::vector<lsxcommon::DenseNvfp4Record> global_nvfp4;
     absl::btree_map<int, std::vector<TensorRecord>> raw_by_layer;
     int64_t total_pinned = 0;
+    // The shard the layer currently being staged was read from: `flush_layer`
+    // drops ITS cached pages, and the flush happens before the loop reaches the
+    // next shard. Empty until the first tensor sets it.
+    std::string source_shard_in_flight;
 
     // Bytes currently staged, measured by walking the groups rather than by
     // hand-maintained deltas: a missed `-=` would report a peak that never came
@@ -935,6 +994,14 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
             return arrow::Status::OK();
         auto batch = PinnedSchema::MakeBatchDraining(&it->second);
         if (!batch.ok()) return batch.status();
+        // Drop the SOURCE shard's cached pages at the layer boundary. Reading
+        // 15.99 GB of safetensors through std::ifstream fills the page cache with
+        // bytes that have already been consumed, and on this board that cache is
+        // the same physical memory the quantiser's cudaMalloc has to come out of.
+        // Once per layer (42 times) is the balance: often enough to bound the
+        // cache, rare enough that the re-reads it causes stay trivial.
+        if (int8_weights && !source_shard_in_flight.empty())
+            ReleaseFilePages(fs::path(input_path) / source_shard_in_flight);
         ARROW_RETURN_NOT_OK(WriteRecordBatchToFile(
             *batch, pinned_dir / absl::StrCat("layer_", layer, ".arrow")));
         raw_by_layer.erase(it);
@@ -975,16 +1042,22 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
                 p.kind == TensorKind::SharedKvBallast)
                 continue;
 
-            auto data = ReadTensorData(input_path, shard, t);
-            if (data.empty())
-                return arrow::Status::IOError("failed to read tensor data: ",
-                                              t.name);
+            // Reading is DEFERRED: the int8 branches stream their tensor block by
+            // block and never materialise it, so an eager read here would undo
+            // the streaming (and is exactly the 5.25 GiB copy that made this
+            // conversion non-deterministic). Everything else reads as it always
+            // did, through the same helper, at the same point.
+            source_shard_in_flight = fs::path(shard.filename).string();
 
             TensorRecord r;
             r.name = t.name;
             r.dtype = t.dtype;
             r.shape = t.shape;
-            r.data = std::move(data);
+            auto ensure_raw = [&]() {
+                if (!r.data.empty()) return true;
+                r.data = ReadTensorData(input_path, shard, t);
+                return !r.data.empty();
+            };
 
             // Every processed tensor belongs to the globals or to exactly one
             // layer, so counting HERE (outside the branches) is what makes the
@@ -1011,19 +1084,19 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
                 // the checkpoint, so leaving either in BF16 costs resident read
                 // volume (head) or does not fit at all (PLE: 10.33 GiB of a
                 // 10.55 GiB pool).
-                if (!append_int8_records(t.name, r.data, t.numel(), r.dtype,
-                                         r.shape, global_raw))
+                if (!append_int8_records(t.name, shard, t, global_raw))
                     return arrow::Status::IOError(
                         "int8 quantisation failed for ", t.name);
                 total_pinned += 2;
-                // The BF16 copy must not outlive its codes: 5.25 GiB of PLE
-                // table is the largest transient of the whole conversion, and
-                // the globals are staged to the end.
-                r.data.clear();
-                r.data.shrink_to_fit();
+                // Nothing to clear: this branch streamed the tensor and never
+                // held its bytes. The comment that used to sit here described
+                // the 5.25 GiB transient this path no longer creates.
                 continue;
             }
             if (global_nvfp4_plane) {
+                if (!ensure_raw())
+                    return arrow::Status::IOError("failed to read tensor data: ",
+                                                  t.name);
                 lsxcommon::DenseNvfp4Record rec;
                 rec.name = t.name;
                 rec.shape = t.shape;
@@ -1043,17 +1116,18 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
             }
 
             if (gemma_dense_tensor_is_nvfp4(p.kind) && int8_weights) {
-                if (!append_int8_records(t.name, r.data, t.numel(), r.dtype,
-                                         r.shape, raw_by_layer[p.layer]))
+                if (!append_int8_records(t.name, shard, t,
+                                         raw_by_layer[p.layer]))
                     return arrow::Status::IOError(
                         "int8 quantisation failed for ", t.name);
                 total_pinned += 2;   // the codes and their row scale are one plane
-                r.data.clear();
-                r.data.shrink_to_fit();
                 continue;
             }
 
             if (gemma_dense_tensor_is_nvfp4(p.kind)) {
+                if (!ensure_raw())
+                    return arrow::Status::IOError("failed to read tensor data: ",
+                                                  t.name);
                 std::vector<uint8_t> packed, scales;
                 float gs = 1.0f;
                 if (!gpu::quantize_tensor_gpu(
@@ -1094,6 +1168,11 @@ arrow::Status ConvertGemmaDenseModel(const std::string &input_path,
                 continue;
             }
 
+            // Everything that reaches here is stored as-is (norms, layer
+            // scalars, the PLE norms): it needs its bytes.
+            if (!ensure_raw())
+                return arrow::Status::IOError("failed to read tensor data: ",
+                                              t.name);
             if (p.layer < 0) {
                 global_raw.push_back(std::move(r));
             } else {

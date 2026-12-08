@@ -106,6 +106,24 @@ TensorReadResult ReadTensorDataChecked(const std::filesystem::path &input_dir,
                                        const SafetensorsModel::Shard &shard,
                                        const TensorInfo &info);
 
+// ONE row range of a rank-2 tensor, for a caller that must not materialise the
+// whole thing. `row_bytes` is the caller's own notion of a row (cols * element
+// size for the dtype it is about to interpret the bytes as), and the range is
+// bounds-checked against BOTH the tensor's shape and its byte span, so a
+// descriptor whose shape and span disagree cannot hand a neighbour's bytes to a
+// quantiser.
+//
+// Why this exists: gemma-4 E4B's packed PLE table is 5.25 GiB of BF16 source, and
+// holding it beside the codes it produces measured 9.69 GiB peak RSS for one
+// conversion on a 15.29 GiB unified pool — which failed six times and succeeded
+// on the seventh at identical input. The rows are independent (one scale per
+// row), so reading a window at a time changes no number.
+TensorReadResult ReadTensorRowRangeChecked(const std::filesystem::path &input_dir,
+                                          const SafetensorsModel::Shard &shard,
+                                          const TensorInfo &info,
+                                          int64_t row_bytes, int64_t first_row,
+                                          int64_t n_rows);
+
 // Compatibility wrapper with the converters' contract: zeros bytes on any
 // failure (callers treat an empty vector as a hard read error) and logs the
 // reason from ReadTensorDataChecked.

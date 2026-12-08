@@ -31,12 +31,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <utility>
+#include <vector>
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+
 #include <string>
-#include <vector>
 
 #include "lsxcommon/int8_quant.h"
 
@@ -184,4 +186,72 @@ TEST_CASE("int8 quantise: a ceiling that cannot hold one row is refused, not "
         plan, q, sc));
     CHECK(q.empty());
     CHECK(sc.empty());
+}
+
+// ── The streaming path: caller-supplied row blocks ────────────────────────
+//
+// `QuantizeRowBlockToPlane` exists because a caller may not be able to HOLD the
+// tensor: gemma-4 E4B's packed PLE table is 5.25 GiB of BF16 source, and holding
+// it beside the codes it produces measured 9.69 GiB peak RSS for one conversion on
+// a 15.29 GiB unified pool. That conversion failed six times and succeeded on the
+// seventh at identical input.
+//
+// The contract this pins is the one that makes the trade safe: a caller may choose
+// ANY row grouping and gets the same bytes. `scales` are per row and computed from
+// that row alone, so the grouping cannot enter the arithmetic.
+TEST_CASE("int8 quantise: caller-supplied row blocks concatenate to the one-shot "
+          "plane, bit for bit",
+          "[int8_quant][convert]")
+{
+    const auto src = MakeBf16Rows({1.0f, 0.5f, 0.25f, 2.0f}, kCols);
+    const int64_t numel = static_cast<int64_t>(kRows) * kCols;
+
+    std::vector<uint8_t> q_ref, s_ref;
+    REQUIRE(lsxcommon::int8q::QuantizeWeightToPlane(src.data(), numel, "BF16",
+                                                    {kRows, kCols}, q_ref,
+                                                    s_ref));
+
+    // Deliberately UNEVEN grouping (3, then 1) to prove the caller's choice is
+    // free: a path that assumed one fixed block size would still pass a
+    // one-row-per-block test.
+    const int64_t row_bytes = static_cast<int64_t>(kCols) * 2;
+    const std::vector<std::pair<int64_t, int64_t>> windows = {{0, 3}, {3, 1}};
+    std::vector<uint8_t> q, sc;
+    int64_t rows_seen = 0;
+    for (const auto &[first, n] : windows) {
+        REQUIRE(first == rows_seen);
+        REQUIRE(lsxcommon::int8q::QuantizeRowBlockToPlane(
+            src.data() + first * row_bytes, n, kCols, "BF16", q, sc));
+        rows_seen += n;
+    }
+    REQUIRE(rows_seen == kRows);
+    REQUIRE(q.size() == q_ref.size());
+    REQUIRE(sc.size() == s_ref.size());
+    CHECK(q == q_ref);
+    CHECK(sc == s_ref);
+}
+
+TEST_CASE("int8 quantise: the block helpers answer the numbers the converters "
+          "plan with",
+          "[int8_quant][convert]")
+{
+    // A converter asks these two questions before it reads anything: how big is a
+    // row, and how many rows fit the ceiling. Both are arithmetic, and a caller
+    // that recomputed them locally would drift the day the accounting changes.
+    int64_t row_bytes = 0;
+    REQUIRE(lsxcommon::int8q::Int8SourceRowBytes(kCols, "BF16", &row_bytes));
+    CHECK(row_bytes == static_cast<int64_t>(kCols) * 2);
+
+    // An unsupported dtype is a refusal, not a zero.
+    int64_t ignored = 0;
+    CHECK_FALSE(lsxcommon::int8q::Int8SourceRowBytes(kCols, "I8", &ignored));
+
+    const int64_t per_row = static_cast<int64_t>(kCols) * 2 + kCols + 4;
+    // Exactly one row, exactly two rows, and one byte short of one row.
+    CHECK(lsxcommon::int8q::Int8BlockRows(kCols, "BF16", per_row) == 1);
+    CHECK(lsxcommon::int8q::Int8BlockRows(kCols, "BF16", per_row * 2) == 2);
+    CHECK(lsxcommon::int8q::Int8BlockRows(kCols, "BF16", per_row - 1) == 0);
+    // And the default ceiling is the 256 MiB the profile documents.
+    CHECK(lsxcommon::int8q::Int8BlockRows(kCols, "BF16", 0) ==
+          (256 << 20) / per_row);
 }
