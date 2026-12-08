@@ -83,7 +83,7 @@
       ],
       "codec_mask": 10,
       "target": "nvidia:sm_87",
-      "notes": "Jetson Orin NX 16 GB (sm_87), converted ON the board: the only profile GA10x executes. nvfp4 outranks int8 in CodecProfilePreference, so an RTX 5090 still selects nvfp4 where both exist. I8 weights with one F32 scale per row; norms stay BF16, hence mask 10 (bf16|int8). No residual plane.",
+      "notes": "Jetson Orin NX 16 GB (sm_87), converted ON the board: the only profile GA10x executes. nvfp4 outranks int8 in CodecProfilePreference, so an RTX 5090 still selects nvfp4 where both exist. I8 weights with one F32 scale per row; norms stay BF16, hence mask 10 (bf16|int8). No residual plane. Report: docs/model-reports/2026-12-08-MedGemma-2-E4B-IT-Orin-int8-w8a16.md.",
       "gates": {
         "selfcheck": {
           "result": "pass",
