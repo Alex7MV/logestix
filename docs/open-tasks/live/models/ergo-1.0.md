@@ -210,6 +210,37 @@ control ids explicitly (this tree via the tokenizer's added-token table, vLLM vi
 `ctrl[...]`). Anything that tokenizes a rendered template string without that table
 would frame the prompt wrongly and silently.
 
+**DECISIVE 2026-12-08: the released SOURCE checkpoint answers `,` too, so the
+conversion is not the cause.** `tools/ergo_full_forward.py --planes source` now
+runs the whole 64-layer stack from the released safetensors — no artifact planes,
+no NVFP4 anywhere in the attention or shared-expert weights (they are the shipped
+BF16), routed experts decoded from the shipped MXFP4 — on the same 53 token ids:
+
+| | top-1 | top-5 |
+|---|---|---|
+| SOURCE checkpoint | **`, ` (15.327)** | `, . \n\n  ( \n` |
+| artifact (NVFP4) | `\n` (18.525) | `\n , . \n\n  (` |
+
+The two agree in **cosine 0.9888** (relL2 0.374) and produce the **identical top-5
+set**, differing only in order. So the quantization does move the order inside the
+punctuation cluster — but it cannot be what confines the model to that cluster,
+because the unquantized-attention source is confined to it just as tightly. If
+anything the artifact is slightly *less* degenerate: its top-10 contains ` a`,
+` to`, ` and`, ` in`, where the source's top-10 is almost pure punctuation.
+
+That closes the conversion hypothesis with a measurement rather than an argument,
+and it is the specific measurement the previous draft of this file asked for. What
+it leaves is narrower than before:
+
+1. this tree's *reading* of the published semantics — but vLLM's renderer and model
+   code agree with it, and the framing is confirmed id for id;
+2. the released weights being inconsistent with the published code (an upstream
+   packaging question, not a porting one).
+
+Neither is decidable on this host: every executable implementation here is mine, and
+the second would need either the BF16 release (unfetchable on this network) or a
+logit vector from Bedrock / a vLLM deployment for a known `input_ids`.
+
 **The mechanism, measured: a huge branch contributes nothing because it is
 orthogonal to the stream.** The residual gate is norm-preserving *per channel*
 (`b^2 + r^2 = 1`), so an orthogonal branch adds energy — yet the stream norm does
