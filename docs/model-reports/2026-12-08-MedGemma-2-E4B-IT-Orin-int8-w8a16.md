@@ -183,7 +183,12 @@ and could never be gated.
 | `test_gemma_dense_e4b_model` | 146 / 6 cases, 1 skipped (reads the real checkpoint config) |
 | `test_int8_quant_blocked` | 539 (blocked output bit-identical to one-shot) |
 | `test_storage_select_profile` | nvfp4 leads on sm_120, int8-w8a16 on sm_87 |
-| full `model-medgemma-2-e4b-it` label sweep | see the ledger; run last |
+| `ctest -L "^model-medgemma-2-e4b-it$" -j 1` | **10/10 targets ran, 9 passed, 1 failed (DET)**, 1292 s |
+
+The label sweep is the whole row, and every one of the ten declared targets
+executed — none skipped. That matters more than the 9/10: a gate that SKIPs
+reports green in a summary while having loaded no weight, and the only red here is
+the one the manifest declares (`gates.det`).
 
 **Not run, and why:** the `linux-debug` (Debug) tree does not exist on this board —
 a Debug build of 774 targets on 4 cores is hours, and the ingestion protocol puts
