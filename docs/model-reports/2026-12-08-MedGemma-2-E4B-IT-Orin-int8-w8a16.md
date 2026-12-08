@@ -58,7 +58,7 @@ golden: .../fixtures/<kind>/medgemma-2-e4b-it.json (profile 'int8-w8a16',
 | CODE | **3/3** | |
 | MCP | **3/3** | `exact=true` on all three JSON-RPC 2.0 payloads |
 | DET | **2/3** | DET-02 `expected='CATASTROPHIC' extracted='CRITICAL'`, `deterministic=true` |
-| perf | **3.91 t/s** (perf), **3.90 t/s** (r3) | ttft 1429 / 1418 ms, 2048 tokens |
+| perf | **3.91 t/s** (perf), **3.91 t/s** (r3) | ttft 1429 / 1405 ms, 2048 tokens |
 
 The selfcheck target now pins `LSX_SELFCHECK_EXPECT_HASH=34e0ac94296b2fdb`, and
 that was verified by running the target **through ctest**, not by reading the
@@ -84,6 +84,13 @@ bandwidth-scaled expectation — qwen3.5-9b is 2.86 t/s for an 11.0 GB tree —
 7.00 GiB predicts ~4.5 t/s, and 3.91 is within that envelope. Power is not
 reported: this board's NVML exposes no sample (`power_samples: 0` means not
 measured, not zero watts).
+
+Both rows were written by the harness, and the sweep's second perf run re-seeded
+`r3` from 3.90 to 3.91: `JudgePerf` returns `kUpdate` on ANY improvement
+(`actual > baseline`), so the reference moves upward monotonically whenever the
+target is re-run on a good card. That is the tree's own rule, not an edit — worth
+naming because two different numbers for one row would otherwise look like a
+hand-tuned baseline.
 
 ---
 
