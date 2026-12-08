@@ -477,6 +477,15 @@ it does confirm the constant is stable across three differently framed prompts a
 across a 250-token generation, which is worth having. It stays `golden_debt` in the
 manifest because a passing golden cannot be captured from this artifact.
 
+**Throughput: the 32 GiB card cannot hold the working set, measured.** One expert
+pack is 37.75 MB (33.6 MB payload + 4.2 MB scales). A decode token routes to 8
+experts in each of 64 layers = **512 packs = 19.3 GB**, which is 6.4 s/token even at
+an optimistic 3 GB/s; measured wall time on the 538-token run is 1.71 s/position
+against a model card claiming 400 t/s. The 286 device slots exist because 19505 MiB
+of dense weights already fill most of the card, so nearly every expert is a miss.
+This is the reason the perf stage is unseeded — a baseline taken here would measure
+the store, not the model — and it is independent of the correctness blocker.
+
 **Open due-diligence items.** (1) The slot count is sized from free VRAM at load
 (2 GiB reserve); a decode-step trace would say whether LRU misses or the dense
 side dominates, which the perf row alone cannot. (2) `LSX_ERGO_DEBUG` prints a
