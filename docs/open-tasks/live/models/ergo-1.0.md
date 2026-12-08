@@ -324,17 +324,23 @@ why this note no longer claims the buffer was overwritten. `LSX_ERGO_DUMP_STEP`
 now selects which prefill step the per-layer dumps describe, so a failure
 part-way through a long prefill can be inspected where it happens.
 
+**The 512-position sliding window is now VERIFIED.** The 538-token prompt
+completes (it used to die at step 56 on the F16 overflow above), and
+`tools/ergo_window_check.py` compares one whole sliding layer against the
+engine's own `prefill_rows.f32` at every position, separating the positions
+inside the window from the 26 that have `lo > 0`:
+
+| layer 0 (sliding, dense MLP) | max relL2 |
+|---|---|
+| positions 0..511 (lo = 0) | 4.6e-4 |
+| positions 512..537 (`lo > 0`, the row-base shift) | 4.2e-4 |
+
+So `kv_base = pos - start` and the `start * pos_stride` row shift are correct at
+the first positions where they are non-trivial, which no shorter prompt could
+test.
+
 **Open due-diligence items.** (1) The slot count is sized from free VRAM at load
 (2 GiB reserve); a decode-step trace would say whether LRU misses or the dense
-side dominates, which the perf row alone cannot. (2) The 512-position sliding
-window is STILL exercised at short context only. Two attempts at a 538-token
-prompt both died inside prefill — the dump holds 56 of the 538 positions with
-zero rows from position 56 on — but both were run while a `ctest --preset
-linux-debug` sweep held the GPU, and the card has 32 GB against this model's
-30 GB, so contention (not the window code) is the leading explanation and the
-branch remains UNVERIFIED rather than broken. Re-running it alone is the first
-item for the next session; the check is a CPU parity pass over positions
-512..537 against the engine's own `prefill_rows.f32`, since only those positions
-have `lo > 0` and so only they touch `kv_base`. (3) `LSX_ERGO_DEBUG` prints a
+side dominates, which the perf row alone cannot. (2) `LSX_ERGO_DEBUG` prints a
 per-step `act_absmax` trace; a nsys attribution pass is the next lever if the
 number is worth improving.
