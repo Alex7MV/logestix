@@ -533,3 +533,69 @@ TEST_CASE("Ergo f32-row RMSNorm matches the reference and reads the whole row",
         }
     }
 }
+
+// ── the F32 routed branch ───────────────────────────────────────────────────
+//
+// A routed expert's down-projection is NOT bounded by FP16. Measured on a real
+// prompt position (2026-12-08, artifact layer 5 expert 206, engine FFN input
+// |x| = 64.8): the true F32 row reaches 7.45e4 while FP16 stops at 65504, so an
+// F16 store wrote +inf into 31 channels, the per-route RMSNorm below computed
+// rstd = 1/sqrt(mean(inf^2)) = 0, and every channel of that route became NaN —
+// which failed a 538-token prefill outright at step 56. Both halves are pinned
+// here: the norm must consume F32, and F16 must be shown to be the wrong type.
+TEST_CASE("Ergo per-route norm takes F32 input that FP16 cannot hold",
+          "[ergo-kernels]")
+{
+    constexpr int H = 8192, K = 2;
+    // Route 0 sits in FP16's range; route 1 exceeds it, which is the case the
+    // engine hit. Both are exact in F32.
+    std::vector<float> y(static_cast<size_t>(K) * H);
+    for (int k = 0; k < K; ++k)
+        for (int i = 0; i < H; ++i)
+            y[static_cast<size_t>(k) * H + i] =
+                (k == 0) ? 0.5f + 0.001f * static_cast<float>(i)
+                         : 70000.0f + 10.0f * static_cast<float>(i);
+    const std::vector<int32_t> eids = {0, 1};
+    const std::vector<float> coeffs = {0.25f, 1.5f};
+    const std::vector<float> scale(static_cast<size_t>(K) * H, 1.0f);
+    const float eps = 1e-12f;
+
+    const size_t y_bytes = y.size() * sizeof(float);
+    const size_t parts_bytes = static_cast<size_t>(K) * H * sizeof(float);
+    DevBuf dy(y_bytes), deids(K * sizeof(int32_t)), dcoef(K * sizeof(float)),
+        dscale(parts_bytes), dparts(parts_bytes);
+    cudaMemcpy(dy.p, y.data(), y_bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(deids.p, eids.data(), K * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(dcoef.p, coeffs.data(), K * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dscale.p, scale.data(), parts_bytes, cudaMemcpyHostToDevice);
+    LSX_CUDA_OK(lsxcommon::ergo::RunErgoExpertNormF32(
+        nullptr, dy.as<float>(), dscale.as<float>(), deids.as<int32_t>(),
+        dcoef.as<float>(), dparts.as<float>(), K, H, eps));
+    std::vector<float> got(static_cast<size_t>(K) * H);
+    cudaMemcpy(got.data(), dparts.p, parts_bytes, cudaMemcpyDeviceToHost);
+    REQUIRE(std::isfinite(got[static_cast<size_t>(H)]));
+
+    // The reference: coeff * y/rms(y) per route. Route 1's rms is ~7e4, so its
+    // normalized values stay O(1) — the norm is exactly what makes an
+    // out-of-FP16 projection usable, provided it is fed the unrounded row.
+    for (int k = 0; k < K; ++k) {
+        double sum = 0.0;
+        for (int i = 0; i < H; ++i) {
+            const double v = y[static_cast<size_t>(k) * H + i];
+            sum += v * v;
+        }
+        const double rstd = 1.0 / std::sqrt(sum / H + eps);
+        for (int i = 0; i < H; ++i) {
+            const double want = coeffs[static_cast<size_t>(k)] *
+                                y[static_cast<size_t>(k) * H + i] * rstd;
+            INFO("route " << k << " channel " << i);
+            CHECK(got[static_cast<size_t>(k) * H + i] ==
+                  Catch::Approx(want).margin(std::max(1e-5,
+                                                      std::abs(want) * 1e-5)));
+        }
+    }
+    // And the type claim itself: the same row through FP16 is infinite, so an
+    // F16 store followed by this norm can only produce NaN.
+    const float as_f16 = __half2float(__float2half_rn(y[static_cast<size_t>(H)]));
+    CHECK(std::isinf(as_f16));
+}

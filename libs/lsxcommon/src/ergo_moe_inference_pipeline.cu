@@ -238,7 +238,6 @@ gpu::InferenceResult RunErgoInference(
         static_cast<size_t>(H),         // d_mlp_out
         static_cast<size_t>(H),         // d_shared
         static_cast<size_t>(I) * K,     // d_exp_up  [K][I]
-        static_cast<size_t>(H) * K,     // d_exp_out [K][H]
         static_cast<size_t>(H),         // d_final
     };
     size_t half_bytes = 0;
@@ -252,7 +251,8 @@ gpu::InferenceResult RunErgoInference(
     // dtype only at projection inputs") and it is load-bearing for this
     // checkpoint, whose layers drive one coordinate to 589x the row mean by
     // layer 48 — an f16 stream costs a median-magnitude channel 34.5% there.
-    size_t float_bytes = static_cast<size_t>(K) * H * sizeof(float) +
+    size_t float_bytes = static_cast<size_t>(K) * H * sizeof(float) +  // parts
+                         static_cast<size_t>(K) * H * sizeof(float) +  // exp_out
                          static_cast<size_t>(H) * sizeof(float) +
                          static_cast<size_t>(2 * K) * sizeof(float) +
                          2 * static_cast<size_t>(H) * sizeof(float);
@@ -300,11 +300,16 @@ gpu::InferenceResult RunErgoInference(
     __half *d_mlp_out = adv(half_sz[6]);
     __half *d_shared = adv(half_sz[7]);
     __half *d_exp_up = adv(half_sz[8]);
-    __half *d_exp_out = adv(half_sz[9]);
-    __half *d_final = adv(half_sz[12]);
+    __half *d_final = adv(half_sz[10]);
     float *d_parts = reinterpret_cast<float *>(
         reinterpret_cast<uint8_t *>(scratch.arena) + half_bytes);
-    float *d_routed = d_parts + static_cast<size_t>(K) * H;
+    // The routed experts' down-projection output is F32, not F16. Its true value
+    // reaches 7.45e4 on real prompt positions (measured 2026-12-08: one prompt
+    // position put layer 5 / expert 206 at 7.45e4 in F32), and FP16's 65504
+    // ceiling turned 31 channels into +inf, which the per-route norm below
+    // turned into NaN for the whole route, which failed the prefill.
+    float *d_exp_out = d_parts + static_cast<size_t>(K) * H;
+    float *d_routed = d_exp_out + static_cast<size_t>(K) * H;
     int32_t *d_eids = reinterpret_cast<int32_t *>(d_routed + H);
     float *d_coef = reinterpret_cast<float *>(d_eids + K);
     // The F32 residual stream, at the tail of the F32 slice.
@@ -353,7 +358,15 @@ gpu::InferenceResult RunErgoInference(
     // Optional layer oracle dump (LSX_ERGO_DUMP=<dir>): the residual stream
     // after every layer plus the two branch outputs of the FIRST step, F32,
     // written once. Interpretation lives in tools/ergo_layer_oracle.py.
-    const int64_t last_prompt_step = prompt_steps - 1;
+    // Which step the per-layer branch dumps describe. It defaults to the last
+    // prefill step, which is what every earlier check wanted; LSX_ERGO_DUMP_STEP
+    // selects another one so a failure part-way through a long prefill can be
+    // inspected at the position where it actually happened.
+    int64_t last_prompt_step = prompt_steps - 1;
+    if (const char *st = std::getenv("LSX_ERGO_DUMP_STEP")) {
+        const long v = std::atol(st);
+        if (v >= 0 && v < prompt_steps) last_prompt_step = v;
+    }
     const char *dump_dir = std::getenv("LSX_ERGO_DUMP");
     const bool dumping = dump_dir != nullptr && dump_dir[0] != '\0';
     auto dump_f32 = [&](const char *name, const __half *src, int n) {
@@ -501,7 +514,7 @@ gpu::InferenceResult RunErgoInference(
                 dump_f32(("s" + std::to_string(step) + "_l" + std::to_string(l) +
                           "_attn_in").c_str(), d_normed, H);
             }
-            if (dumping && step == last_prompt_step && (l < 2 || l >= 62)) {
+            if (dumping && step == last_prompt_step && (l < 8 || l >= 62)) {
                 dump_f32_from_f32(
                     ("l" + std::to_string(l) + "_stream_in").c_str(), d_act, H);
                 dump_f32(("l" + std::to_string(l) + "_attn_in").c_str(), d_normed,
@@ -584,7 +597,7 @@ gpu::InferenceResult RunErgoInference(
             if (e != cudaSuccess) return fail(e, LayerTag("res1", l));
 
             // ── feed-forward branch ──
-            if (dumping && step == last_prompt_step && (l < 2 || l >= 62)) {
+            if (dumping && step == last_prompt_step && (l < 8 || l >= 62)) {
                 dump_f32(("l" + std::to_string(l) + "_qkv").c_str(), d_qkv, QKV);
                 dump_f32(("l" + std::to_string(l) + "_attn").c_str(), d_attn,
                          NH * HD);
@@ -654,32 +667,54 @@ gpu::InferenceResult RunErgoInference(
                 e = moe::kernels::RunMoeRelu2Half(stream, d_exp_up, K * I,
                                                   d_exp_up);
                 if (e != cudaSuccess) return fail(e, LayerTag("relu2", l));
-                e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatch(
+                e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatchF32(
                     stream, d_exp_up, dn_p, dn_s, gs_dn, K, I, d_exp_out, I, H,
                     false);
                 if (e != cudaSuccess) return fail(e, LayerTag("down", l));
-                if (dumping && step == last_prompt_step && (l < 2 || l >= 62)) {
+                if (dumping && step == last_prompt_step && (l < 8 || l >= 62)) {
                     std::string tag = "l" + std::to_string(l);
                     dump_i32((tag + "_eids").c_str(), h_eids, K);
+                    // h_coef is HOST memory, so it bypasses the device
+                    // dumpers (which take __half* and copy D2H).
+                    if (FILE *cf = std::fopen(
+                            (std::string(dump_dir) + "/" + tag + "_coeff.f32")
+                                .c_str(), "wb")) {
+                        std::fwrite(h_coef, sizeof(float),
+                                    static_cast<size_t>(K), cf);
+                        std::fclose(cf);
+                    }
                     dump_f32((tag + "_shared").c_str(), d_shared, H);
                     dump_f32((tag + "_normed_ffn").c_str(), d_normed, H);
+
                 }
+                if (dumping && step == last_prompt_step && (l < 8 || l >= 62))
+                    dump_f32_from_f32(
+                        ("l" + std::to_string(l) + "_exp_out").c_str(),
+                        d_exp_out, K * H);
                 cudaMemcpyAsync(d_eids, h_eids, sizeof(int32_t) * K,
                                 cudaMemcpyHostToDevice, stream);
                 cudaMemcpyAsync(d_coef, h_coef, sizeof(float) * K,
                                 cudaMemcpyHostToDevice, stream);
-                e = RunErgoExpertNorm(stream, d_exp_out, lw.d_expert_norm, d_eids,
-                                      d_coef, d_parts, K, H, eps);
+                e = RunErgoExpertNormF32(stream, d_exp_out, lw.d_expert_norm,
+                                         d_eids, d_coef, d_parts, K, H, eps);
                 if (e != cudaSuccess) return fail(e, LayerTag("expnorm", l));
                 e = RunErgoRoutedSum(stream, d_parts, d_routed, K, H);
                 if (e != cudaSuccess) return fail(e, LayerTag("rsum", l));
+                // AFTER the kernels that compute them: placed before, these
+                // files held the PREVIOUS layer's contents and looked healthy
+                // while the layer actually failed.
+                if (dumping && step == last_prompt_step && (l < 8 || l >= 62)) {
+                    std::string tag = "l" + std::to_string(l);
+                    dump_f32_from_f32((tag + "_parts").c_str(), d_parts, K * H);
+                    dump_f32_from_f32((tag + "_routed").c_str(), d_routed, H);
+                }
                 e = RunErgoMoeCombine(stream, d_routed, d_shared, d_mlp_out, H);
                 if (e != cudaSuccess) return fail(e, LayerTag("combine", l));
             }
             e = NormRows(stream, d_mlp_out, lw.d_post_ffn_norm, d_branch, 1, H,
                          eps);
             if (e != cudaSuccess) return fail(e, LayerTag("postffn", l));
-            if (dumping && step == last_prompt_step && (l < 2 || l >= 62)) {
+            if (dumping && step == last_prompt_step && (l < 8 || l >= 62)) {
                 dump_f32(("l" + std::to_string(l) + "_mlp").c_str(), d_mlp_out,
                          H);
                 dump_f32(("l" + std::to_string(l) + "_post_ffn_in").c_str(),
@@ -689,7 +724,7 @@ gpu::InferenceResult RunErgoInference(
             e = RunErgoResidualGateF32(stream, d_branch, d_act2, lw.d_ffn_gate,
                                        d_act, H);
             if (e != cudaSuccess) return fail(e, LayerTag("res2", l));
-            if (dumping && step == last_prompt_step && (l < 2 || l >= 62))
+            if (dumping && step == last_prompt_step && (l < 8 || l >= 62))
                 dump_f32_from_f32(
                     ("l" + std::to_string(l) + "_residual").c_str(), d_act, H);
             if (step < prompt_steps) dump_row_f32(step, l + 1, d_act);

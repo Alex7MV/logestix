@@ -79,6 +79,16 @@ cudaError_t RunErgoExpertNorm(cudaStream_t stream, const __half *y,   // [K][H]
                               const float *coeffs,                    // [K]
                               float *parts, int K, int H, float eps);
 
+// F32-input form of the same norm. Needed because a routed expert's
+// down-projection can exceed FP16's 65504 (measured 7.45e4 on a real prompt
+// position); the F16 store makes it +inf, rstd becomes 0, and the route turns
+// into NaN. Same reduction order as the F16 form.
+cudaError_t RunErgoExpertNormF32(cudaStream_t stream, const float *y,  // [K][H]
+                                 const float *scale,                   // [E][H]
+                                 const int32_t *eids,                  // [K]
+                                 const float *coeffs,                  // [K]
+                                 float *parts, int K, int H, float eps);
+
 // out[i] = sum_{k<K} parts[k][i], ascending k, F32.
 cudaError_t RunErgoRoutedSum(cudaStream_t stream, const float *parts,
                              float *out, int K, int n);

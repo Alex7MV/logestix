@@ -215,7 +215,15 @@ __global__ void RouterKernel(const float *__restrict__ router_w,
 
 // ── per-route expert output RMSNorm ─────────────────────────────────────────
 // One block per route: rms over H, then parts[k][i] = coeff*nrms*y*scale.
-__global__ void ExpertNormKernel(const __half *__restrict__ y,
+__device__ __forceinline__ float ToF32(__half v) { return __half2float(v); }
+__device__ __forceinline__ float ToF32(float v) { return v; }
+
+// `y` is templated because the routed experts' down-projection can exceed
+// FP16's 65504 on real inputs (measured 7.45e4), and an F16 store turns that
+// into +inf, which makes rstd 0 and the whole route NaN. The caller passes F32
+// then; the F16 instantiation is byte-for-byte the old behaviour.
+template <typename YT>
+__global__ void ExpertNormKernel(const YT *__restrict__ y,
                                  const float *__restrict__ scale,
                                  const int32_t *__restrict__ eids,
                                  const float *__restrict__ coeffs, float *parts,
@@ -223,12 +231,12 @@ __global__ void ExpertNormKernel(const __half *__restrict__ y,
 {
     extern __shared__ float sq[];
     const int k = blockIdx.x;
-    const __half *yr = y + static_cast<int64_t>(k) * H;
+    const YT *yr = y + static_cast<int64_t>(k) * H;
     const float *sr = scale + static_cast<int64_t>(eids[k]) * H;
     float *pr = parts + static_cast<int64_t>(k) * H;
     float sum = 0.0f;
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        const float v = __half2float(yr[i]);
+        const float v = ToF32(yr[i]);
         sum = __fadd_rn(sum, __fmul_rn(v, v));
     }
     sq[threadIdx.x] = sum;
@@ -242,7 +250,7 @@ __global__ void ExpertNormKernel(const __half *__restrict__ y,
         rsqrtf(__fadd_rn(__fdiv_rn(sq[0], static_cast<float>(H)), eps));
     const float c = coeffs[k];
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        const float v = __fmul_rn(__half2float(yr[i]), inv);
+        const float v = __fmul_rn(ToF32(yr[i]), inv);
         pr[i] = __fmul_rn(__fmul_rn(c, v), sr[i]);
     }
 }
@@ -377,7 +385,18 @@ cudaError_t RunErgoExpertNorm(cudaStream_t stream, const __half *y,
                               float eps)
 {
     if (K <= 0 || H <= 0) return cudaSuccess;
-    ExpertNormKernel<<<K, kThreads, kThreads * sizeof(float), stream>>>(
+    ExpertNormKernel<__half><<<K, kThreads, kThreads * sizeof(float), stream>>>(
+        y, scale, eids, coeffs, parts, H, eps);
+    return cudaGetLastError();
+}
+
+cudaError_t RunErgoExpertNormF32(cudaStream_t stream, const float *y,
+                                 const float *scale, const int32_t *eids,
+                                 const float *coeffs, float *parts, int K, int H,
+                                 float eps)
+{
+    if (K <= 0 || H <= 0) return cudaSuccess;
+    ExpertNormKernel<float><<<K, kThreads, kThreads * sizeof(float), stream>>>(
         y, scale, eids, coeffs, parts, H, eps);
     return cudaGetLastError();
 }

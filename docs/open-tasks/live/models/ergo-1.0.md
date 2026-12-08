@@ -272,6 +272,44 @@ sublayer, the router and the per-expert output-norm scale stay high precision (a
 4-bit router swaps the expert set; the gate is a nonlinear mix of the whole
 stream), and the embed table and head stay bf16.
 
+**NEW DEFECT, found 2026-12-08: a long prefill produces NaN at step 56.**
+Reproducible with the 538-token prompt (`/mnt/fast_storage/tmp/ergo/longprompt.txt`),
+deterministic, and it fails the run with `router eid l6 (invalid argument)`:
+
+1. step 56, layer 5: the MoE branch produces 31 NaN channels out of 8192;
+2. the post-FFN row norm then NaNs all 8192, because `rstd = 1/sqrt(mean(x^2))`
+   and ONE NaN anywhere in the row makes the row mean NaN. (An `inf` behaves
+   differently — it drives rstd to 0 and leaves the finite channels at 0 — so
+   this is specifically a NaN entering the accumulator, not an overflow);
+3. the router at layer 6 then returns eid = -1 for every slot (selection compares
+   `score + bias` with `>`, which is never true against NaN), and the pipeline
+   reports it as an invalid expert id.
+
+The NaN's origin is still open, and these are excluded:
+* the data — recomputing layer 5 at position 56 in numpy from the artifact gives
+  finite values everywhere (up, down, per-route norm, routed sum, shared, max
+  130.9), so the weights and the artifact planes are fine;
+* the artifact's layer-5 expert planes contain no non-finite global scale and no
+  empty payload (all 256 checked);
+* the host mapping LRU — `LSX_ERGO_EXPERT_MAX_OPEN` 16384 and then 20000 (above
+  the 16128 total, so the store never evicts) both fail identically;
+* the scratch arena — the 11 half buffers and the 6 f32 buffers do not overlap,
+  and `half_bytes` sizes the f32 slice consistently;
+* it is not contention: the run was repeated on an idle GPU.
+
+**A real out-of-bounds bug was found and fixed while instrumenting this.**
+`d_final = adv(half_sz[12])` read past the end of an 11-element array (indices
+0..10). Harmless in effect, because nothing is allocated after `d_final` and the
+f32 slice is placed from `half_bytes`, but it is UB on the stack and is now
+`half_sz[10]`.
+
+Also fixed: the per-layer dumps of `d_parts`/`d_routed` were placed BEFORE the
+kernels that compute them, so the files held the PREVIOUS layer's contents. That
+is what made the combine look like it disagreed with its own operands, and it is
+why this note no longer claims the buffer was overwritten. `LSX_ERGO_DUMP_STEP`
+now selects which prefill step the per-layer dumps describe, so a failure
+part-way through a long prefill can be inspected where it happens.
+
 **Open due-diligence items.** (1) The slot count is sized from free VRAM at load
 (2 GiB reserve); a decode-step trace would say whether LRU misses or the dense
 side dominates, which the perf row alone cannot. (2) The 512-position sliding
