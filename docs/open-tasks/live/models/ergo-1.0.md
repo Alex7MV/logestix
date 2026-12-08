@@ -241,6 +241,33 @@ Neither is decidable on this host: every executable implementation here is mine,
 the second would need either the BF16 release (unfetchable on this network) or a
 logit vector from Bedrock / a vLLM deployment for a known `input_ids`.
 
+**The router is healthy, so the collapse is downstream of routing.** Worth
+stating because the opposite would have been a tidy explanation. On real FFN inputs
+at layers 1/5/21/40 the 256 sigmoid scores span 0.004-0.99 with a standard deviation
+**2.1-2.7x the router bias's**, correlate with the bias at roughly zero
+(-0.15..+0.04), and the top-8 the router actually picks shares **0/8** (once 1/8)
+experts with the top-8 ranked by bias alone. So selection follows the token, not the
+load-balancing correction. A `deepseek`-style router that had been damaged would
+show the reverse: scores clustered far inside the bias's range and a selection equal
+to the bias's own ranking.
+
+**An anomaly in the release, which turns out to be harmless.** Every large matrix in
+the checkpoint sits at *exactly* `1/sqrt(fan_in)`: across layers 0/1/2/8/20/32/44/
+56/63 both `attention.wqkv` and `attention.wo` have std 0.011047-0.011051 against
+`1/sqrt(8192)` = 0.0110485 (agreement to 0.02%), and the same holds for
+`shared_up/down`, the dense `up`/`down` (fan_in 32768 -> std 0.0055242 vs 0.0055243)
+and `gate_kernel`. Trained tensors drift; getting every plane, every layer, to 0.02%
+of its own `1/sqrt(fan_in)` is a packaging normalization, not a training outcome.
+
+It is semantically harmless everywhere it applies, because every consumer of those
+planes passes through an RMSNorm that divides the scalar out: `wqkv` reaches
+`q_norm`/`k_norm` before the scores and `post_attention_norm` after, `wo` and the
+shared expert reach their own output norms, the dense PL and the embedding reach
+`ffn_norm`/`attention_norm`, and `output.weight` is rank-invariant to a scalar
+(tested: an 87x rescale leaves the top-8 unchanged). The one plane a scalar would
+matter on is `gate_kernel` - sigmoid is not scale-invariant - and the router
+measurement above says its scores are still discriminative, so it is not mangled.
+
 **The mechanism, measured: a huge branch contributes nothing because it is
 orthogonal to the stream.** The residual gate is norm-preserving *per channel*
 (`b^2 + r^2 = 1`), so an orthogonal branch adds energy — yet the stream norm does
