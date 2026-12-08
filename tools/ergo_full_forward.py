@@ -176,6 +176,53 @@ class Layer:
         self._experts.clear()
 
 
+def compare_only(args):
+    """Diff a reference stage dump against the engine's prefill map.
+
+    Row (step, l) of `prefill_rows.f32` is the stream INTO layer l at position
+    `step`, so the reference's OUTPUT of layer l is compared to row l+1. Every
+    position the reference produced is compared, not just the last one: with
+    more than one position the attention path is exercised (causal mask, KV row
+    addressing, RoPE at a non-zero angle), which a single position cannot touch.
+    """
+    if not args.dump_stages or not args.engine_rows:
+        print('--compare-only needs --dump-stages and --engine-rows')
+        return 2
+    idx = json.load(open(f'{ART}/model.index.json'))
+    H = int(idx['hidden_size'])
+    L = int(idx['num_layers'])
+    ref_files = sorted(pathlib.Path(args.dump_stages).glob('residual_*.f32'))
+    if not ref_files:
+        print(f'no residual_*.f32 in {args.dump_stages}')
+        return 2
+    S = np.fromfile(ref_files[0], dtype=np.float32).size // H
+    rows = np.fromfile(args.engine_rows, dtype=np.float32)
+    SE = rows.size // ((L + 1) * H)
+    rows = rows.reshape(SE, L + 1, H)
+    if SE < S:
+        print(f'engine has {SE} positions, reference {S}')
+        return 2
+    print(f'reference {S} positions vs engine {S} of {SE}')
+    print()
+    print('layer |  pos0    pos1    pos2    pos4    pos7   | worst position')
+    worst = (0.0, -1, -1)
+    for l in range(L):
+        f = pathlib.Path(args.dump_stages) / f'residual_{l:02d}.f32'
+        if not f.exists():
+            continue
+        r = np.fromfile(f, dtype=np.float32).reshape(S, H)
+        e = rows[:S, l + 1, :]
+        per = np.linalg.norm(r - e, axis=1) / np.linalg.norm(e, axis=1)
+        if per.max() > worst[0]:
+            worst = (float(per.max()), l, int(per.argmax()))
+        if l < 4 or l >= L - 3 or l % 8 == 7:
+            show = ' '.join(f'{per[i]:7.4f}' for i in range(min(S, 5))) if S >= 5 \
+                else ' '.join(f'{per[i]:7.4f}' for i in range(S))
+            print(f'{l:5d} | {show} | {per.max():.4f} @ {int(per.argmax())}')
+    print(f'\nworst: layer {worst[1]}, position {worst[2]}, relL2 {worst[0]:.6f}')
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--prompt', default='The capital of France is')
@@ -184,9 +231,15 @@ def main():
     ap.add_argument('--engine-rows',
                     help='prefill_rows.f32 from LSX_ERGO_DUMP, to diff the '
                          'trajectories layer by layer')
+    ap.add_argument('--compare-only', action='store_true',
+                    help='skip the forward; diff --dump-stages against '
+                         '--engine-rows (both must already exist)')
     ap.add_argument('--out', default=None,
                     help='where to write the final logits (default: a temp file)')
     args = ap.parse_args()
+
+    if args.compare_only:
+        return compare_only(args)
 
     idx = json.load(open(f'{ART}/model.index.json'))
     H = int(idx['hidden_size'])
