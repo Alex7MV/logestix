@@ -63,6 +63,40 @@ therefore could not see a wrong trajectory — is now backed by a whole-stack
 comparison that could. The engine takes the published implementation's exact
 path to its exact logits.
 
+**Measured 2026-12-08 — the residual stream has a runaway channel, and f16
+storage destroys what is left of it.** The artifact's own weights contain a
+single coordinate that the layers drive without bound:
+
+| layer | `x[2094]` / mean abs of the row | share of the row's energy |
+|---|---|---|
+| 0 (the embedding) | 1.1x | 0.02% |
+| 4 | 72x | 49% |
+| 32 | 162x | 64% |
+| 48 | 589x | **94%** |
+| 64 (final) | 191x | 70% |
+
+It is therefore NOT a trained feature of the embedding: it is created by the
+layers and grows. It also carries no predictive signal — zeroing it leaves the
+next-token accuracy at 3.8%, unchanged. What it does do is set the scale of the
+whole row, and that is where our engine and the reference genuinely differ: the
+engine keeps the residual in `__half` (vLLM's own `model.py` says the residual
+stream stays in **fp32** and is rounded to the model dtype only at projection
+inputs). Measured on the engine's own dump, the f16 rounding error on a
+MEDIAN-magnitude channel is:
+
+| layer | max abs in row | f16 ulp there | median channel | relative f16 error on it |
+|---|---|---|---|---|
+| 0 | 6.7 | 0.0048 | 0.57 | 0.7% |
+| 16 | 53.9 | 0.037 | 0.65 | 2.8% |
+| 32 | 147 | 0.118 | 0.68 | 8.7% |
+| 48 | 340 | 0.250 | 0.36 | **34.5%** |
+
+So in the deep half of the stack the informative channels keep a small fraction
+of f16's 11 mantissa bits, where the reference keeps 24. This is a real deviation
+from the reference and must be fixed. It is NOT the whole story: the f32
+reference also emits punctuation, so the degeneracy has another cause as well —
+but the engine's deep layers are currently noise-dominated on top of it.
+
 **Live hypothesis: the published semantics may not be the trained ones.** Every
 instrument in this tree implements the same reading of the architecture, so a
 wrong reading makes them all agree and all be wrong together. Three facts point
