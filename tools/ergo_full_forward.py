@@ -231,6 +231,9 @@ def main():
     ap.add_argument('--engine-rows',
                     help='prefill_rows.f32 from LSX_ERGO_DUMP, to diff the '
                          'trajectories layer by layer')
+    ap.add_argument('--stop-after', type=int, default=0,
+                    help='run only the first N layers (0 = all); a prefix is '
+                         'enough to check that the attention path agrees')
     ap.add_argument('--compare-only', action='store_true',
                     help='skip the forward; diff --dump-stages against '
                          '--engine-rows (both must already exist)')
@@ -299,7 +302,8 @@ def main():
     if dump:
         os.makedirs(dump, exist_ok=True)
 
-    for l in range(L):
+    last = args.stop_after if args.stop_after > 0 else L
+    for l in range(last):
         lw = Layer(l, idx)
         full = bool(idx['full_attention'][l])
         sp = 'sparse' == idx['mlp_layer_types'][l]
@@ -313,15 +317,17 @@ def main():
                       lw.raw['attention.k_norm.weight'], eps)
         v = qkv[:, NH * HD + NKV * HD:].reshape(S, NKV, HD)
         if not full:
-            # Rows of the transposed view are (position, head), so row r belongs
-            # to position r // NH. Getting this wrong is invisible at position 0
-            # (angle 0) and scrambles every later position.
-            q = rope_interleaved(q.transpose(1, 0, 2).reshape(S * NH, HD), theta,
-                                 np.repeat(np.arange(S), NH))
-            q = q.reshape(S, NH, HD)
-            k = rope_interleaved(k.transpose(1, 0, 2).reshape(S * NKV, HD), theta,
-                                 np.repeat(np.arange(S), NKV))
-            k = k.reshape(S, NKV, HD)
+            # q is [position, head, head_dim], so q.reshape(S*NH, HD) already
+            # lays the rows out as (position, head) and row r belongs to
+            # position r // NH. Do NOT transpose to (head, position) first: the
+            # rows would then be head-major while `positions` stays
+            # position-major, which is invisible at S == 1 and scrambles every
+            # later position — measured as relL2 0.30 at position 1 of layer 0
+            # against the engine, growing to 22.0 by layer 11.
+            q = rope_interleaved(q.reshape(S * NH, HD), theta,
+                                 np.repeat(np.arange(S), NH)).reshape(S, NH, HD)
+            k = rope_interleaved(k.reshape(S * NKV, HD), theta,
+                                 np.repeat(np.arange(S), NKV)).reshape(S, NKV, HD)
         attn = np.zeros((S, NH, HD), dtype=np.float32)
         group = NH // NKV
         for t in range(S):
