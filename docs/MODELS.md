@@ -129,7 +129,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - lifecycle TUs: `ergo_moe_model.cpp`, `ergo_moe_inference_pipeline.cu`
 - gates: selfcheck: yes; fsi: debt; code: debt; det: debt; mcp: yes
 - perf: not seeded
-- debt: code — no reference run of a 1.1T mxfp4 source exists on this host (see the report); det — no reference run of a 1.1T mxfp4 source exists on this host (see the report); fsi — no reference run of a 1.1T mxfp4 source exists on this host (see the report)
+- debt: code — emits punctuation for every prompt, the released source checkpoint too, so no passing golden can be captured; see the report; det — emits punctuation for every prompt, the released source checkpoint too, so no passing golden can be captured; see the report; fsi — emits punctuation for every prompt, the released source checkpoint too, so no passing golden can be captured; see the report
 - report: `docs/model-reports/2026-12-02-Ergo.md`
 - notes: 1.1T-A55B hybrid sliding/full relu2 MoE, MXFP4 source
 
