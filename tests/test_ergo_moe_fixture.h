@@ -13,6 +13,9 @@
 //     quantized, so the converter must REPACK, never re-quantize;
 //   * the expert payloads are 3-D ([E, out, in/2]) in one tensor per layer;
 //   * the dense MLP exists on layer 0 only, the shared expert on layers 1..N;
+//   * the shared-expert pair is stored [in, out], like gate_kernel (vLLM's Ergo
+//     loader transposes it), so H and shared_inter differ in this fixture and
+//     the conversion test can see the transpose through the shape;
 //   * every full-attention layer has no RoPE and no global_attention_scale.
 #include "test_synth_checkpoint.h"
 
@@ -255,10 +258,15 @@ inline std::vector<synthtest::FakeTensor> Tensors()
             }
             t.push_back(std::move(g));
             t.push_back(f32(p + "feed_forward.router_bias", {c.experts}, 130 + l));
+            // Both shared projections are stored [in, out] in the checkpoint, exactly
+            // like `gate_kernel` (vLLM's Ergo loader transposes all three).
+            // They must NOT be stored in the engine's [out, in] orientation:
+            // H != shared_inter in this fixture, so the conversion test can see
+            // the transpose through the shape.
             t.push_back(bf16(p + "feed_forward.shared_up_proj",
-                             {c.shared_inter, H}, 140 + l));
+                             {H, c.shared_inter}, 140 + l));
             t.push_back(bf16(p + "feed_forward.shared_down_proj",
-                             {H, c.shared_inter}, 150 + l));
+                             {c.shared_inter, H}, 150 + l));
             t.push_back(f32(p + "feed_forward.shared_expert_output_norm.scale",
                             {H}, 160 + l));
             t.push_back(f32(p + "feed_forward.expert_output_norm.scale",

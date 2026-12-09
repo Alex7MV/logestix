@@ -208,6 +208,10 @@ def build_layer(cfg_mod, cfg, layer, idx, experts='artifact',
     def proj(name):
         if planes == 'source':
             w = source_tensor(name)
+            # vLLM `_transpose_in_out`: the shared-expert linears are the
+            # source's [in, out] pair; `up_proj`/`down_proj` are [out, in].
+            if name.endswith(('.shared_up_proj', '.shared_down_proj')):
+                w = w.T.copy()
             return w
         return nv[name]
 

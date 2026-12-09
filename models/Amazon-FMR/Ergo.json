@@ -115,11 +115,6 @@
   "selfcheck_frame_prompt": true,
   "selfcheck_max_gen": 2,
   "selfcheck_bit_exact": true,
-  "golden_debt": {
-    "fsi": "emits punctuation for every prompt, the released source checkpoint too, so no passing golden can be captured; see the report",
-    "code": "emits punctuation for every prompt, the released source checkpoint too, so no passing golden can be captured; see the report",
-    "det": "emits punctuation for every prompt, the released source checkpoint too, so no passing golden can be captured; see the report"
-  },
   "report": "docs/model-reports/2026-12-02-Ergo.md",
   "notes": "1.1T-A55B hybrid sliding/full relu2 MoE, MXFP4 source",
   "aliases": [

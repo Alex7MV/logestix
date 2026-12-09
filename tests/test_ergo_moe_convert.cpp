@@ -88,6 +88,38 @@ const lsxcommon::TensorRecord *FindRaw(
     return nullptr;
 }
 
+std::vector<float> DecodeNvfp4(const lsxcommon::DenseNvfp4Record &r)
+{
+    const int64_t n = r.shape[0] * r.shape[1];
+    std::vector<float> out(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) {
+        const uint8_t byte = r.packed[static_cast<size_t>(i >> 1)];
+        const int nib = (i & 1) ? (byte >> 4) : (byte & 0x0F);
+        const float scale = lsxcommon::e4m3_to_float(
+            r.scales[static_cast<size_t>(i >> 4)]) * r.global_scale;
+        out[static_cast<size_t>(i)] = ergo_test::E2M1Value(nib) * scale;
+    }
+    return out;
+}
+
+// The fixture's `bf16(name, shape, seed)` maps flat element i to this value.
+float Bf16PatternValue(int seed, int64_t i)
+{
+    const int64_t k = (i * 7 + seed * 13) % 23;
+    return static_cast<float>(k - 11) * 0.011f;
+}
+
+double RelL2(const std::vector<float> &a, const std::vector<float> &b)
+{
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double d = static_cast<double>(a[i]) - b[i];
+        num += d * d;
+        den += static_cast<double>(b[i]) * b[i];
+    }
+    return den > 0.0 ? std::sqrt(num / den) : 0.0;
+}
+
 }  // namespace
 
 TEST_CASE("ParseErgoConfig reads the Ergo fields and derives the hybrid pattern",
@@ -338,8 +370,51 @@ TEST_CASE("ConvertErgoModel converts a synthetic checkpoint",
                            .ValueOrDie())
                        .ValueOrDie();
         CHECK(FindNvfp4(moe, "feed_forward.up.weight") == nullptr);
-        REQUIRE(FindNvfp4(moe, "feed_forward.shared_up_proj") != nullptr);
-        REQUIRE(FindNvfp4(moe, "feed_forward.shared_down_proj") != nullptr);
+        const auto *shared_up =
+            FindNvfp4(moe, "feed_forward.shared_up_proj");
+        const auto *shared_down =
+            FindNvfp4(moe, "feed_forward.shared_down_proj");
+        REQUIRE(shared_up != nullptr);
+        REQUIRE(shared_down != nullptr);
+        // The source tensors are [in, out] (vLLM `_transpose_in_out`), while
+        // RunLsxNvfp4Gemm consumes [N=out, K=in]. Merely quantizing the
+        // checkpoint bytes would keep [in,out] and silently transpose the
+        // matrix product; the fixture dimensions make the two differ.
+        CHECK(shared_up->shape == std::vector<int64_t>{c.shared_inter, c.hidden});
+        CHECK(shared_down->shape == std::vector<int64_t>{c.hidden, c.shared_inter});
+
+        // Shape alone would not catch a transpose that only rewrites the shape
+        // metadata; compare the dequantized values against the transpose too.
+        const auto up = DecodeNvfp4(*shared_up);
+        const auto down = DecodeNvfp4(*shared_down);
+        std::vector<float> up_t(static_cast<size_t>(c.shared_inter) * c.hidden);
+        std::vector<float> down_t(static_cast<size_t>(c.hidden) *
+                                  c.shared_inter);
+        std::vector<float> up_flat(up_t.size()), down_flat(down_t.size());
+        for (int in = 0; in < c.hidden; ++in) {
+            for (int out = 0; out < c.shared_inter; ++out) {
+                up_t[static_cast<size_t>(out) * c.hidden + in] =
+                    Bf16PatternValue(140 + 3, in * c.shared_inter + out);
+            }
+        }
+        for (int in = 0; in < c.shared_inter; ++in) {
+            for (int out = 0; out < c.hidden; ++out) {
+                down_t[static_cast<size_t>(out) * c.shared_inter + in] =
+                    Bf16PatternValue(150 + 3, in * c.hidden + out);
+            }
+        }
+        for (size_t i = 0; i < up_flat.size(); ++i)
+            up_flat[i] = Bf16PatternValue(140 + 3, static_cast<int64_t>(i));
+        for (size_t i = 0; i < down_flat.size(); ++i)
+            down_flat[i] = Bf16PatternValue(150 + 3, static_cast<int64_t>(i));
+        const double up_err = RelL2(up, up_t);
+        const double down_err = RelL2(down, down_t);
+        INFO("shared up transpose relL2 " << up_err);
+        INFO("shared down transpose relL2 " << down_err);
+        CHECK(up_err < 0.15);
+        CHECK(down_err < 0.15);
+        CHECK(up_err * 2.0 < RelL2(up, up_flat));
+        CHECK(down_err * 2.0 < RelL2(down, down_flat));
     }
 
     // 4) High-precision per-layer tensors stay raw, with their own dtypes.

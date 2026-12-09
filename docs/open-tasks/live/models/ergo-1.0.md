@@ -3,13 +3,51 @@
 `model_type` `ergo-1.0` · family `ergo` · artifact profile `nvfp4` · register
 2026-12-02.
 
-## `R27` — first ingestion of a 1.1 T checkpoint; three parity gates are
-## declared debt because no local source run exists
+## `R27` — first ingestion of a 1.1 T checkpoint; review found and fixed the
+## shared-expert orientation bug that caused the "constant" output
 
-**BLOCKER (2026-12-02): the port is verified to the layer and the model still
+**REVIEW UPDATE (2026-12-09, branch `review/ergo-1-0-adaptation`).** The premise
+of the pre-fix measurements below is false: the checkpoint stores
+`feed_forward.shared_up_proj` and `feed_forward.shared_down_proj` as **[in,
+out]**, but the converter quantized both as [out, in]. Since both dimensions are
+8192 in the released model, every shape check passed while the shared expert
+computed `x @ W` instead of `x @ W.T`. The failure was amplified by the two
+independent reference tools — `tools/ergo_full_forward.py` and
+`tools/ergo_reference_layer.py` — making the *same* wrong orientation assumption,
+so source and artifact agreed on punctuation and "the model itself is broken"
+looked proved. It was not.
+
+Fixed by transposing both planes (and the matching fixtures/tests) in the
+converter, correcting the source tools, and accounting for one scratch-indexing
+UB (`d_final = adv(half_sz[10])` on a 10-element array, now `[9]`). Evidence:
+
+| check | result |
+|---|---|
+| TDD converter fixture with `H != shared_inter` | red on the old code (shape and values), green after the fix |
+| `tools/ergo_artifact_audit.py`, all 64 layers | **764 bit-exact planes + 256 NVFP4 planes agree with the source**, worst rel L2 **0.09580** |
+| `test_ergo_moe_selfcheck` | **PASS** (886.77 s) |
+| direct smoke generation, `The capital of France is` | `I'll answer simply: Paris. This is a straight factual question.` |
+
+The FSI/CODE/DET/MCP rows below were measured on the **pre-fix** artifact and
+are historical, not current verdicts. They have deliberately not been re-run in
+this review (the explicit constraint was not to spend the effort while the
+output was garbage); they must be re-run before their results are used.
+
+**Reading the rest of this file.** Every section below dated 2026-12-08 or
+earlier is the **pre-fix forensic log**, not current status. Its measurements of
+the constant output remain useful history, but its conclusions about Ergo's
+quality — especially "the port is not the problem", "the model is a constant
+function" and "the released SOURCE answers `,` too" — are superseded. Those
+conclusions came from the same `[in, out]` shared-expert misreading in both the
+converter and the independent source tools. The low-level observations in that
+log must be re-measured on the corrected tree before they are used as evidence.
+
+**Pre-fix blocker (2026-12-02): the port is verified to the layer and the model still
 answers `,,,,,,`.** SelfCheck is red (`top1_tok 251336 = ','`,
-`logits_hash bb13feab0625efc4`), FSI/CODE/DET cannot be captured, and the perf
-row is not seeded, because the artifact produces a prompt-INVARIANT output:
+`logits_hash bb13feab0625efc4`), FSI/CODE/DET carry prompt-template goldens
+instead of a source capture (so they now RUN rather than skip, and fail on the
+same output), and the perf row is not seeded, because the artifact produces a
+prompt-INVARIANT output:
 
 | measurement (real weights) | value |
 |---|---|
@@ -45,7 +83,8 @@ attention kinds and both MLP kinds reproduce `transformers`' own
 and every sampled routed expert is nearer to its own source slice than to either
 neighbour, by a 24x margin (`tools/ergo_expert_audit.py`).
 
-**Measured 2026-12-08 — the port is not the problem.** `tools/ergo_full_forward.py`
+**Pre-fix measurement 2026-12-08, superseded — only the consistency check is
+valid, not its exoneration of the port.** `tools/ergo_full_forward.py`
 runs the whole 64-layer stack from prompt ids to logits with no engine
 intermediate in the loop (the routed experts are streamed per layer: the router
 needs only `gate_kernel`, so the layer's experts are known before a weight is
@@ -61,7 +100,9 @@ The reference emits the SAME punctuation (`\n` 18.525 vs `,` 18.473). So every
 earlier layer check — which fed the reference an input the engine produced and
 therefore could not see a wrong trajectory — is now backed by a whole-stack
 comparison that could. The engine takes the published implementation's exact
-path to its exact logits.
+path to its exact logits. **That is what the pre-fix tools showed; both sides
+had the shared-expert transpose wrong, so this agreement did not establish
+correctness.**
 
 **Measured 2026-12-08 — the residual stream has a runaway channel, and f16
 storage destroys what is left of it.** The artifact's own weights contain a
@@ -125,11 +166,12 @@ and the runaway-channel measurement above says f16 costs a median channel 34.5%
 at layer 48. It did not move the top-1 (the model still answers `,`), so it is a
 correctness fix, not the blocker's cure.
 
-**Measured 2026-12-08 — the model is a constant function under EVERY reading we
-can implement, and the collapse is in the semantics, not the port.** The residual
-stream loses its dependence on the token monotonically with depth. Share of the
-stream's energy that is the position-independent (DC) component, over the
-engine's 53-position prefill:
+**Pre-fix 2026-12-08 — the artifact with transposed shared planes was a constant
+function under the then-wrong source oracle too; this does not describe the
+corrected model.** The residual stream of that broken artifact loses its
+dependence on the token monotonically with depth. Share of the stream's energy
+that is the position-independent (DC) component, over the engine's
+53-position prefill:
 
 | depth | embedding | L1 | L32 | L40 | L48 | L64 |
 |---|---|---|---|---|---|---|
@@ -210,8 +252,9 @@ control ids explicitly (this tree via the tokenizer's added-token table, vLLM vi
 `ctrl[...]`). Anything that tokenizes a rendered template string without that table
 would frame the prompt wrongly and silently.
 
-**DECISIVE 2026-12-08: the released SOURCE checkpoint answers `,` too, so the
-conversion is not the cause.** `tools/ergo_full_forward.py --planes source` now
+**Pre-fix false positive, 2026-12-08: the "source" tool then had the same
+shared-expert orientation bug, so it could not exonerate the conversion.**
+`tools/ergo_full_forward.py --planes source` now
 runs the whole 64-layer stack from the released safetensors — no artifact planes,
 no NVFP4 anywhere in the attention or shared-expert weights (they are the shipped
 BF16), routed experts decoded from the shipped MXFP4 — on the same 53 token ids:
@@ -358,16 +401,37 @@ this host (`test_ergo_moe_convert`, `test_ergo_tokenizer_parity`,
 `test_ergo_tool_framing`), and the whole lifecycle runs on the converted
 artifact. `docs/SELFCHECK_MATRIX.md` carries the row.
 
-**Why FSI / CODE / DET are debt.** The source is 1.1 T parameters stored as
-MXFP4 (584 GiB, 65 shards). A reference implementation exists only in
-`huggingface/transformers` **main** — the installed 5.15.1 predates `ergo` and
-the released repository ships no modeling code — and one decoded token streams
-17.9 GB of routed experts (8 of 256 experts × 63 layers × 35.7 MB). There is
-therefore no local run of the source, so its own answer cannot be recorded. The
-three goldens are declared `golden_debt` in the manifest rather than derived from
-a prompt template, which would have produced a golden that no model ever said.
-**MCP is a real gate**: its payload is protocol-defined (JSON-RPC 2.0), so it is
-captured tokenizer-only, and
+**Why FSI / CODE / DET are prompt-template goldens, not source goldens.** The
+source is 1.1 T parameters stored as MXFP4 (584 GiB, 65 shards). A reference
+implementation exists only in `huggingface/transformers` **main** — the
+installed 5.15.1 predates `ergo` and the released repository ships no modeling
+code — and one decoded token streams 17.9 GB of routed experts (8 of 256 experts
+× 63 layers × 35.7 MB). There is therefore no local run of the source to capture
+its own answer.
+
+The three goldens exist under `tests/fixtures/{fsi,code,det}/ergo-1.0.json`.
+The FSI 0/3 result recorded earlier in this file was measured on the broken
+pre-transpose artifact and is not evidence about the corrected Ergo; no parity
+gate was re-run in the review that fixed it. They come from the tools'
+documented stopgap for exactly this case
+(`--template-only` / `--template-golden`): the expected value is the prompt set's
+**canonical** template, not the output of any model, and the `source` field says
+so (`prompt-template (source not runnable locally: 1.1 T-A55B MXFP4 ...)`). This
+was a deliberate choice to make the gates run and be measured instead of skipped;
+the manifest's `golden_debt` entries were removed in the same commit, because
+`test_model_suite_guard` fails a debt row whose golden now exists.
+
+The framing is the engine's own, and a **defect in the capture tooling had to be
+fixed to get it**. CODE and DET use `enable_thinking=False` by default, which
+renders the Ergo template's `Assistant<ctrl0><ctrl1><ctrl2>` — a prompt this
+engine never sends. Both scripts now carry an `ergo-1.0` override with
+`enable_thinking: None` so the generation prompt ends at `<ctrl1>` (reasoning
+open), exactly as `RenderErgoConversation` emits it; FSI already had that
+override. Verified on all three goldens: the last four ids are
+`[108, 70701, 7, 8]` = `\n Assistant <ctrl0> <ctrl1>` with no `<ctrl2>`.
+
+**MCP is a real gate and needs no forward pass**: its payload is protocol-defined
+(JSON-RPC 2.0), so it is captured tokenizer-only, and
 `test_ergo_tokenizer_parity` pins that the engine's framing reproduces the
 golden's `input_ids` exactly — the gate cannot silently grade a prompt the served
 model never sees.
@@ -487,9 +551,10 @@ not one. Check `nvidia-smi --query-compute-apps` is empty before starting, and
 run the Ergo targets with `-j 1`. The ctest `RESOURCE_LOCK` cannot help here: it
 is per-process, so two invocations both acquire it (AGENTS.md says the same).
 
-**MCP gate: measured verdict, and it is the constant output.** A solo run
-completed in **2964 s (49 min)** — enough to exceed a 40-minute timeout, so earlier
-attempts produced nothing, but not the two hours that was my conservative guess.
+**MCP gate: pre-fix measurement, kept for the record.** The 2026-12-08 run
+completed in **2964 s (49 min)** on the artifact whose shared-expert projections
+were transposed by the converter; it is therefore a measurement of the broken
+tree, not of Ergo. It has not been re-run in the 2026-12-09 review.
 All three payloads (MCP-TEST-01/02/03) extracted the empty string:
 
 | payload | expected | extracted |
@@ -498,11 +563,11 @@ All three payloads (MCP-TEST-01/02/03) extracted the empty string:
 | `resources/read` | `{"id":2,"jsonrpc":"2.0","method":"resources/read",...}` | `''` |
 | error response | `{"error":{"code":-32602,...}}` | `''` |
 
-The raw text is 250+ tokens of `,` and newlines in every case. That is the same
-constant output the other gates see, so MCP adds no independent information — but
-it does confirm the constant is stable across three differently framed prompts and
-across a 250-token generation, which is worth having. It stays `golden_debt` in the
-manifest because a passing golden cannot be captured from this artifact.
+The raw text is 250+ tokens of `,` and newlines in every case. After the review
+fix that output is understood as the transposed shared-expert planes, not as an
+Ergo property; the MCP verdict must be re-measured on the corrected artifact.
+MCP is not and was never `golden_debt` for Ergo: its payload is
+protocol-defined, so a golden exists (tokenizer-only) and the gate runs for real.
 
 **Throughput: the 32 GiB card cannot hold the working set, measured.** One expert
 pack is 37.75 MB (33.6 MB payload + 4.2 MB scales). A decode token routes to 8

@@ -127,9 +127,8 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - tokenizer kind 11
 - store `Amazon-FMR/Ergo` (env `LSX_TEST_ERGO_1_0_ROOT`); `nvfp4` (preferred) — not built
 - lifecycle TUs: `ergo_moe_model.cpp`, `ergo_moe_inference_pipeline.cu`
-- gates: selfcheck: yes; fsi: debt; code: debt; det: debt; mcp: yes
+- gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
 - perf: not seeded
-- debt: code — emits punctuation for every prompt, the released source checkpoint too, so no passing golden can be captured; see the report; det — emits punctuation for every prompt, the released source checkpoint too, so no passing golden can be captured; see the report; fsi — emits punctuation for every prompt, the released source checkpoint too, so no passing golden can be captured; see the report
 - report: `docs/model-reports/2026-12-02-Ergo.md`
 - notes: 1.1T-A55B hybrid sliding/full relu2 MoE, MXFP4 source
 

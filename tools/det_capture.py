@@ -117,6 +117,16 @@ OVERRIDES = {
     },
 }
 
+# Ergo's chat template DEFAULT is the frame the engine serves: the generation
+# prompt ends at <ctrl1> (reasoning block open). GENERIC enable_thinking=False
+# would append <ctrl2> (id 9), capturing a prompt the engine never sends.
+OVERRIDES["ergo-1.0"] = {
+    "enable_thinking": None,
+    "unrunnable": "1.1 T-A55B MXFP4 source (584 GiB): reference implementation "
+                  "is transformers main only, and one decoded token streams "
+                  "17.9 GB of routed experts, so no local source run exists",
+}
+
 # MiniMax-M3 (428B / 796 GB BF16, 60-layer MSA + MoE): the source model does
 # not fit this card and no quantized reference is published, so the golden is
 # the prompt's Expected Template (template-only mode) framed with the
@@ -564,6 +574,11 @@ def template_golden(model, model_type, out, max_new_tokens):
                   else "tokenizer.json + chat_template.jinja "
                        "(transformers %s)" % transformers.__version__),
               "prompts": cases}
+    # Same provenance contract as the FSI/CODE captures: a template-derived
+    # golden must say why the source was not executed, or it reads as a
+    # model-defined answer. The det source string is assembled per framing.
+    if opts.get("unrunnable") and "source not runnable locally" not in golden["source"]:
+        golden["source"] += "; source not runnable locally: %s" % opts["unrunnable"]
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     with open(out, "w", encoding="utf-8") as fh:
         json.dump(golden, fh, indent=2)

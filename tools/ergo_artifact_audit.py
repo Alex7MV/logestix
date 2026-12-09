@@ -220,8 +220,15 @@ def main():
                 failures.append(f'layer {l}: {name} has no source tensor')
                 continue
             s = src.load(name)
+            # `nvfp4` stores [out, in] for GEMV. Only the shared-expert
+            # linears are [in, out] in the source (vLLM's
+            # `_transpose_in_out`); their real shapes are square, so the
+            # generic shape-reversal probe below CANNOT see this.
+            if name.endswith(('.shared_up_proj', '.shared_down_proj')):
+                s = np.ascontiguousarray(s.T)
             if s.shape != a.shape:
-                # The artifact stores a transposed plane for some roles; try it.
+                # Some other plane may still be transposed; keep the shape
+                # mismatch explicit rather than silently comparing it.
                 if s.shape == shape[::-1]:
                     s = np.ascontiguousarray(s.T)
                 else:

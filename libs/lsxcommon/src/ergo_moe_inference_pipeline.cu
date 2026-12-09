@@ -300,7 +300,7 @@ gpu::InferenceResult RunErgoInference(
     __half *d_mlp_out = adv(half_sz[6]);
     __half *d_shared = adv(half_sz[7]);
     __half *d_exp_up = adv(half_sz[8]);
-    __half *d_final = adv(half_sz[10]);
+    __half *d_final = adv(half_sz[9]);
     float *d_parts = reinterpret_cast<float *>(
         reinterpret_cast<uint8_t *>(scratch.arena) + half_bytes);
     // The routed experts' down-projection output is F32, not F16. Its true value

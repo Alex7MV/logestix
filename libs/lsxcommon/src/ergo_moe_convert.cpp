@@ -175,6 +175,22 @@ std::vector<uint8_t> CastToBf16(const std::vector<uint8_t> &src,
     return out;
 }
 
+// Transposes a BF16 [rows, cols] matrix into the [cols, rows] orientation
+// used by the engine's row-major [out, in] GEMV. Used where the checkpoint
+// stores [in, out] (the router gate and the shared expert).
+std::vector<uint8_t> TransposeBf16(const std::vector<uint8_t> &src,
+                                   int64_t rows, int64_t cols)
+{
+    std::vector<uint8_t> out(static_cast<size_t>(rows) *
+                             static_cast<size_t>(cols) * 2);
+    const auto *s = reinterpret_cast<const uint16_t *>(src.data());
+    auto *d = reinterpret_cast<uint16_t *>(out.data());
+    for (int64_t r = 0; r < rows; ++r)
+        for (int64_t c = 0; c < cols; ++c)
+            d[c * rows + r] = s[r * cols + c];
+    return out;
+}
+
 } // namespace
 
 // ── config ──────────────────────────────────────────────────────────────────
@@ -647,9 +663,7 @@ arrow::Status ConvertErgoModel(const std::string &input_dir,
             case ErgoTensorKind::AttnQkv:
             case ErgoTensorKind::AttnO:
             case ErgoTensorKind::DenseUp:
-            case ErgoTensorKind::DenseDown:
-            case ErgoTensorKind::SharedUp:
-            case ErgoTensorKind::SharedDown: {
+            case ErgoTensorKind::DenseDown: {
                 if (t.shape.size() != 2)
                     return arrow::Status::Invalid("expected a 2-D projection: ",
                                                   t.name);
@@ -658,6 +672,39 @@ arrow::Status ConvertErgoModel(const std::string &input_dir,
                 r.shape = t.shape;
                 r.dtype = t.dtype;
                 if (!QuantizeSlice(data.data(), t.numel(), t.dtype, r))
+                    return arrow::Status::IOError("GPU quantization failed for ",
+                                                  t.name);
+                nvfp4_by_layer[p.layer].push_back(std::move(r));
+                ++total_pinned;
+                break;
+            }
+            case ErgoTensorKind::SharedUp:
+            case ErgoTensorKind::SharedDown: {
+                // vLLM's Ergo loader `_transpose_in_out`: the checkpoint
+                // stores the shared-expert linears [in, out], like
+                // gate_kernel, while a Linear (and our NVFP4 GEMV) is
+                // [out, in]. Both dimensions happen to be 8192 on the real
+                // model, so a shape check cannot catch a missing transpose —
+                // it has to be encoded here (and is, with H != SI in the
+                // synthetic fixture).
+                const bool up = p.kind == ErgoTensorKind::SharedUp;
+                const int64_t want_in = up ? H : top.shared_intermediate_size;
+                const int64_t want_out = up ? top.shared_intermediate_size : H;
+                if (t.shape.size() != 2 || t.shape[0] != want_in ||
+                    t.shape[1] != want_out)
+                    return arrow::Status::Invalid(
+                        t.name, " must be [in, out] = [", want_in, ", ",
+                        want_out, "]; got ", t.shape.size() == 2 ? t.shape[0] : -1,
+                        "x", t.shape.size() == 2 ? t.shape[1] : -1);
+                if (t.dtype != "BF16")
+                    return arrow::Status::Invalid(t.name, " must be BF16");
+                std::vector<uint8_t> transposed =
+                    TransposeBf16(data, want_in, want_out);
+                DenseNvfp4Record r;
+                r.name = t.name;
+                r.shape = {want_out, want_in};
+                r.dtype = t.dtype;
+                if (!QuantizeSlice(transposed.data(), t.numel(), t.dtype, r))
                     return arrow::Status::IOError("GPU quantization failed for ",
                                                   t.name);
                 nvfp4_by_layer[p.layer].push_back(std::move(r));

@@ -332,7 +332,11 @@ class SourceLayer:
                 self.p + 'feed_forward.shared_expert_output_norm.scale')
             for n in ('feed_forward.shared_up_proj',
                       'feed_forward.shared_down_proj'):
-                self.nv[n] = src.load(self.p + n)
+                # vLLM `_transpose_in_out`: these two are stored [in, out],
+                # unlike the attention/dense linears. Keep `nv` in the
+                # engine's [out, in] orientation so the shared `.T` below is
+                # the actual matmul orientation.
+                self.nv[n] = src.load(self.p + n).T.copy()
             # The source stores the router TRANSPOSED [hidden, experts].
             self.router = (src.load(self.p + 'feed_forward.gate_kernel').T.copy(),
                            src.load(self.p + 'feed_forward.router_bias'))

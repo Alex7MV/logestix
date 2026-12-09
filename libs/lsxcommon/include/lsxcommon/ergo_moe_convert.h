@@ -30,8 +30,8 @@ enum class ErgoTensorKind {
     AttnO,               // layers.N.attention.wo.weight     [8192, 8192]
     DenseUp,             // layers.N.feed_forward.up.weight  (dense-MLP layers)
     DenseDown,           // layers.N.feed_forward.down.weight
-    SharedUp,            // layers.N.feed_forward.shared_up_proj    (BF16)
-    SharedDown,          // layers.N.feed_forward.shared_down_proj  (BF16)
+    SharedUp,            // layers.N.feed_forward.shared_up_proj [in,out] (BF16)
+    SharedDown,          // layers.N.feed_forward.shared_down_proj [in,out] (BF16)
     SharedOutNorm,       // layers.N.feed_forward.shared_expert_output_norm.scale
     RouterGate,          // layers.N.feed_forward.gate_kernel   [H, E] (in, out!)
     RouterBias,          // layers.N.feed_forward.router_bias   [E] (F32)

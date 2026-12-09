@@ -214,6 +214,8 @@ TEST_CASE("LoadErgoDenseWeights uploads the pinned side and opens the store",
     CHECK(l3.d_router_bias != nullptr);
     CHECK(l3.d_expert_norm != nullptr);
     CHECK(l3.shared_up.rows == c.shared_inter);
+    CHECK(l3.shared_up.cols == c.hidden);
+    CHECK(l3.shared_down.rows == c.hidden);
     CHECK(l3.shared_down.cols == c.shared_inter);
     CHECK(l3.dense_up.d_packed == nullptr);
 

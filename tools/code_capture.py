@@ -134,6 +134,16 @@ OVERRIDES = {
     },
 }
 
+# Ergo's chat template DEFAULT is the frame the engine serves: the generation
+# prompt ends at <ctrl1> (reasoning block open). GENERIC enable_thinking=False
+# would append <ctrl2> (id 9), capturing a prompt the engine never sends.
+OVERRIDES["ergo-1.0"] = {
+    "enable_thinking": None,
+    "unrunnable": "1.1 T-A55B MXFP4 source (584 GiB): reference implementation "
+                  "is transformers main only, and one decoded token streams "
+                  "17.9 GB of routed experts, so no local source run exists",
+}
+
 # MiniMax-M3 (428B / 796 GB BF16, 60-layer MSA + MoE): the source model does
 # not fit this card and no quantized reference is published, so the golden is
 # the prompt's Expected Template (template-only mode) framed with the

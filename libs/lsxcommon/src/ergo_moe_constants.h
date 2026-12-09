@@ -21,7 +21,11 @@
 //                    layers.N.attention.wo.weight    BF16 [8192, 8192]
 //                    layers.N.attention.{q,k}_norm.weight F32 [128]
 //   dense MLP (l0) : feed_forward.{up,down}.weight   BF16 [32768,8192]/[8192,32768]
-//   shared expert  : feed_forward.shared_{up,down}_proj BF16 [8192,8192] (l1..l63)
+//   shared expert  : feed_forward.shared_{up,down}_proj BF16 [8192, 8192] (l1..l63)
+//                    stored [in, out] (the TRANSPOSE of the module's [out, in]
+//                    Linear weight, which is why vLLM `_transpose_in_out`
+//                    transposes both); tools/ergo_artifact_audit.py owns the
+//                    regression check
 //                    feed_forward.shared_expert_output_norm.scale F32 [8192]
 //   routed experts : up_proj  U8 [256, 4096, 4096]  MXFP4, (out,in) = [4096,8192]
 //                    up_proj_scale  U8 [256, 4096, 256] E8M0 per 32
