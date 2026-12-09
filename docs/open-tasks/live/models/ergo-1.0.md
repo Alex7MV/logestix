@@ -27,11 +27,16 @@ UB (`d_final = adv(half_sz[10])` on a 10-element array, now `[9]`). Evidence:
 | `tools/ergo_artifact_audit.py`, all 64 layers | **764 bit-exact planes + 256 NVFP4 planes agree with the source**, worst rel L2 **0.09580** |
 | `test_ergo_moe_selfcheck` | **PASS** (886.77 s) |
 | direct smoke generation, `The capital of France is` | `I'll answer simply: Paris. This is a straight factual question.` |
+| post-fix FSI / CODE / DET / MCP | **2/3, 3/3, 2/3, 3/3** respectively; details below |
 
-The FSI/CODE/DET/MCP rows below were measured on the **pre-fix** artifact and
-are historical, not current verdicts. They have deliberately not been re-run in
-this review (the explicit constraint was not to spend the effort while the
-output was garbage); they must be re-run before their results are used.
+The post-fix parity matrix has now run end to end. CODE and MCP match all three
+canonical answers. FSI-02/03 match; FSI-01's extractor falls back to a reasoning
+line starting `PV of an annuity-due asset...` rather than the canonical formula.
+DET is deterministic in all three cases and DET-01/02 match; DET-03 extracts
+`DET` from the generated text's quotation of `DET-Validation-Core-03`, although
+the same raw stream ends with `BIT_ZERO`. Neither red case is the old constant
+output, and neither was hidden by changing an expected value or an extractor.
+FSI/CODE/DET remain prompt-template goldens, not source captures.
 
 **Reading the rest of this file.** Every section below dated 2026-12-08 or
 earlier is the **pre-fix forensic log**, not current status. Its measurements of
@@ -410,9 +415,10 @@ code — and one decoded token streams 17.9 GB of routed experts (8 of 256 exper
 its own answer.
 
 The three goldens exist under `tests/fixtures/{fsi,code,det}/ergo-1.0.json`.
-The FSI 0/3 result recorded earlier in this file was measured on the broken
-pre-transpose artifact and is not evidence about the corrected Ergo; no parity
-gate was re-run in the review that fixed it. They come from the tools'
+The FSI 0/3 result recorded elsewhere in this file was measured on the broken
+pre-transpose artifact and is not evidence about the corrected Ergo. The
+post-fix runs are measured now: FSI 2/3, CODE 3/3, DET 2/3; MCP is 3/3 on its
+protocol-defined tokenizer golden. They come from the tools'
 documented stopgap for exactly this case
 (`--template-only` / `--template-golden`): the expected value is the prompt set's
 **canonical** template, not the output of any model, and the `source` field says
@@ -551,10 +557,13 @@ not one. Check `nvidia-smi --query-compute-apps` is empty before starting, and
 run the Ergo targets with `-j 1`. The ctest `RESOURCE_LOCK` cannot help here: it
 is per-process, so two invocations both acquire it (AGENTS.md says the same).
 
-**MCP gate: pre-fix measurement, kept for the record.** The 2026-12-08 run
+**MCP gate: post-fix PASS, 3/3, 1209.88 s.** All three JSON-RPC payloads match
+as JSON documents on the corrected artifact.
+
+**Pre-fix measurement, kept for the record.** The 2026-12-08 run
 completed in **2964 s (49 min)** on the artifact whose shared-expert projections
 were transposed by the converter; it is therefore a measurement of the broken
-tree, not of Ergo. It has not been re-run in the 2026-12-09 review.
+tree, not of Ergo.
 All three payloads (MCP-TEST-01/02/03) extracted the empty string:
 
 | payload | expected | extracted |
@@ -565,7 +574,7 @@ All three payloads (MCP-TEST-01/02/03) extracted the empty string:
 
 The raw text is 250+ tokens of `,` and newlines in every case. After the review
 fix that output is understood as the transposed shared-expert planes, not as an
-Ergo property; the MCP verdict must be re-measured on the corrected artifact.
+Ergo property; the post-fix 3/3 MCP run above is the current verdict.
 MCP is not and was never `golden_debt` for Ergo: its payload is
 protocol-defined, so a golden exists (tokenizer-only) and the gate runs for real.
 

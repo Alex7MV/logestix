@@ -173,7 +173,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | **inkling-2-mini** | PASS (x3, `12e684ecd27e40d7`, framed) | 3/3 (source) | 3/3 (source) | 3/3 | — |
 | **tml-d24-varloop-research** | PASS (x3, `98a2c3c532c9b013`, framed, 3 passes) | 3/3 (source) | 3/3 (source) | **2/3** (DET-02: source AND engine resolve the prompt echo `DET-Validation-Core-02`, so both extract `DET`) | — |
 | **muse-glimmer-30b** | PASS (x3, `3374b7bc94231955`, raw) | 3/3 | 3/3 | 3/3 | — |
-| **ergo-1.0** | **PASS** (post-fix, 886.77 s) | template golden; pre-fix 0/3 invalid, not re-run after the fix | template golden; no post-fix run (pre-fix verdicts invalid) | template golden; no post-fix run (pre-fix verdicts invalid) | pre-fix 0/3 invalid, not re-run after the fix |
+| **ergo-1.0** | **PASS** (post-fix, 886.77 s) | **2/3** (template; FSI-01 extraction fell back to a reasoning line starting `PV`) | **3/3** (template) | **2/3** (template; DET-03 extracted `DET` from quoted prompt text although the final answer was `BIT_ZERO`) | **3/3** |
 
 - **The MCP column is read like the other three.** `3/3` = the gate ran on that
   row's converted artifact and all three JSON-RPC 2.0 payloads matched as
