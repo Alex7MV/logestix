@@ -227,6 +227,102 @@ LoadResult<T> Success(T value)
     return result;
 }
 
+struct GuardCheck {
+    enum class Kind { kPass, kShapeFailure, kInvariantViolation };
+    Kind kind = Kind::kPass;
+    InvariantCode invariant = InvariantCode::kNone;
+    std::string detail;
+};
+
+GuardCheck CheckMeasurement(const QuantumMeasurementResult &measurement,
+                            const CircuitRequest &request,
+                            std::int64_t tolerance_micros)
+{
+    GuardCheck check;
+    auto shape_failure = [&](const std::string &detail) {
+        check.kind = GuardCheck::Kind::kShapeFailure;
+        check.detail = detail;
+        return check;
+    };
+    auto violation = [&](InvariantCode code, const std::string &detail) {
+        check.kind = GuardCheck::Kind::kInvariantViolation;
+        check.invariant = code;
+        check.detail = detail;
+        return check;
+    };
+
+    if (measurement.shots == 0 || measurement.shots != request.shots)
+        return shape_failure("shots=" +
+                             std::to_string(measurement.shots) +
+                             " expected=" +
+                             std::to_string(request.shots));
+    if (measurement.fidelity_micros < 0 ||
+        measurement.fidelity_micros > kMicro)
+        return shape_failure("fidelity_micros=" +
+                             std::to_string(measurement.fidelity_micros));
+    if (measurement.backend_time_us < 0)
+        return shape_failure("backend_time_us=" +
+                             std::to_string(measurement.backend_time_us));
+
+    for (const auto &[state, probability] :
+         measurement.probabilities_micros) {
+        if (state.size() != request.num_qubits)
+            return shape_failure("state '" + state + "' has " +
+                                 std::to_string(state.size()) +
+                                 " bits, expected " +
+                                 std::to_string(request.num_qubits));
+        for (char bit : state) {
+            if (bit != '0' && bit != '1')
+                return shape_failure("state '" + state +
+                                     "' is not a bit string");
+        }
+    }
+
+    for (const auto &[state, probability] :
+         measurement.probabilities_micros) {
+        if (probability < 0 || probability > kMicro)
+            return violation(
+                InvariantCode::kNegativeOrOverflowProbability,
+                "state=" + state + " probability=" +
+                    std::to_string(probability));
+    }
+
+    std::uint64_t sum = 0;
+    bool overflow = false;
+    for (const auto &[state, probability] :
+         measurement.probabilities_micros) {
+        const auto p = static_cast<std::uint64_t>(probability);
+        if (p > std::numeric_limits<std::uint64_t>::max() - sum) {
+            overflow = true;
+            break;
+        }
+        sum += p;
+    }
+    const std::uint64_t lower =
+        static_cast<std::uint64_t>(kMicro - tolerance_micros);
+    const std::uint64_t upper =
+        static_cast<std::uint64_t>(kMicro + tolerance_micros);
+    if (overflow || sum < lower || sum > upper)
+        return violation(InvariantCode::kNormalizationDrift,
+                         "sum=" + std::to_string(sum) + " expected=" +
+                             std::to_string(kMicro) + " tolerance=" +
+                             std::to_string(tolerance_micros));
+
+    if (request.strict_seed && measurement.applied_seed != request.seed)
+        return violation(InvariantCode::kSeedMismatch,
+                         "applied=" +
+                             std::to_string(measurement.applied_seed) +
+                             " requested=" +
+                             std::to_string(request.seed));
+    if (measurement.fidelity_micros < request.min_fidelity_micros)
+        return violation(InvariantCode::kFidelityBelowSla,
+                         "measured=" +
+                             std::to_string(measurement.fidelity_micros) +
+                             " required=" +
+                             std::to_string(request.min_fidelity_micros));
+    return check;
+}
+
 }  // namespace
 
 const char *DagStatusCodeName(DagStatusCode code)
@@ -437,49 +533,110 @@ DagRunResult HybridQuantumClassicalDag::Run(std::string_view json)
 
     const std::uint64_t bridge_started = NowMicros();
     bool saw_unavailable = false;
-    for (const BackendProfile *profile : ordered) {
-        ++result.attempts;
-        result.selected_backend = profile->id;
-        const std::uint64_t attempt_started = NowMicros();
-        BackendExecutionResult execution =
-            backend_.Execute(request, profile->execution_config_json);
-        AddTrace(result, kBridgeNode, "attempt", profile->id,
-                 execution.error, SinceMicros(attempt_started));
+    bool terminal = false;
+    bool any_guard = false;
+    std::uint64_t guard_micros = 0;
 
-        if (execution.status == BackendExecutionResult::Status::kUnavailable) {
-            saw_unavailable = true;
-            if (!schema_.fallback_on_unavailable) {
-                result.status = DagStatusCode::kBackendUnavailable;
+    for (std::size_t i = 0; i < ordered.size() && !terminal; ++i) {
+        const BackendProfile *profile = ordered[i];
+        int invariant_retries = 0;
+        while (true) {
+            ++result.attempts;
+            result.selected_backend = profile->id;
+            const std::uint64_t attempt_started = NowMicros();
+            BackendExecutionResult execution =
+                backend_.Execute(request, profile->execution_config_json);
+            AddTrace(result, kBridgeNode, "attempt", profile->id,
+                     execution.error, SinceMicros(attempt_started));
+
+            if (execution.status ==
+                BackendExecutionResult::Status::kUnavailable) {
+                saw_unavailable = true;
+                if (invariant_retries > 0 ||
+                    !schema_.fallback_on_unavailable) {
+                    result.status = DagStatusCode::kBackendUnavailable;
+                    terminal = true;
+                    break;
+                }
+                break;  // next candidate
+            }
+            if (execution.status ==
+                BackendExecutionResult::Status::kFailed) {
+                result.status = DagStatusCode::kBackendFailed;
+                terminal = true;
                 break;
             }
-            continue;
-        }
-        if (execution.status == BackendExecutionResult::Status::kFailed) {
-            result.status = DagStatusCode::kBackendFailed;
+            if (!execution.measurement.has_value()) {
+                result.status = DagStatusCode::kBackendFailed;
+                AddTrace(result, kBridgeNode, "invalid", profile->id,
+                         "successful backend call carried no measurement", 0);
+                terminal = true;
+                break;
+            }
+
+            QuantumMeasurementResult measurement =
+                std::move(*execution.measurement);
+            if (measurement.backend_id.empty()) {
+                measurement.backend_id = profile->id;
+            } else if (measurement.backend_id != profile->id) {
+                AddTrace(result, kBridgeNode, "invalid", profile->id,
+                         "backend id mismatch: " + measurement.backend_id, 0);
+                result.status = DagStatusCode::kBackendFailed;
+                terminal = true;
+                break;
+            }
+
+            const std::uint64_t guard_started = NowMicros();
+            const GuardCheck check =
+                CheckMeasurement(measurement, request,
+                                 schema_.tolerance_micros);
+            guard_micros += SinceMicros(guard_started);
+            any_guard = true;
+
+            if (check.kind == GuardCheck::Kind::kShapeFailure) {
+                AddTrace(result, kGuardNode, "reject", profile->id,
+                         check.detail, 0);
+                result.status = DagStatusCode::kBackendFailed;
+                terminal = true;
+                break;
+            }
+            if (check.kind == GuardCheck::Kind::kInvariantViolation) {
+                result.invariant = check.invariant;
+                AddTrace(result, kGuardNode, "violation", profile->id,
+                         std::string(InvariantCodeName(check.invariant)) +
+                             " " + check.detail,
+                         0);
+                if (invariant_retries < schema_.max_invariant_retries) {
+                    ++invariant_retries;
+                    AddTrace(result, kGuardNode, "retry", profile->id,
+                             "retry=" +
+                                 std::to_string(invariant_retries),
+                             0);
+                    continue;
+                }
+                result.status = DagStatusCode::kInvariantViolation;
+                terminal = true;
+                break;
+            }
+
+            AddTrace(result, kGuardNode, "pass", profile->id,
+                     "distribution verified", 0);
+            result.status = DagStatusCode::kSuccess;
+            result.invariant = InvariantCode::kNone;
+            result.measurement = std::move(measurement);
+            terminal = true;
             break;
         }
-        if (!execution.measurement.has_value()) {
+    }
+
+    if (!terminal) {
+        if (saw_unavailable)
+            result.status = DagStatusCode::kBackendUnavailable;
+        else if (result.status == DagStatusCode::kInvalidRequest)
             result.status = DagStatusCode::kBackendFailed;
-            AddTrace(result, kBridgeNode, "invalid", profile->id,
-                     "successful backend call carried no measurement", 0);
-            break;
-        }
-        QuantumMeasurementResult measurement =
-            std::move(*execution.measurement);
-        if (measurement.backend_id.empty())
-            measurement.backend_id = profile->id;
-        else if (measurement.backend_id != profile->id)
-            measurement.backend_id = profile->id;
-        // Task 4 is fail-closed. Task 5 installs the invariant guard and is
-        // the only path that may populate result.measurement.
-        result.status = DagStatusCode::kBackendFailed;
-        AddTrace(result, kBridgeNode, "fail_closed", profile->id,
-                 "invariant guard not installed", 0);
-        break;
     }
     AddTiming(result, kBridgeNode, SinceMicros(bridge_started));
-    if (result.status == DagStatusCode::kInvalidRequest && saw_unavailable)
-        result.status = DagStatusCode::kBackendUnavailable;
+    if (any_guard) AddTiming(result, kGuardNode, guard_micros);
     result.total_micros = SinceMicros(total_started);
     return result;
 }

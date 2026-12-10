@@ -798,3 +798,347 @@ TEST_CASE("quantum router: unavailable backend walks the ranking",
             order.push_back(event.subject);
     CHECK(order == std::vector<std::string>{"a", "b"});
 }
+
+namespace {
+
+TestRequest GuardRequest()
+{
+    TestRequest r;
+    r.num_qubits = 2;
+    r.depth = 2;
+    r.two_qubit_gates = 1;
+    r.basis = {"h", "cx"};
+    r.min_fidelity_micros = 999000;
+    r.max_latency_us = 10000;
+    r.tags = {};
+    r.operations =
+        R"([{"gate":"h","targets":[0]},{"gate":"cx","controls":[0],"targets":[1]}])";
+    r.shots = 1000;
+    r.seed = 1234;
+    r.strict_seed = true;
+    return r;
+}
+
+TestProfile GuardProfile(const std::string &id)
+{
+    TestProfile p;
+    p.id = id;
+    p.tags = {};
+    p.basis = {"h", "cx"};
+    p.max_qubits = 32;
+    p.max_depth = 64;
+    p.max_two_qubit_gates = 128;
+    p.fidelity_micros = 999000;
+    p.estimated_latency_us = 1000;
+    p.dense_state_vector = false;
+    p.memory_bytes = 0;
+    p.bytes_per_amplitude = 0;
+    return p;
+}
+
+QuantumMeasurementResult ValidMeasurement(const std::string &backend_id,
+                                          std::uint64_t seed,
+                                          std::uint64_t shots,
+                                          std::uint32_t qubits = 2)
+{
+    QuantumMeasurementResult m;
+    m.backend_id = backend_id;
+    m.shots = shots;
+    m.applied_seed = seed;
+    m.fidelity_micros = 999000;
+    m.backend_time_us = 42;
+    m.probabilities_micros[std::string(qubits, '0')] = 500000;
+    m.probabilities_micros[std::string(qubits, '1')] = 500000;
+    return m;
+}
+
+QuantumMeasurementResult DriftingMeasurement(const std::string &backend_id,
+                                             std::uint64_t seed,
+                                             std::uint64_t shots)
+{
+    QuantumMeasurementResult m =
+        ValidMeasurement(backend_id, seed, shots);
+    m.probabilities_micros["00"] = 499500;
+    m.probabilities_micros["11"] = 499500;
+    return m;
+}
+
+std::unique_ptr<HybridQuantumClassicalDag> MakeDag(
+    const std::vector<TestProfile> &profiles, ScriptedBackend &backend,
+    std::int64_t tolerance = 0, bool fallback = true, int retries = 0)
+{
+    auto made = HybridQuantumClassicalDag::Create(
+        CatalogJson(profiles), RouterSchemaJson(tolerance, fallback, retries),
+        backend);
+    REQUIRE(made.ok);
+    return std::move(*made.value);
+}
+
+bool HasTraceAction(const DagRunResult &result, const std::string &action)
+{
+    for (const auto &event : result.trace)
+        if (event.action == action) return true;
+    return false;
+}
+
+}  // namespace
+
+TEST_CASE("quantum guard: a valid measurement is the only success path",
+          "[taskmosaic][quantum]")
+{
+    const TestRequest request = GuardRequest();
+    const TestProfile a = GuardProfile("a");
+    ScriptedBackend backend;
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kSuccess,
+         ValidMeasurement("a", request.seed, request.shots), ""});
+    auto dag = MakeDag({a}, backend);
+    const auto result = dag->Run(RequestJson(request));
+
+    CHECK(result.status == DagStatusCode::kSuccess);
+    CHECK(result.selected_backend == "a");
+    CHECK(result.measurement.has_value());
+    CHECK(result.invariant == InvariantCode::kNone);
+    CHECK(result.attempts == 1);
+}
+
+TEST_CASE("quantum guard: fallback succeeds on the next backend after kUnavailable",
+          "[taskmosaic][quantum]")
+{
+    const TestRequest request = GuardRequest();
+    const TestProfile a = GuardProfile("a");
+    const TestProfile b = GuardProfile("b");
+    ScriptedBackend backend;
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kUnavailable, {}, "a down"});
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kSuccess,
+         ValidMeasurement("b", request.seed, request.shots), ""});
+    auto dag = MakeDag({a, b}, backend);
+    const auto result = dag->Run(RequestJson(request));
+
+    CHECK(result.status == DagStatusCode::kSuccess);
+    CHECK(result.selected_backend == "b");
+    CHECK(result.measurement.has_value());
+    CHECK(result.attempts == 2);
+}
+
+TEST_CASE("quantum guard: negative probability",
+          "[taskmosaic][quantum]")
+{
+    const TestRequest request = GuardRequest();
+    const TestProfile a = GuardProfile("a");
+    QuantumMeasurementResult bad =
+        ValidMeasurement("a", request.seed, request.shots);
+    bad.probabilities_micros["00"] = -1;
+    bad.probabilities_micros["11"] = 1000000;
+    ScriptedBackend backend;
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kSuccess, bad, ""});
+    auto dag = MakeDag({a}, backend);
+    const auto result = dag->Run(RequestJson(request));
+
+    CHECK(result.status == DagStatusCode::kInvariantViolation);
+    CHECK(result.invariant ==
+          InvariantCode::kNegativeOrOverflowProbability);
+    CHECK_FALSE(result.measurement.has_value());
+}
+
+TEST_CASE("quantum guard: probability above one",
+          "[taskmosaic][quantum]")
+{
+    const TestRequest request = GuardRequest();
+    const TestProfile a = GuardProfile("a");
+    QuantumMeasurementResult bad =
+        ValidMeasurement("a", request.seed, request.shots);
+    bad.probabilities_micros["00"] = 1000001;
+    bad.probabilities_micros["11"] = 0;
+    ScriptedBackend backend;
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kSuccess, bad, ""});
+    auto dag = MakeDag({a}, backend);
+    const auto result = dag->Run(RequestJson(request));
+
+    CHECK(result.status == DagStatusCode::kInvariantViolation);
+    CHECK(result.invariant ==
+          InvariantCode::kNegativeOrOverflowProbability);
+    CHECK_FALSE(result.measurement.has_value());
+}
+
+TEST_CASE("quantum guard: normalization drift uses tolerance",
+          "[taskmosaic][quantum]")
+{
+    const TestRequest request = GuardRequest();
+    const TestProfile a = GuardProfile("a");
+
+    {
+        ScriptedBackend backend;
+        backend.script.push_back(
+            {BackendExecutionResult::Status::kSuccess,
+             DriftingMeasurement("a", request.seed, request.shots), ""});
+        auto dag = MakeDag({a}, backend, 0);
+        const auto result = dag->Run(RequestJson(request));
+        CHECK(result.status == DagStatusCode::kInvariantViolation);
+        CHECK(result.invariant == InvariantCode::kNormalizationDrift);
+        CHECK_FALSE(result.measurement.has_value());
+    }
+    {
+        ScriptedBackend backend;
+        backend.script.push_back(
+            {BackendExecutionResult::Status::kSuccess,
+             DriftingMeasurement("a", request.seed, request.shots), ""});
+        auto dag = MakeDag({a}, backend, 1000);
+        const auto result = dag->Run(RequestJson(request));
+        CHECK(result.status == DagStatusCode::kSuccess);
+        CHECK(result.measurement.has_value());
+    }
+    {
+        QuantumMeasurementResult empty =
+            ValidMeasurement("a", request.seed, request.shots);
+        empty.probabilities_micros.clear();
+        ScriptedBackend backend;
+        backend.script.push_back(
+            {BackendExecutionResult::Status::kSuccess, empty, ""});
+        auto dag = MakeDag({a}, backend, 999999);
+        const auto result = dag->Run(RequestJson(request));
+        CHECK(result.status == DagStatusCode::kInvariantViolation);
+        CHECK(result.invariant == InvariantCode::kNormalizationDrift);
+        CHECK_FALSE(result.measurement.has_value());
+    }
+}
+
+TEST_CASE("quantum guard: strict seed mismatch",
+          "[taskmosaic][quantum]")
+{
+    TestRequest request = GuardRequest();
+    request.seed = 7;
+    const TestProfile a = GuardProfile("a");
+    QuantumMeasurementResult wrong_seed =
+        ValidMeasurement("a", 8, request.shots);
+
+    {
+        ScriptedBackend backend;
+        backend.script.push_back(
+            {BackendExecutionResult::Status::kSuccess, wrong_seed, ""});
+        auto dag = MakeDag({a}, backend);
+        const auto result = dag->Run(RequestJson(request));
+        CHECK(result.status == DagStatusCode::kInvariantViolation);
+        CHECK(result.invariant == InvariantCode::kSeedMismatch);
+        CHECK_FALSE(result.measurement.has_value());
+    }
+    {
+        request.strict_seed = false;
+        ScriptedBackend backend;
+        backend.script.push_back(
+            {BackendExecutionResult::Status::kSuccess, wrong_seed, ""});
+        auto dag = MakeDag({a}, backend);
+        const auto result = dag->Run(RequestJson(request));
+        CHECK(result.status == DagStatusCode::kSuccess);
+        CHECK(result.measurement.has_value());
+    }
+}
+
+TEST_CASE("quantum guard: fidelity below SLA",
+          "[taskmosaic][quantum]")
+{
+    const TestRequest request = GuardRequest();
+    const TestProfile a = GuardProfile("a");
+    QuantumMeasurementResult bad =
+        ValidMeasurement("a", request.seed, request.shots);
+    bad.fidelity_micros = request.min_fidelity_micros - 1;
+    ScriptedBackend backend;
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kSuccess, bad, ""});
+    auto dag = MakeDag({a}, backend);
+    const auto result = dag->Run(RequestJson(request));
+
+    CHECK(result.status == DagStatusCode::kInvariantViolation);
+    CHECK(result.invariant == InvariantCode::kFidelityBelowSla);
+    CHECK_FALSE(result.measurement.has_value());
+}
+
+TEST_CASE("quantum guard: retry then success",
+          "[taskmosaic][quantum]")
+{
+    const TestRequest request = GuardRequest();
+    const TestProfile a = GuardProfile("a");
+    ScriptedBackend backend;
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kSuccess,
+         DriftingMeasurement("a", request.seed, request.shots), ""});
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kSuccess,
+         ValidMeasurement("a", request.seed, request.shots), ""});
+    auto dag = MakeDag({a}, backend, 0, true, 1);
+    const auto result = dag->Run(RequestJson(request));
+
+    CHECK(result.status == DagStatusCode::kSuccess);
+    CHECK(result.measurement.has_value());
+    CHECK(result.attempts == 2);
+    CHECK(HasTraceAction(result, "retry"));
+}
+
+TEST_CASE("quantum guard: retry exhaustion never leaks a distribution",
+          "[taskmosaic][quantum]")
+{
+    const TestRequest request = GuardRequest();
+    const TestProfile a = GuardProfile("a");
+    ScriptedBackend backend;
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kSuccess,
+         DriftingMeasurement("a", request.seed, request.shots), ""});
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kSuccess,
+         DriftingMeasurement("a", request.seed, request.shots), ""});
+    auto dag = MakeDag({a}, backend, 0, true, 1);
+    const auto result = dag->Run(RequestJson(request));
+
+    CHECK(result.attempts == 2);
+    CHECK(result.status == DagStatusCode::kInvariantViolation);
+    CHECK(result.invariant == InvariantCode::kNormalizationDrift);
+    CHECK_FALSE(result.measurement.has_value());
+    CHECK(backend.calls == 2);
+}
+
+TEST_CASE("quantum guard: shape violations are backend contract failures",
+          "[taskmosaic][quantum]")
+{
+    const TestRequest request = GuardRequest();
+    const TestProfile a = GuardProfile("a");
+
+    auto expect_failure = [&](const QuantumMeasurementResult &bad) {
+        ScriptedBackend backend;
+        backend.script.push_back(
+            {BackendExecutionResult::Status::kSuccess, bad, ""});
+        auto dag = MakeDag({a}, backend);
+        const auto result = dag->Run(RequestJson(request));
+        CHECK(result.status == DagStatusCode::kBackendFailed);
+        CHECK_FALSE(result.measurement.has_value());
+    };
+
+    {
+        QuantumMeasurementResult bad =
+            ValidMeasurement("a", request.seed, request.shots);
+        bad.probabilities_micros.clear();
+        bad.probabilities_micros["0"] = 1000000;
+        expect_failure(bad);
+    }
+    {
+        QuantumMeasurementResult bad =
+            ValidMeasurement("a", request.seed, request.shots);
+        bad.shots = request.shots + 1;
+        expect_failure(bad);
+    }
+    {
+        QuantumMeasurementResult bad =
+            ValidMeasurement("a", request.seed, request.shots);
+        bad.fidelity_micros = 1000001;
+        expect_failure(bad);
+    }
+    {
+        QuantumMeasurementResult bad =
+            ValidMeasurement("a", request.seed, request.shots);
+        bad.backend_time_us = -1;
+        expect_failure(bad);
+    }
+}
