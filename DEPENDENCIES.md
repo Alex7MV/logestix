@@ -21,16 +21,17 @@ git ls-tree HEAD third_party/
 | **Version** | 0.17.0 |
 | **Source** | https://github.com/NVIDIA/cuda-quantum.git |
 | **Tag** | `0.17.0` (no `v` prefix) |
-| **Integration** | Git submodule `third_party/cuda-quantum`; source-only, **not added to CMake and not built** |
+| **Integration** | Git submodule `third_party/cuda-quantum`; source-only by default. The optional `lsxcudaq` adapter under `libs/lsxcudaq/` links it only with `LOGESTIX_ENABLE_CUDAQ=ON` + `CUDAQ_DIR` |
 | **Pinned commit** | `1750574c92c613ff76c52fdbaa9289d864a3d640` |
 | **License** | Apache-2.0; bundled components keep their own licenses under the submodule's `LICENSES/` directory |
 | **Local modifications** | **None** |
-| **Guard** | `test_infrastructure_guard` verifies the `.gitmodules` path/URL, exact gitlink, checked-out tag, and absence from the CMake graph |
+| **Guard** | `test_infrastructure_guard` verifies the `.gitmodules` path/URL, exact gitlink and checked-out tag, and confines SDK markers to `libs/lsxcudaq/` |
 
-The submodule is intentionally not passed to `add_subdirectory`, linked or
-included. It is an unmodified upstream source checkout; its `LICENSE`, `NOTICE`
-and `LICENSES/` files remain in place. Binary installers from the GitHub release
-are not vendored in this repository.
+The submodule is not built in the default configuration. The only optional
+consumer is `lsxcudaq` under `libs/lsxcudaq/`, built when the operator sets
+`LOGESTIX_ENABLE_CUDAQ=ON` and supplies `CUDAQ_DIR`. The source checkout stays
+unmodified; its `LICENSE`, `NOTICE` and `LICENSES/` files remain in place.
+Binary installers from the GitHub release are not vendored in this repository.
 
 ---
 
@@ -114,7 +115,7 @@ libzmq vendors a few small components with separate permissive licenses
 | FlatBuffers | v25.12.19 | https://github.com/google/flatbuffers.git | submodule `third_party/flatbuffers` (`7e163021…`) | no |
 | libzmq | 4.3.5 | https://github.com/zeromq/libzmq.git | submodule `third_party/libzmq` (`622fc6dd…`) | no |
 | simdjson | v5.3.0 | https://github.com/simdjson/simdjson.git | submodule `third_party/simdjson` (`34f8a72e…`) | no |
-| NVIDIA CUDA-Q | 0.17.0 | https://github.com/NVIDIA/cuda-quantum.git (`0.17.0`) | submodule `third_party/cuda-quantum` (`1750574c…`), source-only; not built | no |
+| NVIDIA CUDA-Q | 0.17.0 | https://github.com/NVIDIA/cuda-quantum.git (`0.17.0`) | submodule `third_party/cuda-quantum` (`1750574c…`), source-only by default; optional `lsxcudaq` adapter | no |
 | spdlog | 1.17.0 | https://github.com/gabime/spdlog.git | FetchContent | yes — bundled `fmt/format.h` patched for NVCC 13.x |
 | abseil-cpp | 20260817.0 | https://github.com/abseil/abseil-cpp.git | FetchContent | yes — `crc32_x86_arm_combined_simd.h`, `str_format/checker.h` |
 | Catch2 | v3.16.1 | https://github.com/catchorg/Catch2.git | FetchContent (test-only) | no |

@@ -11,9 +11,21 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 - **CUDA-Q 0.17.0 is available as a source-only submodule.**
   `third_party/cuda-quantum` is pinned to tag `0.17.0`, commit
-  `1750574c92c613ff76c52fdbaa9289d864a3d640`; it is not added to CMake, built,
-  or linked. `test_infrastructure_guard` checks the `.gitmodules` path/URL,
-  exact gitlink and checked-out tag, and fails if CUDA-Q enters the CMake graph.
+  `1750574c92c613ff76c52fdbaa9289d864a3d640`; it is not built by default.
+  `test_infrastructure_guard` checks the `.gitmodules` path/URL, exact gitlink
+  and checked-out tag, and confines SDK CMake markers to the optional
+  `libs/lsxcudaq/` adapter (`LOGESTIX_ENABLE_CUDAQ=ON` + `CUDAQ_DIR`).
+
+- **A deterministic quantum/classical router and invariant guard.**
+  `lsxtaskmosaic` now parses circuit requests, backend catalogs and routing
+  policies as strict JSON, filters and ranks candidates with integer
+  micro-unit scoring, executes through a backend SPI, falls back on
+  `kUnavailable`, retries schema-permitted invariant failures and never
+  returns an unverified distribution. `examples/cudaq_hybrid_router/` ships
+  four profiles, the 26/42/18-qubit routes and a replay demo; the optional
+  `CudaQExecutionBackend` is present but its real Bell/GHZ parity run is
+  unverified on this host (no CUDA-Q runtime), so `test_lsxcudaq_backend`
+  SKIPs by default rather than pretending to pass.
 
 - **A recorded `logits_hash` is now a gate, not a document.** It was read by the
   runtime and set by no ctest target, so a change that re-baselined every model's

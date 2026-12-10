@@ -61,7 +61,7 @@ Blackwell and the RTX 5090, and to **AMD** for the EPYC 9V74 host.
 | FlatBuffers | v25.12.19 | submodule (`third_party/flatbuffers`) | Static |
 | libzmq | v4.3.5 | submodule (`third_party/libzmq`) | Static |
 | simdjson | v5.3.0 | submodule (`third_party/simdjson`) | Static (`.lib`) |
-| NVIDIA CUDA-Q | 0.17.0 | submodule (`third_party/cuda-quantum`) | Source-only (not built) |
+| NVIDIA CUDA-Q | 0.17.0 | submodule (`third_party/cuda-quantum`) | Source-only; optional `lsxcudaq` adapter, not built by default |
 | NVIDIA CCCL | from CUDA Toolkit (band 2.5.0–3.5.x) | CUDA Toolkit bundle (`<include>/cccl`) | Header-only |
 | abseil-cpp | 20260817.0 | FetchContent (LTS August 2026) | Header-only + static libs |
 | Catch2 | v3.16.1 | FetchContent (test only) | Header-only |
@@ -69,9 +69,11 @@ Blackwell and the RTX 5090, and to **AMD** for the EPYC 9V74 host.
 
 The compiled dependency pins are enforced by `tests/test_core.cpp` →
 `TEST_CASE("pinned dependency versions")`; the bump procedure is skill
-`cuda-cmake-build-gotchas`. CUDA-Q is source-only: its submodule path, URL,
-gitlink and checked-out tag are guarded by `tests/test_infrastructure_guard.cpp`,
-which also fails if the dependency enters the CMake graph.
+`cuda-cmake-build-gotchas`. CUDA-Q's submodule path, URL, gitlink and
+checked-out tag are guarded by `tests/test_infrastructure_guard.cpp`. The
+optional C++ adapter is confined to `libs/lsxcudaq/` and is built only with
+`LOGESTIX_ENABLE_CUDAQ=ON` + `CUDAQ_DIR`; the guard allows SDK markers there
+and nowhere else.
 
 ### 📐 Why there is no "finished" state
 
