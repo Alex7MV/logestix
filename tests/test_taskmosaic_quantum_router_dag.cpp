@@ -447,3 +447,354 @@ TEST_CASE("quantum schema: invalid policy reports paths",
                     "\"direction\":\"sideways\""),
         "criteria[0].direction");
 }
+
+namespace {
+
+struct TestRequest {
+    std::uint32_t num_qubits = 2;
+    std::uint32_t depth = 2;
+    std::uint32_t two_qubit_gates = 1;
+    std::vector<std::string> basis{"h", "cx"};
+    std::int64_t min_fidelity_micros = 0;
+    std::int64_t max_latency_us = 10000;
+    std::vector<std::string> tags;
+    std::string operations =
+        R"([{"gate":"h","targets":[0]},{"gate":"cx","controls":[0],"targets":[1]}])";
+    std::uint64_t shots = 1000;
+    std::uint64_t seed = 1234;
+    bool strict_seed = true;
+};
+
+struct TestProfile {
+    std::string id;
+    std::vector<std::string> tags;
+    std::vector<std::string> basis{"h", "cx"};
+    std::uint32_t max_qubits = 32;
+    std::int64_t max_depth = 64;
+    std::int64_t max_two_qubit_gates = 128;
+    std::int64_t fidelity_micros = 999000;
+    std::int64_t estimated_latency_us = 1000;
+    bool dense_state_vector = false;
+    std::uint64_t memory_bytes = 0;
+    std::uint64_t bytes_per_amplitude = 0;
+};
+
+std::string JsonStrings(const std::vector<std::string> &values)
+{
+    std::string out = "[";
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (i != 0) out += ",";
+        out += "\"" + values[i] + "\"";
+    }
+    out += "]";
+    return out;
+}
+
+std::string RequestJson(const TestRequest &r)
+{
+    return std::string("{") +
+           "\"schema_version\":1,\"circuit_id\":\"test\","
+           "\"num_qubits\":" + std::to_string(r.num_qubits) +
+           ",\"depth\":" + std::to_string(r.depth) +
+           ",\"two_qubit_gates\":" + std::to_string(r.two_qubit_gates) +
+           ",\"required_basis\":" + JsonStrings(r.basis) +
+           ",\"min_fidelity_micros\":" +
+           std::to_string(r.min_fidelity_micros) +
+           ",\"max_latency_us\":" + std::to_string(r.max_latency_us) +
+           ",\"shots\":" + std::to_string(r.shots) +
+           ",\"seed\":" + std::to_string(r.seed) +
+           ",\"strict_seed\":" + (r.strict_seed ? "true" : "false") +
+           ",\"required_tags\":" + JsonStrings(r.tags) +
+           ",\"operations\":" + r.operations + "}";
+}
+
+std::string ProfileJson(const TestProfile &p)
+{
+    return std::string("{") +
+           "\"id\":\"" + p.id + "\""
+           ",\"tags\":" + JsonStrings(p.tags) +
+           ",\"supported_basis\":" + JsonStrings(p.basis) +
+           ",\"max_qubits\":" + std::to_string(p.max_qubits) +
+           ",\"max_depth\":" + std::to_string(p.max_depth) +
+           ",\"max_two_qubit_gates\":" +
+           std::to_string(p.max_two_qubit_gates) +
+           ",\"fidelity_micros\":" + std::to_string(p.fidelity_micros) +
+           ",\"estimated_latency_us\":" +
+           std::to_string(p.estimated_latency_us) +
+           ",\"dense_state_vector\":" +
+           (p.dense_state_vector ? "true" : "false") +
+           ",\"memory_bytes\":" + std::to_string(p.memory_bytes) +
+           ",\"bytes_per_amplitude\":" +
+           std::to_string(p.bytes_per_amplitude) +
+           ",\"execution_config\":{\"target\":\"qpp-cpu\"}}";
+}
+
+std::string CatalogJson(const std::vector<TestProfile> &profiles)
+{
+    std::string out = "{\"schema_version\":1,\"backends\":[";
+    for (std::size_t i = 0; i < profiles.size(); ++i) {
+        if (i != 0) out += ",";
+        out += ProfileJson(profiles[i]);
+    }
+    out += "]}";
+    return out;
+}
+
+std::string RouterSchemaJson(std::int64_t tolerance = 0,
+                             bool fallback = true,
+                             int retries = 0)
+{
+    return std::string("{") +
+           "\"schema_version\":1,\"tolerance_micros\":" +
+           std::to_string(tolerance) +
+           ",\"fallback_on_unavailable\":" +
+           (fallback ? "true" : "false") +
+           ",\"max_invariant_retries\":" + std::to_string(retries) +
+           ",\"criteria\":["
+           "{\"id\":\"fidelity\",\"metric\":\"fidelity\","
+           "\"direction\":\"higher_better\",\"weight\":50,"
+           "\"lo\":0,\"hi\":1000000},"
+           "{\"id\":\"latency\",\"metric\":\"latency\","
+           "\"direction\":\"lower_better\",\"weight\":30,"
+           "\"lo\":0,\"hi\":10000},"
+           "{\"id\":\"headroom\",\"metric\":\"qubit_headroom\","
+           "\"direction\":\"higher_better\",\"weight\":20,"
+           "\"lo\":0,\"hi\":16}]}";
+}
+
+class ScriptedBackend final : public IQuantumExecutionBackend {
+public:
+    std::vector<BackendExecutionResult> script;
+    std::vector<std::string> seen_config;
+    int calls = 0;
+
+    BackendExecutionResult Execute(const CircuitRequest &,
+                                   std::string_view config) override
+    {
+        ++calls;
+        seen_config.emplace_back(config);
+        if (script.empty())
+            return {BackendExecutionResult::Status::kUnavailable, {},
+                    "no script"};
+        auto out = std::move(script.front());
+        script.erase(script.begin());
+        return out;
+    }
+};
+
+std::string RepeatingOps(int h_count, bool with_rx, int cx_count)
+{
+    std::string out = "[";
+    bool first = true;
+    auto append = [&](const std::string &op) {
+        if (!first) out += ",";
+        first = false;
+        out += op;
+    };
+    for (int i = 0; i < h_count; ++i)
+        append("{\"gate\":\"h\",\"targets\":[0]}");
+    if (with_rx)
+        append(
+            "{\"gate\":\"rx\",\"targets\":[2],"
+            "\"params_micros\":[1570796]}");
+    for (int i = 0; i < cx_count; ++i)
+        append(
+            "{\"gate\":\"cx\",\"controls\":[0],\"targets\":[1]}");
+    out += "]";
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("quantum router: wire names are exact", "[taskmosaic][quantum]")
+{
+    CHECK(std::string(DagStatusCodeName(DagStatusCode::kNoFeasibleBackend)) ==
+          "kNoFeasibleBackend");
+    CHECK(std::string(InvariantCodeName(
+              InvariantCode::kNegativeOrOverflowProbability)) ==
+          "negative_or_overflow_probability");
+    CHECK(std::string(InvariantCodeName(InvariantCode::kNormalizationDrift)) ==
+          "normalization_drift");
+    CHECK(std::string(InvariantCodeName(InvariantCode::kSeedMismatch)) ==
+          "seed_mismatch");
+    CHECK(std::string(InvariantCodeName(InvariantCode::kFidelityBelowSla)) ==
+          "fidelity_below_sla");
+    CHECK(std::string(InvariantCodeName(InvariantCode::kNone)) == "none");
+}
+
+TEST_CASE("quantum router: hard filters report all reasons and do not execute",
+          "[taskmosaic][quantum]")
+{
+    TestRequest r;
+    r.num_qubits = 70;
+    r.depth = 10;
+    r.two_qubit_gates = 5;
+    r.basis = {"h", "rx", "cx"};
+    r.tags = {"edge"};
+    r.min_fidelity_micros = 990000;
+    r.max_latency_us = 100;
+    r.operations = RepeatingOps(5, true, 5);
+
+    TestProfile p;
+    p.id = "tight";
+    p.tags = {"edge"};
+    p.basis = {"h", "cx"};
+    p.max_qubits = 64;
+    p.max_depth = 8;
+    p.max_two_qubit_gates = 4;
+    p.fidelity_micros = 980000;
+    p.estimated_latency_us = 200;
+    p.dense_state_vector = true;
+    p.memory_bytes = 34359738368ULL;
+    p.bytes_per_amplitude = 8;
+
+    ScriptedBackend backend;
+    auto made = HybridQuantumClassicalDag::Create(
+        CatalogJson({p}), RouterSchemaJson(), backend);
+    INFO(JoinedErrors(made.errors));
+    REQUIRE(made.ok);
+    const auto result = (*made.value)->Run(RequestJson(r));
+
+    CHECK(result.status == DagStatusCode::kNoFeasibleBackend);
+    CHECK(backend.calls == 0);
+    std::vector<std::string> codes;
+    for (const auto &rejection : result.rejections)
+        codes.push_back(rejection.code);
+    const std::vector<std::string> expected = {
+        "max_qubits_exceeded", "max_depth_exceeded",
+        "two_qubit_gate_limit_exceeded", "fidelity_below_sla",
+        "latency_sla_exceeded", "basis_unsupported",
+        "dense_state_memory_exceeded"};
+    CHECK(codes == expected);
+}
+
+TEST_CASE("quantum router: dense memory saturates at 63 and 64 qubits",
+          "[taskmosaic][quantum]")
+{
+    for (std::uint32_t qubits : {63u, 64u}) {
+        TestRequest r;
+        r.num_qubits = qubits;
+        r.depth = 1;
+        r.two_qubit_gates = 0;
+        r.basis = {"h"};
+        r.operations = R"([{"gate":"h","targets":[0]}])";
+        r.tags = {};
+
+        TestProfile p;
+        p.id = "dense";
+        p.tags = {};
+        p.basis = {"h"};
+        p.max_qubits = 128;
+        p.max_depth = 64;
+        p.max_two_qubit_gates = 128;
+        p.fidelity_micros = 999000;
+        p.estimated_latency_us = 1000;
+        p.dense_state_vector = true;
+        p.memory_bytes = 1073741824ULL;
+        p.bytes_per_amplitude = 8;
+
+        ScriptedBackend backend;
+        auto made = HybridQuantumClassicalDag::Create(
+            CatalogJson({p}), RouterSchemaJson(), backend);
+        REQUIRE(made.ok);
+        const auto result = (*made.value)->Run(RequestJson(r));
+        CHECK(result.status == DagStatusCode::kNoFeasibleBackend);
+        CHECK(backend.calls == 0);
+        bool memory_rejected = false;
+        for (const auto &rejection : result.rejections)
+            if (rejection.code == "dense_state_memory_exceeded")
+                memory_rejected = true;
+        CHECK(memory_rejected);
+    }
+}
+
+TEST_CASE("quantum router: integer scores and total order match the hand computation",
+          "[taskmosaic][quantum]")
+{
+    TestRequest r;
+    r.num_qubits = 10;
+    r.depth = 1;
+    r.two_qubit_gates = 0;
+    r.basis = {"h"};
+    r.operations = R"([{"gate":"h","targets":[0]}])";
+    r.min_fidelity_micros = 900000;
+    r.max_latency_us = 10000;
+    r.tags = {};
+
+    TestProfile a;
+    a.id = "a";
+    a.basis = {"h"};
+    a.max_qubits = 20;
+    a.fidelity_micros = 900000;
+    a.estimated_latency_us = 2000;
+
+    TestProfile b;
+    b.id = "b";
+    b.basis = {"h"};
+    b.max_qubits = 18;
+    b.fidelity_micros = 950000;
+    b.estimated_latency_us = 5000;
+
+    ScriptedBackend backend;
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kUnavailable, {}, "a down"});
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kUnavailable, {}, "b down"});
+    auto made = HybridQuantumClassicalDag::Create(
+        CatalogJson({a, b}), RouterSchemaJson(), backend);
+    REQUIRE(made.ok);
+    const std::string request_json = RequestJson(r);
+    INFO(request_json);
+    const auto result = (*made.value)->Run(request_json);
+
+    CHECK(result.status == DagStatusCode::kBackendUnavailable);
+    REQUIRE(result.ranking.size() == 2);
+    CHECK(result.ranking[0].backend_id == "a");
+    CHECK(result.ranking[0].total_micros == 815000);
+    REQUIRE(result.ranking[0].breakdown.size() == 3);
+    CHECK(result.ranking[0].breakdown[0].contribution_micros == 450000);
+    CHECK(result.ranking[0].breakdown[1].contribution_micros == 240000);
+    CHECK(result.ranking[0].breakdown[2].contribution_micros == 125000);
+    CHECK(result.ranking[1].backend_id == "b");
+    CHECK(result.ranking[1].total_micros == 725000);
+}
+
+TEST_CASE("quantum router: unavailable backend walks the ranking",
+          "[taskmosaic][quantum]")
+{
+    TestRequest r;
+    r.num_qubits = 10;
+    r.depth = 1;
+    r.two_qubit_gates = 0;
+    r.basis = {"h"};
+    r.operations = R"([{"gate":"h","targets":[0]}])";
+
+    TestProfile a;
+    a.id = "a";
+    a.basis = {"h"};
+    a.max_qubits = 20;
+    a.fidelity_micros = 999000;
+    a.estimated_latency_us = 1000;
+    TestProfile b = a;
+    b.id = "b";
+
+    ScriptedBackend backend;
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kUnavailable, {}, "a down"});
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kUnavailable, {}, "b down"});
+    auto made = HybridQuantumClassicalDag::Create(
+        CatalogJson({a, b}), RouterSchemaJson(), backend);
+    REQUIRE(made.ok);
+    const auto result = (*made.value)->Run(RequestJson(r));
+
+    CHECK(result.status == DagStatusCode::kBackendUnavailable);
+    CHECK(result.attempts == 2);
+    CHECK_FALSE(result.measurement.has_value());
+    std::vector<std::string> order;
+    for (const auto &event : result.trace)
+        if (event.node == "QuantumExecutionBridgeNode" &&
+            event.action == "attempt")
+            order.push_back(event.subject);
+    CHECK(order == std::vector<std::string>{"a", "b"});
+}

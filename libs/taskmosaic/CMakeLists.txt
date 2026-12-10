@@ -17,6 +17,7 @@ add_library(lsxtaskmosaic STATIC
     src/template_renderer.cpp
     src/engine.cpp
     src/quantum_json.cpp
+    src/quantum_router_dag.cpp
 )
 
 target_include_directories(lsxtaskmosaic
