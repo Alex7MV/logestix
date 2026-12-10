@@ -1413,3 +1413,28 @@ TEST_CASE("quantum request: full uint64 seed round-trips",
         ParseCircuitOperations(parsed.value->operations_json);
     REQUIRE(ops.ok);
 }
+
+TEST_CASE("quantum strict json: unknown fields are rejected",
+          "[taskmosaic][quantum]")
+{
+    std::string request = kBellRequestJson;
+    request.pop_back();
+    request += ",\"future_field\":1}";
+    ExpectRequestError(request, "future_field");
+
+    ExpectRequestError(
+        ReplaceOnce(kBellRequestJson, "\"targets\":[0]",
+                    "\"targets\":[0],\"surprise\":1"),
+        "operations[0].surprise");
+
+    std::string catalog = kCatalogJson;
+    const auto second = catalog.find("\"id\":\"b\"");
+    REQUIRE(second != std::string::npos);
+    catalog.insert(second, "\"extra\":1,");
+    ExpectCatalogError(catalog, "backends[1].extra");
+
+    ExpectSchemaError(
+        ReplaceOnce(kRouterSchemaJson, "\"id\":\"latency\"",
+                    "\"surprise\":1,\"id\":\"latency\""),
+        "criteria[1].surprise");
+}

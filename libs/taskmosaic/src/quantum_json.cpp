@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <string>
@@ -21,6 +22,27 @@ void Fail(std::vector<ConfigError> &errs, const std::string &path,
           const std::string &message)
 {
     errs.push_back(ConfigError{path, message});
+}
+
+void RejectUnknownFields(const element &object,
+                         std::initializer_list<std::string_view> allowed,
+                         const std::string &base,
+                         std::vector<ConfigError> &errs)
+{
+    if (object.type() != simdjson::dom::element_type::OBJECT) return;
+    for (auto field : object.get_object()) {
+        bool known = false;
+        for (std::string_view key : allowed) {
+            if (field.key == key) {
+                known = true;
+                break;
+            }
+        }
+        if (known) continue;
+        const std::string key(field.key);
+        Fail(errs, base.empty() ? key : base + "." + key,
+             "unknown field");
+    }
 }
 
 std::string Index(const std::string &base, std::size_t i)
@@ -165,6 +187,11 @@ std::vector<QuantumOperation> ParseOperationsArray(
         const std::string base = Index("operations", index);
         QuantumOperation op;
         std::string gate;
+        if (item.type() == simdjson::dom::element_type::OBJECT)
+            RejectUnknownFields(item,
+                                {"gate", "controls", "targets",
+                                 "params_micros"},
+                                base, errs);
         if (item.type() != simdjson::dom::element_type::OBJECT ||
             !Str(item, "gate", gate) || gate.empty()) {
             Fail(errs, base + ".gate", "operation needs a gate name");
@@ -378,6 +405,13 @@ LoadResult<CircuitRequest> ParseCircuitRequest(std::string_view json)
 
     CircuitRequest request;
     std::int64_t version = 0;
+    RejectUnknownFields(root,
+                        {"schema_version", "circuit_id", "num_qubits",
+                         "depth", "two_qubit_gates", "required_basis",
+                         "min_fidelity_micros", "max_latency_us", "shots",
+                         "seed", "strict_seed", "required_tags",
+                         "operations"},
+                        "", errs);
     if (!Int(root, "schema_version", version) || version != 1)
         Fail(errs, "schema_version", "only schema_version 1 is understood");
     if (!Str(root, "circuit_id", request.circuit_id) ||
@@ -558,6 +592,7 @@ LoadResult<BackendCatalog> ParseBackendCatalog(std::string_view json)
 
     BackendCatalog catalog;
     std::int64_t version = 0;
+    RejectUnknownFields(root, {"schema_version", "backends"}, "", errs);
     if (!Int(root, "schema_version", version) || version != 1)
         Fail(errs, "schema_version", "only schema_version 1 is understood");
     else
@@ -578,7 +613,13 @@ LoadResult<BackendCatalog> ParseBackendCatalog(std::string_view json)
             ++index;
             continue;
         }
-
+        RejectUnknownFields(item,
+                            {"id", "tags", "supported_basis", "max_qubits",
+                             "max_depth", "max_two_qubit_gates",
+                             "fidelity_micros", "estimated_latency_us",
+                             "dense_state_vector", "memory_bytes",
+                             "bytes_per_amplitude", "execution_config"},
+                            base, errs);
         if (!Str(item, "id", profile.id) || profile.id.empty()) {
             Fail(errs, base + ".id", "backend needs a non-empty id");
         } else {
@@ -719,6 +760,11 @@ LoadResult<RouterSchema> ParseRouterSchema(std::string_view json)
 
     RouterSchema schema;
     std::int64_t version = 0;
+    RejectUnknownFields(
+        root,
+        {"schema_version", "tolerance_micros", "fallback_on_unavailable",
+         "max_invariant_retries", "criteria"},
+        "", errs);
     if (!Int(root, "schema_version", version) || version != 1)
         Fail(errs, "schema_version", "only schema_version 1 is understood");
     else
@@ -770,6 +816,10 @@ LoadResult<RouterSchema> ParseRouterSchema(std::string_view json)
             ++index;
             continue;
         }
+        RejectUnknownFields(item,
+                            {"id", "metric", "direction", "weight", "lo",
+                             "hi"},
+                            base, errs);
         if (!Str(item, "id", criterion.id) || criterion.id.empty()) {
             Fail(errs, base + ".id", "criterion needs a non-empty id");
         } else {
