@@ -71,3 +71,9 @@ add_test(NAME taskmosaic_advisory_demo_check
         --check)
 set_tests_properties(taskmosaic_advisory_demo_check PROPERTIES
     LABELS fast TIMEOUT 60)
+
+# The quantum example's documents must stay valid without any quantum runtime.
+add_test(NAME taskmosaic_quantum_demo_check
+    COMMAND taskmosaic_quantum_demo --check)
+set_tests_properties(taskmosaic_quantum_demo_check PROPERTIES
+    LABELS fast TIMEOUT 60)

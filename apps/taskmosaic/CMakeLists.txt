@@ -29,6 +29,16 @@ lsx_copy_arrow_dlls(taskmosaic_advisory_demo)
 
 install(TARGETS taskmosaic_advisory_demo RUNTIME DESTINATION bin)
 
+# ── Quantum/classical router demo (replay only, no quantum runtime) ────────
+# Hardware/vendor vocabulary stays in examples/; the library remains neutral.
+add_executable(taskmosaic_quantum_demo
+    "${CMAKE_SOURCE_DIR}/examples/cudaq_hybrid_router/main.cpp")
+target_link_libraries(taskmosaic_quantum_demo PRIVATE lsxtaskmosaic)
+target_compile_definitions(taskmosaic_quantum_demo PRIVATE
+    "LSX_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+
+install(TARGETS taskmosaic_quantum_demo RUNTIME DESTINATION bin)
+
 if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()
