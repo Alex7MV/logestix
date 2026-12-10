@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "backends": [
+    {
+      "id": "rtx5090_statevec",
+      "tags": ["dense_state"],
+      "supported_basis": ["h", "x", "y", "z", "rx", "ry", "rz", "cx"],
+      "max_qubits": 42,
+      "max_depth": 64,
+      "max_two_qubit_gates": 128,
+      "fidelity_micros": 995000,
+      "estimated_latency_us": 1500,
+      "dense_state_vector": true,
+      "memory_bytes": 34359738368,
+      "bytes_per_amplitude": 8,
+      "execution_config": {"target": "nvidia"}
+    },
+    {
+      "id": "epyc_mps_768gb",
+      "tags": ["tensor_network"],
+      "supported_basis": ["h", "x", "y", "z", "rx", "ry", "rz", "cx"],
+      "max_qubits": 42,
+      "max_depth": 64,
+      "max_two_qubit_gates": 128,
+      "fidelity_micros": 985000,
+      "estimated_latency_us": 4000,
+      "dense_state_vector": false,
+      "memory_bytes": 824633720832,
+      "bytes_per_amplitude": 0,
+      "execution_config": {"target": "tensornet-mps"}
+    },
+    {
+      "id": "jetson_orin_15w_sim",
+      "tags": ["edge"],
+      "supported_basis": ["h", "x", "y", "z", "rx", "ry", "rz", "cx"],
+      "max_qubits": 24,
+      "max_depth": 64,
+      "max_two_qubit_gates": 128,
+      "fidelity_micros": 990000,
+      "estimated_latency_us": 8000,
+      "dense_state_vector": true,
+      "memory_bytes": 17179869184,
+      "bytes_per_amplitude": 8,
+      "execution_config": {"target": "qpp-cpu"}
+    },
+    {
+      "id": "qpp_cpu_sim",
+      "tags": ["dense_state", "cpu"],
+      "supported_basis": ["h", "x", "y", "z", "rx", "ry", "rz", "cx"],
+      "max_qubits": 20,
+      "max_depth": 64,
+      "max_two_qubit_gates": 128,
+      "fidelity_micros": 999000,
+      "estimated_latency_us": 5000,
+      "dense_state_vector": true,
+      "memory_bytes": 1073741824,
+      "bytes_per_amplitude": 8,
+      "execution_config": {
+        "target": "qpp-cpu",
+        "reported_fidelity_micros": 999000
+      }
+    }
+  ]
+}

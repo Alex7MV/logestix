@@ -1233,3 +1233,130 @@ TEST_CASE("quantum retry: unavailable backend without fallback stays blocked",
     CHECK(result.attempts == 2);
     CHECK(backend.calls == 2);
 }
+
+namespace {
+
+std::string GhRequest(std::uint32_t qubits,
+                      const std::vector<std::string> &tags,
+                      std::int64_t min_fidelity_micros,
+                      std::int64_t max_latency_us)
+{
+    TestRequest r;
+    r.num_qubits = qubits;
+    r.depth = qubits;
+    r.two_qubit_gates = qubits - 1;
+    r.basis = {"h", "cx"};
+    r.min_fidelity_micros = min_fidelity_micros;
+    r.max_latency_us = max_latency_us;
+    r.tags = tags;
+    r.shots = 10000;
+    r.seed = 1234;
+    r.strict_seed = true;
+
+    std::string ops = "[{\"gate\":\"h\",\"targets\":[0]}";
+    for (std::uint32_t q = 1; q < qubits; ++q) {
+        ops += ",{\"gate\":\"cx\",\"controls\":[" +
+               std::to_string(q - 1) + "],\"targets\":[" +
+               std::to_string(q) + "]}";
+    }
+    ops += "]";
+    r.operations = ops;
+    return RequestJson(r);
+}
+
+class RoutingBackend final : public IQuantumExecutionBackend {
+public:
+    BackendExecutionResult Execute(const CircuitRequest &request,
+                                   std::string_view) override
+    {
+        return {BackendExecutionResult::Status::kSuccess,
+                ValidMeasurement("", request.seed, request.shots,
+                                 request.num_qubits),
+                ""};
+    }
+};
+
+std::unique_ptr<HybridQuantumClassicalDag> MakeExampleDag(
+    IQuantumExecutionBackend &backend)
+{
+    const fs::path root{LSX_SOURCE_DIR};
+    auto made = HybridQuantumClassicalDag::CreateFromFiles(
+        (root / "examples/cudaq_hybrid_router/backends_catalog.json").string(),
+        (root / "examples/cudaq_hybrid_router/router_schema.json").string(),
+        backend);
+    REQUIRE(made.ok);
+    return std::move(*made.value);
+}
+
+}  // namespace
+
+TEST_CASE("quantum example: catalog and schema validate",
+          "[taskmosaic][quantum]")
+{
+    const fs::path root{LSX_SOURCE_DIR};
+    const auto catalog = ParseBackendCatalog(ReadFile(
+        root / "examples/cudaq_hybrid_router/backends_catalog.json"));
+    INFO(JoinedErrors(catalog.errors));
+    REQUIRE(catalog.ok);
+    REQUIRE(catalog.value.has_value());
+    REQUIRE(catalog.value->backends.size() == 4);
+    std::vector<std::string> ids;
+    for (const auto &profile : catalog.value->backends) {
+        ids.push_back(profile.id);
+        CHECK(profile.execution_config_json.find("target") !=
+              std::string::npos);
+    }
+    std::sort(ids.begin(), ids.end());
+    CHECK(ids == std::vector<std::string>{
+                     "epyc_mps_768gb", "jetson_orin_15w_sim",
+                     "qpp_cpu_sim", "rtx5090_statevec"});
+
+    const auto schema = ParseRouterSchema(ReadFile(
+        root / "examples/cudaq_hybrid_router/router_schema.json"));
+    INFO(JoinedErrors(schema.errors));
+    REQUIRE(schema.ok);
+    REQUIRE(schema.value.has_value());
+    CHECK(schema.value->criteria.size() == 3);
+    CHECK(schema.value->max_invariant_retries == 1);
+}
+
+TEST_CASE("quantum example: 26-qubit dense route",
+          "[taskmosaic][quantum]")
+{
+    RoutingBackend backend;
+    auto dag = MakeExampleDag(backend);
+    const auto result = dag->Run(GhRequest(26, {"dense_state"}, 990000, 10000));
+    CHECK(result.status == DagStatusCode::kSuccess);
+    CHECK(result.selected_backend == "rtx5090_statevec");
+}
+
+TEST_CASE("quantum example: 42-qubit route rejects the 32 GiB dense profile",
+          "[taskmosaic][quantum]")
+{
+    RoutingBackend backend;
+    auto dag = MakeExampleDag(backend);
+    const auto result =
+        dag->Run(GhRequest(42, {"tensor_network"}, 980000, 10000));
+    CHECK(result.status == DagStatusCode::kSuccess);
+    CHECK(result.selected_backend == "epyc_mps_768gb");
+
+    bool found = false;
+    for (const auto &rejection : result.rejections) {
+        if (rejection.backend_id != "rtx5090_statevec") continue;
+        if (rejection.code != "dense_state_memory_exceeded") continue;
+        CHECK(rejection.detail.find("35184372088832") != std::string::npos);
+        CHECK(rejection.detail.find("34359738368") != std::string::npos);
+        found = true;
+    }
+    CHECK(found);
+}
+
+TEST_CASE("quantum example: 18-qubit edge route",
+          "[taskmosaic][quantum]")
+{
+    RoutingBackend backend;
+    auto dag = MakeExampleDag(backend);
+    const auto result = dag->Run(GhRequest(18, {"edge"}, 990000, 20000));
+    CHECK(result.status == DagStatusCode::kSuccess);
+    CHECK(result.selected_backend == "jetson_orin_15w_sim");
+}

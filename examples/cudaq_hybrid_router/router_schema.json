@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "tolerance_micros": 0,
+  "fallback_on_unavailable": true,
+  "max_invariant_retries": 1,
+  "criteria": [
+    {
+      "id": "fidelity",
+      "metric": "fidelity",
+      "direction": "higher_better",
+      "weight": 50,
+      "lo": 0,
+      "hi": 1000000
+    },
+    {
+      "id": "latency",
+      "metric": "latency",
+      "direction": "lower_better",
+      "weight": 30,
+      "lo": 0,
+      "hi": 20000
+    },
+    {
+      "id": "headroom",
+      "metric": "qubit_headroom",
+      "direction": "higher_better",
+      "weight": 20,
+      "lo": 0,
+      "hi": 32
+    }
+  ]
+}
