@@ -1,6 +1,7 @@
 #include "lsxcudaq/cudaq_execution_backend.h"
 
 #include <cudaq.h>
+#include <cudaq/builder.h>
 #include <cudaq/host_config.h>
 #include <simdjson.h>
 

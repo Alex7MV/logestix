@@ -156,7 +156,8 @@ bool HasDuplicateQubit(const std::vector<std::uint32_t> &qubits)
 }
 
 std::vector<QuantumOperation> ParseOperationsArray(
-    array operations, std::vector<ConfigError> &errs)
+    array operations, std::vector<ConfigError> &errs,
+    std::vector<std::size_t> *source_indices = nullptr)
 {
     std::vector<QuantumOperation> out;
     std::size_t index = 0;
@@ -219,6 +220,7 @@ std::vector<QuantumOperation> ParseOperationsArray(
         if (HasDuplicateQubit(all))
             Fail(errs, base + ".targets",
                  "control and target qubits must be distinct");
+        if (source_indices != nullptr) source_indices->push_back(index);
         out.push_back(std::move(op));
         ++index;
     }
@@ -229,7 +231,7 @@ std::string OperationsJson(const std::vector<QuantumOperation> &ops)
 {
     std::string out = "[";
     for (std::size_t i = 0; i < ops.size(); ++i) {
-        if (i != 0) out += ", ";
+        if (i != 0) out += ",";
         const QuantumOperation &op = ops[i];
         out += "{\"gate\":\"" + op.gate + "\"";
         if (!op.controls.empty()) {
@@ -419,11 +421,11 @@ LoadResult<CircuitRequest> ParseCircuitRequest(std::string_view json)
     else
         request.shots = static_cast<std::uint64_t>(shots);
 
-    std::int64_t seed = 0;
-    if (!Int(root, "seed", seed) || seed < 0)
+    std::uint64_t seed = 0;
+    if (!UInt(root, "seed", seed))
         Fail(errs, "seed", "seed must be a non-negative integer");
     else
-        request.seed = static_cast<std::uint64_t>(seed);
+        request.seed = seed;
     if (!Bool(root, "strict_seed", request.strict_seed))
         Fail(errs, "strict_seed", "strict_seed must be a boolean");
     if (request.strict_seed && request.seed == 0)
@@ -442,9 +444,12 @@ LoadResult<CircuitRequest> ParseCircuitRequest(std::string_view json)
                      "basis entry must be a non-empty string");
             } else {
                 const std::string gate = CanonicalGate(text);
-                if (std::find(request.required_basis.begin(),
-                              request.required_basis.end(),
-                              gate) != request.required_basis.end())
+                if (!IsKnownGate(gate)) {
+                    Fail(errs, Index("required_basis", index),
+                         "unknown basis gate '" + gate + "'");
+                } else if (std::find(request.required_basis.begin(),
+                                     request.required_basis.end(),
+                                     gate) != request.required_basis.end())
                     Fail(errs, Index("required_basis", index),
                          "duplicate basis gate '" + gate + "'");
                 else
@@ -477,21 +482,28 @@ LoadResult<CircuitRequest> ParseCircuitRequest(std::string_view json)
         Fail(errs, "operations", "operations must be an array");
 
     std::vector<QuantumOperation> parsed_ops;
+    std::vector<std::size_t> operation_indices;
     if (errs.empty() || num_qubits > 0) {
         if (Arr(root, "operations", operations))
-            parsed_ops = ParseOperationsArray(operations, errs);
+            parsed_ops = ParseOperationsArray(operations, errs,
+                                              &operation_indices);
     }
 
     for (std::size_t i = 0; i < parsed_ops.size(); ++i) {
         const QuantumOperation &op = parsed_ops[i];
+        const std::size_t operation_index = operation_indices[i];
         for (std::size_t c = 0; c < op.controls.size(); ++c) {
             if (request.num_qubits > 0 && op.controls[c] >= request.num_qubits)
-                Fail(errs, Index(Index("operations", i) + ".controls", c),
+                Fail(errs,
+                     Index(Index("operations", operation_index) + ".controls",
+                           c),
                      "qubit index is outside num_qubits");
         }
         for (std::size_t t = 0; t < op.targets.size(); ++t) {
             if (request.num_qubits > 0 && op.targets[t] >= request.num_qubits)
-                Fail(errs, Index(Index("operations", i) + ".targets", t),
+                Fail(errs,
+                     Index(Index("operations", operation_index) + ".targets",
+                           t),
                      "qubit index is outside num_qubits");
         }
         if (std::find(request.required_basis.begin(),

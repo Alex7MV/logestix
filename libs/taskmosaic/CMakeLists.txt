@@ -1,5 +1,5 @@
-# libs/taskmosaic — the domain-neutral advisory pipeline (namespace
-# taskmosaic::advisory).
+# libs/taskmosaic — domain-neutral task pipelines (namespaces
+# taskmosaic::advisory and taskmosaic::quantum).
 #
 # Zero-transport on purpose: slots, catalogue items, decision evidence and the
 # guard verdict cross node boundaries as C++20 values in one process. The library

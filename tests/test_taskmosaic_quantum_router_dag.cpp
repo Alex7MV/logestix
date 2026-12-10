@@ -6,6 +6,7 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -1144,6 +1145,23 @@ TEST_CASE("quantum guard: shape violations are backend contract failures",
     }
 }
 
+TEST_CASE("quantum request: error paths keep the original operation index",
+          "[taskmosaic][quantum]")
+{
+    TestRequest r;
+    r.num_qubits = 2;
+    r.depth = 1;
+    r.two_qubit_gates = 0;
+    r.basis = {"h"};
+    r.operations =
+        R"([{"gate":"bogus","targets":[0]},{"gate":"h","targets":[5]}])";
+    const auto parsed = ParseCircuitRequest(RequestJson(r));
+    INFO(JoinedErrors(parsed.errors));
+    REQUIRE_FALSE(parsed.ok);
+    CHECK(HasErrorPath(parsed.errors, "operations[1].targets"));
+    CHECK_FALSE(HasErrorPath(parsed.errors, "operations[0].targets"));
+}
+
 namespace {
 
 class AlwaysValidBackend final : public IQuantumExecutionBackend {
@@ -1359,4 +1377,39 @@ TEST_CASE("quantum example: 18-qubit edge route",
     const auto result = dag->Run(GhRequest(18, {"edge"}, 990000, 20000));
     CHECK(result.status == DagStatusCode::kSuccess);
     CHECK(result.selected_backend == "jetson_orin_15w_sim");
+}
+
+TEST_CASE("quantum request: unknown basis gates are rejected",
+          "[taskmosaic][quantum]")
+{
+    TestRequest r;
+    r.num_qubits = 2;
+    r.depth = 1;
+    r.two_qubit_gates = 0;
+    r.basis = {"h", "bogus"};
+    r.operations = R"([{"gate":"h","targets":[0]}])";
+    const auto parsed = ParseCircuitRequest(RequestJson(r));
+    INFO(JoinedErrors(parsed.errors));
+    REQUIRE_FALSE(parsed.ok);
+    CHECK(HasErrorPath(parsed.errors, "required_basis[1]"));
+}
+
+TEST_CASE("quantum request: full uint64 seed round-trips",
+          "[taskmosaic][quantum]")
+{
+    TestRequest r;
+    r.num_qubits = 2;
+    r.depth = 1;
+    r.two_qubit_gates = 0;
+    r.basis = {"h"};
+    r.operations = R"([{"gate":"h","targets":[0]}])";
+    r.seed = std::numeric_limits<std::uint64_t>::max();
+    const auto parsed = ParseCircuitRequest(RequestJson(r));
+    INFO(JoinedErrors(parsed.errors));
+    REQUIRE(parsed.ok);
+    REQUIRE(parsed.value.has_value());
+    CHECK(parsed.value->seed == std::numeric_limits<std::uint64_t>::max());
+    const auto ops =
+        ParseCircuitOperations(parsed.value->operations_json);
+    REQUIRE(ops.ok);
 }
