@@ -599,10 +599,11 @@ protocol-defined, so a golden exists (tokenizer-only) and the gate runs for real
 
 **Throughput: the 32 GiB card cannot hold the working set, measured.** One expert
 pack is 37.75 MB (33.6 MB payload + 4.2 MB scales). A decode token routes to 8
-experts in each of 64 layers = **512 packs = 19.3 GB**, which is 6.4 s/token even at
-an optimistic 3 GB/s; measured wall time on the 538-token run is 1.71 s/position
-against a model card claiming 400 t/s. The 286 device slots exist because 19505 MiB
-of dense weights already fill most of the card, so nearly every expert is a miss.
+experts in each of the 63 MoE layers = **504 packs = 19.03 GB**, which is
+6.3 s/token even at an optimistic 3 GB/s; measured wall time on the 538-token
+run is 1.71 s/position against a model card claiming 400 t/s. The 286 device
+slots exist because 19505 MiB of dense weights already fill most of the card,
+so nearly every expert is a miss.
 This is the reason the perf stage stayed unseeded until the canonical baseline
 was measured directly on 2026-12-10. `test_perf_baseline_ergo` passed on the
 Release/AOCC harness and seeded **0.71 t/s in both `perf` and `r3` modes** at
