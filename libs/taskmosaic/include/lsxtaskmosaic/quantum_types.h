@@ -11,6 +11,13 @@ namespace taskmosaic::quantum {
 
 inline constexpr std::int64_t kMicro = 1'000'000;
 
+struct QuantumOperation {
+    std::string gate;
+    std::vector<std::uint32_t> controls;
+    std::vector<std::uint32_t> targets;
+    std::vector<std::int64_t> params_micros;
+};
+
 struct CircuitRequest {
     std::string circuit_id;
     std::uint32_t num_qubits = 0;
