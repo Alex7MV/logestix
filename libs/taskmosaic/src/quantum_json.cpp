@@ -278,6 +278,65 @@ LoadResult<T> Success(T value)
     return result;
 }
 
+bool UInt(const element &obj, std::string_view key, std::uint64_t &out)
+{
+    element value;
+    if (!Field(obj, key, value)) return false;
+    if (value.get_uint64().get(out) == simdjson::SUCCESS) return true;
+    std::int64_t signed_value = 0;
+    if (value.get_int64().get(signed_value) != simdjson::SUCCESS ||
+        signed_value < 0)
+        return false;
+    out = static_cast<std::uint64_t>(signed_value);
+    return true;
+}
+
+bool FieldMissing(const element &obj, std::string_view key)
+{
+    return obj[key].error() == simdjson::NO_SUCH_FIELD;
+}
+
+bool ParseScoreMetric(const std::string &text, ScoreMetric &out)
+{
+    if (text == "fidelity") {
+        out = ScoreMetric::kFidelity;
+        return true;
+    }
+    if (text == "latency") {
+        out = ScoreMetric::kLatency;
+        return true;
+    }
+    if (text == "qubit_headroom") {
+        out = ScoreMetric::kQubitHeadroom;
+        return true;
+    }
+    return false;
+}
+
+bool ParseScoreDirection(const std::string &text, ScoreDirection &out)
+{
+    if (text == "higher_better") {
+        out = ScoreDirection::kHigherBetter;
+        return true;
+    }
+    if (text == "lower_better") {
+        out = ScoreDirection::kLowerBetter;
+        return true;
+    }
+    return false;
+}
+
+bool ValidSpan(std::int64_t lo, std::int64_t hi)
+{
+    if (lo >= hi) return false;
+    // Avoid signed overflow in hi - lo; any overflowing span is greater than
+    // the permitted one billion and is rejected.
+    if (lo < 0 &&
+        hi > std::numeric_limits<std::int64_t>::max() + lo)
+        return false;
+    return hi - lo <= 1000000000;
+}
+
 }  // namespace
 
 LoadResult<std::vector<QuantumOperation>> ParseCircuitOperations(
@@ -472,6 +531,296 @@ LoadResult<CircuitRequest> ParseCircuitRequest(std::string_view json)
     request.depth = static_cast<std::uint32_t>(computed_depth);
     request.two_qubit_gates = static_cast<std::uint32_t>(computed_two_qubit);
     return Success(std::move(request));
+}
+
+LoadResult<BackendCatalog> ParseBackendCatalog(std::string_view json)
+{
+    std::vector<ConfigError> errs;
+    simdjson::dom::parser parser;
+    element root;
+    if (parser.parse(json).get(root) != simdjson::SUCCESS ||
+        root.type() != simdjson::dom::element_type::OBJECT) {
+        Fail(errs, "json", "document is not a JSON object");
+        return Failure<BackendCatalog>(std::move(errs));
+    }
+
+    BackendCatalog catalog;
+    std::int64_t version = 0;
+    if (!Int(root, "schema_version", version) || version != 1)
+        Fail(errs, "schema_version", "only schema_version 1 is understood");
+    else
+        catalog.schema_version = static_cast<int>(version);
+
+    array backends;
+    if (!Arr(root, "backends", backends)) {
+        Fail(errs, "backends", "backends must be an array");
+        return Failure<BackendCatalog>(std::move(errs));
+    }
+
+    std::size_t index = 0;
+    for (element item : backends) {
+        const std::string base = Index("backends", index);
+        BackendProfile profile;
+        if (item.type() != simdjson::dom::element_type::OBJECT) {
+            Fail(errs, base, "backend must be an object");
+            ++index;
+            continue;
+        }
+
+        if (!Str(item, "id", profile.id) || profile.id.empty()) {
+            Fail(errs, base + ".id", "backend needs a non-empty id");
+        } else {
+            for (const BackendProfile &seen : catalog.backends) {
+                if (seen.id == profile.id) {
+                    Fail(errs, base + ".id",
+                         "duplicate backend id '" + profile.id + "'");
+                    break;
+                }
+            }
+        }
+
+        array tags;
+        if (Arr(item, "tags", tags)) {
+            std::size_t tag_index = 0;
+            for (element tag : tags) {
+                std::string_view text;
+                if (tag.get_string().get(text) != simdjson::SUCCESS ||
+                    text.empty()) {
+                    Fail(errs, Index(base + ".tags", tag_index),
+                         "tag must be a non-empty string");
+                } else {
+                    profile.tags.push_back(LowerAscii(text));
+                }
+                ++tag_index;
+            }
+        } else if (!FieldMissing(item, "tags")) {
+            Fail(errs, base + ".tags", "tags must be an array");
+        }
+
+        array basis;
+        if (!Arr(item, "supported_basis", basis)) {
+            Fail(errs, base + ".supported_basis",
+                 "supported_basis must be an array");
+        } else {
+            std::size_t basis_index = 0;
+            for (element value : basis) {
+                std::string_view text;
+                if (value.get_string().get(text) != simdjson::SUCCESS ||
+                    text.empty()) {
+                    Fail(errs, Index(base + ".supported_basis", basis_index),
+                         "basis entry must be a non-empty string");
+                } else {
+                    const std::string gate = CanonicalGate(text);
+                    if (!IsKnownGate(gate)) {
+                        Fail(errs,
+                             Index(base + ".supported_basis", basis_index),
+                             "unknown basis gate '" + gate + "'");
+                    } else if (std::find(profile.supported_basis.begin(),
+                                         profile.supported_basis.end(),
+                                         gate) !=
+                               profile.supported_basis.end()) {
+                        Fail(errs,
+                             Index(base + ".supported_basis", basis_index),
+                             "duplicate basis gate '" + gate + "'");
+                    } else {
+                        profile.supported_basis.push_back(gate);
+                    }
+                }
+                ++basis_index;
+            }
+        }
+
+        std::int64_t max_qubits = 0;
+        if (!Int(item, "max_qubits", max_qubits) || max_qubits < 0 ||
+            max_qubits > std::numeric_limits<std::uint32_t>::max())
+            Fail(errs, base + ".max_qubits",
+                 "max_qubits must be a non-negative integer");
+        else
+            profile.max_qubits = static_cast<std::uint32_t>(max_qubits);
+
+        if (!Int(item, "max_depth", profile.max_depth) ||
+            profile.max_depth < 0)
+            Fail(errs, base + ".max_depth",
+                 "max_depth must be a non-negative integer");
+        if (!Int(item, "max_two_qubit_gates", profile.max_two_qubit_gates) ||
+            profile.max_two_qubit_gates < 0)
+            Fail(errs, base + ".max_two_qubit_gates",
+                 "max_two_qubit_gates must be a non-negative integer");
+        if (!Int(item, "fidelity_micros", profile.fidelity_micros) ||
+            profile.fidelity_micros < 0 ||
+            profile.fidelity_micros > kMicro)
+            Fail(errs, base + ".fidelity_micros",
+                 "fidelity_micros must be in [0, 1000000]");
+        if (!Int(item, "estimated_latency_us",
+                 profile.estimated_latency_us) ||
+            profile.estimated_latency_us < 0)
+            Fail(errs, base + ".estimated_latency_us",
+                 "estimated_latency_us must be non-negative");
+
+        if (!Bool(item, "dense_state_vector", profile.dense_state_vector))
+            Fail(errs, base + ".dense_state_vector",
+                 "dense_state_vector must be a boolean");
+        if (!UInt(item, "memory_bytes", profile.memory_bytes))
+            Fail(errs, base + ".memory_bytes",
+                 "memory_bytes must be a non-negative integer");
+        if (!UInt(item, "bytes_per_amplitude",
+                  profile.bytes_per_amplitude))
+            Fail(errs, base + ".bytes_per_amplitude",
+                 "bytes_per_amplitude must be a non-negative integer");
+
+        element execution;
+        if (Field(item, "execution_config", execution)) {
+            if (execution.type() != simdjson::dom::element_type::OBJECT)
+                Fail(errs, base + ".execution_config",
+                     "execution_config must be an object");
+            else
+                profile.execution_config_json = simdjson::minify(execution);
+        }
+
+        if (profile.dense_state_vector) {
+            if (profile.memory_bytes == 0)
+                Fail(errs, base + ".memory_bytes",
+                     "a dense-state profile needs memory_bytes > 0");
+            if (profile.bytes_per_amplitude == 0)
+                Fail(errs, base + ".bytes_per_amplitude",
+                     "a dense-state profile needs bytes_per_amplitude > 0");
+        }
+
+        catalog.backends.push_back(std::move(profile));
+        ++index;
+    }
+
+    if (!errs.empty()) return Failure<BackendCatalog>(std::move(errs));
+    return Success(std::move(catalog));
+}
+
+LoadResult<RouterSchema> ParseRouterSchema(std::string_view json)
+{
+    std::vector<ConfigError> errs;
+    simdjson::dom::parser parser;
+    element root;
+    if (parser.parse(json).get(root) != simdjson::SUCCESS ||
+        root.type() != simdjson::dom::element_type::OBJECT) {
+        Fail(errs, "json", "document is not a JSON object");
+        return Failure<RouterSchema>(std::move(errs));
+    }
+
+    RouterSchema schema;
+    std::int64_t version = 0;
+    if (!Int(root, "schema_version", version) || version != 1)
+        Fail(errs, "schema_version", "only schema_version 1 is understood");
+    else
+        schema.schema_version = static_cast<int>(version);
+
+    std::int64_t tolerance = 0;
+    if (Int(root, "tolerance_micros", tolerance)) {
+        if (tolerance < 0 || tolerance > 999999)
+            Fail(errs, "tolerance_micros",
+                 "tolerance_micros must be in [0, 999999]");
+        else
+            schema.tolerance_micros = tolerance;
+    } else if (!FieldMissing(root, "tolerance_micros")) {
+        Fail(errs, "tolerance_micros", "tolerance_micros must be an integer");
+    }
+
+    bool fallback = true;
+    if (Bool(root, "fallback_on_unavailable", fallback))
+        schema.fallback_on_unavailable = fallback;
+    else if (!FieldMissing(root, "fallback_on_unavailable"))
+        Fail(errs, "fallback_on_unavailable",
+             "fallback_on_unavailable must be a boolean");
+
+    std::int64_t retries = 0;
+    if (Int(root, "max_invariant_retries", retries)) {
+        if (retries < 0 || retries > 10)
+            Fail(errs, "max_invariant_retries",
+                 "max_invariant_retries must be in [0, 10]");
+        else
+            schema.max_invariant_retries = static_cast<int>(retries);
+    } else if (!FieldMissing(root, "max_invariant_retries")) {
+        Fail(errs, "max_invariant_retries",
+             "max_invariant_retries must be an integer");
+    }
+
+    array criteria;
+    if (!Arr(root, "criteria", criteria)) {
+        Fail(errs, "criteria", "criteria must be an array");
+        return Failure<RouterSchema>(std::move(errs));
+    }
+
+    std::int64_t weight_sum = 0;
+    std::size_t index = 0;
+    for (element item : criteria) {
+        const std::string base = Index("criteria", index);
+        ScoreCriterion criterion;
+        if (item.type() != simdjson::dom::element_type::OBJECT) {
+            Fail(errs, base, "criterion must be an object");
+            ++index;
+            continue;
+        }
+        if (!Str(item, "id", criterion.id) || criterion.id.empty()) {
+            Fail(errs, base + ".id", "criterion needs a non-empty id");
+        } else {
+            for (const ScoreCriterion &seen : schema.criteria) {
+                if (seen.id == criterion.id) {
+                    Fail(errs, base + ".id",
+                         "duplicate criterion id '" + criterion.id + "'");
+                    break;
+                }
+            }
+        }
+
+        std::string metric;
+        if (!Str(item, "metric", metric) ||
+            !ParseScoreMetric(metric, criterion.metric))
+            Fail(errs, base + ".metric",
+                 "metric must be fidelity|latency|qubit_headroom");
+        std::string direction;
+        if (!Str(item, "direction", direction) ||
+            !ParseScoreDirection(direction, criterion.direction))
+            Fail(errs, base + ".direction",
+                 "direction must be higher_better|lower_better");
+
+        std::int64_t weight = 0;
+        if (!Int(item, "weight", weight) || weight < 1 || weight > 100) {
+            Fail(errs, base + ".weight",
+                 "weight must be an integer in [1, 100]");
+        } else {
+            criterion.weight = weight;
+            weight_sum += weight;
+        }
+
+        std::int64_t lo = 0;
+        std::int64_t hi = 0;
+        const bool lo_ok = Int(item, "lo", lo);
+        const bool hi_ok = Int(item, "hi", hi);
+        if (!lo_ok)
+            Fail(errs, base + ".lo", "lo must be an integer");
+        else
+            criterion.lo = lo;
+        if (!hi_ok)
+            Fail(errs, base + ".hi", "hi must be an integer");
+        else
+            criterion.hi = hi;
+        if (lo_ok && hi_ok) {
+            if (lo >= hi)
+                Fail(errs, base + ".lo", "range needs lo < hi");
+            else if (!ValidSpan(lo, hi))
+                Fail(errs, base + ".hi",
+                     "range width must not exceed 1000000000");
+        }
+
+        schema.criteria.push_back(std::move(criterion));
+        ++index;
+    }
+
+    if (weight_sum != 100)
+        Fail(errs, "criteria",
+             "criterion weights must sum to 100 (got " +
+                 std::to_string(weight_sum) + ")");
+
+    if (!errs.empty()) return Failure<RouterSchema>(std::move(errs));
+    return Success(std::move(schema));
 }
 
 }  // namespace taskmosaic::quantum

@@ -297,3 +297,153 @@ TEST_CASE("quantum request: overlapping control/target and out-of-range qubits f
                     "\"controls\":[0],\"targets\":[2]"),
         "operations[1].targets");
 }
+
+namespace {
+
+const char *kCatalogJson = R"JSON({
+  "schema_version": 1,
+  "backends": [
+    {"id":"a","tags":["edge"],"supported_basis":["h","cx"],
+     "max_qubits":20,"max_depth":64,"max_two_qubit_gates":128,
+     "fidelity_micros":900000,"estimated_latency_us":2000,
+     "dense_state_vector":false,"memory_bytes":0,
+     "bytes_per_amplitude":0,
+     "execution_config":{"target":"qpp-cpu"}},
+    {"id":"b","tags":[],"supported_basis":["h","cx"],
+     "max_qubits":18,"max_depth":64,"max_two_qubit_gates":128,
+     "fidelity_micros":950000,"estimated_latency_us":5000,
+     "dense_state_vector":false,"memory_bytes":0,
+     "bytes_per_amplitude":0,
+     "execution_config":{"target":"qpp-cpu","reported_fidelity_micros":999000}}
+  ]
+})JSON";
+
+const char *kRouterSchemaJson = R"JSON({
+  "schema_version": 1,
+  "tolerance_micros": 0,
+  "fallback_on_unavailable": true,
+  "max_invariant_retries": 1,
+  "criteria": [
+    {"id":"fidelity","metric":"fidelity","direction":"higher_better",
+     "weight":50,"lo":0,"hi":1000000},
+    {"id":"latency","metric":"latency","direction":"lower_better",
+     "weight":30,"lo":0,"hi":10000},
+    {"id":"headroom","metric":"qubit_headroom",
+     "direction":"higher_better","weight":20,"lo":0,"hi":16}
+  ]
+})JSON";
+
+void ExpectCatalogError(const std::string &json,
+                        const std::string &path_part)
+{
+    const auto parsed = ParseBackendCatalog(json);
+    INFO(JoinedErrors(parsed.errors));
+    REQUIRE_FALSE(parsed.ok);
+    CHECK(HasErrorPath(parsed.errors, path_part));
+}
+
+void ExpectSchemaError(const std::string &json, const std::string &path_part)
+{
+    const auto parsed = ParseRouterSchema(json);
+    INFO("expected path: " << path_part);
+    INFO("json: " << json);
+    INFO(JoinedErrors(parsed.errors));
+    REQUIRE_FALSE(parsed.ok);
+    CHECK(HasErrorPath(parsed.errors, path_part));
+}
+
+}  // namespace
+
+TEST_CASE("quantum catalog: valid profiles parse and opaque execution config survives",
+          "[taskmosaic][quantum]")
+{
+    const auto parsed = ParseBackendCatalog(kCatalogJson);
+    INFO(JoinedErrors(parsed.errors));
+    REQUIRE(parsed.ok);
+    REQUIRE(parsed.value.has_value());
+    REQUIRE(parsed.value->backends.size() == 2);
+    CHECK(parsed.value->schema_version == 1);
+    CHECK(parsed.value->backends[0].id == "a");
+    CHECK(parsed.value->backends[1].id == "b");
+    CHECK(parsed.value->backends[0].tags == std::vector<std::string>{"edge"});
+    CHECK(parsed.value->backends[0].execution_config_json.find("qpp-cpu") !=
+          std::string::npos);
+    CHECK(parsed.value->backends[1].execution_config_json.find(
+              "reported_fidelity_micros") != std::string::npos);
+    CHECK(parsed.value->backends[1].estimated_latency_us == 5000);
+}
+
+TEST_CASE("quantum catalog: invalid profiles report paths",
+          "[taskmosaic][quantum]")
+{
+    const std::string base = kCatalogJson;
+    ExpectCatalogError(ReplaceOnce(base, "\"id\":\"b\"", "\"id\":\"a\""),
+                       "backends[1].id");
+    ExpectCatalogError(
+        ReplaceOnce(base, "\"fidelity_micros\":900000",
+                    "\"fidelity_micros\":1000001"),
+        "backends[0].fidelity_micros");
+    ExpectCatalogError(
+        ReplaceOnce(ReplaceOnce(base, "\"dense_state_vector\":false",
+                                "\"dense_state_vector\":true"),
+                    "\"memory_bytes\":0", "\"memory_bytes\":1024"),
+        "backends[0].bytes_per_amplitude");
+    ExpectCatalogError(
+        ReplaceOnce(base, "\"execution_config\":{\"target\":\"qpp-cpu\"}",
+                    "\"execution_config\":7"),
+        "backends[0].execution_config");
+}
+
+TEST_CASE("quantum schema: valid weights/ranges parse",
+          "[taskmosaic][quantum]")
+{
+    const auto parsed = ParseRouterSchema(kRouterSchemaJson);
+    INFO(JoinedErrors(parsed.errors));
+    REQUIRE(parsed.ok);
+    REQUIRE(parsed.value.has_value());
+    REQUIRE(parsed.value->criteria.size() == 3);
+    CHECK(parsed.value->schema_version == 1);
+    CHECK(parsed.value->tolerance_micros == 0);
+    CHECK(parsed.value->fallback_on_unavailable);
+    CHECK(parsed.value->max_invariant_retries == 1);
+    CHECK(parsed.value->criteria[0].metric == ScoreMetric::kFidelity);
+    CHECK(parsed.value->criteria[0].direction == ScoreDirection::kHigherBetter);
+    CHECK(parsed.value->criteria[1].metric == ScoreMetric::kLatency);
+    CHECK(parsed.value->criteria[1].direction == ScoreDirection::kLowerBetter);
+    CHECK(parsed.value->criteria[2].metric == ScoreMetric::kQubitHeadroom);
+    CHECK(parsed.value->criteria[2].lo == 0);
+    CHECK(parsed.value->criteria[2].hi == 16);
+}
+
+TEST_CASE("quantum schema: invalid policy reports paths",
+          "[taskmosaic][quantum]")
+{
+    const std::string base = kRouterSchemaJson;
+    ExpectSchemaError(
+        ReplaceOnce(base, "\"weight\":50", "\"weight\":49"), "criteria");
+    ExpectSchemaError(
+        ReplaceOnce(base, "\"id\":\"latency\"", "\"id\":\"fidelity\""),
+        "criteria[1].id");
+    ExpectSchemaError(
+        ReplaceOnce(base, "\"lo\":0,\"hi\":1000000", "\"lo\":1,\"hi\":1"),
+        "criteria[0]");
+    ExpectSchemaError(
+        ReplaceOnce(base, "\"lo\":0,\"hi\":1000000",
+                    "\"lo\":0,\"hi\":1000000001"),
+        "criteria[0]");
+    ExpectSchemaError(
+        ReplaceOnce(base, "\"tolerance_micros\": 0",
+                    "\"tolerance_micros\": 1000000"),
+        "tolerance_micros");
+    ExpectSchemaError(
+        ReplaceOnce(base, "\"max_invariant_retries\": 1",
+                    "\"max_invariant_retries\": 11"),
+        "max_invariant_retries");
+    ExpectSchemaError(
+        ReplaceOnce(base, "\"metric\":\"fidelity\"", "\"metric\":\"bogus\""),
+        "criteria[0].metric");
+    ExpectSchemaError(
+        ReplaceOnce(base, "\"direction\":\"higher_better\"",
+                    "\"direction\":\"sideways\""),
+        "criteria[0].direction");
+}
