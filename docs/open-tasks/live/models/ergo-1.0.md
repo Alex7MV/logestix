@@ -27,6 +27,7 @@ UB (`d_final = adv(half_sz[10])` on a 10-element array, now `[9]`). Evidence:
 | `tools/ergo_artifact_audit.py`, all 64 layers | **764 bit-exact planes + 256 NVFP4 planes agree with the source**, worst rel L2 **0.09580** |
 | `test_ergo_moe_selfcheck` | **PASS** (886.77 s) |
 | direct smoke generation, `The capital of France is` | `I'll answer simply: Paris. This is a straight factual question.` |
+| official perf baseline (`test_perf_baseline_ergo`) | **seeded**: **0.71 t/s** in `perf` and `r3` modes, 2048 tokens; TTFT 73.26 s / 71.92 s; power 95.10 / 96.23 W avg |
 | post-fix FSI / CODE / DET / MCP | **3/3, 3/3, 3/3, 3/3** respectively; details below |
 
 The initial post-fix parity run exposed an extraction-wiring gap, not bad
@@ -41,6 +42,17 @@ did not reach `<ctrl2>` at 512 or 1024. The corrected runs are **FSI 3/3
 (1026.56 s), MCP 3/3 (1209.88 s)**. No expected answer,
 canonicalization/comparison rule or adapter weight was changed to obtain them. FSI/CODE/DET remain prompt-template goldens,
 not source captures.
+
+**Lifecycle closeout (2026-12-10).** `test_perf_baseline_ergo` now passes through
+the canonical harness and seeds **0.71 t/s in both `perf` and `r3` modes** at
+2048 tokens, with TTFT 73.26 s / 71.92 s and NVML power evidence; the rows are
+in `tests/perf/perf_baselines.json`. `models/Amazon-FMR/Ergo.json` now declares
+the `nvfp4` profile `built` with artifact digest
+`5216584afdae03632a383159e96e77a1b6aefb7ce24ee61d8ce74ab29c7321c0`
+(2,152,272-byte `artifact.fb`, 629,057,105,697-byte tree, 16,322 planes) and
+the measured gate set, and `docs/MODELS.md` was regenerated. The only
+outstanding evidence limitation is source-side: FSI/CODE/DET are
+template-defined because the 584 GiB source cannot execute on this host.
 
 **Reading the rest of this file.** Every section below dated 2026-12-08 or
 earlier is the **pre-fix forensic log**, not current status. Its measurements of
@@ -591,8 +603,11 @@ experts in each of 64 layers = **512 packs = 19.3 GB**, which is 6.4 s/token eve
 an optimistic 3 GB/s; measured wall time on the 538-token run is 1.71 s/position
 against a model card claiming 400 t/s. The 286 device slots exist because 19505 MiB
 of dense weights already fill most of the card, so nearly every expert is a miss.
-This is the reason the perf stage is unseeded — a baseline taken here would measure
-the store, not the model — and it is independent of the correctness blocker.
+This is the reason the perf stage stayed unseeded until the canonical baseline
+was measured directly on 2026-12-10. `test_perf_baseline_ergo` passed on the
+Release/AOCC harness and seeded **0.71 t/s in both `perf` and `r3` modes** at
+2048 tokens (TTFT 73.26 / 71.92 s, average power 95.10 / 96.23 W), so the
+throughput limitation is now a recorded baseline rather than a missing gate.
 
 **Open due-diligence items.** (1) The slot count is sized from free VRAM at load
 (2 GiB reserve); a decode-step trace would say whether LRU misses or the dense

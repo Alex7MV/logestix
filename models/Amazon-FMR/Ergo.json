@@ -18,7 +18,54 @@
   "preferred_profile": "nvfp4",
   "profiles": {
     "nvfp4": {
-      "status": "not-built"
+      "status": "built",
+      "artifact": {
+        "sha256": "5216584afdae03632a383159e96e77a1b6aefb7ce24ee61d8ce74ab29c7321c0",
+        "bytes": 2152272,
+        "tree_bytes": 629057105697,
+        "planes": 16322,
+        "store": "Amazon-FMR/Ergo/nvfp4"
+      },
+      "codecs": [
+        "f32",
+        "bf16",
+        "nvfp4"
+      ],
+      "codec_mask": 35,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 251352,
+          "text": "I'll answer simply: Paris. I'll comply. User statement \"",
+          "logits_hash": "7838945262dba31e",
+          "date": "2026-12-10"
+        },
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-10"
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-09"
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-10"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-10"
+        }
+      },
+      "notes": "Canonical 2048-token perf on RTX 5090: 0.71 t/s in both perf and r3 modes (tests/perf/perf_baselines.json, 2026-12-10). SelfCheck is 3-cycle bit-exact; FSI/CODE/DET/MCP are 3/3. FSI/CODE/DET goldens are template-defined because the 584 GiB MXFP4 source cannot run on this host; MCP is protocol-defined and tokenizer-only."
     }
   },
   "lifecycle_tu": [

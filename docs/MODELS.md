@@ -125,10 +125,10 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - geometry: `libs/lsxcommon/src/ergo_moe_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--ergo`
 - tokenizer kind 11
-- store `Amazon-FMR/Ergo` (env `LSX_TEST_ERGO_1_0_ROOT`); `nvfp4` (preferred) — not built
+- store `Amazon-FMR/Ergo` (env `LSX_TEST_ERGO_1_0_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|nvfp4, sha256 `5216584afdae…`, selfcheck pass, fsi pass, code pass, det pass, mcp pass
 - lifecycle TUs: `ergo_moe_model.cpp`, `ergo_moe_inference_pipeline.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
-- perf: not seeded
+- perf: 0.71 t/s (r3, 2026-12-10)
 - report: `docs/model-reports/2026-12-02-Ergo.md`
 - notes: 1.1T-A55B hybrid sliding/full relu2 MoE, MXFP4 source
 
