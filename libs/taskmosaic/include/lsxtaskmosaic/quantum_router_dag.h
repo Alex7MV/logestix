@@ -134,6 +134,7 @@ struct DagRunResult {
 
 const char *DagStatusCodeName(DagStatusCode code);
 const char *InvariantCodeName(InvariantCode code);
+std::string DescribeDecision(const DagRunResult &result);
 
 class HybridQuantumClassicalDag {
 public:

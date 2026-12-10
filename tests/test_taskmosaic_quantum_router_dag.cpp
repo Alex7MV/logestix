@@ -864,8 +864,9 @@ QuantumMeasurementResult DriftingMeasurement(const std::string &backend_id,
 }
 
 std::unique_ptr<HybridQuantumClassicalDag> MakeDag(
-    const std::vector<TestProfile> &profiles, ScriptedBackend &backend,
-    std::int64_t tolerance = 0, bool fallback = true, int retries = 0)
+    const std::vector<TestProfile> &profiles,
+    IQuantumExecutionBackend &backend, std::int64_t tolerance = 0,
+    bool fallback = true, int retries = 0)
 {
     auto made = HybridQuantumClassicalDag::Create(
         CatalogJson(profiles), RouterSchemaJson(tolerance, fallback, retries),
@@ -1141,4 +1142,94 @@ TEST_CASE("quantum guard: shape violations are backend contract failures",
         bad.backend_time_us = -1;
         expect_failure(bad);
     }
+}
+
+namespace {
+
+class AlwaysValidBackend final : public IQuantumExecutionBackend {
+public:
+    int calls = 0;
+
+    BackendExecutionResult Execute(const CircuitRequest &request,
+                                   std::string_view) override
+    {
+        ++calls;
+        return {BackendExecutionResult::Status::kSuccess,
+                ValidMeasurement("", request.seed, request.shots), ""};
+    }
+};
+
+}  // namespace
+
+TEST_CASE("quantum decision: 100 runs have one byte-identical fingerprint",
+          "[taskmosaic][quantum]")
+{
+    const TestRequest request = GuardRequest();
+    const TestProfile a = GuardProfile("a");
+    AlwaysValidBackend backend;
+    auto dag = MakeDag({a}, backend);
+
+    const auto first = dag->Run(RequestJson(request));
+    REQUIRE(first.status == DagStatusCode::kSuccess);
+    const std::string fingerprint = DescribeDecision(first);
+    CHECK(fingerprint.find("micros") == std::string::npos);
+    for (int i = 0; i < 100; ++i) {
+        const auto run = dag->Run(RequestJson(request));
+        REQUIRE(run.status == DagStatusCode::kSuccess);
+        CHECK(run.selected_backend == "a");
+        CHECK(DescribeDecision(run) == fingerprint);
+    }
+}
+
+TEST_CASE("quantum retry: unavailable backend after a violation falls through",
+          "[taskmosaic][quantum]")
+{
+    const TestRequest request = GuardRequest();
+    const TestProfile a = GuardProfile("a");
+    const TestProfile b = GuardProfile("b");
+    ScriptedBackend backend;
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kSuccess,
+         DriftingMeasurement("a", request.seed, request.shots), ""});
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kUnavailable, {}, "retry down"});
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kSuccess,
+         ValidMeasurement("b", request.seed, request.shots), ""});
+    auto dag = MakeDag({a, b}, backend, 0, true, 1);
+    const auto result = dag->Run(RequestJson(request));
+
+    CHECK(result.status == DagStatusCode::kSuccess);
+    CHECK(result.selected_backend == "b");
+    CHECK(result.measurement.has_value());
+    CHECK(result.attempts == 3);
+    std::vector<std::string> actions;
+    for (const auto &event : result.trace) {
+        if (event.action == "violation" || event.action == "retry" ||
+            event.action == "fallback" || event.action == "pass")
+            actions.push_back(event.action);
+    }
+    CHECK(actions == std::vector<std::string>{
+                          "violation", "retry", "fallback", "pass"});
+}
+
+TEST_CASE("quantum retry: unavailable backend without fallback stays blocked",
+          "[taskmosaic][quantum]")
+{
+    const TestRequest request = GuardRequest();
+    const TestProfile a = GuardProfile("a");
+    const TestProfile b = GuardProfile("b");
+    ScriptedBackend backend;
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kSuccess,
+         DriftingMeasurement("a", request.seed, request.shots), ""});
+    backend.script.push_back(
+        {BackendExecutionResult::Status::kUnavailable, {}, "retry down"});
+    auto dag = MakeDag({a, b}, backend, 0, false, 1);
+    const auto result = dag->Run(RequestJson(request));
+
+    CHECK(result.status == DagStatusCode::kBackendUnavailable);
+    CHECK_FALSE(result.measurement.has_value());
+    CHECK(result.attempts == 2);
+    CHECK(backend.calls == 2);
 }

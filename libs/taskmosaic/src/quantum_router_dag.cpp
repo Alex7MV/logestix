@@ -352,6 +352,29 @@ const char *InvariantCodeName(InvariantCode code)
     return "unknown";
 }
 
+std::string DescribeDecision(const DagRunResult &result)
+{
+    std::string out = "status=";
+    out += DagStatusCodeName(result.status);
+    out += ";selected=" + result.selected_backend;
+    for (const RankedBackend &ranked : result.ranking) {
+        out += ";rank" + std::to_string(ranked.rank) + "=" +
+               ranked.backend_id + ":" +
+               std::to_string(ranked.total_micros);
+        for (const CriterionScore &criterion : ranked.breakdown) {
+            out += ":" + criterion.criterion_id + "=" +
+                   std::to_string(criterion.contribution_micros);
+        }
+    }
+    for (const RejectionReason &rejection : result.rejections) {
+        out += ";reject=" + rejection.backend_id + ":" + rejection.code;
+    }
+    out += ";invariant=";
+    out += InvariantCodeName(result.invariant);
+    out += ";attempts=" + std::to_string(result.attempts);
+    return out;
+}
+
 HybridQuantumClassicalDag::HybridQuantumClassicalDag(
     BackendCatalog catalog, RouterSchema schema,
     IQuantumExecutionBackend &backend)
@@ -552,22 +575,30 @@ DagRunResult HybridQuantumClassicalDag::Run(std::string_view json)
             if (execution.status ==
                 BackendExecutionResult::Status::kUnavailable) {
                 saw_unavailable = true;
-                if (invariant_retries > 0 ||
-                    !schema_.fallback_on_unavailable) {
+                if (!schema_.fallback_on_unavailable) {
                     result.status = DagStatusCode::kBackendUnavailable;
+                    result.invariant = InvariantCode::kNone;
                     terminal = true;
                     break;
+                }
+                result.invariant = InvariantCode::kNone;
+                if (i + 1 < ordered.size()) {
+                    AddTrace(result, kBridgeNode, "fallback",
+                             ordered[i + 1]->id,
+                             "from=" + profile->id, 0);
                 }
                 break;  // next candidate
             }
             if (execution.status ==
                 BackendExecutionResult::Status::kFailed) {
                 result.status = DagStatusCode::kBackendFailed;
+                result.invariant = InvariantCode::kNone;
                 terminal = true;
                 break;
             }
             if (!execution.measurement.has_value()) {
                 result.status = DagStatusCode::kBackendFailed;
+                result.invariant = InvariantCode::kNone;
                 AddTrace(result, kBridgeNode, "invalid", profile->id,
                          "successful backend call carried no measurement", 0);
                 terminal = true;
@@ -582,6 +613,7 @@ DagRunResult HybridQuantumClassicalDag::Run(std::string_view json)
                 AddTrace(result, kBridgeNode, "invalid", profile->id,
                          "backend id mismatch: " + measurement.backend_id, 0);
                 result.status = DagStatusCode::kBackendFailed;
+                result.invariant = InvariantCode::kNone;
                 terminal = true;
                 break;
             }
@@ -597,6 +629,7 @@ DagRunResult HybridQuantumClassicalDag::Run(std::string_view json)
                 AddTrace(result, kGuardNode, "reject", profile->id,
                          check.detail, 0);
                 result.status = DagStatusCode::kBackendFailed;
+                result.invariant = InvariantCode::kNone;
                 terminal = true;
                 break;
             }
