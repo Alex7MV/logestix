@@ -389,6 +389,17 @@ objection.
 for the single-invocation case — which is the one the entry reported, and the one
 `AGENTS.md` already forbids running twice.
 
+**Residual class found 2026-12-10: the lock does not exclude unlocked indirect
+allocators.** `RESOURCE_LOCK` only serialises tests that also declare it. A `fast`
+test can allocate through `lsxcommon` without spelling `cudaMalloc` in its own
+TU, so `CheckAllocatorsHoldLock` cannot see it, and it runs concurrently with the
+locked probe. `test_deepseek_moe_pro_loader` reproduced this under
+`ctest -L fast -j 24` (13 238 272-byte delta against a 65 536-byte bound, twice)
+while holding `RESOURCE_LOCK "gpu"`. Its A3.3 case now also carries
+`RUN_SERIAL TRUE` in `tests/CMakeLists.txt`, which CTest enforces against every
+other test in the invocation — the lock alone does not cover this case. The same
+treatment is available to any other global-VRAM probe that shows the symptom.
+
 ### I3. The DET/FSI extractors resolve a reasoning model's *preamble*, not its answer (2026-11-27, open)
 
 **Status: open — the `R21` class, now reproduced on a second row; no defect in

@@ -27,6 +27,12 @@ namespace fs = std::filesystem;
 #define LSX_CMAKE_COMMAND "cmake"
 #endif
 
+// Fallback for standalone compilation; the CTest target injects the Git
+// executable CMake found at configure time.
+#ifndef LSX_GIT_COMMAND
+#define LSX_GIT_COMMAND "git"
+#endif
+
 namespace {
 
 std::string ReadFile(const fs::path &path)
@@ -255,6 +261,76 @@ std::string JoinHits(const std::vector<std::string> &hits)
     std::string joined;
     for (const auto &h : hits) joined += h + "\n";
     return joined;
+}
+
+std::string TrimAscii(std::string text)
+{
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const auto last = text.find_last_not_of(" \t\r\n");
+    return text.substr(first, last - first + 1);
+}
+
+struct CommandOutput
+{
+    int rc = -1;
+    std::string text;
+};
+
+CommandOutput RunCapture(const std::string &command)
+{
+    CommandOutput result;
+#if defined(_WIN32)
+    FILE *pipe = _popen(command.c_str(), "r");
+#else
+    FILE *pipe = popen(command.c_str(), "r");
+#endif
+    if (pipe == nullptr) return result;
+    char buffer[512];
+    while (std::fgets(buffer, sizeof(buffer), pipe) != nullptr)
+        result.text += buffer;
+#if defined(_WIN32)
+    result.rc = _pclose(pipe);
+#else
+    result.rc = (pclose(pipe) >> 8) & 0xff;
+#endif
+    return result;
+}
+
+CommandOutput GitCapture(const fs::path &directory, const std::string &args)
+{
+    const std::string command =
+        std::string("\"") + LSX_GIT_COMMAND + "\" -C \""
+        + directory.generic_string() + "\" " + args + " 2>&1";
+    return RunCapture(command);
+}
+
+// CUDA-Q is source-only: the exact gitlink and its checked-out tag are the
+// version pin, so a tag bump must move both deliberately.
+std::vector<std::string> CudaQuantumPinProblems(
+    const std::string &gitmodules, const std::string &gitlink,
+    const std::string &tag)
+{
+    std::vector<std::string> problems;
+    if (gitmodules.find("[submodule \"third_party/cuda-quantum\"]") ==
+        std::string::npos)
+        problems.push_back("missing [submodule \"third_party/cuda-quantum\"]");
+    if (gitmodules.find("path = third_party/cuda-quantum") ==
+        std::string::npos)
+        problems.push_back("missing path = third_party/cuda-quantum");
+    if (gitmodules.find("url = https://github.com/NVIDIA/cuda-quantum.git") ==
+        std::string::npos)
+        problems.push_back("missing or wrong CUDA-Q submodule URL");
+
+    const std::string expected_gitlink =
+        "160000 1750574c92c613ff76c52fdbaa9289d864a3d640 0\t"
+        "third_party/cuda-quantum";
+    if (TrimAscii(gitlink) != expected_gitlink)
+        problems.push_back("gitlink is not 0.17.0 "
+                           "(1750574c92c613ff76c52fdbaa9289d864a3d640)");
+    if (TrimAscii(tag) != "0.17.0")
+        problems.push_back("checked-out tag is not 0.17.0");
+    return problems;
 }
 
 } // namespace
@@ -922,4 +998,79 @@ TEST_CASE("infra guard: the arch-'a' object libs are inside the 12x branch",
     INFO("12x gencode outside if(lsx_arch_has_12x()) ("
          << hits.size() << "):\n" << JoinHits(hits));
     REQUIRE(hits.empty());
+}
+
+TEST_CASE("infra guard: CUDA-Q pin scanner", "[guard][infra]")
+{
+    const std::string valid_modules =
+        "[submodule \"third_party/cuda-quantum\"]\n"
+        "\tpath = third_party/cuda-quantum\n"
+        "\turl = https://github.com/NVIDIA/cuda-quantum.git\n";
+    const std::string valid_gitlink =
+        "160000 1750574c92c613ff76c52fdbaa9289d864a3d640 0\t"
+        "third_party/cuda-quantum\n";
+    const std::string wrong_gitlink =
+        "160000 0000000000000000000000000000000000000000 0\t"
+        "third_party/cuda-quantum\n";
+
+    CHECK(CudaQuantumPinProblems("", "", "").size() == 5);
+    CHECK(CudaQuantumPinProblems(valid_modules, valid_gitlink, "0.16.0")
+              .size() == 1);
+    CHECK(CudaQuantumPinProblems(valid_modules, wrong_gitlink, "0.17.0")
+              .size() == 1);
+    CHECK(CudaQuantumPinProblems(valid_modules, valid_gitlink, "0.17.0")
+              .empty());
+}
+
+TEST_CASE("infra guard: CUDA-Q submodule is pinned to 0.17.0",
+          "[guard][infra]")
+{
+    const fs::path root(LSX_SOURCE_DIR);
+    const std::string gitmodules = ReadFile(root / ".gitmodules");
+    const auto gitlink =
+        GitCapture(root, "ls-files -s -- third_party/cuda-quantum");
+    const auto tag = GitCapture(root / "third_party/cuda-quantum",
+                                "describe --tags --exact-match HEAD");
+    INFO("git ls-files: " << gitlink.text);
+    INFO("git describe: " << tag.text);
+    REQUIRE(gitlink.rc == 0);
+    REQUIRE(tag.rc == 0);
+
+    const auto problems = CudaQuantumPinProblems(
+        gitmodules, TrimAscii(gitlink.text), TrimAscii(tag.text));
+    INFO("CUDA-Q pin problems (" << problems.size() << "):\n"
+                                 << JoinHits(problems));
+    CHECK(problems.empty());
+}
+
+TEST_CASE("infra guard: CUDA-Q stays out of the CMake graph",
+          "[guard][infra]")
+{
+    const fs::path root(LSX_SOURCE_DIR);
+    std::vector<fs::path> build_files = CmakeFiles(root);
+    // CmakeFiles covers the historical C++/CUDA tree; tools/ has its own
+    // top-level CMakeLists, and *.cmake modules can appear in any subtree.
+    build_files.push_back(root / "tools" / "CMakeLists.txt");
+    for (const char *dir : {"libs", "apps", "tests", "tools"}) {
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(root / dir, ec), end;
+             it != end; it.increment(ec)) {
+            if (ec) break;
+            if (it->is_regular_file() && it->path().extension() == ".cmake")
+                build_files.push_back(it->path());
+        }
+    }
+
+    std::vector<std::string> hits;
+    for (const auto &path : build_files) {
+        const std::string text = ReadFile(path);
+        for (const char *marker : {"third_party/cuda-quantum", "cudaq::",
+                                   "CUDAQ_"}) {
+            if (text.find(marker) != std::string::npos)
+                hits.push_back(Rel(root, path) + ": " + marker);
+        }
+    }
+    INFO("CUDA-Q CMake integration hits (" << hits.size() << "):\n"
+                                          << JoinHits(hits));
+    CHECK(hits.empty());
 }

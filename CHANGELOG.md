@@ -9,6 +9,12 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Added
 
+- **CUDA-Q 0.17.0 is available as a source-only submodule.**
+  `third_party/cuda-quantum` is pinned to tag `0.17.0`, commit
+  `1750574c92c613ff76c52fdbaa9289d864a3d640`; it is not added to CMake, built,
+  or linked. `test_infrastructure_guard` checks the `.gitmodules` path/URL,
+  exact gitlink and checked-out tag, and fails if CUDA-Q enters the CMake graph.
+
 - **A recorded `logits_hash` is now a gate, not a document.** It was read by the
   runtime and set by no ctest target, so a change that re-baselined every model's
   logits would have left every gate green and every hash stale. Each generated
@@ -88,6 +94,14 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
   an in-flight connect/handshake instead of waiting out the 300 s timeout.
 
 ### Fixed
+
+- `test_deepseek_moe_pro_loader` no longer flakes under a parallel fast sweep.
+  Its A3.3 case compares device-global free VRAM, and `RESOURCE_LOCK "gpu"`
+  only excludes tests that also declare the lock: an unlocked `fast` test that
+  allocates indirectly through `lsxcommon` was moving the delta. The target now
+  declares `RUN_SERIAL TRUE`, so CTest keeps the probe's sample window clear of
+  every other test in the invocation. Verified with the previously red
+  `ctest -L fast -j 24` (twice red before, green after).
 
 - cpp-httplib was linking `libzstd.a` into every binary that includes it, while
   the pin block claimed "no extra system deps leak in". `HTTPLIB_USE_ZSTD_IF_

@@ -1,3 +1,8 @@
+# The CUDA-Q pin guard invokes Git to read the superproject gitlink and the
+# submodule's checked-out tag. Resolve the executable at configure time so the
+# test does not depend on the ctest process's PATH.
+find_package(Git REQUIRED)
+
 lsx_warning_policy()
 
 # GPU-keyed kernel budgets: tests read tests/perf/kernel_budgets.json, and
@@ -909,6 +914,11 @@ target_link_libraries(test_deepseek_moe_pro_loader PRIVATE lsxcommon
 target_include_directories(test_deepseek_moe_pro_loader PRIVATE
     "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
 lsx_copy_arrow_dlls(test_deepseek_moe_pro_loader)
+# The A3.3 case samples device-global free VRAM. RESOURCE_LOCK excludes only
+# tests that also declare the lock; an unlocked test that allocates through
+# lsxcommon can still move the delta. RUN_SERIAL is the only CTest property
+# that keeps the sample window clear of every other test in this invocation.
+set_tests_properties(test_deepseek_moe_pro_loader PROPERTIES RUN_SERIAL TRUE)
 
 # ── DeepSeek-V4-Pro-0813: model stage (host-only) ────────────────────────
 add_executable(test_deepseek_moe_pro_model test_deepseek_moe_pro_model.cpp)
@@ -5312,13 +5322,15 @@ target_include_directories(test_qwen_moe_exp_eos_selfcheck PRIVATE
 lsx_copy_arrow_dlls(test_qwen_moe_exp_eos_selfcheck)
 
 # Guard: infrastructure centralization (dependency paths, shared helpers,
-# CUDA arch). Host-only static scan, see spec 2026-11-03.
+# CUDA arch, source-only dependency pins). Host-only static scan + git metadata,
+# see spec 2026-11-03.
 lsx_add_test(NAME test_infrastructure_guard
     DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\""
            # The cmake that configured this tree: the arch-validator probe runs
            # the real cmake/LsxArch.cmake through it, so the test and the build
            # cannot disagree about which pattern is in force.
-           "LSX_CMAKE_COMMAND=\"${CMAKE_COMMAND}\"")
+           "LSX_CMAKE_COMMAND=\"${CMAKE_COMMAND}\""
+           "LSX_GIT_COMMAND=\"${GIT_EXECUTABLE}\"")
 # Guard: model independence — unique frozen passports, no cross-model
 # geometry borrowing (host-only, no lsxcommon deps).
 lsx_add_test(NAME test_model_independence_guard
