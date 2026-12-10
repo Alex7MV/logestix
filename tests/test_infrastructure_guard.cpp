@@ -333,6 +333,13 @@ std::vector<std::string> CudaQuantumPinProblems(
     return problems;
 }
 
+// The SDK may only be named by the optional adapter's own CMake. Everywhere
+// else (including the taskmosaic core) stays source-only.
+bool CudaQuantumCmakePathAllowed(const std::string &relative_path)
+{
+    return relative_path.rfind("libs/lsxcudaq/", 0) == 0;
+}
+
 } // namespace
 
 TEST_CASE("infra guard: dependency-path scanner", "[guard][infra]")
@@ -1043,7 +1050,7 @@ TEST_CASE("infra guard: CUDA-Q submodule is pinned to 0.17.0",
     CHECK(problems.empty());
 }
 
-TEST_CASE("infra guard: CUDA-Q stays out of the CMake graph",
+TEST_CASE("infra guard: CUDA-Q CMake integration is confined to the adapter",
           "[guard][infra]")
 {
     const fs::path root(LSX_SOURCE_DIR);
@@ -1063,14 +1070,24 @@ TEST_CASE("infra guard: CUDA-Q stays out of the CMake graph",
 
     std::vector<std::string> hits;
     for (const auto &path : build_files) {
+        const std::string rel = Rel(root, path);
+        if (CudaQuantumCmakePathAllowed(rel)) continue;
         const std::string text = ReadFile(path);
         for (const char *marker : {"third_party/cuda-quantum", "cudaq::",
                                    "CUDAQ_"}) {
             if (text.find(marker) != std::string::npos)
-                hits.push_back(Rel(root, path) + ": " + marker);
+                hits.push_back(rel + ": " + marker);
         }
     }
     INFO("CUDA-Q CMake integration hits (" << hits.size() << "):\n"
                                           << JoinHits(hits));
     CHECK(hits.empty());
+}
+
+TEST_CASE("infra guard: CUDA-Q CMake allowlist", "[guard][infra]")
+{
+    CHECK(CudaQuantumCmakePathAllowed("libs/lsxcudaq/CMakeLists.txt"));
+    CHECK_FALSE(CudaQuantumCmakePathAllowed("libs/taskmosaic/CMakeLists.txt"));
+    CHECK_FALSE(CudaQuantumCmakePathAllowed("apps/taskmosaic/CMakeLists.txt"));
+    CHECK_FALSE(CudaQuantumCmakePathAllowed("tests/CMakeLists.txt"));
 }

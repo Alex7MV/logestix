@@ -632,6 +632,8 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES" DESTINATION bin)
 option(LOGESTIX_BUILD_APPS "Build the logestix applications" ON)
 option(LOGESTIX_BUILD_TOOLS "Build the logestix offline tools" ON)
 option(LOGESTIX_BUILD_TESTS "Build the logestix test suite" ON)
+option(LOGESTIX_ENABLE_CUDAQ
+       "Build the optional taskmosaic execution adapter against a CUDA-Q install" OFF)
 
 # ── Dependency usage requirements ─────────────────────────────────────────────
 # One interface target instead of `${CMAKE_BINARY_DIR}/_deps/...` in dozens of

@@ -1211,6 +1211,8 @@ _NON_MODEL_TESTS = frozenset({
     "test_taskmosaic_guided_advisory_dag",
     # TaskMosaic quantum router: same host-only infrastructure boundary.
     "test_taskmosaic_quantum_router_dag",
+    # Optional execution-provider adapter (SKIP when not configured).
+    "test_lsxcudaq_backend",
     "test_model_factory", "test_model_independence_guard", "test_model_integrity", "test_model_runtime",
     "test_model_suite_guard", "test_mosaic_frontend_route", "test_mosaic_network", "test_nvfp4_pack",
     "test_nvfp4_scale", "test_parity_selfcheck_naming_guard", "test_path_registry", "test_perf_baseline",

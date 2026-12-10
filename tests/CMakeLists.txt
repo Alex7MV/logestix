@@ -91,6 +91,21 @@ lsx_add_test(NAME test_taskmosaic_quantum_router_dag
     DEFINE "LSX_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\""
     LABEL fast)
 
+# ── Optional quantum execution adapter ─────────────────────────────────────
+# The target exists in every configuration so the absence of the runtime is a
+# visible SKIP. The adapter link/define only exist when explicitly enabled.
+set(lsx_adapter_test_link lsxtaskmosaic)
+set(lsx_adapter_test_define)
+if(LOGESTIX_ENABLE_CUDAQ)
+    set(lsx_adapter_test_link lsxcudaq)
+    set(lsx_adapter_test_define LSX_HAS_CUDAQ=1)
+endif()
+lsx_add_test(NAME test_lsxcudaq_backend
+    LINK ${lsx_adapter_test_link}
+    DEFINE "LSX_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"" ${lsx_adapter_test_define}
+    LABEL inference SKIP TIMEOUT 120)
+set_tests_properties(test_lsxcudaq_backend PROPERTIES RESOURCE_LOCK gpu)
+
 # ── deepseek model.index.json routing counts (host-only) ───────────────
 # The facade that keeps simdjson out of the deepseek .cu loaders: nvcc cannot
 # parse <arm_neon.h> on aarch64 (see the test's header comment), so the parse
