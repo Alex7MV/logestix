@@ -261,6 +261,28 @@ GENERIC = {"trust_remote_code": True, "max_new_tokens": 512,
            "answer_channel": None, "reasoning_channel": None,
            "unrunnable": None}
 
+
+def _case_max_new_tokens(opts, prompt_id, default):
+    """Per-case budget override for a model whose reasoning length varies by
+    prompt. The global budget stays the command-line default; only named cases
+    move, and the reason belongs in that model's OVERRIDES comment."""
+    by_id = opts.get("max_new_tokens_by_id") or {}
+    return int(by_id.get(prompt_id, default))
+
+
+def _apply_answer_start(case, opts):
+    """Mirror the model-specific reasoning-close marker into a golden case.
+
+    The C++ verifier tails the generated TOKEN IDs after this marker, so a
+    model that reasons inline (or finishes a formula before its closing
+    marker) has its answer read from the post-reasoning channel only. The
+    marker is a token ID, not text: its decoded spelling is normally dropped.
+    """
+    marker = opts.get("answer_start_token_id")
+    if marker is not None:
+        case["answer_start_token_id"] = int(marker)
+    return case
+
 _QWEN4_NGRAM_ROWS = 2500012  # rows per PLE n-gram shard (128 shards)
 
 
@@ -661,9 +683,11 @@ def capture_from_template(tok, opts, prompts, model, model_type, out,
             raise SystemExit("%s: empty template extraction" % p["id"])
         if got.count("(") != got.count(")"):
             raise SystemExit("%s: unbalanced parentheses %r" % (p["id"], got))
-        cases.append({"id": p["id"], "kind": p["kind"], "anchor": p["anchor"],
-                      "input_ids": ids, "max_new_tokens": max_new_tokens,
-                      "expected": got, "raw": p["expected"]})
+        budget = _case_max_new_tokens(opts, p["id"], max_new_tokens)
+        case = {"id": p["id"], "kind": p["kind"], "anchor": p["anchor"],
+                "input_ids": ids, "max_new_tokens": budget,
+                "expected": got, "raw": p["expected"]}
+        cases.append(_apply_answer_start(case, opts))
     golden = {
         "format": "logestix-fsi-golden", "version": 1,
         "model_type": model_type,
@@ -746,6 +770,15 @@ OVERRIDES["ergo-1.0"] = {
     # the generic enable_thinking=False would instead record the no-think frame
     # `Assistant<ctrl0><ctrl1><ctrl2>`, i.e. a prompt the engine never sends.
     "enable_thinking": None,
+    # The model's reasoning boundary is the generated <ctrl2> token (id 9 in
+    # tokenizer.json). The C++ verifier uses it to read only the final answer,
+    # not the long inline derivation that precedes it.
+    "answer_start_token_id": 9,
+    # FSI-01's annuity-due derivation is much longer than the other two cases.
+    # At 512 and 1024 tokens Ergo was still inside the reasoning block and never
+    # emitted <ctrl2>; at 2048 it closes it and answers with the bare formula
+    # (measured 2026-12-10, /mnt/fast_storage/tmp/ergo_fsi_probe_2048.log).
+    "max_new_tokens_by_id": {"FSI-TEST-01": 2048},
     "unrunnable": "1.1 T-A55B MXFP4 source (584 GiB): reference implementation "
                   "is transformers main only, and one decoded token streams "
                   "17.9 GB of routed experts, so no local source run exists",

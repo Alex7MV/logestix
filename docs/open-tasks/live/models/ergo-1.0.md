@@ -27,16 +27,20 @@ UB (`d_final = adv(half_sz[10])` on a 10-element array, now `[9]`). Evidence:
 | `tools/ergo_artifact_audit.py`, all 64 layers | **764 bit-exact planes + 256 NVFP4 planes agree with the source**, worst rel L2 **0.09580** |
 | `test_ergo_moe_selfcheck` | **PASS** (886.77 s) |
 | direct smoke generation, `The capital of France is` | `I'll answer simply: Paris. This is a straight factual question.` |
-| post-fix FSI / CODE / DET / MCP | **2/3, 3/3, 2/3, 3/3** respectively; details below |
+| post-fix FSI / CODE / DET / MCP | **3/3, 3/3, 3/3, 3/3** respectively; details below |
 
-The post-fix parity matrix has now run end to end. CODE and MCP match all three
-canonical answers. FSI-02/03 match; FSI-01's extractor falls back to a reasoning
-line starting `PV of an annuity-due asset...` rather than the canonical formula.
-DET is deterministic in all three cases and DET-01/02 match; DET-03 extracts
-`DET` from the generated text's quotation of `DET-Validation-Core-03`, although
-the same raw stream ends with `BIT_ZERO`. Neither red case is the old constant
-output, and neither was hidden by changing an expected value or an extractor.
-FSI/CODE/DET remain prompt-template goldens, not source captures.
+The initial post-fix parity run exposed an extraction-wiring gap, not bad
+weights: FSI was 2/3 and DET 2/3 because their decoded streams included Ergo's
+inline reasoning while the canonical answer followed it. The model marks the
+boundary itself with the special token `<ctrl2>` (id 9 in `tokenizer.json`), and
+the generic FSI/DET verifier already supports tailing generated ids after a
+configured marker. Ergo's FSI/DET goldens now set
+`answer_start_token_id = 9`, and FSI-01 carries a 2048-token budget because it
+did not reach `<ctrl2>` at 512 or 1024. The corrected runs are **FSI 3/3
+(3065.89 s), DET 3/3 (3146.79 s, all three deterministic), CODE 3/3
+(1026.56 s), MCP 3/3 (1209.88 s)**. No expected answer,
+canonicalization/comparison rule or adapter weight was changed to obtain them. FSI/CODE/DET remain prompt-template goldens,
+not source captures.
 
 **Reading the rest of this file.** Every section below dated 2026-12-08 or
 earlier is the **pre-fix forensic log**, not current status. Its measurements of
@@ -417,8 +421,11 @@ its own answer.
 The three goldens exist under `tests/fixtures/{fsi,code,det}/ergo-1.0.json`.
 The FSI 0/3 result recorded elsewhere in this file was measured on the broken
 pre-transpose artifact and is not evidence about the corrected Ergo. The
-post-fix runs are measured now: FSI 2/3, CODE 3/3, DET 2/3; MCP is 3/3 on its
-protocol-defined tokenizer golden. They come from the tools'
+post-fix runs are measured now: FSI 3/3, CODE 3/3, DET 3/3; MCP is 3/3 on its
+protocol-defined tokenizer golden. The two former extraction failures were
+repaired by recording Ergo's `<ctrl2>` boundary as
+`answer_start_token_id = 9` and by giving FSI-01 enough budget (2048) to reach
+it. They come from the tools'
 documented stopgap for exactly this case
 (`--template-only` / `--template-golden`): the expected value is the prompt set's
 **canonical** template, not the output of any model, and the `source` field says

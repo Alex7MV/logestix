@@ -208,9 +208,10 @@
         7,
         8
       ],
-      "max_new_tokens": 512,
+      "max_new_tokens": 2048,
       "expected": "PV=CF*((1-exp(-r*n))/(1-exp(-r)))",
-      "raw": "PV=CF*((1-exp(-r*n))/(1-exp(-r)))"
+      "raw": "PV=CF*((1-exp(-r*n))/(1-exp(-r)))",
+      "answer_start_token_id": 9
     },
     {
       "id": "FSI-TEST-02",
@@ -498,7 +499,8 @@
       ],
       "max_new_tokens": 512,
       "expected": "Balance_Alpha=(((100000000*Rate_A)-Slip_A)*Rate_B-Slip_B)*Rate_C-Slip_C",
-      "raw": "Balance_Alpha=(((100000000*Rate_A)-Slip_A)*Rate_B-Slip_B)*Rate_C-Slip_C"
+      "raw": "Balance_Alpha=(((100000000*Rate_A)-Slip_A)*Rate_B-Slip_B)*Rate_C-Slip_C",
+      "answer_start_token_id": 9
     },
     {
       "id": "FSI-TEST-03",
@@ -670,7 +672,8 @@
       ],
       "max_new_tokens": 512,
       "expected": "Drawdown>Threshold",
-      "raw": "Drawdown>Threshold"
+      "raw": "Drawdown>Threshold",
+      "answer_start_token_id": 9
     }
   ]
 }

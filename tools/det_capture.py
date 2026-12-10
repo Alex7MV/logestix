@@ -122,6 +122,10 @@ OVERRIDES = {
 # would append <ctrl2> (id 9), capturing a prompt the engine never sends.
 OVERRIDES["ergo-1.0"] = {
     "enable_thinking": None,
+    # Generated <ctrl2> (tokenizer id 9) is Ergo's reasoning-close marker.
+    # Reading the token stream after it separates the final answer from the
+    # inline derivation; the decoded text itself drops the marker.
+    "answer_start_token_id": 9,
     "unrunnable": "1.1 T-A55B MXFP4 source (584 GiB): reference implementation "
                   "is transformers main only, and one decoded token streams "
                   "17.9 GB of routed experts, so no local source run exists",
@@ -542,11 +546,15 @@ def template_golden(model, model_type, out, max_new_tokens):
             ).input_ids
         got = extract(p["kind"], p["expected"])
         assert got == p["expected"], (p["id"], got, p["expected"])
-        cases.append({"id": p["id"], "kind": p["kind"],
-                      "input_ids": list(ids),
-                      "max_new_tokens": max_new_tokens,
-                      "stress_runs": _STRESS_RUNS, "body": p["body"],
-                      "expected": p["expected"], "raw": ""})
+        case = {"id": p["id"], "kind": p["kind"],
+                "input_ids": list(ids),
+                "max_new_tokens": max_new_tokens,
+                "stress_runs": _STRESS_RUNS, "body": p["body"],
+                "expected": p["expected"], "raw": ""}
+        if opts.get("answer_start_token_id") is not None:
+            case["answer_start_token_id"] = int(
+                opts["answer_start_token_id"])
+        cases.append(case)
 
     golden = {"format": "logestix-det-golden", "version": 1,
               "model_type": model_type,
