@@ -83,6 +83,14 @@ lsx_add_test(NAME test_taskmosaic_guided_advisory_dag
     DEFINE "LSX_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\""
     LABEL fast)
 
+# ── TaskMosaic quantum/classical router (host-only, vendor-neutral) ─────────
+# The routing core links the same JSON + absl closure as the advisory pipeline.
+# Fixture paths are resolved from the source tree, never the process cwd.
+lsx_add_test(NAME test_taskmosaic_quantum_router_dag
+    LINK lsxtaskmosaic
+    DEFINE "LSX_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\""
+    LABEL fast)
+
 # ── deepseek model.index.json routing counts (host-only) ───────────────
 # The facade that keeps simdjson out of the deepseek .cu loaders: nvcc cannot
 # parse <arm_neon.h> on aarch64 (see the test's header comment), so the parse

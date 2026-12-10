@@ -4,7 +4,8 @@
 # Zero-transport on purpose: slots, catalogue items, decision evidence and the
 # guard verdict cross node boundaries as C++20 values in one process. The library
 # therefore links only the JSON reader and absl — never lsxcommon, lsxnetwork,
-# Arrow or CUDA — and it never logs: trace is data the caller renders.
+# Arrow or accelerator runtimes — and it never logs: trace is data the caller
+# renders.
 add_library(lsxtaskmosaic STATIC
     src/value.cpp
     src/text.cpp
