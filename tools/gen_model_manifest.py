@@ -25,6 +25,7 @@ See docs/superpowers/specs/2026-11-06-model-manifest-design.md.
 
 import argparse
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -2227,6 +2228,11 @@ class StoreProblem:
             return f"{self.path} (source)"
         if self.kind == "built_with_nothing":
             return f"built_with_nothing: {self.detail}"
+        if self.kind == "artifact_identity":
+            base, _, fingerprint = self.path.rpartition("/")
+            sha, _, size = fingerprint.partition(":")
+            return (f"{base} (artifact.fb sha256={sha} bytes={size}; "
+                    f"{self.detail})")
         return self.path
 
 
@@ -2298,6 +2304,49 @@ def check_store_rows(manifests, artifact_root: Path,
                         report.fails.append(StoreProblem(
                             "artifact", f"{org.name}/{model.name}/{prof.name}"))
     report.seen = seen
+
+    # A manifest's gate verdicts are evidence about one exact artifact.fb.
+    # Directory existence alone let a re-conversion leave a green verdict
+    # attached to bytes that no longer exist (the I3 finding). Verify the two
+    # cheap, decisive properties of the flatbuffer itself: its SHA-256 and its
+    # length. The tree's planes are described by that flatbuffer, so this is the
+    # identity check; `tree_bytes` is deliberately left to the size preflight,
+    # which must not mistake a different target/profile for corruption.
+    #
+    # The waiver fingerprint is the ACTUAL identity, not just the path: a
+    # declaration for one stale conversion must not silently cover the next.
+    if include_artifacts:
+        for m in manifests:
+            for prof, body in (m.profiles or {}).items():
+                if body.get("status") != "built":
+                    continue
+                art = body.get("artifact") or {}
+                fb = (artifact_root / m.vault_org / m.vault_dir / prof /
+                      "artifact.fb")
+                if not fb.is_file():
+                    continue       # absence is the source/reclaimed half below
+                try:
+                    digest = hashlib.sha256()
+                    with fb.open("rb") as f:
+                        for chunk in iter(lambda: f.read(1 << 20), b""):
+                            digest.update(chunk)
+                    actual_sha = digest.hexdigest()
+                    actual_bytes = fb.stat().st_size
+                except OSError as e:
+                    report.warns.append(
+                        f"{m.vault_org}/{m.vault_dir}/{prof}: artifact.fb "
+                        f"could not be read for identity verification: {e}")
+                    continue
+                recorded_sha = art.get("sha256", "")
+                recorded_bytes = art.get("bytes")
+                if actual_sha == recorded_sha and actual_bytes == recorded_bytes:
+                    continue
+                report.fails.append(StoreProblem(
+                    "artifact_identity",
+                    f"{m.vault_org}/{m.vault_dir}/{prof}/"
+                    f"{actual_sha}:{actual_bytes}",
+                    detail=(f"recorded sha256={recorded_sha} "
+                            f"bytes={recorded_bytes}")))
 
     # The source half, when a source store is mounted. Without one the two
     # conditions that need it are SKIPPED and said so out loud - a check that
@@ -2409,20 +2458,34 @@ def load_drift_waivers(root: Path) -> list[DriftWaiver]:
         if unknown:
             raise DriftWaiverError(f"{where}: unknown field(s) {unknown}")
         kind = raw.get("kind")
-        if kind not in ("artifact", "source"):
+        if kind not in ("artifact", "source", "artifact_identity"):
             # `built_with_nothing` is NOT waivable on purpose: it says a row
             # claims a tree that does not exist, which is a lie in the registry,
             # not an undecided download. A waiver there would hide the one
             # contradiction the registry itself is responsible for.
             raise DriftWaiverError(
-                f"{where}: kind must be 'artifact' or 'source' (a "
-                f"'built_with_nothing' claim is a registry defect and cannot be "
-                f"waived)")
+                f"{where}: kind must be 'artifact', 'source' or "
+                f"'artifact_identity' (a 'built_with_nothing' claim is a "
+                f"registry defect and cannot be waived)")
         p = raw.get("path")
-        if not isinstance(p, str) or len(p.split("/")) != (2 if kind == "source" else 3):
+        expected_parts = {"source": 2, "artifact": 3,
+                          "artifact_identity": 4}[kind]
+        if not isinstance(p, str) or len(p.split("/")) != expected_parts:
             raise DriftWaiverError(
-                f"{where}: path must be 'org/model' for kind 'source' and "
-                f"'org/model/profile' for kind 'artifact'")
+                f"{where}: path must be 'org/model' for kind 'source', "
+                f"'org/model/profile' for kind 'artifact', and "
+                f"'org/model/profile/<sha256>:<bytes>' for kind "
+                f"'artifact_identity'")
+        if kind == "artifact_identity":
+            fingerprint = p.rsplit("/", 1)[-1]
+            sha, sep, size = fingerprint.partition(":")
+            if (not re.fullmatch(r"[0-9a-f]{64}", sha)
+                    or sep != ":" or not size.isdigit()
+                    or int(size) <= 0):
+                raise DriftWaiverError(
+                    f"{where}: artifact_identity path must end with the "
+                    f"measured '<sha256>:<bytes>' fingerprint, got "
+                    f"{fingerprint!r}")
         reason = raw.get("reason")
         if not isinstance(reason, str) or not reason.strip():
             raise DriftWaiverError(
@@ -2480,7 +2543,12 @@ def apply_waivers(report: StoreReport, waivers: list[DriftWaiver],
         if (waiver.kind, waiver.path) in used:
             continue
         covered = False
-        if waiver.kind == "artifact" and declared_artifacts is not None:
+        if waiver.kind == "artifact_identity" and declared_artifacts is not None:
+            # The path carries the measured actual fingerprint; the registry
+            # key is only its first three segments.
+            covered = (tuple(waiver.path.split("/")[:3])
+                       in declared_artifacts)
+        elif waiver.kind == "artifact" and declared_artifacts is not None:
             covered = tuple(waiver.path.split("/")) in declared_artifacts
         elif waiver.kind == "source" and declared_sources is not None:
             covered = tuple(waiver.path.split("/")) in declared_sources
@@ -2651,6 +2719,73 @@ def store_check_selftest(root: Path, manifests):
         def observe_isolated(rows):
             return check_store_rows(rows, isolated_store, isolated_source)
 
+        # --- Artifact identity: the digest and bytes are part of the claim ----
+        identity_store = Path(id_) / "identity-artifacts"
+        identity_source = Path(id_) / "identity-source"
+        identity_store.mkdir()
+        identity_source.mkdir()
+        identity_payload = b"identity-v1\n"
+        identity_dir = identity_store / "IdentityOrg" / "IdentityModel" / "nvfp4"
+        identity_dir.mkdir(parents=True)
+        (identity_dir / "artifact.fb").write_bytes(identity_payload)
+        identity_row = dataclasses.replace(
+            m, model_type="identity", vault_org="IdentityOrg",
+            vault_dir="IdentityModel")
+        identity_row.profiles = {
+            "nvfp4": dict(
+                m.profiles["nvfp4"], status="built",
+                artifact={"sha256": hashlib.sha256(identity_payload).hexdigest(),
+                          "bytes": len(identity_payload)})}
+        check("artifact_identity_match",
+              [p.render() for p in check_store_rows(
+                  [identity_row], identity_store, identity_source).fails], [])
+
+        (identity_dir / "artifact.fb").write_bytes(b"identity-v2-longer\n")
+        identity_report = check_store_rows(
+            [identity_row], identity_store, identity_source)
+        check("artifact_identity_mismatch_fails",
+              [p.kind for p in identity_report.fails],
+              ["artifact_identity"])
+        identity_problem = identity_report.fails[0]
+        identity_waiver = DriftWaiver(
+            "artifact_identity", identity_problem.path, "legacy", "selftest")
+        v = apply_waivers(
+            identity_report, [identity_waiver],
+            declared_artifacts={("IdentityOrg", "IdentityModel", "nvfp4")},
+            declared_sources=set())
+        check("artifact_identity_waiver_admits_declared",
+              (len(v.unwaived), len(v.waived), len(v.stale), v.ok),
+              (0, 1, 0, True))
+
+        # A new conversion is a NEW identity, so the old waiver no longer
+        # applies. The fixed path then has to go through its gates again.
+        (identity_dir / "artifact.fb").write_bytes(b"identity-v3-after-waiver\n")
+        changed = check_store_rows(
+            [identity_row], identity_store, identity_source)
+        v = apply_waivers(
+            changed, [identity_waiver],
+            declared_artifacts={("IdentityOrg", "IdentityModel", "nvfp4")},
+            declared_sources=set())
+        check("artifact_identity_waiver_is_fingerprint_scoped",
+              (len(v.unwaived), len(v.stale), v.ok), (1, 1, False))
+
+        fixed_payload = b"identity-v3-after-waiver\n"
+        fixed_row = dataclasses.replace(
+            m, model_type="identity", vault_org="IdentityOrg",
+            vault_dir="IdentityModel")
+        fixed_row.profiles = {
+            "nvfp4": dict(
+                m.profiles["nvfp4"], status="built",
+                artifact={"sha256": hashlib.sha256(fixed_payload).hexdigest(),
+                          "bytes": len(fixed_payload)})}
+        v = apply_waivers(
+            check_store_rows([fixed_row], identity_store, identity_source),
+            [identity_waiver],
+            declared_artifacts={("IdentityOrg", "IdentityModel", "nvfp4")},
+            declared_sources=set())
+        check("artifact_identity_fixed_path_makes_waiver_stale",
+              (len(v.unwaived), len(v.stale), v.ok), (0, 1, False))
+
         check("built_with_nothing_fails",
               [p.render() for p in observe_isolated([built_row_without_tree])
                .fails],
@@ -2768,6 +2903,13 @@ def store_check_selftest(root: Path, manifests):
         check("file_loads",
               [(x.kind, x.path) for x in load_drift_waivers(ok_root)],
               [("source", "a/b")])
+        identity_root = waiver_file({"entries": [{
+            "kind": "artifact_identity",
+            "path": "a/b/nvfp4/" + "ab" * 32 + ":123",
+            "reason": "legacy", "owner": "o"}]}, "identityok")
+        check("artifact_identity_waiver_loads",
+              [(x.kind, x.path) for x in load_drift_waivers(identity_root)],
+              [("artifact_identity", "a/b/nvfp4/" + "ab" * 32 + ":123")])
 
         def rejects(body, name):
             try:
@@ -2785,6 +2927,16 @@ def store_check_selftest(root: Path, manifests):
             {"kind": "source", "path": "a/b/c", "reason": "r"}]}, "r3"), True)
         check("artifact_waiver_needs_three_segments", rejects({"entries": [
             {"kind": "artifact", "path": "a/b", "reason": "r"}]}, "r4"), True)
+        check("artifact_identity_waiver_needs_four_segments",
+              rejects({"entries": [{
+                  "kind": "artifact_identity",
+                  "path": "a/b/" + "ab" * 32 + ":123",
+                  "reason": "r"}]}, "r4b"), True)
+        check("artifact_identity_waiver_needs_a_real_fingerprint",
+              rejects({"entries": [{
+                  "kind": "artifact_identity",
+                  "path": "a/b/nvfp4/not-a-fingerprint",
+                  "reason": "r"}]}, "r4c"), True)
         check("unknown_field_rejected", rejects({"entries": [
             {"kind": "source", "path": "a/b", "reason": "r", "why": "x"}]},
             "r5"), True)

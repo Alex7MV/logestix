@@ -3,9 +3,10 @@
 #include <cuda_runtime.h>
 #include <cstring>
 
-#include "test_gemma_moe_fixture.h"
-
 #include <filesystem>
+#include <limits>
+
+#include "test_gemma_moe_fixture.h"
 
 #include "lsxcommon/gemma_moe_convert.h"
 #include "lsxcommon/gemma_moe_load.h"
@@ -244,5 +245,44 @@ TEST_CASE("gemma failed generation leaves no workspace behind (A3.6)",
     kv.Free();
     pw.Free();
     cudaStreamDestroy(stream);
+    fs::remove_all(out.parent_path());
+}
+
+TEST_CASE("gemma MoE refuses out-of-vocabulary input ids without poisoning the "
+          "model",
+          "[gemma][model][bounds]") {
+    auto out = MakeConvertedSynthetic();
+
+    lsxcommon::ModelInitConfig cfg;
+    cfg.model_path = out.string();
+    // Fixture: the converter writes a synthetic tree without artifact.fb.
+    cfg.synthetic = true;
+    cfg.model_type = "gemma-4-26b-a4b-it";
+    auto model = lsxcommon::LsxModelFactory::Create(cfg);
+    REQUIRE(model != nullptr);
+    REQUIRE(model->Load());
+
+    for (const int32_t bad : {std::numeric_limits<int32_t>::min(), -1, 64,
+                              1 << 20}) {
+        lsxcommon::ModelRequest req;
+        req.input_ids = {0, 3, bad, 7};
+        req.max_gen_tokens = 1;
+        const auto r = model->Infer(req);
+        INFO("id " << bad << ": " << r.error_msg);
+        CHECK_FALSE(r.ok);
+        CHECK_FALSE(r.error_msg.empty());
+    }
+
+    // A rejected gather index must not leave a poisoned CUDA context behind:
+    // the next request through the same model has to work.
+    lsxcommon::ModelRequest ok;
+    ok.input_ids = {0, 3, 5, 7};
+    ok.max_gen_tokens = 2;
+    const auto after = model->Infer(ok);
+    INFO("valid request after rejected ids: " << after.error_msg);
+    CHECK(after.ok);
+    CHECK_FALSE(after.gen_tokens.empty());
+
+    model->Unload();
     fs::remove_all(out.parent_path());
 }

@@ -1740,16 +1740,16 @@
       "gpu_key": "rtx 5090",
       "os": "linux",
       "mode": "cpu-moe",
-      "tokens_per_sec": 4.79,
+      "tokens_per_sec": 11.61,
       "max_gen": 2048,
       "prompt": "The capital of France is",
-      "date": "2026-12-06",
+      "date": "2026-12-11",
       "commit": "-",
       "gen_tokens": 2048,
-      "ttft_ms": 10619.28,
-      "avg_power_w": 101.38,
-      "peak_power_w": 107.65,
-      "power_samples": 21305
+      "ttft_ms": 4751.59,
+      "avg_power_w": 140.69,
+      "peak_power_w": 150.10,
+      "power_samples": 8793
     },
     {
       "model_type": "medgemma-2-e4b-it",

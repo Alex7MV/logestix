@@ -89,6 +89,11 @@ TEST_CASE("omni model loads the synthetic tree with the omni pipeline dims",
     CHECK(dims.attn_scale == 0.0f);
     CHECK(dims.num_experts == 2);
     CHECK(dims.top_k == 1);
+    // G11 re-measurement on the 80-thread pool (same Release binary, canonical
+    // 2048-token protocol): automatic host split 11.6 t/s vs device 9.6 t/s.
+    // The old 5.69 t/s figure came from the 64-thread cap, so the automatic
+    // host path is NOT vetoed here; the cap was the defect.
+    CHECK(dims.auto_host_experts);
     m->Unload();
 }
 

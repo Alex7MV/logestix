@@ -846,9 +846,10 @@ TEST_CASE("perf baseline: gigachat3.5-432b-a28b-omni", "[perf]")
 // the mode because a Catch2 binary cannot hold two cases of one name.
 TEST_CASE("perf baseline: gigachat3.5-432b-a28b-omni-cpu-moe", "[perf]")
 {
-    // Automatic placement, like the 708B/Ultra cpu-moe rows: the target's env
-    // clears LSX_CPU_MOE so the policy decides, which on an AVX-512 host means
-    // the host computes the routed set.
+    // The automatic host split is the faster placement on the 80-thread pool
+    // (11.6 t/s vs 9.6 t/s device), so this row grades "auto" exactly as the
+    // 708B host row does. The explicit all-cpu placement has its own SelfCheck
+    // gate; mixing the two would compare different placements.
     if (!lsxcommon::exec::ActiveExecPlan().cpu_avx512_expert_gemv)
         SKIP("no AVX-512 expert path on this host");
 #ifdef _WIN32

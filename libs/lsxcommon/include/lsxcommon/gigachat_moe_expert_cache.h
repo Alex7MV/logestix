@@ -166,7 +166,8 @@ inline int GcExpertCacheSlots(std::size_t free_bytes,
 // ── Device surface (src/gigachat_moe_expert_cache.cpp) ─────────────────────
 void LoadGcExpertStore(const std::string &model_path, int num_layers,
                        int first_moe_layer, int experts_per_layer,
-                       GcExpertStore &store);
+                       GcExpertStore &store,
+                       bool auto_host_experts = true);
 
 GcExpertSlotLayout PlanGcExpertSlotFromStore(const GcExpertStore &store);
 
@@ -176,11 +177,13 @@ GcExpertSlotLayout PlanGcExpertSlotFromStore(const GcExpertStore &store);
 // layer to its dense MoE index (-1 for the leading dense layers).
 // `slots_override <= 0` auto-sizes from free VRAM (env
 // LSX_GIGACHAT_EXPERT_CACHE_SLOTS), never below top-k. Returns false and fills
-// `error` on any failure.
+// `error` on any failure. `auto_host_experts` is the model's measured policy;
+// explicit LSX_CPU_MOE=all-cpu still takes the host path.
 bool InitGigaChatExpertCache(const std::string &model_path, int num_layers,
                              int first_k_dense, int experts_per_layer,
                              int topk, int slots_override, cudaStream_t stream,
-                             GcExpertCache &cache, std::string &error);
+                             GcExpertCache &cache, std::string &error,
+                             bool auto_host_experts = true);
 
 bool AllocateGcExpertCache(GcExpertCache &cache, int slots, std::string &error);
 

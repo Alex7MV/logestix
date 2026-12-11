@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "lsxcommon/cpu_moe_hybrid.h"
+#include "lsxcommon/hybrid_policy.h"
 #include "lsxcommon/lsx_kernels_moe_act.h"
 #include "lsxcommon/exec_dispatch.h"
 #include "lsxcommon/log.h"
@@ -521,10 +522,14 @@ bool GcPipeline::Init(const GcWeights &w, const GcPipelineDims &dims,
     p.ex_rows = dims.moe_intermediate;
     p.ex_cols = hidden;
     p.ex_down_rows = hidden;
-    const char *mode = std::getenv("LSX_CPU_MOE");
-    const bool disabled = mode != nullptr && std::strcmp(mode, "off") == 0;
+    const auto mode =
+        lsxcommon::hybrid::ParseMode(std::getenv("LSX_CPU_MOE"));
     const auto &plan = lsxcommon::exec::ActiveExecPlan();
-    if (!disabled && plan.cpu_avx512_expert_gemv && dims.top_k > 0) {
+    const bool start_hybrid =
+        dims.top_k > 0 &&
+        lsxcommon::hybrid::ShouldStartHybrid(
+            mode, dims.auto_host_experts, plan.cpu_avx512_expert_gemv);
+    if (start_hybrid) {
         p.hybrid_spec.shape.in = hidden;
         p.hybrid_spec.shape.inter = dims.moe_intermediate;
         p.hybrid_spec.shape.out = hidden;
@@ -541,20 +546,25 @@ bool GcPipeline::Init(const GcWeights &w, const GcPipelineDims &dims,
             // The governor's RAM lease bounds the host side; the model sets the
             // real number after its own accounting, this is the safe default.
             lsxcommon::cpu::moe::SetHybridCpuBudget(p.hybrid, -1);
-            const bool all_cpu = mode != nullptr && std::strcmp(mode, "all-cpu") == 0;
-            const bool all_gpu = mode != nullptr && std::strcmp(mode, "all-gpu") == 0;
-            lsxcommon::cpu::moe::SetHybridMode(p.hybrid, all_gpu, all_cpu);
+            lsxcommon::cpu::moe::SetHybridMode(
+                p.hybrid, mode == lsxcommon::hybrid::Mode::kAllGpu,
+                mode == lsxcommon::hybrid::Mode::kAllCpu);
             lsxcommon::log::info(absl::StrFormat(
                 "[gigachat] hybrid routed-expert backend on: %d threads, mode %s",
-                plan.cpu_threads_default,
-                all_gpu ? "all-gpu" : (all_cpu ? "all-cpu" : "auto")));
+                plan.cpu_threads_default, lsxcommon::hybrid::ModeName(mode)));
         } else {
             lsxcommon::log::warn("[gigachat] hybrid backend unavailable: " + herr);
         }
     } else {
+        const char *reason = "host has no AVX-512 expert path";
+        if (mode == lsxcommon::hybrid::Mode::kOff)
+            reason = "LSX_CPU_MOE=off";
+        else if (dims.top_k <= 0)
+            reason = "no routed experts";
+        else if (plan.cpu_avx512_expert_gemv && !dims.auto_host_experts)
+            reason = "automatic policy keeps experts on the device for this model";
         lsxcommon::log::info(absl::StrFormat(
-            "[gigachat] hybrid backend off (%s)",
-            disabled ? "LSX_CPU_MOE=off" : "host has no AVX-512 expert path"));
+            "[gigachat] hybrid backend off (%s)", reason));
     }
     error.clear();
     return true;

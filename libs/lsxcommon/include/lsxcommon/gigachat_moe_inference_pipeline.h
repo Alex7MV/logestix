@@ -78,6 +78,16 @@ struct GcPipelineDims {
     float index_score_scale = 0.08838834764831845f;
     // GDN output-norm sigmoid gate scale (passport: linear_sigmoid_gate_scale).
     float gdn_sigmoid_gate_scale = 2.0f;
+
+    // Whether the AUTOMATIC placement policy may put routed experts on the
+    // host for this model. Explicit LSX_CPU_MOE=all-cpu/all-gpu requests are
+    // unaffected; they are parity instruments, not operator speed knobs.
+    //
+    // Default true. Set false only on a CURRENT same-binary measurement: Omni
+    // looked slower on host under the old 64-thread cap (4.79 vs 9.61 t/s), but
+    // after G11 restored the 80-thread pool its automatic host split measures
+    // 11.6 t/s against 9.6 t/s device, so it now keeps the default.
+    bool auto_host_experts = true;
 };
 
 // Builds the interleaved YaRN cos/sin tables [capacity, rope_dim/2] from the

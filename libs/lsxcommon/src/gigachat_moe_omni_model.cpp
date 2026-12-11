@@ -55,6 +55,12 @@ void GigaChat35OmniModel::ApplyMemberPipelineDims(
     d.index_topk = 0;
     d.index_rope = 0;
 
+    // G11 re-measurement on the 80-thread pool (same Release binary, canonical
+    // 2048-token protocol): automatic host split 11.6 t/s vs device 9.6 t/s.
+    // The old 5.69 t/s figure came from the 64-thread cap, so the automatic
+    // host path is NOT vetoed here; the cap was the defect.
+    d.auto_host_experts = true;
+
     dims_for_test_ = d;
 }
 

@@ -296,7 +296,7 @@ bool GigaChat4Moe708BModel::Load()
     if (!gigachat::InitGigaChatExpertCache(
             cfg_.model_path, idx_.num_layers, idx_.first_k_dense_replace,
             idx_.num_experts, idx_.num_experts_per_tok, /*slots_override=*/0,
-            stream(), expert_cache_, err))
+            stream(), expert_cache_, err, dims.auto_host_experts))
     {
         log::error(absl::StrFormat("[gigachat4-708b] expert cache error: %s",
                                    err));

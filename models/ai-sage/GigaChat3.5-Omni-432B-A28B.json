@@ -39,9 +39,10 @@
           "cycles": 3,
           "date": "2026-12-06",
           "logits_hash": "88558c52b20bf065",
+          "logits_hash_hybrid": "8e50e5f37497150e",
           "top1_token": 19904,
           "text": "Paris",
-          "note": "device placement (LSX_CPU_MOE=off), which is what the target pins. The hash is PLACEMENT-pinned: the same probe in the automatic/host placement (host FFN experts) is e8fa6d8fe13eab1e, because the expert FFN then runs AVX-512 on the host instead of the NVFP4 tensor-core path. The first capture was taken in that automatic placement by mistake and went red against the cross-placement reference"
+          "note": "device placement (LSX_CPU_MOE=off) is the logits_hash reference. The automatic host-split placement is e8fa6d8fe13eab1e (host FFN experts, not the tensor-core path); after the G11 thread-policy fix it is the FASTER placement on this host (11.61 t/s vs 9.61 device) and is gated by test_gigachat_moe_omni_selfcheck_auto. The explicit all-cpu placement is a third numeric path, logits_hash_hybrid=8e50e5f37497150e, gated by test_gigachat_moe_omni_selfcheck_hybrid. All three targets passed on 2026-12-11"
         },
         "fsi": {
           "result": "fail",
@@ -70,7 +71,7 @@
           "date": "2026-12-06"
         }
       },
-      "notes": "text tower only: vision/audio towers + projectors counted as ballast (1168 tensors), never converted. 4x YaRN factor (the reasoning sibling is 8x). SelfCheck Paris x3 88558c52b20bf065 in the device placement the target pins (the automatic/host placement is e8fa6d8fe13eab1e); FSI 1/3 (O1: FSI-01 adds a spurious *exp(r); FSI-02 substitutes numbers; goldens left red), CODE/DET/MCP 3/3. Canonical 2048-token perf: device placement (LSX_CPU_MOE=off) 9.61 t/s TTFT 4554 ms 180 W; host-CPU placement 4.79 t/s TTFT 10619 ms 101 W at the shipped 64-thread pool (a 1.69x gap when that row was seeded at 80 threads, 5.69 t/s; the cap costs ~16%, see open task G11) — i.e. on this card the auto policy's host backend is the SLOWER side (the 708B sibling is the opposite), so both rows are pinned by their target env instead of graded on 'auto'."
+      "notes": "text tower only: vision/audio towers + projectors counted as ballast (1168 tensors), never converted. 4x YaRN factor (the reasoning sibling is 8x). SelfCheck Paris x3: device 88558c52b20bf065, automatic host split e8fa6d8fe13eab1e, explicit all-cpu 8e50e5f37497150e — each has its own target. FSI 1/3 (O1: FSI-01 adds a spurious *exp(r); FSI-02 substitutes numbers; goldens left red), CODE/DET/MCP 3/3. Canonical 2048-token perf on the current 80-thread policy: device 9.61 t/s (TTFT 4554 ms), automatic host split 11.61 t/s (TTFT 4752 ms) and explicit all-cpu 11.0 t/s; the old 5.69/4.79 host figures were the unvalidated 64-thread cap, so the cap was removed rather than making the model veto its faster host path (G11/O2/O5)."
     }
   },
   "lifecycle_tu": [
@@ -93,7 +94,9 @@
       "test_gigachat_moe_omni_math"
     ],
     "selfcheck": [
-      "test_gigachat_moe_omni_selfcheck"
+      "test_gigachat_moe_omni_selfcheck",
+      "test_gigachat_moe_omni_selfcheck_auto",
+      "test_gigachat_moe_omni_selfcheck_hybrid"
     ],
     "fsi": [
       "test_gigachat_moe_omni_fsi_selfcheck"
@@ -132,6 +135,18 @@
     },
     "test_gigachat_moe_omni_selfcheck": {
       "form": "selfcheck"
+    },
+    "test_gigachat_moe_omni_selfcheck_auto": {
+      "form": "selfcheck",
+      "command": "test_gigachat_moe_omni_selfcheck",
+      "env": [
+        "LSX_CPU_MOE=",
+        "LSX_SELFCHECK_EXPECT_HASH=e8fa6d8fe13eab1e"
+      ]
+    },
+    "test_gigachat_moe_omni_selfcheck_hybrid": {
+      "form": "selfcheck",
+      "command": "test_gigachat_moe_omni_selfcheck"
     },
     "test_gigachat_moe_omni_fsi_selfcheck": {
       "form": "parity",

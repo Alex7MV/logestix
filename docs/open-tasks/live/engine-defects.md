@@ -134,7 +134,7 @@ progress on the branch.
   success with no cache. State defect, not an ownership defect; needs its
   own item if it ever bites.
 
-### A3.7. Gemma NVFP4 embed gather reads out of bounds (pre-existing) — **open, not a leak**
+### A3.7. Gemma NVFP4 embed gather reads out of bounds (pre-existing) — **CLOSED 2026-12-11**
 - Found while collecting A3.6 evidence, reproduced **on a clean tree**
   (all audit changes stashed, full rebuild): `test_gemma_moe_model`
   "factory creates registered gemma model on synthetic fixture" fails with
@@ -145,14 +145,22 @@ progress on the branch.
   `gemma_embed_nvfp4_kernel` — access 32 B before the nearest allocation
   (2,048 B = the V=64/H=64 packed embed plane), i.e. the gather indexes
   just outside the NVFP4 embed planes on the synthetic vocabulary.
-- The real checkpoints use vocab 262144 (tile-aligned), which is why no
-  gate has caught it; the synthetic vocab is 64. Not caused by this audit
-  and not an ownership defect — filed so it stops masquerading as a
-  regression the next time this suite runs red.
-- **Next step:** confirm the row/tile index the kernel derives
-  (`row_packed = token*(hidden>>1)`, `row_scales = token*(hidden>>4)`)
-  against the converter's packed/scales sizes for a non-16-multiple row
-  count, then either pad the converter output or bound the kernel.
+- Root cause: the synthetic fixture's raw pseudo-random BF16 patterns drove
+  the logits to NaN, so argmax returned its `-1` sentinel and the gather read
+  one row before the plane. The real checkpoints use vocab 262144
+  (tile-aligned), which is why no real-weight gate caught it.
+- **Fix already landed in `ea34fbaf`** (the medgemma-2 ingestion): the shared
+  fixture now emits finite bounded values (`MakeBf16`), and
+  `RunGemmaGeneration` validates every prompt id before prefill and every
+  sampled token before decode. Invalid ids fail with the vocabulary range in
+  the error instead of reaching the gather.
+- **Regression pinned in `tests/test_gemma_moe_model.cpp`:** four invalid ids
+  (`INT32_MIN`, `-1`, `64`, `1<<20`) must fail cleanly and a subsequent valid
+  request through the same model must succeed. Mutation-checked 2026-12-11:
+  with the prefill guard temporarily removed, the new case fails and the
+  valid request reports `kv alloc failed` after the illegal access; restored
+  the guard and the test passes. The production `.cu` is byte-identical after
+  the mutation run.
 
 ### Stage 2 dismissed suspicions (documented, not fixed)
 - `InklingScratch::Allocate` partial failure: caller `AbortLoad` →
@@ -444,18 +452,13 @@ pass, against 6 s through the host compiler) and ends with the rule: *"a device-
 test TU belongs to the host compiler."* `tests/test_muse_dense_kernels.cpp` proves it
 works — it uses `__float2half`/`__float2bfloat16` from a `.cpp`.
 
-**Open.** The fix is a rename plus a CMake line, and it is blocked on nothing but
-build time. It is listed here rather than fixed silently because the same shape may
-sit in other families: a text scan for device tokens flags 91 `.cu` files whose only
-device code is reached through a launch wrapper in a header, so "does this TU need
-nvcc?" cannot be answered by grep — only the compiler answers it. The instrument that
-does answer it is `tools/build_guard.py`, which distinguishes a stall from a slow
-build and names the TU:
-
-```
-tools/build_guard.py --preset jetson-orin-release --target <t> \
-    --tu-seconds 420 --max-seconds 3600
-```
-
-Exit 124 = the stall watchdog fired, 125 = wall clock. Both print the offending
-translation unit and its age.
+**Closed 2026-12-11.** `tests/test_int8_quant.cu` is now
+`tests/test_int8_quant.cpp`, registered through `lsx_add_test(NAME
+test_int8_quant LINK lsxcommon)`; it remains in the inference label group and
+holds the GPU lock because the quantizer under test is CUDA code inside
+`lsxcommon`. `test_infrastructure_guard` now fails if the `.cu` returns or the
+target re-enters a `foreach(qt ...)` CUDA loop (RED on the old wiring, GREEN
+after the rename). The compile command is `/usr/bin/c++` on
+`test_int8_quant.cpp`; there is no nvcc/`cudafe++` step for this target. The
+other wrapper-only `.cu` candidates remain a build-audit question, not a reason
+to keep this known-stalling TU on the device compiler.

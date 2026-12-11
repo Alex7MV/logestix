@@ -77,6 +77,8 @@ The arithmetic closes: 59 387 − 1 168 ballast − 138 MTP = 58 081, which is e
 | gate | result | evidence |
 |---|---|---|
 | SelfCheck | **PASS** ×3 bit-exact | `top1_tok 19904` = `Paris`, `logits_hash 88558c52b20bf065` (device placement, 127 s) |
+| SelfCheck auto | **PASS** ×3 bit-exact | `logits_hash e8fa6d8fe13eab1e`, `test_gigachat_moe_omni_selfcheck_auto` (`LSX_CPU_MOE=`) |
+| SelfCheck all-cpu | **PASS** ×3 bit-exact | `logits_hash 8e50e5f37497150e`, `test_gigachat_moe_omni_selfcheck_hybrid` (`LSX_CPU_MOE=all-cpu`) |
 | FSI | **1/3** | FSI-01 and FSI-02 (both below); FSI-03 passes |
 | CODE | **3/3** | 140.5 s |
 | DET | **3/3** | 317.3 s |
@@ -167,52 +169,41 @@ risk to watch if a future parity row starts flipping.
   which is why four independent models append the extra period. Disambiguating it
   is the same shared-file change with the same blast radius. Until then both stay
   red here rather than being excluded.
-- **O2.** **The automatic expert placement picks the slower side on this card.**
-  Canonical 2 048-token rows on the 5090: device placement (`LSX_CPU_MOE=off`)
-  **9.61 t/s** (`perf`) / `9.46` (`r3`), TTFT 4.55/4.61 s, 180/182 W; host-CPU
-  placement **4.79 t/s**, TTFT 10.62 s, 101 W at the shipped 64-thread pool — the
-  host backend is **2.0x slower**. (That row was seeded at **5.69 t/s** when the
-  pool was still sized from the core count, 80 threads, i.e. the cap costs this
-  row ~16 %. That is `O5`/`§G11`, not part of this finding: the ordering — device
-  wins — holds at both thread counts.) The automatic policy turns the host path on
-  for any AVX-512 host
-  (`exec_dispatch.cpp`: `cpu_avx512_expert_gemv = HostAvx512Once()`) without
-  consulting the model's working set, which is a win on the 708B member
-  (3.71 → 6.41 t/s) and a loss here. Both placements are therefore pinned as
-  their own perf rows rather than graded on `auto`. A residency-aware default
-  (choose the host path only when the device holds a small fraction of the
-  expert set) is the real fix and is not attempted here.
+- **O2. CLOSED 2026-12-11 — the 64-thread cap, not the host path, was the
+  regression.** The original finding compared device 9.61 t/s with the host
+  split at 4.79 t/s (64 threads) and 5.69 t/s (the old 80-thread reference).
+  Re-measured on ONE current Release binary at the canonical 2 048-token
+  protocol after removing the cap:
+  - device (`LSX_CPU_MOE=off`): **9.6 t/s**, TTFT 4.54 s;
+  - automatic host split (`LSX_CPU_MOE=`): **11.6 t/s**, TTFT 4.77 s;
+  - explicit all-CPU (`LSX_CPU_MOE=all-cpu`): **11.0 t/s**.
+  So the automatic policy now chooses the FASTER side on this host. The
+  model-level `auto_host_experts` policy hook stays at its default `true`;
+  a future model may veto auto-host only on a current same-protocol
+  measurement. The auto and all-cpu SelfChecks below remain separate because
+  the two host placements are different numeric paths.
 - **O3.** Throughput is bounded by routed-expert H2D, the same ceiling the
   Reasoning sibling documents (`docs/GIGACHAT_SPEED_AUDIT.md`): the model fits only
   as a streamed expert set. 9.61 t/s against the sibling's measured 11.32 is the
   same class; the sibling's number was taken with the same device placement.
-- **O4. No host-placement SelfCheck target, so the default path is not gated.**
-  `stages.selfcheck` declares only `test_gigachat_moe_omni_selfcheck`, which pins
-  `LSX_CPU_MOE=off`; the 708B row is the precedent for the other half
-  (`_selfcheck_hybrid` with `LSX_CPU_MOE=all-cpu` and a `logits_hash_hybrid`).
-  It matters here more than the target count suggests: the automatic placement on
-  this card *chooses the host backend*, so the path a default `auto` run takes is
-  the path with no parity gate of its own. The cheap fix is a second selfcheck
-  target once `O2`'s residency-aware default makes the device path the automatic
-  one; until then the host hash is recorded above as prose (`e8fa6d8fe13eab1e`,
-  3/3 cycles) and is stable, not noisy.
-- **O5. The host thread budget's bandwidth input is a constant, not a probe.**
-  `cpu_thread_pool.h` derives the pool from
-  `min(physical_cores, 64, host_stream_gbs / (210.0 / 64))`, where 210 GB/s is the
-  number a `layer_10` sequential probe read at 64 threads
-  (`gigachat4-708b-a41b.md`). Two things follow: on any host with a slower memory
-  subsystem the pool shrinks correctly without code changes, but on a *faster* one
-  the cap is the binding term, and the knee measured on sequential probe reads is
-  not necessarily the knee for these gathered expert reads. A real
-  host-bandwidth probe (multi-thread, at startup) is the honest input; the constant
-  is what ships until it exists. The research plan and the numbers live in
-  `docs/open-tasks/live/instruments-and-guards.md` **§G11**, which is the tracker
-  for this question across every hybrid row.
-
-  It is O5 here because this row is where the cost was measured: the same host
-  placement, canonical 2 048-token protocol, went **5.69 t/s on the 80-thread
-  pool** (the pre-cap reference) to **4.82 t/s on the shipped 64-thread pool** —
-  84.7 %, outside the harness tolerance. The perf row was re-seeded at 4.82 so the
-  reference describes the shipped binary rather than a configuration this tree no
-  longer builds; §G11 keeps both numbers, and the sweep it plans is what decides
-  whether the cap stays.
+- **O4. CLOSED 2026-12-11.** The default path now has its own gate, and the
+  two host placements are no longer conflated:
+  - `test_gigachat_moe_omni_selfcheck` pins `LSX_CPU_MOE=off` →
+    `88558c52b20bf065`;
+  - `test_gigachat_moe_omni_selfcheck_auto` pins `LSX_CPU_MOE=` (automatic
+    host split on this host) → `e8fa6d8fe13eab1e`;
+  - `test_gigachat_moe_omni_selfcheck_hybrid` pins `LSX_CPU_MOE=all-cpu` →
+    `8e50e5f37497150e` (`logits_hash_hybrid`).
+  All three passed ×3 bit-exact on the RTX 5090 on 2026-12-11. Mutation proof
+  for the auto gate: with the old auto-host policy restored it was red at
+  `e8fa6d8fe13eab1e` while expecting the device hash; with the final
+  expectation it is green.
+- **O5. CLOSED 2026-12-11 for the cap regression.** `kHybridMaxThreads` is no
+  longer the sequential probe's 64: the shipping policy is physical cores up
+  to the pool's hard safety ceiling (256), with `LSX_CPU_MOE_THREADS` as the
+  explicit cap. `kHostStreamGbs`/`kPerThreadStreamGbs` are gone, so no
+  host is silently sized by a constant calibrated on another access pattern.
+  `test_cpu_moe_hybrid_threads` pins the core-count policy and the
+  auto-vs-explicit placement table.
+  The measured result of removing the cap is O2 above; a future gathered-read
+  startup probe is an optimization, not a shipped unvalidated constant.

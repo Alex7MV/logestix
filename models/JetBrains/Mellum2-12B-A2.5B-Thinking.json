@@ -21,7 +21,7 @@
       "status": "built",
       "artifact": {
         "sha256": "68b1b02cf0114a48f2bd9b2cb30eb787f98fe2a9b1a03560da9e7fabd2a30936",
-        "bytes": 243704,
+        "bytes": 247176,
         "tree_bytes": 14084636720,
         "planes": 1879,
         "store": "JetBrains/Mellum2-12B-A2.5B-Thinking/nvfp4"

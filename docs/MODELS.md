@@ -224,7 +224,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - store `ai-sage/GigaChat3.5-Omni-432B-A28B` (env `LSX_TEST_GIGACHAT3_5_432B_A28B_OMNI_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|nvfp4, sha256 `e3648f89f768…`, selfcheck pass, fsi fail, code pass, det pass, mcp pass
 - lifecycle TUs: `gigachat_moe_omni_model.cpp`, `gigachat_moe_model.cpp`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
-- perf: 4.79 t/s (cpu-moe, 2026-12-06)
+- perf: 11.61 t/s (cpu-moe, 2026-12-11)
 - report: `docs/model-reports/2026-12-06-GigaChat3.5-Omni-432B-A28B.md`
 - notes: text tower of an omni-modal checkpoint; vision/audio towers counted as ballast
 

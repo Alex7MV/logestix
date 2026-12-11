@@ -1091,3 +1091,32 @@ TEST_CASE("infra guard: CUDA-Q CMake allowlist", "[guard][infra]")
     CHECK_FALSE(CudaQuantumCmakePathAllowed("apps/taskmosaic/CMakeLists.txt"));
     CHECK_FALSE(CudaQuantumCmakePathAllowed("tests/CMakeLists.txt"));
 }
+
+TEST_CASE("infra guard: the device-free int8 quantizer test uses the host "
+          "compiler",
+          "[guard][infra]")
+{
+    const fs::path root(LSX_SOURCE_DIR);
+    const std::string cmake = StripHashComments(
+        ReadFile(root / "tests" / "CMakeLists.txt"));
+
+    CHECK(fs::exists(root / "tests" / "test_int8_quant.cpp"));
+    CHECK_FALSE(fs::exists(root / "tests" / "test_int8_quant.cu"));
+    CHECK(cmake.find("lsx_add_test(NAME test_int8_quant ") !=
+          std::string::npos);
+
+    // Only the registration matters here: the grouped inference label still
+    // owns the target, but a device-free TU must not be in an NVCC loop.
+    const std::string marker = "foreach(qt";
+    std::size_t begin = 0;
+    bool in_cuda_loop = false;
+    while ((begin = cmake.find(marker, begin)) != std::string::npos) {
+        const std::size_t end = cmake.find("endforeach()", begin);
+        REQUIRE(end != std::string::npos);
+        const std::string body = cmake.substr(begin, end - begin);
+        if (body.find("test_int8_quant") != std::string::npos)
+            in_cuda_loop = true;
+        begin = end + 1;
+    }
+    CHECK_FALSE(in_cuda_loop);
+}

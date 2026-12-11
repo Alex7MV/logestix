@@ -9,6 +9,7 @@ add_library(lsxcommon STATIC
     src/batch_copy.cpp
     src/core.cpp
     src/exec_dispatch.cpp
+    src/hybrid_policy.cpp
     src/golden_profile.cpp
     src/int8_quant_convert.cpp
     src/common.cpp

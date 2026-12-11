@@ -1,6 +1,7 @@
 #include "lsxcommon/gigachat_moe_expert_cache.h"
 
 #include "lsxcommon/exec_dispatch.h"
+#include "lsxcommon/hybrid_policy.h"
 #include "lsxcommon/log.h"
 
 #include <cuda_runtime.h>
@@ -18,7 +19,7 @@ namespace lsxcommon::gigachat {
 
 void LoadGcExpertStore(const std::string &model_path, int num_layers,
                        int first_moe_layer, int experts_per_layer,
-                       GcExpertStore &store)
+                       GcExpertStore &store, bool auto_host_experts)
 {
     store.log_prefix = "[gigachat_load] ";
     store.mmap_fail_verb = "gigachat expert mmap fail ";
@@ -43,9 +44,10 @@ void LoadGcExpertStore(const std::string &model_path, int num_layers,
     // the host backend active the store is served warm (see WarmGcExpertStore
     // below) and the GPU's few staged experts read pageable memory.
     const char *mode_env = std::getenv("LSX_CPU_MOE");
-    const bool hybrid_off = mode_env != nullptr && std::strcmp(mode_env, "off") == 0;
-    const bool host_side_active =
-        !hybrid_off && lsxcommon::exec::ActiveExecPlan().cpu_avx512_expert_gemv;
+    const auto mode = lsxcommon::hybrid::ParseMode(mode_env);
+    const bool host_side_active = lsxcommon::hybrid::ShouldUseHostExpertPath(
+        mode, auto_host_experts,
+        lsxcommon::exec::ActiveExecPlan().cpu_avx512_expert_gemv);
     const char *pin_env = std::getenv("LSX_EXPERT_PIN");
     const bool pin_requested = pin_env == nullptr || pin_env[0] != '0';
     if (pin_requested && !host_side_active)
@@ -55,6 +57,10 @@ void LoadGcExpertStore(const std::string &model_path, int num_layers,
         lsxcommon::log::info(
             "[gigachat_load] expert store NOT pinned: the host backend reads it "
             "through the page cache (design §5.4)");
+    else if (!auto_host_experts && mode == lsxcommon::hybrid::Mode::kAuto)
+        lsxcommon::log::info(
+            "[gigachat_load] automatic placement stays on the device for this "
+            "model; the host backend is slower on the measured protocol");
 }
 
 GcExpertSlotLayout PlanGcExpertSlotFromStore(const GcExpertStore &store)
@@ -76,7 +82,8 @@ GcExpertSlotLayout PlanGcExpertSlotFromStore(const GcExpertStore &store)
 bool InitGigaChatExpertCache(const std::string &model_path, int num_layers,
                              int first_k_dense, int experts_per_layer,
                              int topk, int slots_override, cudaStream_t stream,
-                             GcExpertCache &cache, std::string &error)
+                             GcExpertCache &cache, std::string &error,
+                             bool auto_host_experts)
 {
     if (num_layers <= 0 || experts_per_layer <= 0)
     {
@@ -94,7 +101,7 @@ bool InitGigaChatExpertCache(const std::string &model_path, int num_layers,
             l - first_k_dense;
 
     LoadGcExpertStore(model_path, num_layers, first_k_dense, experts_per_layer,
-                      cache.store);
+                      cache.store, auto_host_experts);
     // Warm before anything is resolved: the host backend reads this tree every
     // token, and a cold start would pay an NVMe read of the whole set inside the
     // first token. Advisory only; bounded by LSX_CPU_MOE_WARM_GB when set.

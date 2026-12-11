@@ -439,9 +439,29 @@ every row, so each needs its own before/after sweep over the 43 manifests.
 
 ### I3. A manifest's artifact digest can silently stop matching the tree (2026-11-29)
 
-`models/<org>/<model>.json` records `profiles.<name>.artifact.{sha256,bytes,
-tree_bytes,planes}` for every `built` profile, and several gates plus the model
-report quote it as *the* identity of the tree those verdicts were measured on.
+**Mechanism CLOSED 2026-12-11; legacy data drift is now explicit.**
+`check_store_rows` verifies every present built profile's `artifact.fb`
+SHA-256 and byte length. A mismatch is a `FAIL` of kind `artifact_identity`,
+whose waiver key contains the measured actual fingerprint, so a new
+re-conversion cannot inherit an old waiver and a corrected tree makes the
+waiver stale. `tools/test_artifact_identity.py` pins all three directions
+(mismatch, changed fingerprint, fixed path); `store_check_selftest` covers the
+same contract plus waiver parsing.
+
+The Mellum2 byte count was a pure metadata error (its digest already matched)
+and is corrected in the manifest. Three pre-existing mismatches are declared in
+`tools/store_drift.json` rather than hidden by editing digests without evidence:
+`Qwen/Qwen3.5-9B/int8-w8a16`, `google/gemma-4-12B-it/nvfp4` and
+`nvidia/Cosmos3-Edge/bf16`. Their owners must re-run the relevant gates and
+refresh `artifact.{sha256,bytes}` before deleting the waiver. `--check-store`
+on this host now exits 0 with the three declarations printed as `WAIVED`.
+
+The original investigation follows.
+
+`models/<org>/<model>.json` records
+`profiles.<name>.artifact.{sha256,bytes,tree_bytes,planes}` for every `built`
+profile, and several gates plus the model report quote it as *the* identity of
+the tree those verdicts were measured on.
 Nothing checks it against the store, so a re-conversion that leaves the manifest
 untouched makes the record describe bytes that no longer exist.
 
@@ -575,8 +595,34 @@ silently:
 
 ### G11. The host routed-expert thread count is capped at 64 on a bandwidth argument that was never measured on *these* reads (2026-12-06, open)
 
-**Status: open — a policy shipped on one measurement, and the second measurement
-disagrees with it. This entry is the research plan, not a defect report.**
+**Status: CLOSED 2026-12-11 — the cap is removed and the shipped policy is
+physical cores, with the regression measured on the same binary.**
+
+**Resolution.** The sequential-probe-derived `kHybridMaxThreads = 64` and the
+`kHostStreamGbs / kPerThreadStreamGbs` term are gone. `HybridThreadTarget`
+now clamps physical cores to the pool's hard safety ceiling (256) and ignores
+an uncalibrated bandwidth argument; `test_cpu_moe_hybrid_threads` pins the
+core-count policy. `hybrid_policy.{h,cpp}` centralises auto vs explicit
+placement (`test_cpu_moe_hybrid_threads` also carries those cases), and the
+GigaChat pipeline/cache now share it. The model-level `auto_host_experts` hook
+exists for a measured veto and is left `true` here.
+
+The old O2 premise did not survive the same-binary re-measurement. On the
+RTX 5090, AOCC release tree, canonical 2048-token protocol, after the change:
+
+| placement | t/s | evidence |
+|---|---|---|
+| device (`LSX_CPU_MOE=off`) | **9.6** | direct `lsxbenchmark` |
+| automatic host split (`LSX_CPU_MOE=`) | **11.6** | direct `lsxbenchmark`; perf row re-seeded to **11.61** twice |
+| explicit all-cpu (`LSX_CPU_MOE=all-cpu`) | **11.0** | `test_perf_baseline` protocol |
+
+Thus the 5.69/4.79 t/s host rows belonged to the 64-thread cap; removing it
+made the automatic host split the fastest placement, so Omni must not veto it.
+The auto gate is `test_gigachat_moe_omni_selfcheck_auto`
+(`e8fa6d8fe13eab1e`), and the all-cpu gate is
+`test_gigachat_moe_omni_selfcheck_hybrid` (`8e50e5f37497150e`). A future
+startup probe for a real gathered-read knee remains an optimization, not a
+shipped constant.
 
 `libs/lsxcommon/src/exec_dispatch.cpp` used to size the hybrid pool as
 `cpu::PhysicalCoreCount()` — 80 on this workstation. The pool is bandwidth-bound

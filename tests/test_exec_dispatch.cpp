@@ -167,12 +167,11 @@ TEST_CASE("exec plan: the host CPU FFN capability does not depend on the GPU")
     CHECK_FALSE(unsupported.cpu_moe_hybrid);
 
     CHECK(nv120.cpu_threads_default >= 1);
-    // The hybrid pool is sized to the HOST MEMORY CEILING, not to the core
-    // count: it streams expert planes, so on a box with more cores than the
-    // measured saturation point the extra participants only add contention.
-    // Pinned through the shared planner so this cannot drift from the pool.
+    // No gathered-read saturation probe exists, so the plan uses physical
+    // cores. The old 64-thread/constant-bandwidth derivation was a sequential
+    // file-read metric and is not a valid bound for this workload.
     CHECK(nv120.cpu_threads_default ==
-          lsxcommon::cpu::HybridThreadTarget(lsxcommon::cpu::PhysicalCoreCount(),
-                                             lsxcommon::cpu::kHostStreamGbs));
+          lsxcommon::cpu::HybridThreadTarget(
+              lsxcommon::cpu::PhysicalCoreCount(), 0.0));
     CHECK(nv120.cpu_threads_default <= lsxcommon::cpu::kHybridMaxThreads);
 }

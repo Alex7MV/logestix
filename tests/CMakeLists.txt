@@ -2047,7 +2047,6 @@ foreach(qt
     test_lsx_gemv_int8
     test_gemm_w8a16
     test_perf_knobs_apply
-    test_int8_quant
     test_blackwell_micro_gemm)
     lsx_add_cuda_test(NAME ${qt})
 endforeach()
@@ -3685,12 +3684,18 @@ lsx_add_test(NAME test_index_codec_rule LABEL fast LINK lsxstorage)
 lsx_add_test(NAME test_storage_select_profile LABEL fast
     LINK lsxstorage lsxcommon)
 
+# Device-free converter/runtime test: host compiler by contract. The quantizer
+# itself is still CUDA code inside lsxcommon, so the grouped inference label and
+# GPU RESOURCE_LOCK below stay on this target. Its sibling blocked-path test is
+# host-only for the same reason.
+lsx_add_test(NAME test_int8_quant LINK lsxcommon)
+
 # Converter-side INT8 quantisation — the one-shot entry and the row-blocked one.
 # A HOST TU on purpose: this is converter logic, and the board that needs the
-# blocked path cannot compile `tests/test_int8_quant.cu` at all (nvcc 12.6 hangs
-# in cudafe++; pre-existing, see docs/OPEN_TASKS.md). Device work happens inside
-# lsxcommon, so the target is `convert` and holds the GPU lock like every other
-# consumer of the quantizer.
+# blocked path could not compile the old `tests/test_int8_quant.cu` at all
+# (nvcc 12.6 hangs in cudafe++; the one-shot test is now a host `.cpp` too).
+# Device work happens inside lsxcommon, so the target is `convert` and holds
+# the GPU lock like every other consumer of the quantizer.
 lsx_add_test(NAME test_int8_quant_blocked LABEL convert LINK lsxcommon)
 set_tests_properties(test_int8_quant_blocked PROPERTIES
     TIMEOUT 300 RESOURCE_LOCK "gpu")
@@ -7455,6 +7460,17 @@ add_test(NAME test_lsx_paths
          WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 set_tests_properties(test_lsx_paths PROPERTIES LABELS fast)
 set_tests_properties(test_lsx_paths PROPERTIES TIMEOUT 120)
+
+# ── Artifact identity self-test (host-only, label fast) ──────────────────
+# A built profile's gates are evidence about one artifact.fb. This pins the
+# store check that catches a re-conversion which leaves the manifest's digest
+# and byte count behind, including the fingerprint-scoped waiver contract.
+add_test(NAME test_artifact_identity
+         COMMAND "${LSX_PYTHON3}"
+                 "${PROJECT_SOURCE_DIR}/tools/test_artifact_identity.py"
+         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+set_tests_properties(test_artifact_identity PROPERTIES LABELS fast)
+set_tests_properties(test_artifact_identity PROPERTIES TIMEOUT 120)
 
 # ── Model manifest sync (the generated registries cannot drift) ───────────
 # models/<org>/<model>.json is the single source of truth; this target proves the
