@@ -1121,14 +1121,20 @@ def verify_source_classes(manifests, source_root: Path) -> int:
 
     A row that omits the field is reported as UNDECLARED, not as passing: an
     unverifiable claim and a verified one must not look alike. A row whose
-    checkpoint is absent is reported as UNVERIFIABLE for the same reason.
+    checkpoint is absent is reported as UNVERIFIABLE for the same reason. When
+    a config.json IS mounted, omitting the declaration is a failure: the
+    evidence is there, so the row has to be filled in rather than silently
+    growing the undeclared set.
     """
-    bad, undeclared, unverifiable, ok = [], [], [], 0
+    bad, undeclared, unverifiable, undeclared_with_config, ok = [], [], [], [], 0
     for m in manifests:
-        if not (m.source_class_type or m.source_class_arch):
-            undeclared.append(m.model_type)
-            continue
         cfg = source_root / m.vault_org / m.vault_dir / "config.json"
+        if not (m.source_class_type or m.source_class_arch):
+            if cfg.is_file():
+                undeclared_with_config.append(m.model_type)
+            else:
+                undeclared.append(m.model_type)
+            continue
         if not cfg.is_file():
             # A checkpoint in a non-HF layout (Mistral ships params.json +
             # tekken.json, no config.json) cannot be verified by this check, and
@@ -1150,14 +1156,101 @@ def verify_source_classes(manifests, source_root: Path) -> int:
         else:
             ok += 1
     print(f"source_class: ok={ok} undeclared={len(undeclared)} "
-          f"unverifiable={len(unverifiable)} mismatched={len(bad)}")
+          f"unverifiable={len(unverifiable)} "
+          f"undeclared_with_config={len(undeclared_with_config)} "
+          f"mismatched={len(bad)}")
     for name in undeclared:
         print(f"  UNDECLARED {name}", file=sys.stderr)
     for name in unverifiable:
         print(f"  UNVERIFIABLE {name}", file=sys.stderr)
+    for name in undeclared_with_config:
+        print(f"  UNDECLARED_WITH_CONFIG {name}: config.json is mounted, so "
+              f"declare source_class rather than adding baseline debt",
+              file=sys.stderr)
     for line in bad:
         print(f"  MISMATCH {line}", file=sys.stderr)
-    return 1 if bad else 0
+    return 1 if bad or undeclared_with_config else 0
+
+
+SOURCE_CLASS_BASELINE_FILE = "source_class_baseline.json"
+
+
+class SourceClassBaselineError(Exception):
+    pass
+
+
+def load_source_class_baseline(root: Path) -> dict[str, str]:
+    """The dated set of rows allowed to have no source_class yet.
+
+    This is the same two-direction mechanism as `store_drift.json`, but keyed by
+    model_type: a NEW undeclared row fails, and a row that gains its declaration
+    makes its baseline entry stale. The file is deliberately exact-set — a
+    growing count with no diff is the failure mode this closes.
+    """
+    path = root / "tools" / SOURCE_CLASS_BASELINE_FILE
+    if not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text())
+    except json.JSONDecodeError as e:
+        raise SourceClassBaselineError(f"{path}: {e}") from e
+    if not isinstance(doc, dict) or not isinstance(doc.get("entries"), list):
+        raise SourceClassBaselineError(
+            f"{path}: expected an object with an 'entries' list")
+    unknown_top = set(doc) - {"_note", "entries"}
+    if unknown_top:
+        raise SourceClassBaselineError(
+            f"{path}: unknown field(s) {sorted(unknown_top)}")
+    out = {}
+    for i, raw in enumerate(doc["entries"]):
+        where = f"{path}: entries[{i}]"
+        if not isinstance(raw, dict):
+            raise SourceClassBaselineError(f"{where}: expected an object")
+        unknown = set(raw) - {"model_type", "reason", "owner"}
+        if unknown:
+            raise SourceClassBaselineError(
+                f"{where}: unknown field(s) {sorted(unknown)}")
+        name = raw.get("model_type")
+        reason = raw.get("reason")
+        if not isinstance(name, str) or not name:
+            raise SourceClassBaselineError(
+                f"{where}: model_type must be a non-empty string")
+        if name in out:
+            raise SourceClassBaselineError(
+                f"{where}: duplicate model_type {name!r}")
+        if not isinstance(reason, str) or not reason.strip():
+            raise SourceClassBaselineError(
+                f"{where}: a baseline entry without a reason is silent debt")
+        out[name] = reason.strip()
+    return out
+
+
+def check_source_class_declarations(manifests, root: Path) -> int:
+    """The undeclared source_class set may not grow without a diff."""
+    try:
+        baseline = load_source_class_baseline(root)
+    except SourceClassBaselineError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    known = {m.model_type for m in manifests}
+    undeclared = {m.model_type for m in manifests
+                  if not (m.source_class_type or m.source_class_arch)}
+    new = sorted(undeclared - set(baseline))
+    stale = sorted((set(baseline) & known) - undeclared)
+    unknown = sorted(set(baseline) - known)
+    for name in new:
+        print(f"FAIL source_class undeclared: {name} (not in "
+              f"tools/{SOURCE_CLASS_BASELINE_FILE})", file=sys.stderr)
+    for name in stale:
+        print(f"FAIL source_class baseline entry is stale: {name} now "
+              f"declares its class; remove the entry", file=sys.stderr)
+    for name in unknown:
+        print(f"FAIL source_class baseline names unknown model_type: {name}",
+              file=sys.stderr)
+    print(f"source_class declarations: undeclared={len(undeclared)} "
+          f"baseline={len(baseline)} new={len(new)} stale={len(stale)} "
+          f"unknown={len(unknown)}")
+    return 1 if new or stale or unknown else 0
 
 
 def non_model_tests(root: Path):
@@ -1199,7 +1292,7 @@ _NON_MODEL_TESTS = frozenset({
     "test_blackwell_tc_mma", "test_code_naming_guard", "test_code_selfcheck", "test_converter_helpers", "test_tool_format_json", "test_config_json",
     "test_core", "test_ctest_labels_guard", "test_cuda_event_wait", "test_cuda_toolkit_guard",
     "test_det_selfcheck", "test_diagnostics", "test_expert_store", "test_expert_store_guard",
-    "test_mcp_selfcheck",
+    "test_extractor_corpus", "test_gpu_test_lock", "test_mcp_selfcheck",
     "test_expert_store_stage", "test_fabric_client", "test_fabric_wire", "test_fast_load",
     "test_fast_math_guard_cross_tu", "test_fast_math_guard_other_tu", "test_fsi_selfcheck", "test_generation_cli",
     "test_generation_stream", "test_geometry_guard", "test_gpu_perf", "test_gpu_power",
@@ -2233,6 +2326,9 @@ class StoreProblem:
             sha, _, size = fingerprint.partition(":")
             return (f"{base} (artifact.fb sha256={sha} bytes={size}; "
                     f"{self.detail})")
+        if self.kind == "artifact_tree":
+            base, _, fingerprint = self.path.rpartition("/")
+            return f"{base} (tree_bytes={fingerprint}; {self.detail})"
         return self.path
 
 
@@ -2309,9 +2405,10 @@ def check_store_rows(manifests, artifact_root: Path,
     # Directory existence alone let a re-conversion leave a green verdict
     # attached to bytes that no longer exist (the I3 finding). Verify the two
     # cheap, decisive properties of the flatbuffer itself: its SHA-256 and its
-    # length. The tree's planes are described by that flatbuffer, so this is the
-    # identity check; `tree_bytes` is deliberately left to the size preflight,
-    # which must not mistake a different target/profile for corruption.
+    # length. The tree's planes are described by that flatbuffer, so its digest
+    # and byte count are the primary identity check. `tree_bytes` is checked
+    # too (below), because a re-conversion can leave the flatbuffer untouched
+    # while replacing the plane files it describes.
     #
     # The waiver fingerprint is the ACTUAL identity, not just the path: a
     # declaration for one stale conversion must not silently cover the next.
@@ -2339,14 +2436,39 @@ def check_store_rows(manifests, artifact_root: Path,
                     continue
                 recorded_sha = art.get("sha256", "")
                 recorded_bytes = art.get("bytes")
-                if actual_sha == recorded_sha and actual_bytes == recorded_bytes:
-                    continue
-                report.fails.append(StoreProblem(
-                    "artifact_identity",
-                    f"{m.vault_org}/{m.vault_dir}/{prof}/"
-                    f"{actual_sha}:{actual_bytes}",
-                    detail=(f"recorded sha256={recorded_sha} "
-                            f"bytes={recorded_bytes}")))
+                if (actual_sha != recorded_sha or
+                        actual_bytes != recorded_bytes):
+                    report.fails.append(StoreProblem(
+                        "artifact_identity",
+                        f"{m.vault_org}/{m.vault_dir}/{prof}/"
+                        f"{actual_sha}:{actual_bytes}",
+                        detail=(f"recorded sha256={recorded_sha} "
+                                f"bytes={recorded_bytes}")))
+
+                # `tree_bytes` is the other half of the identity record: an
+                # artifact.fb can stay byte-identical while a re-conversion
+                # leaves different plane files behind. Stat every regular file
+                # (no content read) and compare the measured tree size. This is
+                # deliberately independent of the artifact.fb verdict so a
+                # stale size field is not hidden behind a stale digest.
+                recorded_tree = art.get("tree_bytes")
+                if isinstance(recorded_tree, int) and recorded_tree > 0:
+                    try:
+                        actual_tree = sum(
+                            f.stat().st_size for f in fb.parent.rglob("*")
+                            if f.is_file())
+                    except OSError as e:
+                        report.warns.append(
+                            f"{m.vault_org}/{m.vault_dir}/{prof}: tree "
+                            f"could not be measured for tree_bytes "
+                            f"verification: {e}")
+                        continue
+                    if actual_tree != recorded_tree:
+                        report.fails.append(StoreProblem(
+                            "artifact_tree",
+                            f"{m.vault_org}/{m.vault_dir}/{prof}/"
+                            f"{actual_tree}",
+                            detail=f"recorded tree_bytes={recorded_tree}"))
 
     # The source half, when a source store is mounted. Without one the two
     # conditions that need it are SKIPPED and said so out loud - a check that
@@ -2458,24 +2580,28 @@ def load_drift_waivers(root: Path) -> list[DriftWaiver]:
         if unknown:
             raise DriftWaiverError(f"{where}: unknown field(s) {unknown}")
         kind = raw.get("kind")
-        if kind not in ("artifact", "source", "artifact_identity"):
+        if kind not in ("artifact", "source", "artifact_identity",
+                        "artifact_tree"):
             # `built_with_nothing` is NOT waivable on purpose: it says a row
             # claims a tree that does not exist, which is a lie in the registry,
             # not an undecided download. A waiver there would hide the one
             # contradiction the registry itself is responsible for.
             raise DriftWaiverError(
-                f"{where}: kind must be 'artifact', 'source' or "
-                f"'artifact_identity' (a 'built_with_nothing' claim is a "
-                f"registry defect and cannot be waived)")
+                f"{where}: kind must be 'artifact', 'source', "
+                f"'artifact_identity' or 'artifact_tree' (a "
+                f"'built_with_nothing' claim is a registry defect and cannot "
+                f"be waived)")
         p = raw.get("path")
         expected_parts = {"source": 2, "artifact": 3,
-                          "artifact_identity": 4}[kind]
+                          "artifact_identity": 4,
+                          "artifact_tree": 4}[kind]
         if not isinstance(p, str) or len(p.split("/")) != expected_parts:
             raise DriftWaiverError(
                 f"{where}: path must be 'org/model' for kind 'source', "
-                f"'org/model/profile' for kind 'artifact', and "
+                f"'org/model/profile' for kind 'artifact', "
                 f"'org/model/profile/<sha256>:<bytes>' for kind "
-                f"'artifact_identity'")
+                f"'artifact_identity', and "
+                f"'org/model/profile/<tree_bytes>' for kind 'artifact_tree'")
         if kind == "artifact_identity":
             fingerprint = p.rsplit("/", 1)[-1]
             sha, sep, size = fingerprint.partition(":")
@@ -2486,6 +2612,12 @@ def load_drift_waivers(root: Path) -> list[DriftWaiver]:
                     f"{where}: artifact_identity path must end with the "
                     f"measured '<sha256>:<bytes>' fingerprint, got "
                     f"{fingerprint!r}")
+        if kind == "artifact_tree":
+            fingerprint = p.rsplit("/", 1)[-1]
+            if not fingerprint.isdigit() or int(fingerprint) <= 0:
+                raise DriftWaiverError(
+                    f"{where}: artifact_tree path must end with the measured "
+                    f"tree_bytes integer, got {fingerprint!r}")
         reason = raw.get("reason")
         if not isinstance(reason, str) or not reason.strip():
             raise DriftWaiverError(
@@ -2543,7 +2675,8 @@ def apply_waivers(report: StoreReport, waivers: list[DriftWaiver],
         if (waiver.kind, waiver.path) in used:
             continue
         covered = False
-        if waiver.kind == "artifact_identity" and declared_artifacts is not None:
+        if (waiver.kind in ("artifact_identity", "artifact_tree")
+                and declared_artifacts is not None):
             # The path carries the measured actual fingerprint; the registry
             # key is only its first three segments.
             covered = (tuple(waiver.path.split("/")[:3])
@@ -2910,6 +3043,12 @@ def store_check_selftest(root: Path, manifests):
         check("artifact_identity_waiver_loads",
               [(x.kind, x.path) for x in load_drift_waivers(identity_root)],
               [("artifact_identity", "a/b/nvfp4/" + "ab" * 32 + ":123")])
+        tree_root = waiver_file({"entries": [{
+            "kind": "artifact_tree", "path": "a/b/nvfp4/123456",
+            "reason": "tree drift", "owner": "o"}]}, "treeok")
+        check("artifact_tree_waiver_loads",
+              [(x.kind, x.path) for x in load_drift_waivers(tree_root)],
+              [("artifact_tree", "a/b/nvfp4/123456")])
 
         def rejects(body, name):
             try:
@@ -2937,6 +3076,11 @@ def store_check_selftest(root: Path, manifests):
                   "kind": "artifact_identity",
                   "path": "a/b/nvfp4/not-a-fingerprint",
                   "reason": "r"}]}, "r4c"), True)
+        check("artifact_tree_waiver_needs_a_real_size",
+              rejects({"entries": [{
+                  "kind": "artifact_tree",
+                  "path": "a/b/nvfp4/0",
+                  "reason": "r"}]}, "r4d"), True)
         check("unknown_field_rejected", rejects({"entries": [
             {"kind": "source", "path": "a/b", "reason": "r", "why": "x"}]},
             "r5"), True)
@@ -2992,6 +3136,10 @@ def main(argv=None):
     ap.add_argument("--verify-source-classes", action="store_true",
                     help="compare every row's declared source_class against the "
                          "checkpoint's config.json")
+    ap.add_argument("--check-source-class-declarations", action="store_true",
+                    help="fail when the set of rows with no source_class grows "
+                         "beyond tools/source_class_baseline.json, or when a "
+                         "baseline entry is fixed and must be removed")
     ap.add_argument("--source-root",
                     help="the checkpoint store; defaults to LSX_SOURCE_ROOT")
     ap.add_argument("--list-forge-flags", action="store_true",
@@ -3034,6 +3182,11 @@ def main(argv=None):
                            Path(source).resolve() if source else None,
                            source_only=args.check_store_source,
                            waivers=waivers)
+
+    if args.check_source_class_declarations:
+        # No store needed: this compares the registry's own declarations to the
+        # dated baseline, so it runs on a clean CI checkout.
+        return check_source_class_declarations(load_manifests(root), root)
 
     if args.print_non_model_tests:
         for name in non_model_tests(root):

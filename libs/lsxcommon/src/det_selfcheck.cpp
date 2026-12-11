@@ -8,6 +8,7 @@
 #include <cctype>
 #include <fstream>
 #include <sstream>
+#include <vector>
 
 #include "lsxcommon/atem_channel.h"
 #include "lsxcommon/log.h"
@@ -27,9 +28,9 @@ bool IsWordChar(char c)
     return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
 }
 
-// First standalone token matching [A-Z][A-Z0-9_]* with length >= 2.
-std::string ExtractToken(std::string_view text)
+std::vector<std::string> UpperTokens(std::string_view text)
 {
+    std::vector<std::string> out;
     const std::size_t n = text.size();
     for (std::size_t i = 0; i < n; ++i) {
         const char c = text[i];
@@ -45,9 +46,97 @@ std::string ExtractToken(std::string_view text)
         }
         if (j - i < 2) { i = j; continue; }
         if (j < n && IsWordChar(text[j])) { i = j; continue; }
-        return std::string(text.substr(i, j - i));
+        out.emplace_back(text.substr(i, j - i));
+        i = j;
+    }
+    return out;
+}
+
+// First standalone token matching [A-Z][A-Z0-9_]* with length >= 2.
+std::string ExtractToken(std::string_view text)
+{
+    const std::vector<std::string> tokens = UpperTokens(text);
+    return tokens.empty() ? std::string() : tokens.front();
+}
+
+// If `token` is the same standalone answer emitted N>=2 times with no
+// separator (a degenerate decode), return that answer. The caller still has to
+// prove the unit appeared before the trailing line, which keeps this from
+// inventing a token the model never produced.
+std::string RepeatedAnswerUnit(const std::string &token)
+{
+    // A cap keeps a pathological multi-megabyte token from turning the
+    // divisor scan into a denial-of-service; real degenerate runs are a few
+    // hundred bytes.
+    if (token.size() > 4096) return {};
+    for (std::size_t width = 2; width * 2 <= token.size(); ++width) {
+        if (token.size() % width != 0) continue;
+        const std::string unit = token.substr(0, width);
+        bool repeats = true;
+        for (std::size_t at = width; at < token.size(); at += width) {
+            if (token.compare(at, width, unit) != 0) {
+                repeats = false;
+                break;
+            }
+        }
+        if (repeats) return unit;
     }
     return {};
+}
+
+// A reasoning model can put its answer on the final line after paraphrasing
+// the prompt, so the old "first token in the whole stream" rule resolves the
+// preamble (GigaChat4-708B DET-03: `DET` from `DET-Validation-Core-03`). Prefer
+// a CLEAN trailing answer line: one token, or the same token repeated. A line
+// with several different tokens is accepted only when it carries an explicit
+// final/answer label, which prevents a prompt-echo line from becoming the
+// answer just because it happens to be last.
+std::string ExtractTrailingAnswerToken(std::string_view text)
+{
+    std::size_t end = text.size();
+    while (end > 0 && std::isspace(static_cast<unsigned char>(text[end - 1])))
+        --end;
+    if (end == 0) return {};
+    const std::size_t nl = text.rfind('\n', end - 1);
+    const std::size_t begin = (nl == std::string_view::npos) ? 0 : nl + 1;
+    const std::string_view line = text.substr(begin, end - begin);
+    const std::vector<std::string> tokens = UpperTokens(line);
+    if (tokens.empty()) return {};
+
+    std::string answer;
+    const bool repeated_same =
+        std::all_of(tokens.begin(), tokens.end(),
+                    [&](const std::string &t) { return t == tokens.front(); });
+    if (repeated_same) {
+        answer = tokens.front();
+    } else {
+        const std::string lower = absl::AsciiStrToLower(line);
+        const bool labelled = lower.find("final") != std::string::npos ||
+                              lower.find("answer") != std::string::npos;
+        if (labelled) answer = tokens.back();
+    }
+    if (answer.empty()) return {};
+    const std::vector<std::string> before = UpperTokens(text.substr(0, begin));
+    auto seen = [&](const std::string &token) {
+        return std::find(before.begin(), before.end(), token) != before.end();
+    };
+
+    // A long answer may be one degenerate token made of the same answer
+    // repeated without separators. Do NOT collapse a token that already
+    // appeared verbatim before the last line: a future contract could
+    // legitimately ask for `TESTTEST`, and it must stay that token.
+    if (!seen(answer)) {
+        const std::string unit = RepeatedAnswerUnit(answer);
+        if (!unit.empty()) answer = unit;
+    }
+    if (answer.empty()) return {};
+
+    // Require the candidate to have appeared BEFORE the trailing line. A clean
+    // final line repeats a token the model already produced (usually the
+    // prompt's Expected Template), whereas a truncated run of concatenated
+    // tokens appears only on the last line and must not replace the first valid
+    // answer (measured: TML-d24 DET-01..03).
+    return seen(answer) ? answer : std::string();
 }
 
 } // namespace
@@ -56,7 +145,10 @@ std::string ExtractDetAnswer(DetKind kind, std::string_view raw)
 {
     const std::string text = StripBeforeFinalAnswer(raw);
     switch (kind) {
-        case DetKind::kToken: return ExtractToken(text);
+        case DetKind::kToken: {
+            const std::string trailing = ExtractTrailingAnswerToken(text);
+            return trailing.empty() ? ExtractToken(text) : trailing;
+        }
     }
     return {};
 }

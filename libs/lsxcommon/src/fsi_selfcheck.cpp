@@ -8,6 +8,7 @@
 #include <fstream>
 #include <memory>
 #include <sstream>
+#include <vector>
 
 #include "lsxcommon/atem_channel.h"
 #include "lsxcommon/log.h"
@@ -42,48 +43,100 @@ bool IsBoundableCandidate(const std::string &line, std::size_t at,
            (std::isalpha((unsigned char)line[i]) || line[i] == '_');
 }
 
-std::string SelectAnswerLine(const std::string &s, std::string_view anchor,
-                             FsiKind kind, bool prefer_last = false)
+struct LogicalLine {
+    std::string text;
+    bool continued = false;   // joined because the previous physical line
+                              // ended in an operator
+};
+
+bool EndsWithContinuation(std::string_view line)
 {
-    std::vector<std::string> lines;
+    std::size_t end = line.size();
+    while (end > 0 && std::isspace(static_cast<unsigned char>(line[end - 1])))
+        --end;
+    if (end == 0) return false;
+    const char c = line[end - 1];
+    return c == '=' || c == '+' || c == '-' || c == '*' || c == '/' ||
+           c == '<' || c == '>' || c == '!';
+}
+
+std::vector<LogicalLine> JoinContinuationLines(const std::string &s)
+{
+    std::vector<std::string> physical;
     std::size_t pos = 0;
     while (pos <= s.size()) {
         const std::size_t nl = s.find('\n', pos);
-        lines.push_back((nl == std::string::npos) ? s.substr(pos)
-                                                  : s.substr(pos, nl - pos));
+        physical.push_back((nl == std::string::npos)
+                               ? s.substr(pos)
+                               : s.substr(pos, nl - pos));
         if (nl == std::string::npos) break;
         pos = nl + 1;
     }
-    // A line whose anchor is followed by '=' (arithmetic) or a comparison op
-    // (comparison) is a candidate answer. `prefer_last` scans the candidates
-    // from the end, so a model that reasons inline cannot shadow its own final
-    // answer with a line from the chain.
-    for (int pass = 0; pass < 2; ++pass) {
-        const bool forward = (pass == 0) ? !prefer_last : prefer_last;
-        for (std::size_t k = 0; k < lines.size(); ++k) {
-            const std::string &line =
-                lines[forward ? k : lines.size() - 1 - k];
-            const std::size_t a = line.find(anchor);
-            if (a == std::string::npos) continue;
-            std::size_t i = a + anchor.size();
-            while (i < line.size() && std::isspace((unsigned char)line[i]))
-                ++i;
-            if (i >= line.size()) continue;
-            if (kind == FsiKind::kComparison) {
-                // ANY occurrence on this line that survives the bound makes the
-                // line a candidate; the position is resolved by AnswerAnchorPos.
-                for (std::size_t at = line.find(anchor); at != std::string::npos;
-                     at = line.find(anchor, at + anchor.size()))
-                    if (IsBoundableCandidate(line, at, anchor, kind)) return line;
-                continue;
-            }
-            if (line[i] == '=') return line;
+
+    std::vector<LogicalLine> lines;
+    for (std::size_t i = 0; i < physical.size(); ++i) {
+        LogicalLine line{physical[i], false};
+        while (i + 1 < physical.size() && EndsWithContinuation(line.text)) {
+            // Do not glue an answer to a following paragraph across a blank
+            // line; a wrap is a continuation of the SAME expression.
+            if (physical[i + 1].find_first_not_of(" \t\r") ==
+                std::string::npos)
+                break;
+            line.text.push_back('\n');
+            line.text += physical[++i];
+            line.continued = true;
+        }
+        lines.push_back(std::move(line));
+    }
+    return lines;
+}
+
+bool IsAnswerCandidate(const std::string &line, std::string_view anchor,
+                       FsiKind kind)
+{
+    const std::size_t a = line.find(anchor);
+    if (a == std::string::npos) return false;
+    std::size_t i = a + anchor.size();
+    while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i])))
+        ++i;
+    if (i >= line.size()) return false;
+    if (kind == FsiKind::kComparison) {
+        // ANY occurrence on this line that survives the bound makes the line a
+        // candidate; the position is resolved by AnswerAnchorPos.
+        for (std::size_t at = a; at != std::string::npos;
+             at = line.find(anchor, at + anchor.size()))
+            if (IsBoundableCandidate(line, at, anchor, kind)) return true;
+        return false;
+    }
+    return line[i] == '=';
+}
+
+std::string SelectAnswerLine(const std::string &s, std::string_view anchor,
+                             FsiKind kind, bool prefer_last = false)
+{
+    const std::vector<LogicalLine> lines = JoinContinuationLines(s);
+    const std::size_t n = lines.size();
+    auto at = [&](std::size_t k) -> const LogicalLine & {
+        return lines[prefer_last ? n - 1 - k : k];
+    };
+
+    // A line that physically continues an expression is stronger evidence than
+    // a complete one-line assignment in the preamble (`Balance_Alpha=100000000`).
+    // Prefer it when the caller did not ask for the last answer; with
+    // `prefer_last`, the normal reverse scan already picks the final form.
+    if (!prefer_last) {
+        for (std::size_t k = 0; k < n; ++k) {
+            if (at(k).continued &&
+                IsAnswerCandidate(at(k).text, anchor, kind))
+                return at(k).text;
         }
     }
-    for (std::size_t k = 0; k < lines.size(); ++k) {
-        const std::string &line = lines[prefer_last ? lines.size() - 1 - k : k];
-        if (line.find(anchor) != std::string::npos) return line;
-    }
+    for (std::size_t k = 0; k < n; ++k)
+        if (IsAnswerCandidate(at(k).text, anchor, kind)) return at(k).text;
+
+    // Historical fallback: the nearest line that merely mentions the anchor.
+    for (std::size_t k = 0; k < n; ++k)
+        if (at(k).text.find(anchor) != std::string::npos) return at(k).text;
     return s;
 }
 

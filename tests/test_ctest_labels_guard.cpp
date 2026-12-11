@@ -780,6 +780,56 @@ std::set<std::string> LocksDeclared(const std::string& text)
     return out;
 }
 
+// Names that carry RUN_SERIAL, i.e. cannot share the GPU with ANY other test
+// of the same ctest invocation (not merely with another lock holder). This is
+// stronger than RESOURCE_LOCK and is what makes a device-global memory probe
+// independent of an unlocked `fast` test that allocates through lsxcommon.
+bool MeasuresGlobalVram(const std::string& text);
+
+std::set<std::string> SerialDeclared(const std::string& text)
+{
+    std::set<std::string> out;
+    const auto loop_items = LoopItems(text);
+    static const std::regex re(
+        R"(set_tests_properties\(([^)]*?)\s+PROPERTIES[^)]*RUN_SERIAL\s+TRUE)");
+    auto begin = text.cbegin();
+    std::smatch m;
+    while (std::regex_search(begin, text.cend(), m, re)) {
+        std::istringstream names(m[1]);
+        std::string n;
+        while (names >> n) {
+            if (n.size() > 3 && n.front() == '$' && n[1] == '{' &&
+                n.back() == '}') {
+                const auto it = loop_items.find(n.substr(2, n.size() - 3));
+                if (it != loop_items.end())
+                    out.insert(it->second.begin(), it->second.end());
+                continue;
+            }
+            out.insert(n);
+        }
+        begin = m.suffix().first;
+    }
+    return out;
+}
+
+std::vector<std::string> CheckGlobalVramProbesAreSerial(
+    const std::vector<std::pair<std::string, std::string>>& name_and_source,
+    const std::set<std::string>& serial)
+{
+    std::vector<std::string> v;
+    for (const auto& [name, text] : name_and_source) {
+        if (!MeasuresGlobalVram(text)) continue;
+        if (serial.count(name) != 0) continue;
+        v.push_back(name +
+                    ": samples device-global free VRAM (cudaMemGetInfo) but "
+                    "is not RUN_SERIAL — RESOURCE_LOCK only excludes other "
+                    "lock holders, so an unlocked fast test allocating "
+                    "through lsxcommon can still move its delta (add the "
+                    "target to _lsx_global_vram_probes in tests/CMakeLists)");
+    }
+    return v;
+}
+
 // Targets that carry a GPU-ish label but provably do no device work. Each entry
 // carries the reason, and the reason must be checkable: a file scan that never
 // includes a CUDA header, not "we think it is cheap".
@@ -1234,6 +1284,18 @@ TEST_CASE("ctest labels guard: global-VRAM probes declare RESOURCE_LOCK",
     INFO("global-VRAM probes without the GPU lock (" << v.size()
                                                      << "):\n" << joined);
     CHECK(v.empty());
+
+    std::set<std::string> serial = SerialDeclared(hand);
+    if (fs::exists(generated, ec)) {
+        const std::string frag = ReadFileOrThrow(generated);
+        for (const auto& n : SerialDeclared(frag)) serial.insert(n);
+    }
+    auto sv = CheckGlobalVramProbesAreSerial(name_and_source, serial);
+    std::string serial_joined;
+    for (const auto& s : sv) serial_joined += s + "\n";
+    INFO("global-VRAM probes without RUN_SERIAL (" << sv.size()
+                                                   << "):\n" << serial_joined);
+    CHECK(sv.empty());
 }
 
 TEST_CASE("ctest labels guard: the global-VRAM rule bites", "[labels][guard]")
@@ -1268,6 +1330,15 @@ TEST_CASE("ctest labels guard: the global-VRAM rule bites", "[labels][guard]")
                {{"mixed", "// note\ncudaMemGetInfo(&f, &t);"}},
                locked)
                .empty());
+    // RUN_SERIAL is the second half of the contract: a lock alone does not
+    // exclude an unlocked fast test that allocates through lsxcommon.
+    CHECK(!CheckGlobalVramProbesAreSerial(
+               {{"free_probe", "cudaMemGetInfo(&f,&t);"}}, {})
+               .empty());
+    CHECK(CheckGlobalVramProbesAreSerial(
+              {{"serial_probe", "cudaMemGetInfo(&f,&t);"}},
+              {"serial_probe"})
+              .empty());
 }
 
 TEST_CASE("ctest labels guard: GPU targets declare RESOURCE_LOCK",

@@ -299,6 +299,27 @@ TEST_CASE("fsi: extraction ignores chain-of-thought before </think>",
           "Drawdown>Threshold");
 }
 
+TEST_CASE("fsi: a wrapped final formula is joined and beats a preamble assignment",
+          "[fsi][unit]")
+{
+    // GigaChat4-708B FSI-02: the analysis restates the initial state, then the
+    // correct formula arrives with a line break after an operator.
+    const std::string raw =
+        "1. Analyze the request.\n"
+        "Initial State: Balance_Alpha=100000000\n"
+        "Legs: Rate_A=1.083541; Slip_A=0.0005\n"
+        "Balance_Alpha=(((100000000*Rate_A)-Slip_A)*Rate_B-\n"
+        "Slip_B)*Rate_C-Slip_C";
+    CHECK(fsi::ExtractFsiFormula(fsi::FsiKind::kArithmetic, "Balance_Alpha",
+                                 raw) ==
+          "Balance_Alpha=((100000000*Rate_A-Slip_A)*Rate_B-Slip_B)*Rate_C-Slip_C");
+
+    // A wrapped comparison uses the same continuation rule.
+    CHECK(fsi::ExtractFsiFormula(fsi::FsiKind::kComparison, "Drawdown",
+                                 "Drawdown = 14.999991\n"
+                                 "Drawdown>\nThreshold") ==
+          "Drawdown>Threshold");
+}
 TEST_CASE("fsi: prefer_last picks the LAST anchor on an unbroken reasoning line",
           "[fsi][unit]")
 {

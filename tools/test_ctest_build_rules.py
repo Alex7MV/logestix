@@ -48,6 +48,63 @@ def audit_build_commands(ctest_info: dict, build_dir: Path):
     return checked, missing
 
 
+
+
+GPU_LABELS = {
+    "convert", "load", "model", "kernels", "selfcheck", "fsi", "code",
+    "det", "mcp", "perf", "inference",
+}
+# Labels that imply device work but are provably host-only. Keep this in step
+# with test_ctest_labels_guard's C++ allowlist; the check below is the
+# configured-tree half of the same contract.
+HOST_ONLY_GPU_LABEL = {
+    "test_arrow_tree_integrity": "host-only Arrow/vault integrity scan",
+}
+GPU_LOCK_ENV = "LSX_GPU_TEST_LOCK=1"
+
+
+def _props(test):
+    return {p.get("name"): p.get("value")
+            for p in test.get("properties", []) if p.get("name")}
+
+
+def _list(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    return list(value)
+
+
+def audit_gpu_lock_contract(ctest_info: dict):
+    """Verify the CONFIGURED test graph, not CMake source spellings.
+
+    A hand-written parser cannot see a test registered through a group property
+    call or a foreach list. CTest's own JSON can. Every GPU-labelled test must
+    hold RESOURCE_LOCK gpu, and every holder must request the cross-process
+    file lock the harness installs (LSX_GPU_TEST_LOCK=1).
+    """
+    violations = []
+    gpu_locked = 0
+    for test in ctest_info.get("tests", []):
+        name = test.get("name", "<unnamed>")
+        props = _props(test)
+        labels = set(_list(props.get("LABELS")))
+        locks = set(_list(props.get("RESOURCE_LOCK")))
+        env = _list(props.get("ENVIRONMENT"))
+        if "gpu" in locks:
+            gpu_locked += 1
+            if GPU_LOCK_ENV not in env:
+                violations.append(
+                    f"{name}: RESOURCE_LOCK gpu but {GPU_LOCK_ENV} is not in "
+                    f"its environment")
+        implied = labels & GPU_LABELS
+        if implied and "gpu" not in locks and name not in HOST_ONLY_GPU_LABEL:
+            violations.append(
+                f"{name}: label(s) {sorted(implied)} imply GPU work but the "
+                f"configured test has no RESOURCE_LOCK gpu")
+    return gpu_locked, violations
+
 def self_test() -> None:
     with tempfile.TemporaryDirectory(prefix="lsx_ctest_build_rules_") as td:
         root = Path(td)
@@ -73,6 +130,43 @@ def self_test() -> None:
         assert checked == 2, checked
         assert {name for name, _ in missing} == {"present", "missing"}, missing
 
+        # Configured-tree GPU lock contract. This is deliberately synthetic:
+        # the C++ CMake parser used to miss a GPU label set through a group
+        # property call, while the configured JSON sees the property directly.
+        def props(**kw):
+            return [{"name": k, "value": v} for k, v in kw.items()]
+
+        gpu_ok = {
+            "name": "locked",
+            "properties": props(LABELS=["inference"],
+                                RESOURCE_LOCK=["gpu"],
+                                ENVIRONMENT=[GPU_LOCK_ENV]),
+        }
+        host_ok = {"name": "host", "properties": props(LABELS=["fast"])}
+        info2 = {"tests": [gpu_ok, host_ok]}
+        seen, violations = audit_gpu_lock_contract(info2)
+        assert (seen, violations) == (1, []), (seen, violations)
+
+        missing_lock = {
+            "name": "missing_lock",
+            "properties": props(LABELS=["inference"]),
+        }
+        seen, violations = audit_gpu_lock_contract(
+            {"tests": [gpu_ok, missing_lock]})
+        assert seen == 1
+        assert any("RESOURCE_LOCK" in v for v in violations), violations
+
+        # Mutation: remove the cross-process environment from an otherwise
+        # locked test. The verdict must change.
+        no_env = {
+            "name": "locked",
+            "properties": props(LABELS=["inference"],
+                                RESOURCE_LOCK=["gpu"]),
+        }
+        seen, violations = audit_gpu_lock_contract({"tests": [no_env]})
+        assert seen == 1
+        assert any(GPU_LOCK_ENV in v for v in violations), violations
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -90,15 +184,24 @@ def main() -> int:
         check=True, text=True, capture_output=True)
     info = json.loads(cp.stdout)
     checked, missing = audit_build_commands(info, Path(args.build_dir))
+    gpu_locked, lock_violations = audit_gpu_lock_contract(info)
     if checked < 500:
         print(f"ctest build rules: only {checked} build-tree commands found; "
               "the audit is not seeing the real test graph", file=sys.stderr)
         return 1
+    if gpu_locked < 300:
+        print(f"ctest build rules: only {gpu_locked} GPU-locked tests found; "
+              "the configured-tree lock audit is not seeing the real graph",
+              file=sys.stderr)
+        return 1
     for name, path in missing:
         print(f"MISSING {name}: {path}", file=sys.stderr)
+    for violation in lock_violations:
+        print(f"GPU_LOCK {violation}", file=sys.stderr)
     print(f"ctest build rules: {checked} build-tree commands, "
-          f"{len(missing)} missing")
-    return 1 if missing else 0
+          f"{len(missing)} missing; {gpu_locked} GPU-locked tests, "
+          f"{len(lock_violations)} lock-contract violations")
+    return 1 if missing or lock_violations else 0
 
 
 if __name__ == "__main__":

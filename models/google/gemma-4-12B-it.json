@@ -20,9 +20,9 @@
     "nvfp4": {
       "status": "built",
       "artifact": {
-        "sha256": "304a2760d4bc77c21da1bbca501875ffd553dceba4ccda769d598556d175499e",
+        "sha256": "30a65bea7bbfb8152007e3726394b0672dce31d9d4f0c1a454ab173009d7e34d",
         "bytes": 7024,
-        "tree_bytes": 12876647783,
+        "tree_bytes": 12876647718,
         "planes": 52,
         "store": "google/gemma-4-12B-it/nvfp4"
       },
@@ -39,31 +39,31 @@
           "top1_token": 818,
           "text": "The capital of France is **Paris**.",
           "logits_hash": "31d7a1672d89ccdc",
-          "date": "2026-11-28"
+          "date": "2026-12-11"
         },
         "fsi": {
           "result": "fail",
           "cases": "2/3",
           "failed": "FSI-TEST-02",
-          "cause": "source-model near-tie: the SOURCE itself prefers '1' (21.61) over 'Rate' (21.05) at the fork, a 0.556-logit margin, so the answer is a coin flip that the engine's ~8-bit body error can move. Not a kernel defect (host relL2 0.0926 -> 0.0049 with the residual plane).",
-          "date": "2026-11-28"
+          "cause": "source-model near-tie: the SOURCE itself prefers '1' (21.61) over 'Rate' (21.05) at the fork, a 0.556-logit margin, so the answer is a coin flip that the engine's ~8-bit body error can move. Not a kernel defect (host relL2 0.0926 -> 0.0049 with the residual plane). Re-run on the present tree 2026-12-11: FSI-02 still substitutes the numeric values, so the 2/3 verdict is unchanged.",
+          "date": "2026-12-11"
         },
         "code": {
           "result": "pass",
           "cases": "3/3",
-          "date": "2026-11-28"
+          "date": "2026-12-11"
         },
         "det": {
           "result": "pass",
           "cases": "3/3",
           "deterministic": true,
-          "date": "2026-11-28"
+          "date": "2026-12-11"
         },
         "mcp": {
           "result": "pass",
           "cases": "3/3",
           "exact": true,
-          "date": "2026-11-28"
+          "date": "2026-12-11"
         }
       }
     }

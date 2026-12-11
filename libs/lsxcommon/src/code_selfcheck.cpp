@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <vector>
 
 #include "lsxcommon/atem_channel.h"
 #include "lsxcommon/log.h"
@@ -108,19 +109,74 @@ bool IsRegexToken(char c)
            std::strchr("\\[]{}()|.*+?^$/-", c) != nullptr;
 }
 
+// Canonicalize only the SAFE, common shape of a PCRE character class: ASCII
+// alphanumerics and simple ranges, optionally negated. A class is a set, so
+// member order carries no meaning; sorting its atoms lets `[A-F0-9]` and
+// `[0-9A-F]` compare equal. More complex classes (escapes, POSIX classes,
+// nested brackets, collating symbols) are returned untouched rather than
+// re-parsed with a second, subtly wrong regex grammar.
+std::string CanonicalizeRegexCharClasses(std::string_view text)
+{
+    std::string out(text);
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        if (out[i] != '[') continue;
+        std::size_t close = i + 1;
+        for (; close < out.size(); ++close) {
+            if (out[close] == '\\') { ++close; continue; }
+            if (out[close] == ']') break;
+        }
+        if (close >= out.size() || close == i + 1) continue;
+
+        const std::size_t body_begin = i + 1;
+        std::size_t atom_begin = body_begin;
+        const bool negated = out[atom_begin] == '^';
+        if (negated) ++atom_begin;
+        if (atom_begin >= close) continue;
+
+        std::vector<std::string> atoms;
+        bool simple = true;
+        for (std::size_t j = atom_begin; j < close;) {
+            const unsigned char c = static_cast<unsigned char>(out[j]);
+            if (!std::isalnum(c)) { simple = false; break; }
+            if (j + 2 < close && out[j + 1] == '-' &&
+                std::isalnum(static_cast<unsigned char>(out[j + 2]))) {
+                atoms.emplace_back(out.substr(j, 3));
+                j += 3;
+            } else {
+                atoms.emplace_back(out.substr(j, 1));
+                ++j;
+            }
+        }
+        if (!simple || atoms.empty()) { i = close; continue; }
+        std::sort(atoms.begin(), atoms.end());
+        std::size_t at = atom_begin;
+        for (const std::string &atom : atoms) {
+            std::copy(atom.begin(), atom.end(), out.begin() + at);
+            at += atom.size();
+        }
+        i = close;
+    }
+    return out;
+}
+
 std::string ExtractRegex(std::string_view text, std::string_view anchor)
 {
     if (anchor.empty()) return {};
-    const std::size_t a = text.find(anchor);
-    if (a == std::string_view::npos) return {};
-    const std::size_t line_start = (text.rfind('\n', a) == std::string_view::npos)
-                                       ? 0
-                                       : text.rfind('\n', a) + 1;
-    std::size_t line_end = text.find('\n', a);
-    if (line_end == std::string_view::npos) line_end = text.size();
-    const std::string_view line = text.substr(line_start, line_end - line_start);
+    const std::string canonical_text = CanonicalizeRegexCharClasses(text);
+    const std::string canonical_anchor =
+        CanonicalizeRegexCharClasses(anchor);
+    const std::size_t a = canonical_text.find(canonical_anchor);
+    if (a == std::string::npos) return {};
+    const std::size_t line_start =
+        (canonical_text.rfind('\n', a) == std::string::npos)
+            ? 0
+            : canonical_text.rfind('\n', a) + 1;
+    std::size_t line_end = canonical_text.find('\n', a);
+    if (line_end == std::string::npos) line_end = canonical_text.size();
+    const std::string_view line(canonical_text.data() + line_start,
+                                line_end - line_start);
     std::size_t l = a - line_start;
-    std::size_t r = l + anchor.size();
+    std::size_t r = l + canonical_anchor.size();
     while (r < line.size() && IsRegexToken(line[r])) ++r;
     while (l > 0 && IsRegexToken(line[l - 1])) --l;
     if (r <= l) return {};
@@ -327,6 +383,13 @@ CodeCaseResult RunCodeCase(IModel &model, const CodeGoldenCase &c,
     r.extracted =
         ExtractCodeAnswer(c.kind, c.anchor, CutPromptEcho(channel, c.body));
     r.passed = (r.extracted == c.expected);
+    if (c.kind == CodeKind::kRegex) {
+        // Character-class member order is semantic noise, not a different
+        // answer. The check above remains exact; this is a canonicalization of
+        // the regex SHAPE, never a textual near-miss comparator.
+        r.passed = CanonicalizeRegexCharClasses(r.extracted) ==
+                   CanonicalizeRegexCharClasses(c.expected);
+    }
     return r;
 }
 

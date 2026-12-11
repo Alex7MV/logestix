@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""The store check must bind a built profile to its artifact.fb bytes.
+"""The store check must bind a built profile to its artifact.fb bytes and tree.
 
 A manifest's gate verdicts are evidence about one artifact.  A re-conversion
 that leaves the manifest untouched makes those verdicts describe bytes that no
 longer exist, so `check_store_rows` has to compare the recorded SHA-256 and
-byte length with the artifact.fb that is actually on disk.  A declared waiver
-is scoped to the measured actual fingerprint: a new conversion re-opens the
-failure instead of inheriting the old waiver.
+byte length with the artifact.fb that is actually on disk, and the recorded
+`tree_bytes` with the files actually present. A declared waiver is scoped to
+the measured actual fingerprint: a new conversion re-opens the failure instead
+of inheriting the old waiver.
 """
 import dataclasses
 import hashlib
@@ -39,6 +40,10 @@ def put(store: Path, payload: bytes) -> Path:
     d.mkdir(parents=True, exist_ok=True)
     (d / "artifact.fb").write_bytes(payload)
     return d
+
+
+def tree_bytes(directory: Path) -> int:
+    return sum(f.stat().st_size for f in directory.rglob("*") if f.is_file())
 
 
 def main() -> int:
@@ -95,6 +100,54 @@ def main() -> int:
         )
         assert len(wrong_size.fails) == 1, wrong_size.fails
         assert wrong_size.fails[0].kind == "artifact_identity"
+
+        # The tree size is the other half of the identity record. A plane file
+        # can change while artifact.fb stays byte-identical; that must not leave
+        # a stale `tree_bytes` verdict behind.
+        payload = b"artifact-v1\n"
+        directory = put(store, payload)
+        row = row_for(root, payload, tree_bytes=tree_bytes(directory))
+        assert g.check_store_rows([row], store, None).fails == []
+
+        (directory / "pinned").mkdir()
+        (directory / "pinned" / "layer_0.arrow").write_bytes(b"plane-v2")
+        changed_tree = g.check_store_rows([row], store, None)
+        assert len(changed_tree.fails) == 1, changed_tree.fails
+        tree_problem = changed_tree.fails[0]
+        assert tree_problem.kind == "artifact_tree", tree_problem
+        assert tree_problem.path.endswith(
+            f"/{tree_bytes(directory)}"), tree_problem
+        waiver = g.DriftWaiver(tree_problem.kind, tree_problem.path,
+                               "tree drift", "test")
+        verdict = g.apply_waivers(
+            changed_tree, [waiver],
+            declared_artifacts={("IdentityOrg", "IdentityModel", "nvfp4")},
+            declared_sources=set())
+        assert verdict.ok, verdict
+        assert len(verdict.waived) == 1, verdict
+
+        # The waiver is fingerprint-scoped like artifact_identity: a different
+        # tree size does not inherit it.
+        (directory / "pinned" / "layer_0.arrow").write_bytes(b"plane-v3-longer")
+        changed_again = g.check_store_rows([row], store, None)
+        verdict = g.apply_waivers(
+            changed_again, [waiver],
+            declared_artifacts={("IdentityOrg", "IdentityModel", "nvfp4")},
+            declared_sources=set())
+        assert not verdict.ok, verdict
+        assert len(verdict.unwaived) == 1, verdict
+
+        # Landing the measured tree size makes the old declaration stale, so
+        # keeping it fails and forces its removal.
+        fixed = g.check_store_rows(
+            [row_for(root, payload, tree_bytes=tree_bytes(directory))],
+            store, None)
+        verdict = g.apply_waivers(
+            fixed, [waiver],
+            declared_artifacts={("IdentityOrg", "IdentityModel", "nvfp4")},
+            declared_sources=set())
+        assert not verdict.ok, verdict
+        assert len(verdict.stale) == 1, verdict
 
     print("artifact identity checks passed")
     return 0

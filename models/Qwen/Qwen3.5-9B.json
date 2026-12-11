@@ -97,7 +97,7 @@
       "artifact": {
         "sha256": "9c4da0b5516207fdfe55ec864dded2d414e2a088ec55e9d8ef0c6812102c7d59",
         "bytes": 4904,
-        "tree_bytes": 11016780121,
+        "tree_bytes": 11016771929,
         "planes": 35,
         "store": "Qwen/Qwen3.5-9B/int8-w8a16",
         "target": "nvidia:sm_87"

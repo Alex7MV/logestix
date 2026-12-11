@@ -82,10 +82,7 @@
     },
     "test_kimi_k3_constants": {
       "label": "fast",
-      "env": [],
-      "sources": [
-        "test_kimi_pro_constants.cpp"
-      ]
+      "env": []
     },
     "test_kimi_k3_kernels": {
       "timeout": 300

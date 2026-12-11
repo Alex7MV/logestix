@@ -217,11 +217,16 @@ family's suite is complete and self-contained.
   `RESOURCE_LOCK "gpu"`, and `test_ctest_labels_guard` fails a target that does
   not; the single host-only exception carries a reason in that guard. `fast`
   targets stay unlocked so the 140-target fast sweep still parallelises.
-  **The lock is per ctest process, not per machine** — two concurrent `ctest`
-  invocations both acquire it and share the GPU, which is how a gate came back
-  red on 2026-11-07 while a background sweep held 30 GB; never start a
-  GPU-labelled run while another is in flight, check
-  `nvidia-smi --query-compute-apps` first.
+  **CTest's lock is per ctest process**, so every test that declares
+  `RESOURCE_LOCK "gpu"` also requests a process-lifetime OS file lock
+  (`tests/support/gpu_test_lock.cpp`, `LSX_GPU_TEST_LOCK=1`): `flock` on Linux,
+  `LockFileEx` on Windows, released by the kernel on crash. Two concurrent
+  `ctest` invocations therefore wait instead of sharing the card, and
+  `test_ctest_build_rules` audits the configured graph so a group/`foreach`
+  registration cannot lose the lock. `test_gpu_test_lock` proves the second
+  process is excluded. The lock only covers test processes that requested it —
+  an ad-hoc conversion or inference run is still a GPU workload, so check
+  `nvidia-smi --query-compute-apps` before starting a GPU-labelled run.
 - **Dependency include paths live only in `lsx_dep_includes`.** Never spell
   `${CMAKE_BINARY_DIR}/_deps/...` in a target (`test_infrastructure_guard`).
 - **Device codegen comes from `LSX_CUDA_ARCH`** via

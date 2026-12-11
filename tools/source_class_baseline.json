@@ -1,0 +1,55 @@
+{
+  "_note": "Rows whose checkpoint class is intentionally not declared YET, with the reason and the owner who can close it. `test_manifest_source_class_baseline` compares the live undeclared SET in both directions: a new undeclared row fails, and declaring one of these rows makes its entry stale (so the fix removes it). This is a dated baseline, not a waiver: 10 rows are undeclared because the checkpoint is absent from this source slice or, for Mistral-Small, is a partial download with no config.json. When a config.json is mounted, `--verify-source-classes` also refuses an undeclared row outright.",
+  "entries": [
+    {
+      "model_type": "beam",
+      "reason": "checkpoint absent from the source slice; declare config.json model_type/architectures when it is mounted",
+      "owner": "beam-1.0-501b-a23b"
+    },
+    {
+      "model_type": "flint",
+      "reason": "checkpoint absent from the source slice; declare config.json model_type/architectures when it is mounted",
+      "owner": "recursive-flint"
+    },
+    {
+      "model_type": "glm-5.2",
+      "reason": "checkpoint reclaimed; source_class must be re-read from its config.json when restored",
+      "owner": "glm-5.2"
+    },
+    {
+      "model_type": "kimi-k3",
+      "reason": "checkpoint directory is empty on this host; declare config.json model_type/architectures when restored",
+      "owner": "kimi-k3"
+    },
+    {
+      "model_type": "ling",
+      "reason": "checkpoint absent from the source slice; declare config.json model_type/architectures when it is mounted",
+      "owner": "ling-3.1-flash"
+    },
+    {
+      "model_type": "mimo-v2.6-flash-rl",
+      "reason": "checkpoint absent from the source slice; declare config.json model_type/architectures when it is mounted",
+      "owner": "mimo-v2.6-flash-rl"
+    },
+    {
+      "model_type": "minimax-m3",
+      "reason": "checkpoint absent from the source slice; declare config.json model_type/architectures when it is mounted",
+      "owner": "minimax-m3"
+    },
+    {
+      "model_type": "mistral-large-4-1t",
+      "reason": "checkpoint absent from the source slice; declare config.json model_type/architectures when it is mounted",
+      "owner": "mistral-large-4-1t"
+    },
+    {
+      "model_type": "mistral-small-4-119b",
+      "reason": "66 GB partial download with 13 consolidated shards and no config.json/index; no converter can read it, so the class cannot be verified here",
+      "owner": "mistral-small-4-119b"
+    },
+    {
+      "model_type": "step-5-preview",
+      "reason": "checkpoint absent from the source slice; declare config.json model_type/architectures when it is mounted",
+      "owner": "step-5-preview"
+    }
+  ]
+}

@@ -10,6 +10,10 @@
   "format_tag": "",
   "forge_flag": "--ergo",
   "tokenizer_kind": 11,
+  "source_class": {
+    "model_type": "ergo",
+    "architectures": "ErgoForCausalLM"
+  },
   "vault": {
     "org": "Amazon-FMR",
     "dir": "Ergo",

@@ -2,7 +2,7 @@
 
 ### G1. `RESOURCE_LOCK "gpu"` does not serialise two ctest processes (2026-11-07)
 
-**Status: open — a documentation/process gap, not a code defect.**
+**Status: CLOSED 2026-12-11 — a test-support OS lock now covers the cross-process case, and the configured-tree guard closes the parser blind spot. Historical evidence follows.**
 
 Every GPU target carries `RESOURCE_LOCK "gpu"`, and `AGENTS.md` states the rule
 "one GPU workload at a time". Both are true *inside one ctest invocation*: CTest
@@ -98,7 +98,7 @@ manifest at configure time — a mechanism decision, not a patch.
 
 ### G2. A sibling model can be "covered" by a test that verifies its parent (2026-11-07)
 
-**Status: open — one instance found and recorded, one instance fixed.**
+**Status: CLOSED 2026-12-11 — the known G2a instance is split into one target per passport, and the source/env guard covers the mechanical cross-family borrowing class. Historical evidence follows.**
 
 Found while ingesting `granite-switch-4.1-8b`, which is the first family member
 added *after* its sibling in the manifest era. A `models/<org>/<model>.json` row claims
@@ -280,10 +280,9 @@ registered unlocked at all. Three consecutive sweeps are 199/199 green.
 What the lock does *not* fix is two concurrent ctest invocations sharing the card
 (`G1`); that stays an operator rule, as it is for every other GPU gate.
 
-### I1. The CODE gate's regex anchor is order-sensitive (2026-11-22, open)
+### I1. The CODE gate's regex anchor is order-sensitive (2026-11-22)
 
-**Status: open — an instruments gap that produces a false red, no defect in any
-model.**
+**Status: CLOSED 2026-12-11 — extraction and comparison now canonicalize safe character classes as sets, with a full-corpus regression. Historical evidence follows.**
 
 `deepseek-v4.1-flash-1017` CODE-TEST-03 asks for a PCRE pattern and the model
 answers `\b[A-F0-9]{4}\b`; the prompt's Expected Template is
@@ -400,10 +399,9 @@ while holding `RESOURCE_LOCK "gpu"`. Its A3.3 case now also carries
 other test in the invocation — the lock alone does not cover this case. The same
 treatment is available to any other global-VRAM probe that shows the symptom.
 
-### I3. The DET/FSI extractors resolve a reasoning model's *preamble*, not its answer (2026-11-27, open)
+### I5. The DET/FSI extractors resolve a reasoning model's *preamble*, not its answer (2026-11-27)
 
-**Status: open — the `R21` class, now reproduced on a second row; no defect in
-the model.**
+**Status: CLOSED 2026-12-11 — DET uses a clean trailing answer line (including degenerate repeated runs), FSI joins continuation lines, and every committed raw golden is re-extracted by `test_extractor_corpus`. This was the first `I3` entry; it was renumbered to remove the duplicate-I3 collision with artifact identity. Historical evidence follows.**
 
 `gigachat4-708b-a41b` DET-TEST-03 asks for the token `BIT_ZERO` and the model's
 raw text says `BIT_ZERO` as its final line — but `ExtractToken`
@@ -439,7 +437,7 @@ every row, so each needs its own before/after sweep over the 43 manifests.
 
 ### I3. A manifest's artifact digest can silently stop matching the tree (2026-11-29)
 
-**Mechanism CLOSED 2026-12-11; legacy data drift is now explicit.**
+**Mechanism CLOSED 2026-12-11; the gemma-4-12b-it legacy drift is now CLOSED too (its gates were re-run against the present tree and the digest refreshed). Only the target-board-blocked qwen3.5-9b int8 declaration remains.**
 `check_store_rows` verifies every present built profile's `artifact.fb`
 SHA-256 and byte length. A mismatch is a `FAIL` of kind `artifact_identity`,
 whose waiver key contains the measured actual fingerprint, so a new
@@ -553,7 +551,9 @@ Related class: `G7` (a target SKIPping on a path it never had) and the
 `AGENTS.md` rule "a gate that SKIPs is not a pass" — this was worse than a SKIP,
 because it reported a PASS.
 
-### I4. The store check's verdicts are honest, but nothing gates the registry's own gaps (2026-12-03, open)
+### I4. The store check's verdicts are honest, but nothing gates the registry's own gaps (2026-12-03)
+
+**Status: the four mechanisms are CLOSED 2026-12-11. The remaining declarations are real missing/partial downloads, not ungated registry behavior; see the closure table below.**
 
 `tools/gen_model_manifest.py --check-store` now separates contradictions (FAIL)
 from absences (WARN/EMPTY), so it no longer reports green for a row whose tree is
@@ -607,7 +607,7 @@ silently:
    missing (`SKIP_RETURN_CODE 4`), so on a clean checkout the store rules are
    unproven by ctest — `--store-self-test` covers the logic, not the data.
 
-### G11. The host routed-expert thread count is capped at 64 on a bandwidth argument that was never measured on *these* reads (2026-12-06, open)
+### G11. The host routed-expert thread count is capped at 64 on a bandwidth argument that was never measured on *these* reads (2026-12-06)
 
 **Status: CLOSED 2026-12-11 — the cap is removed and the shipped policy is
 physical cores, with the regression measured on the same binary.**
@@ -698,3 +698,40 @@ model (`O2`/`O5` in `open-tasks/live/models/gigachat3.5-omni-432b-a28b.md`) and 
 unverified 64-thread assumption for every other hybrid row. Nothing about
 correctness or bit-exactness moves with the thread count on the *device*
 placement, which is the canonical row for every model in this tree.
+
+
+## 2026-12-11 closure pass — mechanisms that are now guarded
+
+The table is the index. Each row names the mechanism that is closed and the
+proof that runs on this host. A row whose remaining subject is real data or
+hardware (Qwen int8, G8a, absent source checkpoints) is not papered over.
+
+| id | closed mechanism | proof on this host |
+|---|---|---|
+| `G1` | every GPU-locked ctest now also runs under a process-lifetime OS file lock (`flock` / `LockFileEx`) in `tests/support/gpu_test_lock.cpp`, so a second ctest invocation waits instead of sharing the card. The lock is requested by CTest's own configured `RESOURCE_LOCK` property, not by a CMake source scan. | `test_gpu_test_lock` starts a real second process and proves it cannot enter `main` while the parent holds the lock; `test_ctest_build_rules` reads `ctest --show-only=json-v1` and audits all 644 GPU-locked tests for `LSX_GPU_TEST_LOCK=1` plus every GPU label for its lock. Both are fast targets. |
+| `G2`/`G2a` | `test_kimi_k3_constants` and `test_kimi_pro_constants` are now separate targets/sources, each claimed by its own model; the cross-family source/env rule in `test_model_suite_guard` remains the mechanical guard for the borrowable-source class. | `test_kimi_k3_constants` 263 assertions/7 cases and `test_kimi_pro_constants` 352/5, plus `test_model_suite_guard` and `test_manifest_sync`. |
+| `I1` | regex extraction canonicalizes safe character-class member order, and the harness compares canonical regex shapes, not textual near-misses. | `test_code_selfcheck` includes `\b[A-F0-9]{4}\b` vs `[0-9A-F]` and a different-class negative; `test_extractor_corpus` re-extracts all 132 CODE goldens (75 non-empty raws) with no verdict drift. |
+| `I5` (formerly the extractor `I3`) | DET prefers a trailing clean answer line and understands separator-free repeated runs; FSI joins a line ending in an arithmetic/comparison operator to its continuation; both remain conservative when no trailing candidate is grounded in the earlier text. | `test_det_selfcheck`, `test_fsi_selfcheck`; `test_extractor_corpus` re-extracts 132 DET goldens (63 non-empty raws) and 131 FSI goldens (116 non-empty raws), including the TML-d24 degenerate repeats and the four source-answer CRITICAL/CATASTROPHIC divergences, which are asserted separately rather than hidden. |
+| `I2` residual | every source that calls `cudaMemGetInfo` is now `RUN_SERIAL`, so an unlocked `fast` test allocating through `lsxcommon` cannot move its delta; the cross-process lock covers the other ctest invocation. The guard scans the source and the configured RUN_SERIAL set. | `test_ctest_labels_guard` (80 assertions/22 cases) and `ctest --show-only` shows RUN_SERIAL on all 11 global-VRAM probes. |
+| `I3` identity (gemma) | the present gemma tree's evidence was re-run before refreshing its identity, not papered over. SelfCheck ×3 `31d7a1672d89ccdc`, CODE 3/3, DET 3/3, MCP 3/3, FSI 2/3 (FSI-02 unchanged); `artifact.fb` is now `30a65bea…`, 7024 bytes. | `test_gemma_dense_12b_*` on the release tree, then `--check-store` reports only the Qwen waiver. |
+| `I4` source-class gap | `tools/source_class_baseline.json` is an exact two-direction baseline: a new undeclared row fails on clean CI and declaring a baselined row makes the entry stale. A mounted `config.json` also makes an undeclared row a failure under `--verify-source-classes`. | `test_manifest_source_class_baseline`, `test_source_class_baseline_selftest` (six mutation cases), and `test_manifest_source_class_guard` with the source root mounted: `ok=45 undeclared=10 undeclared_with_config=0 mismatched=0`. |
+| `I4` CI/source-only gap | the source half and the baseline now have their own fast targets (`test_manifest_store_source_guard`, `test_manifest_source_class_baseline`), so a store-less CI job runs everything that can be decided there and SKIPs only what it cannot see. | `test_manifest_store_source_guard` exits 0 with the source store mounted; `test_source_class_baseline_selftest`; the configured fast sweep includes both. |
+| `I4` tree-size gap | `--check-store` now stats every file in a present built tree and compares `tree_bytes`; a changed size is an `artifact_tree` contradiction with a fingerprint-scoped waiver path, independent of the artifact.fb digest. Qwen and gemma tree sizes were measured, not inferred. | `test_artifact_identity` (tree drift and waiver re-scope), `test_manifest_store_guard_selftest` 33/33, and `--check-store` on the real store: zero unwaived tree mismatches. |
+| `I3` Ergo declaration | Ergo's mounted config identifies `ergo` / `ErgoForCausalLM`, so its previously undeclared row is now a verified declaration rather than baseline debt. | source-class baseline says `undeclared=10 baseline=10 new=0 stale=0`. |
+
+### What remains open, and why it was not forced
+
+- `G8a` is a real measurement question and both affected artifacts are absent
+  on this host (`mistral-small-4-119b` and `granite-4.2-30b` are `not-built`;
+  the Mistral source is a 66 GB partial with no `config.json`). No conforming
+  run can be made, so the references were NOT re-seeded and the Mistral
+  `expert_cache_slots` field was NOT backfilled from prose. The fix is a
+  conforming run, which will also supply the capacity value the oracle needs.
+- Qwen3.5-9B int8 artifact identity remains target-board blocked.
+  Re-verification on the sm_87 tree is required before its fingerprint-scoped
+  waiver can be removed. The tree byte count was measured and refreshed, but
+  the gate verdicts must not move to the 5090.
+- The ten `source_class` baseline rows and the two source waivers are real
+  absent/partial downloads. The guard now prevents the set from growing
+  silently; inventing declarations without `config.json` would be exactly the
+  fabrication the gate exists to catch.

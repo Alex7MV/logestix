@@ -10,6 +10,22 @@ lsx_warning_policy()
 # any target that consumes it (CMake set() is order-dependent).
 set(LSX_KERNEL_BUDGETS "${CMAKE_CURRENT_SOURCE_DIR}/perf/kernel_budgets.json")
 
+# ── Cross-process GPU test lock (G1) ──────────────────────────────────────
+# Linked into every test executable in this directory through the directory
+# link libraries. The object's process-lifetime lock is inert unless the test's
+# CTest environment carries LSX_GPU_TEST_LOCK=1 (set below for GPU-locked
+# tests), so host-only tests stay parallel and cross-process safe.
+add_library(lsx_gpu_test_lock OBJECT support/gpu_test_lock.cpp)
+target_include_directories(lsx_gpu_test_lock PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/support")
+link_libraries(lsx_gpu_test_lock)
+
+# The lock itself is tested in two processes; the child is this same binary.
+add_executable(test_gpu_test_lock test_gpu_test_lock.cpp)
+target_link_libraries(test_gpu_test_lock PRIVATE lsx_gpu_test_lock Catch2::Catch2)
+add_test(NAME test_gpu_test_lock COMMAND test_gpu_test_lock)
+set_tests_properties(test_gpu_test_lock PROPERTIES LABELS fast TIMEOUT 60)
+
 # ── Model test registration (generated from models/<org>/<model>.json) ────────────────
 # The add_test/set_tests_properties calls for every manifest-claimed target are
 # emitted at configure time into ${CMAKE_BINARY_DIR}/generated/model_targets.cmake.
@@ -2751,14 +2767,18 @@ target_compile_definitions(test_kimi_k3_tokenizer_parity PRIVATE
     LSX_KIMI_K3_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/kimi_k3")
 target_link_libraries(test_kimi_k3_tokenizer_parity PRIVATE lsxcommon Catch2::Catch2WithMain)
 
-# ── Kimi-K3 frozen passport (host-only, no CUDA) ─────────────────────────────
-# The Kimi-K3.1-Pro passport (kimi_moe_pro_constants.h) is pinned by the same
-# constants gate: the sibling variant's geometry is a strict restatement of the
-# K3 tower plus the DSA/indexer block, so one family constants target owns both
-# passports (the Suites() rows for kimi-k3 and kimi-k3.1-pro both name it).
-add_executable(test_kimi_k3_constants test_kimi_k3_constants.cpp
-                                      test_kimi_pro_constants.cpp)
-target_link_libraries(test_kimi_k3_constants PRIVATE lsxcommon Catch2::Catch2WithMain)
+# ── Kimi-K3 / Kimi-K3.1-Pro frozen passports (host-only, no CUDA) ───────────
+# One target per passport: a shared binary made the Pro's row claim a target
+# named after K3 and left the next reader to prove from --list-tests that the
+# Pro cases were really in it (OPEN_TASKS G2a). The geometry is shared; the
+# target identity is not.
+add_executable(test_kimi_k3_constants test_kimi_k3_constants.cpp)
+target_link_libraries(test_kimi_k3_constants PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+add_executable(test_kimi_pro_constants test_kimi_pro_constants.cpp)
+target_link_libraries(test_kimi_pro_constants PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
 
 # (Inkling-2-Small targets are declared together above, in the pending-ingestion
 # block, because no manifest emits them yet.)
@@ -5531,6 +5551,15 @@ add_executable(test_det_selfcheck test_det_selfcheck.cpp)
 target_link_libraries(test_det_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
 add_test(NAME test_det_selfcheck COMMAND test_det_selfcheck)
 
+# ── Extractor golden-corpus regression (host-only, no GPU) ─────────────────
+# Every committed FSI/CODE/DET golden carries raw + expected. Re-running the
+# shared extractors over all of them is the before/after sweep that keeps a
+# heuristic change for one model from silently rewriting another model's verdict.
+lsx_add_test(NAME test_extractor_corpus
+    LINK lsxcommon
+    DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\""
+    LABEL fast)
+
 # ── MCPSelfCheck: host-only criterion/golden/harness unit tests (no GPU) ──
 # The criterion (JSON DOCUMENT equality, not byte equality) is the whole of this
 # gate's contribution, so it is pinned here without weights: key order and
@@ -7416,6 +7445,35 @@ set_tests_properties(test_manifest_source_class_guard PROPERTIES LABELS fast)
 set_tests_properties(test_manifest_source_class_guard PROPERTIES TIMEOUT 120)
 set_tests_properties(test_manifest_source_class_guard PROPERTIES SKIP_RETURN_CODE 4)
 
+# The undeclared source_class SET is a dated baseline, independent of whether a
+# source store is mounted. A new undeclared row fails on clean CI too; declaring
+# a baselined row also fails until the entry is removed. `--verify-source-
+# classes` above remains the data check when the checkpoint is present.
+add_test(NAME test_manifest_source_class_baseline
+         COMMAND "${LSX_PYTHON3}" "${PROJECT_SOURCE_DIR}/tools/gen_model_manifest.py"
+                 --check-source-class-declarations --root "${PROJECT_SOURCE_DIR}")
+set_tests_properties(test_manifest_source_class_baseline PROPERTIES LABELS fast)
+set_tests_properties(test_manifest_source_class_baseline PROPERTIES TIMEOUT 120)
+
+# The source-only half of the store check (a CI job with downloads but no
+# artifact store). Without LSX_SOURCE_ROOT it exits 4, which is a SKIP, not a
+# green run that read nothing.
+add_test(NAME test_manifest_store_source_guard
+         COMMAND "${LSX_PYTHON3}" "${PROJECT_SOURCE_DIR}/tools/gen_model_manifest.py"
+                 --check-store-source --root "${PROJECT_SOURCE_DIR}")
+set_tests_properties(test_manifest_store_source_guard PROPERTIES LABELS fast)
+set_tests_properties(test_manifest_store_source_guard PROPERTIES TIMEOUT 300)
+set_tests_properties(test_manifest_store_source_guard PROPERTIES SKIP_RETURN_CODE 4)
+
+# Mutation proof for the two-direction baseline above.
+add_test(NAME test_source_class_baseline_selftest
+         COMMAND "${LSX_PYTHON3}"
+                 "${PROJECT_SOURCE_DIR}/tools/test_source_class_baseline.py")
+set_tests_properties(test_source_class_baseline_selftest PROPERTIES LABELS fast)
+set_tests_properties(test_source_class_baseline_selftest PROPERTIES TIMEOUT 120)
+set_tests_properties(test_source_class_baseline_selftest PROPERTIES
+                     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/tools")
+
 # ── Cosmos3-Edge source oracle self-test (host-only, label fast) ──────────
 # The oracle is the SOURCE of this family's FSI/CODE/DET goldens, so its
 # arithmetic and its capture framing are instruments the suite must pin: an
@@ -7613,3 +7671,44 @@ target_link_libraries(test_hy_moe_flash_det_selfcheck PRIVATE lsxcommon
 target_compile_definitions(test_hy_moe_flash_det_selfcheck PRIVATE
     "LSX_GATE_MODEL=\"hy4-flash\"" "LSX_GATE_KIND=\"det\""
     "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/det\"")
+
+# ── Global-VRAM probes are serial within one ctest invocation (I2 residual) ──
+# RESOURCE_LOCK excludes other LOCKED tests, but not an unlocked `fast` target
+# that allocates indirectly through lsxcommon. Every test that samples
+# device-global free VRAM with cudaMemGetInfo therefore also carries RUN_SERIAL:
+# CTest then runs it alone in this invocation, while the cross-process lock
+# below covers a second ctest. The labels guard pairs this list with a source
+# scan, so adding a new cudaMemGetInfo probe without adding it here fails.
+set(_lsx_global_vram_probes
+    test_alice_moe_model
+    test_deepseek_moe_loader
+    test_deepseek_moe_pro_loader
+    test_gemma_moe_model
+    test_glm_moe_full_compute
+    test_gpu_perf
+    test_inkling_moe_base_loader
+    test_inkling_moe_loop_loader
+    test_kimi_moe_experts
+    test_kimi_moe_loader
+    test_xing_moe_model)
+foreach(_lsx_probe IN LISTS _lsx_global_vram_probes)
+    if(TEST ${_lsx_probe})
+        set_tests_properties(${_lsx_probe} PROPERTIES RUN_SERIAL TRUE)
+    endif()
+endforeach()
+
+# ── Cross-process GPU exclusivity (OPEN_TASKS G1) ─────────────────────────
+# CTest's RESOURCE_LOCK is per ctest process. Every test here is also linked
+# with lsx_gpu_test_lock, whose process-lifetime lock is requested by the
+# environment below on every test that holds the GPU resource lock. The OS
+# releases it on crash (flock/LockFileEx), so two concurrent ctest invocations
+# cannot share an idle-looking card while one of them corrupts the other's
+# verdicts, and no stale-lock recovery is needed.
+get_property(_lsx_all_tests DIRECTORY PROPERTY TESTS)
+foreach(_lsx_test_name IN LISTS _lsx_all_tests)
+    get_test_property(${_lsx_test_name} RESOURCE_LOCK _lsx_test_locks)
+    if("gpu" IN_LIST _lsx_test_locks)
+        set_property(TEST ${_lsx_test_name} APPEND PROPERTY
+                     ENVIRONMENT "LSX_GPU_TEST_LOCK=1")
+    endif()
+endforeach()

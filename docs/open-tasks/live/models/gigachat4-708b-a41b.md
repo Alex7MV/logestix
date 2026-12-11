@@ -25,8 +25,8 @@ cannot live on the 32 GB card: 61 × top-8 = **488 expert touches per token =
 | tool round-trip | PASS (shared GCML codec; template + tokenizer byte-identical to the 37B) |
 | perf | **3.71 t/s**, TTFT 11 120.85 ms, avg 152.89 W / peak 155.60 W at the canonical 2 048-token protocol; `r3` 3.68 t/s |
 
-**Both reds are the `I3` extractor class, not the model.**
-`docs/open-tasks/live/instruments-and-guards.md` §I3:
+**Both reds were the `I5` extractor class (formerly the first `I3` entry), not the model.**
+`docs/open-tasks/live/instruments-and-guards.md` §I5. The extractor fix landed 2026-12-11; the historical 2/3 measurements stand until the real-weight gates are re-run.
 
 - FSI-02: the model's raw text carries the correct formula, wrapped across two
   lines (`… *Rate_B-` / `Slip_B) …`); `ExtractFsiFormula` selects one line, and
@@ -144,5 +144,21 @@ association and therefore the bound, so it stays a named, unclaimed lever.
 **Not regressed by this work.** SelfCheck on real weights is 2.19× faster
 (764.69 s → 348.73 s of target wall time); that protocol generates a handful of
 tokens per cycle, where the host's advantage is largest. All nine stage verdicts
-are unchanged (`2/3` FSI and `2/3` DET remain the two known `I3` extractor reds
+are unchanged in that historical run (`2/3` FSI and `2/3` DET were the two known `I5` extractor reds
 documented in §G5 above — no new red, no accidental green).
+
+## `I5` extractor mechanism — FIXED 2026-12-11; gate re-run owed
+
+The two extractor mechanisms in §G5 are fixed in the shared harness and pinned
+on synthetic reproductions plus the full committed-raw corpus:
+
+- DET no longer has to take the first uppercase token: a grounded trailing
+  answer line (`BIT_ZERO`) and separator-free repeated answers are extracted;
+  an ungrounded trailing fragment cannot replace the first answer.
+- FSI joins a formula wrapped after an operator across lines, and prefers that
+  continuation over the preamble's `Balance_Alpha=100000000` assignment.
+
+`test_det_selfcheck`, `test_fsi_selfcheck`, `test_extractor_corpus` (392
+assertions over 132 CODE / 132 DET / 131 FSI goldens) pass. The historical
+2/3 FSI and 2/3 DET numbers for this model remain its last real-weight
+measurements; a re-run is owed before the row can be called green.

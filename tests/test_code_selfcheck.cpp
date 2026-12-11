@@ -77,6 +77,22 @@ TEST_CASE("code: regex extraction captures the token including leading escape",
           "no pattern here").empty());
 }
 
+TEST_CASE("code: regex extraction ignores character-class member order",
+          "[code][unit]")
+{
+    // A character class is a SET: [A-F0-9] and [0-9A-F] are the same PCRE
+    // expression. The extractor must locate the answer through an equivalent
+    // anchor and canonicalize the extracted class, not report an empty string
+    // because the model chose the other member order (OPEN_TASKS I1).
+    CHECK(code::ExtractCodeAnswer(code::CodeKind::kRegex, "[0-9A-F]",
+          "\\b[A-F0-9]{4}\\b") == "\\b[0-9A-F]{4}\\b");
+    CHECK(code::ExtractCodeAnswer(code::CodeKind::kRegex, "[0-9A-F]",
+          "```regex\n\\b[A-F0-9]{4}\\b\n```") == "\\b[0-9A-F]{4}\\b");
+    // Reordering one class must not make a DIFFERENT class equivalent.
+    CHECK(code::ExtractCodeAnswer(code::CodeKind::kRegex, "[0-9A-F]",
+          "\\b[A-G0-9]{4}\\b").empty());
+}
+
 TEST_CASE("code: extraction ignores chain-of-thought before </think>",
           "[code][unit]")
 {

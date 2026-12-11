@@ -35,7 +35,7 @@
     "model": [
       "test_kimi_pro_model",
       "test_kimi_k3_tool_framing",
-      "test_kimi_k3_constants"
+      "test_kimi_pro_constants"
     ],
     "kernels": [
       "test_kimi_pro_indexer",
@@ -76,12 +76,9 @@
       "label": "fast",
       "env": []
     },
-    "test_kimi_k3_constants": {
+    "test_kimi_pro_constants": {
       "label": "fast",
-      "env": [],
-      "sources": [
-        "test_kimi_pro_constants.cpp"
-      ]
+      "env": []
     },
     "test_kimi_pro_indexer": {
       "timeout": 300

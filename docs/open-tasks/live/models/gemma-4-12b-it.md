@@ -229,3 +229,15 @@ linked only Catch2 and ODR-used absl's inline `StrJoin` failure path, so it
 LINKED under g++ (`linux-debug`) and failed to link under clang++
 (`linux-release-znver4-aocc`) — the guard had never run on the Release tree.
 It now links `absl::strings absl::log_internal_log_sink_set`.
+
+## Artifact identity (I3) — CLOSED 2026-12-11
+
+The old `304a2760…` manifest digest was evidence about a tree that no longer
+exists. The present tree was re-gated before the identity moved:
+`artifact.fb` SHA-256 `30a65bea7bbfb8152007e3726394b0672dce31d9d4f0c1a454ab173009d7e34d`
+(7024 bytes), tree **12 876 647 718 bytes**. SelfCheck ×3
+`31d7a1672d89ccdc`, CODE 3/3, DET 3/3, MCP 3/3, FSI 2/3 (FSI-02 unchanged, as
+R22 describes). The manifest records those verdicts against the refreshed
+identity and the fingerprint-scoped waiver is removed. `--check-store` now
+also verifies `tree_bytes`, so the next re-conversion cannot leave a stale
+size behind either.

@@ -30,6 +30,44 @@ TEST_CASE("det: token extraction picks the first standalone uppercase token",
           "PARADOX_ANTINOMY");
 }
 
+TEST_CASE("det: a standalone trailing answer line beats a reasoning preamble",
+          "[det][unit]")
+{
+    // GigaChat4-708B DET-03 paraphrases the prompt (so CutPromptEcho has no
+    // verbatim 32-byte anchor), then writes the answer on the final line.
+    const std::string raw =
+        "1. Analyze the request.\n"
+        "Context: DET-Validation-Core-03 // Superposition State Anchor\n"
+        "The expected template is BIT_ZERO, so the answer follows.\n"
+        "BIT_ZERO";
+    CHECK(det::ExtractDetAnswer(det::DetKind::kToken, raw) == "BIT_ZERO");
+
+    // A repeated clean answer on the trailing line is still that answer.
+    CHECK(det::ExtractDetAnswer(det::DetKind::kToken,
+                                "Reason about DET-Validation-Core-03. "
+                                "Expected Template: BIT_ZERO\n"
+                                "BIT_ZERO.BIT_ZERO.") == "BIT_ZERO");
+
+    // A degenerate decode can repeat the answer without separators. The trailing
+    // unit is used only because the same token appeared before the last line.
+    CHECK(det::ExtractDetAnswer(det::DetKind::kToken,
+                                "Context: DET-Validation-Core-02. Expected "
+                                "Template: CATASTROPHIC\n"
+                                "CATASTROPHICCATASTROPHICCATASTROPHIC") ==
+          "CATASTROPHIC");
+
+    // A real token that is itself a repeated string must not be collapsed when
+    // that exact token already appeared before the trailing line.
+    CHECK(det::ExtractDetAnswer(det::DetKind::kToken,
+                                "Context DET. Expected Template: TESTTEST\n"
+                                "TESTTEST") == "TESTTEST");
+
+    // A one-line payload keeps the historical first-token contract.
+    CHECK(det::ExtractDetAnswer(det::DetKind::kToken,
+                                "The answer is PARADOX_ANTINOMY.") ==
+          "PARADOX_ANTINOMY");
+}
+
 TEST_CASE("det: token extraction ignores lowercase and short tokens",
           "[det][unit]")
 {
