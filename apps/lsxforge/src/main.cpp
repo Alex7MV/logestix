@@ -43,6 +43,7 @@
 #include "lsxcommon/beam_moe_convert.h"
 #include "lsxcommon/flint_moe_convert.h"
 #include "lsxcommon/mellum_moe_convert.h"
+#include "lsxcommon/zaya_moe_convert.h"
 #include "lsxcommon/ling_moe_convert.h"
 #include "lsxcommon/minimax_moe_convert.h"
 #include "lsxcommon/minimax_moe_flash_convert.h"
@@ -201,6 +202,9 @@ ABSL_FLAG(bool, flint, false,
 ABSL_FLAG(bool, mellum, false,
           "Mellum2-12B-A2.5B-Thinking (hybrid sliding/full GQA with two rope "
           "tables, routed-only 64-expert MoE) to logestix-mellum-nvfp4");
+ABSL_FLAG(bool, zaya, false,
+          "Zyphra ZAYA1.5-8B-Diffusion (CCA + top-1 MoE, AR mode) to "
+          "logestix-zaya-nvfp4");
 ABSL_FLAG(bool, ling, false,
           "Ling-3.1-flash (63 KDA + 9 gated MLA + 512-expert MoE) conversion "
           "pipeline");
@@ -330,6 +334,7 @@ int main(int argc, char* argv[]) {
     bool ergo = absl::GetFlag(FLAGS_ergo);
     bool flint = absl::GetFlag(FLAGS_flint);
     bool mellum = absl::GetFlag(FLAGS_mellum);
+    bool zaya = absl::GetFlag(FLAGS_zaya);
     bool ling = absl::GetFlag(FLAGS_ling);
     bool beam = absl::GetFlag(FLAGS_beam);
     bool step = absl::GetFlag(FLAGS_step);
@@ -461,6 +466,7 @@ int main(int argc, char* argv[]) {
     flags.ergo = ergo;
     flags.flint = flint;
     flags.mellum = mellum;
+    flags.zaya = zaya;
     flags.ling = ling;
     flags.beam = beam;
     flags.step = step;
@@ -1420,6 +1426,19 @@ int main(int argc, char* argv[]) {
             return finish(1);
         }
         lsxcommon::log::info("mellum conversion complete");
+        return finish(0);
+    }
+
+    case lsxforge::Pipeline::kZaya: {
+        lsxcommon::log::info(
+            "Zyphra ZAYA1.5-8B-Diffusion pipeline (logestix-zaya-nvfp4 layout)");
+        auto st = lsxcommon::zaya::ConvertZayaModel(input_path, output_path);
+        if (!st.ok()) {
+            lsxcommon::log::error(
+                absl::StrFormat("zaya conversion failed: %s", st.ToString()));
+            return finish(1);
+        }
+        lsxcommon::log::info("zaya conversion complete");
         return finish(0);
     }
 

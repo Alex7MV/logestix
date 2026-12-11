@@ -118,6 +118,10 @@ const std::map<std::string, std::string> kUnpackVerdict = {
     {"nemotron_moe_nvfp4_convert.cpp", "transient"},
     {"qwen_moe_exp_load.cpp", "retained-legacy"},
     {"xing_moe_load.cpp", "retained-legacy"},
+    // ZAYA: each ExpertSchema record is unpacked per expert, its three matrices
+    // uploaded into the layer's resident NVFP4 planes, and the batch goes out of
+    // scope — no Arrow-derived payload is retained.
+    {"zaya_moe_load.cpp", "transient"},
     // Kimi-K3: the pinned graph is unpacked, uploaded and freed per layer; the
     // streamed latent/shared plane is read through LoadDenseNvfp4BatchViews
     // (mmap views retained for the session), never through UnpackBatch.

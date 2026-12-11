@@ -70,6 +70,7 @@ enum class Pipeline {
     kInklingLoop,
     kInklingVarloop,
     kMuse,
+    kZaya,
     kGeneric,
     kError,
 };
@@ -133,6 +134,7 @@ struct Flags {
     bool inkling_loop = false;
     bool inkling_varloop = false;
     bool muse = false;
+    bool zaya = false;
     // Explicit opt-in for the historical generic converter. No manifest row
     // declares it, so it must never be reached by omission.
     bool generic = false;

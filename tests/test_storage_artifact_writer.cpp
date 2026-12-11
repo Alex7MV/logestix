@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 
 #if !defined(_WIN32)
@@ -324,8 +325,21 @@ TEST_CASE("a missing chat template source fails rather than shipping a template-
 TEST_CASE("preflight refuses a conversion that cannot fit", "[storage_writer]") {
     TempDir d;
     std::string err;
-    // 1 TiB will not be free anywhere this test can run.
-    CHECK_FALSE(PreflightDisk(d.path(), 1ull << 40, &err));
+    // A request larger than any real filesystem's free space is the only
+    // race-free boundary: parallel ctest runs can change `fs::space` between
+    // two calls, so a computed free-byte/free+1 pair can still flake.
+    std::error_code ec;
+    const auto info = fs::space(d.path(), ec);
+    REQUIRE(!ec);
+    REQUIRE(info.available <= std::numeric_limits<uint64_t>::max());
+    const uint64_t free_bytes = static_cast<uint64_t>(info.available);
+    if (free_bytes == std::numeric_limits<uint64_t>::max()) {
+        SUCCEED("filesystem reports unbounded free space; no over-capacity "
+                "request is representable");
+        return;
+    }
+    CHECK_FALSE(PreflightDisk(d.path(),
+                              std::numeric_limits<uint64_t>::max(), &err));
     CHECK(err.find("free") != std::string::npos);
     // And a tiny request against a real directory succeeds.
     CHECK(PreflightDisk(d.path(), 1, nullptr));

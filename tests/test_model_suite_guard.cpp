@@ -916,6 +916,14 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         // `special: true`, so it never survives decode — the parser scans token
         // IDS and decodes only the JSON span.
         {"ergo-1.0", {"test_ergo_tool_framing"}},
+        // ZAYA has a native ChatML codec (zaya_moe_tool_format.cpp) derived from
+        // the checkpoint's own chat_template.jinja: `<bos>` then
+        // `<|im_start|>{role}\n…<|im_end|>\n` turns, a `<tools>` schema block in
+        // the system turn, `<think>…</think>\n\n` reasoning, and calls as
+        // `<zyphra_tool_call>\n<function=name>\n<parameter=k>\nv\n</parameter>…`.
+        // The host target proves the render byte-for-byte against a jinja
+        // capture and the parse round-trip on the checkpoint's added tokens.
+        {"zaya1.5-8b-diffusion", {"test_zaya_moe_tool_framing"}},
     };
     // Every ingested model must be in the table (a new family must state its
     // verdict), and every named target must be a registered ctest target.

@@ -80,6 +80,7 @@ const char *PipelineLabel(Pipeline p)
     case Pipeline::kErgo: return "ergo";
     case Pipeline::kFlint: return "flint";
     case Pipeline::kMellum: return "mellum";
+    case Pipeline::kZaya: return "zaya";
     case Pipeline::kLing: return "ling";
     case Pipeline::kBeam: return "beam";
     case Pipeline::kStep: return "step";
@@ -142,6 +143,7 @@ PipelineKind PipelineKindOf(Pipeline p)
     case Pipeline::kInklingBase:
     case Pipeline::kInklingLoop:
     case Pipeline::kInklingVarloop:
+    case Pipeline::kZaya:
         return PipelineKind::kMoe;
     default:
         return PipelineKind::kDense;

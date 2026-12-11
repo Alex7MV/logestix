@@ -390,3 +390,21 @@ TEST_CASE("forge cli: --gigachat_omni selects the omni text-tower pipeline",
     CHECK(rb.pipeline == Pipeline::kError);
     CHECK(rb.error.find("--gigachat") != std::string::npos);
 }
+
+TEST_CASE("forge cli: --zaya selects the ZAYA conversion pipeline",
+          "[lsxforge][cli]")
+{
+    Flags f = Base();
+    f.zaya = true;
+    const auto r = ResolvePipeline(f);
+    CHECK(r.error.empty());
+    CHECK(r.pipeline == Pipeline::kZaya);
+
+    Flags both = Base();
+    both.zaya = true;
+    both.mellum = true;
+    const auto rb = ResolvePipeline(both);
+    CHECK(rb.pipeline == Pipeline::kError);
+    CHECK(rb.error.find("--zaya") != std::string::npos);
+    CHECK(rb.error.find("--mellum") != std::string::npos);
+}

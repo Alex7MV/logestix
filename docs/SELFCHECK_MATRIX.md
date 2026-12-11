@@ -141,6 +141,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | **medgemma-2-e4b-it** **`int8-w8a16`** (Orin NX) | PASS (x3, `34e0ac94296b2fdb`) | 3/3 | 3/3 | **2/3** (DET-02) | 3/3 (exact) |
 | **medgemma-2-26b-a4b-it** | PASS (x3, `603e69a5ecf42d05`, framed) | **2/3** (FSI-02) | 3/3 | 3/3 | 3/3 (exact) |
 | **mellum2-12b-a2.5b-thinking** | PASS (x3, `6554bd3ed7f0d227`) | 3/3 | 3/3 | 3/3 | 3/3 |
+| **zaya1.5-8b-diffusion** | PASS (x3, `b6a1dc1b738c5332`, framed) | 3/3 | 3/3 | 3/3 (deterministic=true) | 3/3 (exact) |
 | granite-4.2-30b | PASS | 3/3 | 3/3 | 3/3 | — |
 | ornith-1.5-35b-a3b | PASS | 3/3 | 3/3 | 3/3 | — |
 | phi-4 | PASS (x3, `cf51b9bbd5c913dd`) | 3/3 | 3/3 | 3/3 | 3/3 |

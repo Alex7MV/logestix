@@ -994,6 +994,19 @@ TEST_CASE("perf baseline: ling", "[perf]")
     RunPerfModel(kLing);
 }
 
+// Zyphra/ZAYA1.5-8B-Diffusion (AR text backbone of the hybrid AR+diffusion
+// checkpoint): the canonical 2048-token protocol. Decode is read-bound — 40
+// layers of CCA projections plus one NVFP4 routed expert per token out of a
+// 5821 MiB resident set — so the number is comparable only at the same
+// max_gen/prompt pair as every other row.
+const PerfModel kZaya = {
+    "zaya1.5-8b-diffusion", "The capital of France is", 2048};
+
+TEST_CASE("perf baseline: zaya1.5-8b-diffusion", "[perf]")
+{
+    RunPerfModel(kZaya);
+}
+
 TEST_CASE("perf baseline: mellum2-12b-a2.5b-thinking", "[perf]")
 {
     RunPerfModel(kMellum);

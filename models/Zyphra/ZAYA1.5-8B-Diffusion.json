@@ -1,0 +1,161 @@
+{
+  "model_type": "zaya1.5-8b-diffusion",
+  "display_name": "zaya1.5-8b-diffusion",
+  "family": "zaya",
+  "variant": null,
+  "model_class": "ZayaMoeModel",
+  "model_header": "zaya_moe_model.h",
+  "passport": "libs/lsxcommon/include/lsxcommon/zaya_moe_constants.h",
+  "namespace": "lsxcommon::zaya::frozen",
+  "format_tag": "logestix-zaya-nvfp4",
+  "forge_flag": "--zaya",
+  "tokenizer_kind": 11,
+  "vault": {
+    "org": "Zyphra",
+    "dir": "ZAYA1.5-8B-Diffusion",
+    "env": "LSX_TEST_ZAYA1_5_8B_DIFFUSION_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "resource_lock": "gpu",
+  "profiles": {
+    "nvfp4": {
+      "status": "built",
+      "artifact": {
+        "sha256": "d0dd16814d5b5bc0c4b5d2a8004232fc65046264102f226812d0b3fcb2b5794e",
+        "bytes": 174120,
+        "tree_bytes": 10685343147,
+        "planes": 1323,
+        "store": "Zyphra/ZAYA1.5-8B-Diffusion/nvfp4"
+      },
+      "codecs": [
+        "bf16",
+        "f32",
+        "nvfp4"
+      ],
+      "codec_mask": 35,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 107,
+          "text": "Paris",
+          "logits_hash": "b6a1dc1b738c5332",
+          "date": "2026-12-11"
+        },
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-11"
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-11"
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-11"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-11"
+        }
+      }
+    }
+  },
+  "lifecycle_tu": [
+    "zaya_moe_model.cpp",
+    "zaya_moe_inference.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_zaya_moe_convert"
+    ],
+    "load": [
+      "test_zaya_moe_loader"
+    ],
+    "model": [
+      "test_zaya_moe_model",
+      "test_zaya_moe_tool_framing"
+    ],
+    "kernels": [
+      "test_zaya_moe_kernels"
+    ],
+    "selfcheck": [
+      "test_zaya_moe_selfcheck"
+    ],
+    "fsi": [
+      "test_zaya_moe_fsi_selfcheck"
+    ],
+    "code": [
+      "test_zaya_moe_code_selfcheck"
+    ],
+    "det": [
+      "test_zaya_moe_det_selfcheck"
+    ],
+    "mcp": [
+      "test_zaya_moe_mcp_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_zaya1_5_8b_diffusion"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_zaya1_5_8b_diffusion",
+    "timeout": 7200
+  },
+  "target_overrides": {
+    "test_zaya_moe_kernels": {
+      "timeout": 600,
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_zaya_moe_tool_framing": {
+      "label": "fast",
+      "env": []
+    },
+    "test_zaya_moe_selfcheck": {
+      "timeout": 7200,
+      "form": "selfcheck"
+    },
+    "test_zaya_moe_fsi_selfcheck": {
+      "timeout": 7200,
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_zaya_moe_code_selfcheck": {
+      "timeout": 7200,
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_zaya_moe_det_selfcheck": {
+      "timeout": 7200,
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_zaya_moe_mcp_selfcheck": {
+      "timeout": 1800,
+      "form": "parity",
+      "kind": "mcp"
+    }
+  },
+  "tool_roundtrip": true,
+  "auto_path_determinism": true,
+  "golden_debt": {},
+  "source_class": {
+    "model_type": "zaya",
+    "architectures": "ZayaForCausalLM"
+  },
+  "report": "docs/model-reports/2026-12-11-ZAYA1.5-8B-Diffusion.md",
+  "notes": "AR text backbone only (40 x CCA + top-1 MoE with a 17th skip class); the three diffusion draft tensors are counted, never executed. Routed experts use base + residual NVFP4 planes; dense planes and router BF16.",
+  "selfcheck_max_gen": 320,
+  "selfcheck_bit_exact": false,
+  "selfcheck_frame_prompt": true,
+  "cooperative_cancel": true
+}

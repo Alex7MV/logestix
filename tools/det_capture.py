@@ -136,6 +136,22 @@ OVERRIDES["ergo-1.0"] = {
 # the prompt's Expected Template (template-only mode) framed with the
 # checkpoint's own chat template and thinking disabled (the engine's own
 # generation prefix). Recorded deviation, not a silent one.
+# Zyphra/ZAYA1.5-8B-Diffusion: the AR text backbone of a hybrid AR+diffusion
+# checkpoint. transformers 5.15 ships the native `zaya` pipeline, so the source
+# runs here (no remote code). Two framing facts measured on the checkpoint:
+#   * the template spells `<bos>` LITERALLY and the tokenizer's post-processor
+#     also prepends BOS, so a default encode yields [2, 2, ...]. The engine's
+#     frame emits exactly one `<bos>` added token (its tokenizer bridge has
+#     bos_id=-1), so the capture encodes with add_special_tokens=False.
+#   * `enable_thinking=False` closes the thinking block
+#     (`<|im_start|>assistant\n<think></think>\n\n`), which is the direct-answer
+#     mode the parity gates read a single line from.
+OVERRIDES["zaya1.5-8b-diffusion"] = {
+    "trust_remote_code": False,
+    "enable_thinking": False,
+    "add_special_tokens": False,
+}
+
 OVERRIDES["minimax-m3"] = {
     "template_kwargs": {"thinking_mode": "disabled"},
     "unrunnable": "428B/796 GB BF16 checkpoint: no 32 GB-card execution path "
