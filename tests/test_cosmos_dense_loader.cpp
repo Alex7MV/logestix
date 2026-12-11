@@ -91,6 +91,13 @@ TEST_CASE("cosmos loader uploads every plate and reports the resident bytes",
         CHECK(lw.up.cols == c.hidden_size);
         CHECK(lw.down.rows == c.hidden_size);
         CHECK(lw.down.cols == c.intermediate_size);
+        // Cosmos' GEMV consumes FP16 dense planes. A bf16 tree stores the
+        // checkpoint's BF16 bits; the loader must convert them to F16 instead
+        // of passing a kBF16 handle to a path that reads fp16.
+        CHECK(lw.qkv.dtype == gemv::LxDtype::kF16);
+        CHECK(lw.o.dtype == gemv::LxDtype::kF16);
+        CHECK(lw.up.dtype == gemv::LxDtype::kF16);
+        CHECK(lw.down.dtype == gemv::LxDtype::kF16);
         CHECK(lw.norm_size == c.hidden_size);
         CHECK(lw.d_input_norm != nullptr);
         CHECK(lw.d_post_norm != nullptr);

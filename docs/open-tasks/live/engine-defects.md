@@ -351,39 +351,24 @@ Checked and clean by inspection:
   canonical probe is raw BPE (`selfcheck_frame_prompt: false`), and why the CLI
   path is not the gate.
 
-### A3.14. `test_qwen_dense_fused_linear_attn` fails with `cudaErrorInvalidValue` (2026-12-03)
+### A3.14. `test_qwen_dense_fused_linear_attn` fails with `cudaErrorInvalidValue` (2026-12-03) — **CLOSED 2026-12-11**
 
-`Fused linear-attn full layer matches split reference (seq=1,2)` fails on the
-first geometry it tries (`nk=2 kd=8 nv=2 vd=8`):
+The full-layer synthetic fixture set `linear_num_key_heads`,
+`linear_key_head_dim`, `linear_num_value_heads` and
+`linear_value_head_dim`, but not `AttnGeometry::hidden_size`.
+`RunAttnLinearAttention` reads `H = geo.hidden_size`; the default value is zero,
+so its `H <= 0` guard correctly returned `cudaErrorInvalidValue` before any
+kernel ran. The production guard was right and was not changed.
 
-```
-REQUIRE( RunAttnLinearAttention(nullptr, lw, geo, seq, dx, dout, …) == cudaSuccess )
-with expansion: 1 == 0
-with message:   geom nk=2 kd=8
-```
+- RED reproduced on the RTX 5090: the full-layer case failed `1 == 0` at
+  `geom nk=2 kd=8`; the other two cases passed (37 469 / 37 470 assertions).
+- Fix: the fixture sets `geo.hidden_size = H`, matching the buffers it
+  allocates and the `H = nk * kd` documented in the same lambda.
+- GREEN: 3/3 cases pass. This is a fixture repair, not a kernel change; the
+  real-weight row was already green.
 
-Two facts narrow it, and both are measured rather than argued:
-
-1. **`RunAttnLinearAttention` is byte-identical to `main`** — its body diffs clean
-   against `git show main:libs/lsxcommon/src/lsx_attn_inference.cu`, and the whole
-   file's diff against `main` is additions only (`RunAttnEmbedBf16`, added for the
-   qwen dense arena fix in this same branch). So the failing call is not new code.
-2. **The target had no build rule until 2026-12-03.** `ffd26907` removed the
-   `foreach(...) lsx_add_cuda_test(...)` block along with 1777 lines of hand-written
-   registration, leaving the manifest to emit `add_test` for a target nothing built:
-   ctest reported `Not Run` and no one saw this case execute. It was restored with
-   `NO_TEST` while finalizing the `qwen3.5-9b` row, which is how the failure became
-   visible at all.
-
-The refusal is one of the early guards. `lw.loaded` is set by the test, and the
-geometry passes the `nk/kd/nv/vd` bounds, so the interesting candidates are
-`ProjCols(lw.qkv, lw.qkv_bf16) <= 0` (the test fills `lw.qkv` through `FillNvfp4`)
-and the `seq > 1 && !lw.qkv.d_packed` branch that routes a stored encoding away
-from the fused path. **Next step:** print the guard that fired (or assert on
-`ProjCols` in the test) and decide which side is wrong — a test whose fixture does
-not satisfy the kernel's precondition, or a guard that rejects a shape the fused
-kernel can handle. Not fixed here: the row's real-weight gates are green and this
-is a synthetic-fixture defect in a target that only just started running.
+The target's missing build rule is the separate infrastructure item, now
+covered by `test_ctest_build_rules`.
 
 ## `A3.15` test_gemma_moe_model — synthetic fixture vs the frozen geometry
 

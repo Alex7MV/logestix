@@ -4,7 +4,7 @@ Model: `ibm-granite/granite-switch-4.1-8b` (40 decoder layers + 2 switch-cache s
 dense + two embedded aLoRA adapters). Report:
 `docs/model-reports/2026-12-04-Granite-Switch-4.1-8B-orin-int8-w8a16.md`.
 
-## R27 — the granite-switch converter stages the whole checkpoint in host RAM
+## R27 — the granite-switch converter staged the whole checkpoint in host RAM (implementation CLOSED 2026-12-11; Orin validation open)
 
 **Measured 2026-12-04** on a Jetson Orin NX 16 GB, converting the 16.3 GiB source to
 `int8-w8a16`: **peak RSS 8.86 GiB**, with 5.0 GiB still available, and
@@ -18,20 +18,37 @@ the exact shape that SIGKILLed the Qwen3.5-9B conversion on the same board on 20
 (exit 137 while building `global.arrow`, Arrow pool at 4.07 GiB), which was fixed there
 by a pre-pass inventory plus a per-layer flush and `PinnedSchema::MakeBatchDraining`.
 
-**Why it is not fixed here**: this run survived (8.86 GiB peak, the tree is 8.7 GB on
-disk), so the defect did not block this ingestion. It is a real ceiling on this class of
-host, not a theoretical one: an 8B model that needs 8.86 GiB to convert has no headroom on
-a 16 GB board, and the 30B sibling certainly cannot be converted here at all.
+**Implementation CLOSED 2026-12-11; Orin validation remains.** The converter
+now has the Qwen/Gemma shape:
 
-**Fix shape**: port the qwen fix to this converter — a pre-pass over
-`scan_directory()` to count the tensors per group, `maybe_flush(layer)` called as each
-group completes (order-independent, so it does not depend on tensor or shard order), and a
-draining batch builder. `QwenConversionStats{peak_staged_host_bytes, layers_flushed}` is
-the reporting pattern, and two `convert`-labelled tests there pin the peak at
-"globals + 2 layers".
+- a pre-pass counts the expected source tensors per layer and for globals;
+- `note_progress()` runs after every tensor and `maybe_flush()` writes a layer
+  the moment its last tensor has arrived;
+- adapter trimming moved inside that per-layer flush, so it no longer forces a
+  whole-model staging pass;
+- raw records use `PinnedSchema::MakeBatchDraining`, and the large NVFP4/int8
+  planes are written one layer at a time;
+- `GraniteSwitchConversionStats` reports the measured staging peak and flush
+  count, so the memory behaviour is testable without a 16 GB board.
 
-**Owner decision needed**: whether to port it now, or leave it recorded until the 30B
-sibling is next touched.
+TDD evidence: the new synthetic test failed to compile before the stats API
+existed, then passed after the rewrite. It observes **533 632 B peak** against
+**747 712 B** of source payload and **2 layer flushes**. The converter, loader
+and model binaries all pass on the RTX 5090.
+
+A real 8B int8 conversion was then run on the 5090 with the release `lsxforge`:
+
+| measurement | value |
+|---|---|
+| wall / user / sys | 3:33 / 201.70 s / 7.91 s |
+| peak RSS | **1 897 004 KiB (1.81 GiB)** |
+| output | 9 239 717 539 B, 83 arrow planes |
+| load/selfcheck on the 5090 | PASS ×3 bit-exact, `7f32a5a49be7f42c`, top-1 12366 `Paris` |
+
+That 5090 number is not a substitute for the Orin measurement (different memory
+architecture and page-cache behaviour). What remains is to re-run the
+conversion on the Orin NX and confirm the original `NvMapMemAllocInternalTagged
+error 12` no longer appears; the structural whole-model staging defect is gone.
 
 ## Not open, recorded here for the reader
 

@@ -45,7 +45,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - geometry: `libs/lsxcommon/include/lsxcommon/cosmos_dense_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--cosmos`
 - tokenizer kind 9
-- store `nvidia/Cosmos3-Edge` (env `LSX_TEST_COSMOS_EDGE_ROOT`); `bf16` (preferred) — built for `nvidia:sm_87`, codecs bf16, sha256 `abbcdd397e67…`, selfcheck pass; `nvfp4` — built for `nvidia:sm_120`, codecs bf16|nvfp4, sha256 `214cabcccdb5…`, selfcheck fail; `int8-w8a16` — built for `nvidia:sm_120`, codecs bf16|int8, sha256 `421e77aee418…`, selfcheck debt
+- store `nvidia/Cosmos3-Edge` (env `LSX_TEST_COSMOS_EDGE_ROOT`); `bf16` (preferred) — built for `nvidia:sm_87`, codecs bf16, sha256 `98ab03566cdc…`, selfcheck pass; `nvfp4` — built for `nvidia:sm_120`, codecs bf16|nvfp4, sha256 `214cabcccdb5…`, selfcheck fail; `int8-w8a16` — built for `nvidia:sm_120`, codecs bf16|int8, sha256 `421e77aee418…`, selfcheck debt
 - lifecycle TUs: `cosmos_dense_model.cpp`, `cosmos_dense_inference.cu`
 - gates: selfcheck: yes; fsi: debt; code: debt; det: debt; mcp: yes
 - perf: 29.39 t/s (r3, 2026-11-29)

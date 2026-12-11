@@ -10,6 +10,29 @@ The row is green where the SOURCE let it be green: Paris SelfCheck ×3 bit-exact
 NX 16 GB (5.25 t/s auto / 5.26 t/s bit-exact, ttft ≈ 966 ms). Three gaps
 remain, and none of them is a kernel question.
 
+## R30 — the bf16 loader passed BF16 bits to an FP16 GEMV (CLOSED 2026-12-11)
+
+The `int8-w8a16` work changed `UploadPlanes` to use the shared
+`AppendStoredPlaneJobs` for every stored encoding. That helper correctly keeps
+BF16 on families whose GEMV consumes BF16, but Cosmos' dense contract is FP16.
+The BF16 tree therefore loaded with `kBF16` handles and produced newline garbage
+on the RTX 5090 (`selfcheck_passed=false`, `fd0c328012642bfb`). The same wrong
+dtype also hit the embedding and untied head.
+
+- Root cause: `AppendStoredPlaneJobs` is not encoding-neutral for this family.
+- Fix: Cosmos calls it only for an `I8` record (the one encoding it can pair
+  with scales) and keeps the BF16→FP16 conversion for the 16-bit profile.
+- TDD: `test_cosmos_dense_loader` first failed 11 dtype assertions (embed,
+  head, and four projections × two layers); after the fix all pass.
+- Real-weight verification on the present bf16 tree: SelfCheck ×3 bit-exact,
+  `The capital of France is Paris.`, top-1 1784,
+  `logits_hash=4ad91a97d085dfd9` — the hash the 2026-11-29 report recorded on
+  the 5090. The sm_87 gate remains `5a15463afa4eef20`.
+
+This also closed the Cosmos artifact-identity waiver: the present tree is now
+verified. `artifact.fb` is `98ab03566cdc…`, 4408 bytes, tree 3 916 596 527
+bytes, and `tools/store_drift.json` no longer carries the entry.
+
 ## R23 — FSI/CODE/DET goldens cannot be captured from this source
 
 `golden_debt.{fsi,code,det}` in the manifest. **Measured, not assumed:** the

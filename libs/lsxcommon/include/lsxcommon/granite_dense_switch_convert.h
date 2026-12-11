@@ -73,9 +73,21 @@ arrow::Status WriteGraniteSwitchModelIndex(
 //     table), and no residual plane is written — 8 bits do not need one.
 //   * kBf16 — rejected here: this family has no bf16 artifact contract, and
 //     `DeclaredPlanes` refuses it for the pipeline before any work starts.
+//
+// Conversion-time staging, measured rather than estimated. The 8B int8
+// conversion peaks at 8.86 GiB when every layer is accumulated; that is the
+// shape that turns a 16 GB unified-memory board into an OOM/SIGKILL lottery.
+// Reporting the peak and the number of layer groups released makes a future
+// regression observable in a synthetic test, without needing the board.
+struct GraniteSwitchConversionStats {
+    int64_t peak_staged_host_bytes = 0;
+    int layers_flushed = 0;
+};
+
 arrow::Status ConvertGraniteSwitchModel(
     const std::string &input_path, const std::string &output_root,
-    lsxcommon::CodecProfile profile = lsxcommon::CodecProfile::kDefault);
+    lsxcommon::CodecProfile profile = lsxcommon::CodecProfile::kDefault,
+    GraniteSwitchConversionStats *stats = nullptr);
 
 } // namespace granite_switch
 } // namespace lsxcommon

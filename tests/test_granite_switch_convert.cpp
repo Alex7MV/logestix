@@ -609,3 +609,39 @@ TEST_CASE("granite-switch residual plane halves the 4-bit reconstruction error",
     }
     remove_all(tmp);
 }
+
+TEST_CASE("granite-switch conversion releases each layer as it completes",
+          "[granite_switch][convert][memory]")
+{
+    using namespace std::filesystem;
+    auto tmp = temp_directory_path() / "granite_switch_layer_flush";
+    remove_all(tmp);
+    create_directories(tmp);
+
+    const auto source = gswtest::BuildModel();
+    int64_t source_bytes = 0;
+    for (const auto &t : source) source_bytes += t.data.size();
+    gswtest::WriteSafetensors(tmp, "model.safetensors", source);
+    gswtest::WriteConfig(tmp);
+    copy_file(TOKENIZER_TEST_DATA_DIR "/synthetic_tok.json",
+              tmp / "tokenizer.json");
+
+    GraniteSwitchConversionStats stats;
+    REQUIRE(ConvertGraniteSwitchModel(tmp.string(), tmp.string(),
+                                      lsxcommon::CodecProfile::kInt8W8A16,
+                                      &stats)
+                .ok());
+
+    INFO("peak staged " << stats.peak_staged_host_bytes
+                        << " B of source payload " << source_bytes
+                        << " B; layers flushed " << stats.layers_flushed);
+    CHECK(stats.layers_flushed == 2);
+    CHECK(stats.peak_staged_host_bytes > 0);
+    CHECK(stats.peak_staged_host_bytes < source_bytes);
+    CHECK(exists(tmp / "pinned" / "layer_0.arrow"));
+    CHECK(exists(tmp / "pinned" / "layer_1.arrow"));
+    CHECK(exists(tmp / "pinned" / "layer_0_adapters.arrow"));
+    CHECK(exists(tmp / "pinned" / "layer_1_adapters.arrow"));
+
+    remove_all(tmp);
+}

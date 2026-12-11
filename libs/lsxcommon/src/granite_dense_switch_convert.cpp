@@ -559,7 +559,8 @@ bool AllZeroBf16(const std::vector<uint8_t> &data)
 
 arrow::Status ConvertGraniteSwitchModel(const std::string &input_path,
                                         const std::string &output_root,
-                                        lsxcommon::CodecProfile profile)
+                                        lsxcommon::CodecProfile profile,
+                                        GraniteSwitchConversionStats *stats)
 {
     namespace fs = std::filesystem;
     // ONE branch for the weight encoding (design §2.6). The two encodings differ
@@ -599,12 +600,21 @@ arrow::Status ConvertGraniteSwitchModel(const std::string &input_path,
     int max_layer = -1;
     std::vector<std::string> present;
     absl::flat_hash_set<int> present_layers;
+    // Pre-pass inventory: how many source tensors each write group must see
+    // before it is complete. This is the ordering-independent completion
+    // signal that lets the conversion write a layer and release it.
+    absl::btree_map<int, int> expected_per_layer;
+    int expected_global = 0;
     for (auto &shard : model.shards) {
         for (auto &t : shard.tensors) {
             auto p = classify_granite_switch_tensor(t.name);
             if (p.kind == K2::Unknown)
                 return arrow::Status::Invalid("unclassified tensor: ", t.name);
             present.push_back(t.name);
+            if (p.kind != K2::SwitchLut) {
+                if (p.layer < 0) ++expected_global;
+                else ++expected_per_layer[p.layer];
+            }
             if (p.layer >= 0) {
                 max_layer = std::max(max_layer, p.layer);
                 present_layers.insert(p.layer);
@@ -655,7 +665,6 @@ arrow::Status ConvertGraniteSwitchModel(const std::string &input_path,
 
     absl::btree_map<int, std::vector<DenseNvfp4Record>> nv_by_layer;
     absl::btree_map<int, std::vector<TensorRecord>> raw_by_layer;
-    absl::btree_map<int, std::vector<TensorRecord>> adapter_by_layer;
     std::vector<DenseNvfp4Record> global_nv;
     std::vector<TensorRecord> global_raw;
 
@@ -688,128 +697,58 @@ arrow::Status ConvertGraniteSwitchModel(const std::string &input_path,
         }
     }
 
-    int64_t total_pinned = 0;
-    for (auto &shard : model.shards) {
-        for (auto &t : shard.tensors) {
-            auto p = classify_granite_switch_tensor(t.name);
-            if (p.kind == K2::SwitchLut) continue; // verified, not stored
-            auto data = ReadTensorData(input_path, shard, t);
-            if (data.empty())
-                return arrow::Status::IOError("failed to read ", t.name);
+absl::btree_map<int, int> seen_per_layer;
+    int seen_global = 0;
+    int64_t peak_staged = 0;
+    int layers_flushed = 0;
 
-            if (p.kind == K2::Embed) {
-                // The tied embedding is also the LM head and the gather table.
-                // Under `int8-w8a16` it stays the checkpoint's own BF16 plane:
-                // per-channel int8 on a gather buys no bytes worth having (one
-                // row is read per token) and the logits projection then reads a
-                // plain dense table. Under nvfp4 it is packed, as it always was.
-                if (int8_weights) {
-                    global_raw.push_back(
-                        {t.name, t.dtype, t.shape, std::move(data)});
-                    ++total_pinned;
-                    continue;
-                }
-                DenseNvfp4Record r;
-                r.name = t.name;
-                r.shape = t.shape;
-                r.dtype = t.dtype;
-                if (!gpu::quantize_tensor_gpu(data.data(), t.numel(), t.dtype,
-                                              nullptr, t.shape, {}, r.packed,
-                                              r.scales, r.global_scale))
-                    return arrow::Status::IOError("embed quantize failed");
-                global_nv.push_back(std::move(r));
-                ++total_pinned;
-                continue;
-            }
-            if (p.kind == K2::FinalNorm || p.kind == K2::SwitchCodebook) {
-                global_raw.push_back(
-                    {t.name, t.dtype, t.shape, std::move(data)});
-                ++total_pinned;
-                continue;
-            }
-            if (p.kind == K2::InputNorm || p.kind == K2::PostNorm) {
-                raw_by_layer[p.layer].push_back(
-                    {t.name, t.dtype, t.shape, std::move(data)});
-                ++total_pinned;
-                continue;
-            }
-            if (p.kind == K2::AttnQkvLoraA || p.kind == K2::AttnQkvLoraB ||
-                p.kind == K2::AttnOLoraA || p.kind == K2::AttnOLoraB ||
-                p.kind == K2::MlpGateUpLoraA || p.kind == K2::MlpGateUpLoraB ||
-                p.kind == K2::MlpDownLoraA || p.kind == K2::MlpDownLoraB) {
-                raw_by_layer[p.layer].push_back(
-                    {t.name + ".__stack", t.dtype, t.shape, std::move(data)});
-                ++total_pinned;
-                continue;
-            }
-            if (int8_weights && granite_switch_tensor_is_nvfp4(p.kind)) {
-                // `int8-w8a16`: I8 codes + one F32 scale per output row, as a
-                // sibling record in the same PinnedSchema file (the arithmetic is
-                // lsxcommon/int8_quant.h). No residual plane: the residual exists
-                // to recover 4-bit body error, and 8-bit codes do not need it.
-                TensorRecord r;
-                r.name = NvName(t.name);
-                r.dtype = "I8";
-                r.shape = t.shape;
-                std::vector<uint8_t> scale_bytes;
-                if (!int8q::QuantizeWeightToPlane(data.data(), t.numel(),
-                                                 t.dtype, t.shape, r.data,
-                                                 scale_bytes))
-                    return arrow::Status::IOError(
-                        "int8 quantisation failed for ", t.name);
-                TensorRecord srec;
-                srec.name = r.name + ".scale";
-                srec.dtype = "F32";
-                srec.shape = {t.shape[0]};
-                srec.data = std::move(scale_bytes);
-                raw_by_layer[p.layer].push_back(std::move(r));
-                raw_by_layer[p.layer].push_back(std::move(srec));
-                // The codes and their scale are one logical tensor: the record
-                // count must not claim one plane where the tree holds a pair.
-                total_pinned += 2;
-                continue;
-            }
-            DenseNvfp4Record r;
-            r.name = NvName(t.name);
-            r.shape = t.shape;
-            r.dtype = t.dtype;
-            if (!gpu::quantize_tensor_gpu(data.data(), t.numel(), t.dtype,
-                                          nullptr, t.shape, {}, r.packed,
-                                          r.scales, r.global_scale))
-                return arrow::Status::IOError("quantize failed: ", t.name);
-            const bool want_residual = nvfp4_weights &&
-                                       kResidualPlane != ResidualPlane::kNone &&
-                                       ResidualCovers(p.kind);
-            if (want_residual) {
-                // Second plane: w - dequant(base), decoded as one more GEMV with
-                // acc=true (~8 effective bits for 2x the bytes, no new codec).
-                // Measured motivation (2026-11-07): the 8B's FSI-01 forks on a
-                // template field the 4-bit body cannot hold — source margin
-                // +6.9 logits, converted -1.3, at a healthy relL2 0.094-0.095.
-                std::vector<uint8_t> rp, rs;
-                float rgs = 1.0f;
-                if (!gpu::quantize_residual_tensor_gpu(
-                        data.data(), t.numel(), t.dtype, t.shape, r.packed,
-                        r.scales, r.global_scale, rp, rs, rgs))
-                    return arrow::Status::IOError(
-                        "residual quantize failed: ", t.name);
-                DenseNvfp4Record rr;
-                rr.name = r.name + ".res";
-                rr.shape = t.shape;
-                rr.dtype = t.dtype;
-                rr.packed = std::move(rp);
-                rr.scales = std::move(rs);
-                rr.global_scale = rgs;
-                nv_by_layer[p.layer].push_back(std::move(rr));
-                total_pinned += 3;
-            }
-            nv_by_layer[p.layer].push_back(std::move(r));
-            ++total_pinned;
-        }
-    }
+    auto staged_size = [](const std::vector<TensorRecord> &recs) {
+        int64_t b = 0;
+        for (const auto &r : recs) b += static_cast<int64_t>(r.data.size());
+        return b;
+    };
+    auto staged_nv_size = [](const std::vector<DenseNvfp4Record> &recs) {
+        int64_t b = 0;
+        for (const auto &r : recs)
+            b += static_cast<int64_t>(r.packed.size() + r.scales.size());
+        return b;
+    };
+    auto note_peak = [&]() {
+        int64_t b = staged_size(global_raw) + staged_nv_size(global_nv);
+        for (const auto &kv : raw_by_layer) b += staged_size(kv.second);
+        for (const auto &kv : nv_by_layer) b += staged_nv_size(kv.second);
+        if (b > peak_staged) peak_staged = b;
+    };
 
-    // Trim the stacked LoRA tensors into per-adapter records.
-    for (auto &[layer, raw] : raw_by_layer) {
+    auto write_raw = [](const fs::path &dir, const std::string &fname,
+                        std::vector<TensorRecord> *recs) -> arrow::Status {
+        if (recs->empty()) return arrow::Status::OK();
+        auto batch = PinnedSchema::MakeBatchDraining(recs);
+        if (!batch.ok()) return batch.status();
+        ARROW_RETURN_NOT_OK(
+            WriteRecordBatchToFile(*batch, dir / fname));
+        recs->clear();
+        recs->shrink_to_fit();
+        return arrow::Status::OK();
+    };
+    auto write_nv = [](const fs::path &dir, const std::string &fname,
+                       std::vector<DenseNvfp4Record> *recs) -> arrow::Status {
+        if (recs->empty()) return arrow::Status::OK();
+        auto batch = DenseNvfp4Schema::MakeBatch(*recs);
+        if (!batch.ok()) return batch.status();
+        ARROW_RETURN_NOT_OK(
+            WriteRecordBatchToFile(*batch, dir / fname));
+        recs->clear();
+        recs->shrink_to_fit();
+        return arrow::Status::OK();
+    };
+
+    // Trim one completed layer's stacked LoRA tensors into its adapter records.
+    // This used to run after the whole checkpoint had been read, which forced
+    // every layer to stay resident. It is pure per-layer work.
+    auto trim_adapters = [&](std::vector<TensorRecord> &raw,
+                             std::vector<TensorRecord> *adapters)
+        -> arrow::Status {
         std::vector<TensorRecord> kept;
         absl::btree_map<std::string, const TensorRecord *> stacked;
         for (auto &r : raw) {
@@ -820,7 +759,7 @@ arrow::Status ConvertGraniteSwitchModel(const std::string &input_path,
                 stacked.emplace(
                     r.name.substr(0, r.name.size() - kStackSuffixLen), &r);
             else
-                kept.push_back(r); // norms
+                kept.push_back(std::move(r)); // norms
         }
         for (auto &kv : stacked) {
             const TensorRecord &src = *kv.second;
@@ -863,38 +802,221 @@ arrow::Status ConvertGraniteSwitchModel(const std::string &input_path,
                 out.shape = is_a ? std::vector<int64_t>{rank, dim}
                                  : std::vector<int64_t>{dim, rank};
                 out.data = std::move(block);
-                adapter_by_layer[layer].push_back(std::move(out));
+                adapters->push_back(std::move(out));
             }
         }
         raw.swap(kept);
+        return arrow::Status::OK();
+    };
+
+    auto flush_globals = [&]() -> arrow::Status {
+        ARROW_RETURN_NOT_OK(
+            write_raw(pinned_dir, "global.arrow", &global_raw));
+        return write_nv(pinned_dir, "global_nvfp4.arrow", &global_nv);
+    };
+
+    auto flush_layer = [&](int layer) -> arrow::Status {
+        auto raw_it = raw_by_layer.find(layer);
+        auto nv_it = nv_by_layer.find(layer);
+        if ((raw_it == raw_by_layer.end() || raw_it->second.empty()) &&
+            (nv_it == nv_by_layer.end() || nv_it->second.empty()))
+            return arrow::Status::OK();
+
+        std::vector<TensorRecord> adapters;
+        if (raw_it != raw_by_layer.end())
+            ARROW_RETURN_NOT_OK(trim_adapters(raw_it->second, &adapters));
+        // Count the just-produced adapter records too, before anything drains.
+        int64_t b = staged_size(global_raw) + staged_nv_size(global_nv) +
+                    staged_size(adapters);
+        for (const auto &kv : raw_by_layer) b += staged_size(kv.second);
+        for (const auto &kv : nv_by_layer) b += staged_nv_size(kv.second);
+        if (b > peak_staged) peak_staged = b;
+
+        if (nv_it != nv_by_layer.end())
+            ARROW_RETURN_NOT_OK(write_nv(
+                pinned_dir, absl::StrCat("layer_", layer, "_nvfp4.arrow"),
+                &nv_it->second));
+        if (raw_it != raw_by_layer.end())
+            ARROW_RETURN_NOT_OK(write_raw(
+                pinned_dir, absl::StrCat("layer_", layer, ".arrow"),
+                &raw_it->second));
+        ARROW_RETURN_NOT_OK(write_raw(
+            pinned_dir, absl::StrCat("layer_", layer, "_adapters.arrow"),
+            &adapters));
+        nv_by_layer.erase(layer);
+        raw_by_layer.erase(layer);
+        ++layers_flushed;
+        return arrow::Status::OK();
+    };
+
+    auto maybe_flush = [&](int layer) -> arrow::Status {
+        if (layer < 0) {
+            if (seen_global == expected_global) return flush_globals();
+            return arrow::Status::OK();
+        }
+        const auto it = expected_per_layer.find(layer);
+        if (it == expected_per_layer.end() ||
+            seen_per_layer[layer] < it->second)
+            return arrow::Status::OK();
+        return flush_layer(layer);
+    };
+
+    auto note_progress = [&](int layer) -> arrow::Status {
+        if (layer < 0) ++seen_global;
+        else ++seen_per_layer[layer];
+        note_peak();
+        return maybe_flush(layer);
+    };
+
+    int64_t total_pinned = 0;
+    for (auto &shard : model.shards) {
+        for (auto &t : shard.tensors) {
+            auto p = classify_granite_switch_tensor(t.name);
+            if (p.kind == K2::SwitchLut) continue; // verified, not stored
+            auto data = ReadTensorData(input_path, shard, t);
+            if (data.empty())
+                return arrow::Status::IOError("failed to read ", t.name);
+
+            if (p.kind == K2::Embed) {
+                // The tied embedding is also the LM head and the gather table.
+                // Under `int8-w8a16` it stays the checkpoint's own BF16 plane:
+                // per-channel int8 on a gather buys no bytes worth having (one
+                // row is read per token) and the logits projection then reads a
+                // plain dense table. Under nvfp4 it is packed, as it always was.
+                if (int8_weights) {
+                    global_raw.push_back(
+                        {t.name, t.dtype, t.shape, std::move(data)});
+                    ++total_pinned;
+                    ARROW_RETURN_NOT_OK(note_progress(p.layer));
+                    continue;
+                }
+                DenseNvfp4Record r;
+                r.name = t.name;
+                r.shape = t.shape;
+                r.dtype = t.dtype;
+                if (!gpu::quantize_tensor_gpu(data.data(), t.numel(), t.dtype,
+                                              nullptr, t.shape, {}, r.packed,
+                                              r.scales, r.global_scale))
+                    return arrow::Status::IOError("embed quantize failed");
+                global_nv.push_back(std::move(r));
+                ++total_pinned;
+                ARROW_RETURN_NOT_OK(note_progress(p.layer));
+                continue;
+            }
+            if (p.kind == K2::FinalNorm || p.kind == K2::SwitchCodebook) {
+                global_raw.push_back(
+                    {t.name, t.dtype, t.shape, std::move(data)});
+                ++total_pinned;
+                ARROW_RETURN_NOT_OK(note_progress(p.layer));
+                continue;
+            }
+            if (p.kind == K2::InputNorm || p.kind == K2::PostNorm) {
+                raw_by_layer[p.layer].push_back(
+                    {t.name, t.dtype, t.shape, std::move(data)});
+                ++total_pinned;
+                ARROW_RETURN_NOT_OK(note_progress(p.layer));
+                continue;
+            }
+            if (p.kind == K2::AttnQkvLoraA || p.kind == K2::AttnQkvLoraB ||
+                p.kind == K2::AttnOLoraA || p.kind == K2::AttnOLoraB ||
+                p.kind == K2::MlpGateUpLoraA || p.kind == K2::MlpGateUpLoraB ||
+                p.kind == K2::MlpDownLoraA || p.kind == K2::MlpDownLoraB) {
+                raw_by_layer[p.layer].push_back(
+                    {t.name + ".__stack", t.dtype, t.shape, std::move(data)});
+                ++total_pinned;
+                ARROW_RETURN_NOT_OK(note_progress(p.layer));
+                continue;
+            }
+            if (int8_weights && granite_switch_tensor_is_nvfp4(p.kind)) {
+                // `int8-w8a16`: I8 codes + one F32 scale per output row, as a
+                // sibling record in the same PinnedSchema file (the arithmetic is
+                // lsxcommon/int8_quant.h). No residual plane: the residual exists
+                // to recover 4-bit body error, and 8-bit codes do not need it.
+                TensorRecord r;
+                r.name = NvName(t.name);
+                r.dtype = "I8";
+                r.shape = t.shape;
+                std::vector<uint8_t> scale_bytes;
+                if (!int8q::QuantizeWeightToPlane(data.data(), t.numel(),
+                                                 t.dtype, t.shape, r.data,
+                                                 scale_bytes))
+                    return arrow::Status::IOError(
+                        "int8 quantisation failed for ", t.name);
+                TensorRecord srec;
+                srec.name = r.name + ".scale";
+                srec.dtype = "F32";
+                srec.shape = {t.shape[0]};
+                srec.data = std::move(scale_bytes);
+                raw_by_layer[p.layer].push_back(std::move(r));
+                raw_by_layer[p.layer].push_back(std::move(srec));
+                // The codes and their scale are one logical tensor: the record
+                // count must not claim one plane where the tree holds a pair.
+                total_pinned += 2;
+                ARROW_RETURN_NOT_OK(note_progress(p.layer));
+                continue;
+            }
+            DenseNvfp4Record r;
+            r.name = NvName(t.name);
+            r.shape = t.shape;
+            r.dtype = t.dtype;
+            if (!gpu::quantize_tensor_gpu(data.data(), t.numel(), t.dtype,
+                                          nullptr, t.shape, {}, r.packed,
+                                          r.scales, r.global_scale))
+                return arrow::Status::IOError("quantize failed: ", t.name);
+            const bool want_residual = nvfp4_weights &&
+                                       kResidualPlane != ResidualPlane::kNone &&
+                                       ResidualCovers(p.kind);
+            if (want_residual) {
+                // Second plane: w - dequant(base), decoded as one more GEMV with
+                // acc=true (~8 effective bits for 2x the bytes, no new codec).
+                // Measured motivation (2026-11-07): the 8B's FSI-01 forks on a
+                // template field the 4-bit body cannot hold — source margin
+                // +6.9 logits, converted -1.3, at a healthy relL2 0.094-0.095.
+                std::vector<uint8_t> rp, rs;
+                float rgs = 1.0f;
+                if (!gpu::quantize_residual_tensor_gpu(
+                        data.data(), t.numel(), t.dtype, t.shape, r.packed,
+                        r.scales, r.global_scale, rp, rs, rgs))
+                    return arrow::Status::IOError(
+                        "residual quantize failed: ", t.name);
+                DenseNvfp4Record rr;
+                rr.name = r.name + ".res";
+                rr.shape = t.shape;
+                rr.dtype = t.dtype;
+                rr.packed = std::move(rp);
+                rr.scales = std::move(rs);
+                rr.global_scale = rgs;
+                nv_by_layer[p.layer].push_back(std::move(rr));
+                total_pinned += 3;
+            }
+            nv_by_layer[p.layer].push_back(std::move(r));
+            ++total_pinned;
+            ARROW_RETURN_NOT_OK(note_progress(p.layer));
+        }
     }
 
-    auto write_raw = [](const fs::path &dir, const std::string &fname,
-                        std::vector<TensorRecord> &recs) -> arrow::Status {
-        if (recs.empty()) return arrow::Status::OK();
-        auto batch = PinnedSchema::MakeBatch(recs);
-        if (!batch.ok()) return batch.status();
-        return WriteRecordBatchToFile(*batch, dir / fname);
-    };
-    auto write_nv = [](const fs::path &dir, const std::string &fname,
-                       std::vector<DenseNvfp4Record> &recs) -> arrow::Status {
-        if (recs.empty()) return arrow::Status::OK();
-        auto batch = DenseNvfp4Schema::MakeBatch(recs);
-        if (!batch.ok()) return batch.status();
-        return WriteRecordBatchToFile(*batch, dir / fname);
-    };
+    // Every expected group should already have been released by `maybe_flush`.
+    // What follows is the safety net for a group the pre-pass did not
+    // anticipate (a classifier result that depends on a sibling): write it and
+    // count it rather than silently shipping an incomplete tree.
+    if (!global_raw.empty() || !global_nv.empty())
+        ARROW_RETURN_NOT_OK(flush_globals());
+    std::vector<int> pending_layers;
+    for (const auto &kv : nv_by_layer)
+        if (!kv.second.empty()) pending_layers.push_back(kv.first);
+    for (const auto &kv : raw_by_layer)
+        if (!kv.second.empty()) pending_layers.push_back(kv.first);
+    std::sort(pending_layers.begin(), pending_layers.end());
+    pending_layers.erase(
+        std::unique(pending_layers.begin(), pending_layers.end()),
+        pending_layers.end());
+    for (int layer : pending_layers)
+        ARROW_RETURN_NOT_OK(flush_layer(layer));
 
-    ARROW_RETURN_NOT_OK(write_raw(pinned_dir, "global.arrow", global_raw));
-    ARROW_RETURN_NOT_OK(write_nv(pinned_dir, "global_nvfp4.arrow", global_nv));
-    for (auto &[layer, recs] : nv_by_layer)
-        ARROW_RETURN_NOT_OK(write_nv(
-            pinned_dir, absl::StrCat("layer_", layer, "_nvfp4.arrow"), recs));
-    for (auto &[layer, recs] : raw_by_layer)
-        ARROW_RETURN_NOT_OK(write_raw(
-            pinned_dir, absl::StrCat("layer_", layer, ".arrow"), recs));
-    for (auto &[layer, recs] : adapter_by_layer)
-        ARROW_RETURN_NOT_OK(write_raw(
-            pinned_dir, absl::StrCat("layer_", layer, "_adapters.arrow"), recs));
+    if (stats != nullptr) {
+        stats->peak_staged_host_bytes = peak_staged;
+        stats->layers_flushed = layers_flushed;
+    }
 
     top.total_pinned_tensors = static_cast<int>(total_pinned);
 

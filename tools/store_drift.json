@@ -24,12 +24,6 @@
       "path": "google/gemma-4-12B-it/nvfp4/30a65bea7bbfb8152007e3726394b0672dce31d9d4f0c1a454ab173009d7e34d:7024",
       "reason": "the original I3 finding: the recorded digest is 304a2760d4bc..., while the tree on this host is 30a65bea7bbf... with the same byte length. The row's gates must be re-run before its digest is refreshed; do not paper over the mismatch by editing the hash alone",
       "owner": "gemma-4-12b-it"
-    },
-    {
-      "kind": "artifact_identity",
-      "path": "nvidia/Cosmos3-Edge/bf16/98ab03566cdcd44deb130a3a32cd13992fa787afa5b797ea7e1dd483b6b48a38:4408",
-      "reason": "the bf16 tree now present on this host was produced on a different machine and does not match the digest recorded when its SelfCheck was measured. Re-run test_cosmos_dense_selfcheck here and then refresh the manifest, or restore the original tree; the gate verdict is not evidence about these bytes",
-      "owner": "cosmos-edge"
     }
   ]
 }

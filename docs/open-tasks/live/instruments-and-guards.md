@@ -449,12 +449,26 @@ waiver stale. `tools/test_artifact_identity.py` pins all three directions
 same contract plus waiver parsing.
 
 The Mellum2 byte count was a pure metadata error (its digest already matched)
-and is corrected in the manifest. Three pre-existing mismatches are declared in
-`tools/store_drift.json` rather than hidden by editing digests without evidence:
-`Qwen/Qwen3.5-9B/int8-w8a16`, `google/gemma-4-12B-it/nvfp4` and
-`nvidia/Cosmos3-Edge/bf16`. Their owners must re-run the relevant gates and
-refresh `artifact.{sha256,bytes}` before deleting the waiver. `--check-store`
-on this host now exits 0 with the three declarations printed as `WAIVED`.
+and is corrected in the manifest. Two pre-existing mismatches remain declared
+in `tools/store_drift.json` rather than hidden by editing digests without
+evidence: `Qwen/Qwen3.5-9B/int8-w8a16` and `google/gemma-4-12B-it/nvfp4`.
+Their owners must re-run the relevant gates and refresh
+`artifact.{sha256,bytes}` before deleting the waiver.
+
+`nvidia/Cosmos3-Edge/bf16` was the third declaration and is **closed
+2026-12-11**. Re-running its SelfCheck on the present tree first exposed a real
+loader regression: `AppendStoredPlaneJobs` had switched Cosmos BF16 planes from
+the family's required BF16→FP16 conversion to a raw `kBF16` upload, so the
+model emitted newlines. The loader now uses the shared appender only for int8
+and keeps the BF16 path for the 16-bit profile (`test_cosmos_dense_loader`
+asserts all four layer dtypes plus the two edges). With that fix the tree passes
+SelfCheck ×3 bit-exact on the RTX 5090 at `4ad91a97d085dfd9`; the manifest now
+records its measured identity (`98ab03566cdc…`, 4408 bytes, tree 3 916 596 527
+bytes) and the waiver is removed. The sm_87 gate remains the original
+`5a15463afa4eef20` evidence, not this host's hash.
+
+`--check-store` on this host exits 0 with the two remaining identity
+declarations printed as `WAIVED`.
 
 The original investigation follows.
 

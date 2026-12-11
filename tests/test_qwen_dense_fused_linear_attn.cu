@@ -262,6 +262,7 @@ TEST_CASE("Fused linear-attn full layer matches split reference (seq=1,2)", "[qw
         attn::AttnGeometry geo;
         geo.linear_num_key_heads = nk; geo.linear_key_head_dim = kd;
         geo.linear_num_value_heads = nv; geo.linear_value_head_dim = vd;
+        geo.hidden_size = H;
         geo.rms_norm_eps = 1e-6f;
 
         attn::LayerWeights lw; lw.loaded = true; lw.is_linear = true;

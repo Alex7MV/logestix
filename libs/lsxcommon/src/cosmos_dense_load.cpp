@@ -84,17 +84,24 @@ cudaError_t UploadPlanes(
     std::string *error)
 {
     std::vector<fastload::UploadJob> jobs;
-    int stored = 0;
     for (const auto &p : planes) {
         if (p.second == nullptr) continue;
-        // One encoding per projection: the `int8-w8a16` pair (I8 +
-        // `<name>.scale`) when the tree holds it, else the stored 16-bit plane
-        // (BF16 on disk, converted to FP16 at upload).
-        if (fastload::AppendStoredPlaneJobs(raw, p.first, p.second, jobs)) {
-            ++stored;
+        const auto *t = fastload::FindTensorSuffix(raw, p.first);
+        // `int8-w8a16` is the one encoding whose stored plane is already in the
+        // form the GEMV consumes, so it goes through the shared appender (which
+        // also pairs the row scales). Everything else in this family is BF16 on
+        // disk, and Cosmos' GEMV contract is FP16 — the old path converts it.
+        // Passing BF16 through here silently handed the kernels kBF16 bits and
+        // produced fluent-looking garbage (newlines).
+        if (t != nullptr && t->dtype == "I8") {
+            if (!fastload::AppendStoredPlaneJobs(raw, p.first, p.second, jobs)) {
+                if (error)
+                    *error = absl::StrCat("incomplete int8 plane '", p.first,
+                                          "' (missing or invalid row scales)");
+                return cudaErrorInvalidValue;
+            }
             continue;
         }
-        const auto *t = fastload::FindTensorSuffix(raw, p.first);
         if (t == nullptr || t->rank < 2) continue;
         p.second->dtype = gemv::LxDtype::kF16;
         p.second->rows = static_cast<int>(t->shape[0]);
@@ -106,7 +113,6 @@ cudaError_t UploadPlanes(
         if (error) *error = "no 2-D projection found in the record batch";
         return cudaErrorInvalidValue;
     }
-    (void)stored;
     cudaError_t e = fastload::RunUploadJobs(std::move(jobs), arena, arena_bytes,
                                            stream, ring, bytes_acc, error);
     if (e != cudaSuccess) return e;

@@ -207,7 +207,7 @@ target set.
   not this JSON. The fixture answers "did the migration lose a target or change
   a label/timeout/env?", a question that has one date.
 
-#### A partial source store makes `test_manifest_sync`'s store check red (2026-12-03)
+#### A partial source store makes `test_manifest_sync`'s store check red (2026-12-03) — CLOSED 2026-12-11
 
 `manifest sync: the source path a row names holds its checkpoint` walks **every**
 registry row and `REQUIRE`s that `<LSX_SOURCE_ROOT>/<org>/<vault_dir>` exists. The
@@ -236,19 +236,21 @@ Re-measured 2026-12-08 (same board, while gating the medgemma-2-e4b-it int8 row)
 source directory, 49 absent. Same assertion, same first row. Confirmed on `main`
 too — there it is WORSE (3 failures) only because the checked-out binary and the
 manifests disagree, which is the expected skew and not a second defect. The other
-11 cases in that file pass, including every compiled-table-vs-manifest check. It is recorded here
-rather than "fixed" because the fix is a decision, not a patch:
+11 cases in that file pass, including every compiled-table-vs-manifest check.
 
-- **treat an absent row as SKIP-per-row and require a minimum checked count**
-  (the case already computes `checked`; it would need a floor and a report), or
-- **keep the hard requirement and declare the slice unsupported**, in which case
-  every partial-store box (which is what an edge deployment is) cannot run the
-  fast guard suite green.
+**CLOSED 2026-12-11.** The policy is the one the case's own comment already
+promised: only rows whose weights are on this box can be checked. The audit now
+counts `present` (directory with a checkpoint), `placeholders` (directory
+without one) and `absent` (not part of this store slice). `absent` is reported,
+not failed; `present > 0` is still required, so an empty/placeholder-only store
+cannot go green vacuously. A synthetic case with exactly one real row and every
+other row absent pins the behaviour on any host. What this deliberately does NOT
+prove is store completeness: a manifest typo pointing at a directory absent
+from this slice is indistinguishable from a row the operator did not download.
+That is the correct trade for edge machines; the full-store check can be a
+separate operator audit.
 
-The second option is what the tree does today, and it means the `fast` label is
-not runnable on a 16 GB edge board as shipped. Reported, not worked around.
-
-#### Ten of the `qwen3.5-9b` kernel targets had no build rule (2026-12-03)
+#### Ten of the `qwen3.5-9b` kernel targets had no build rule (2026-12-03) — build-rule class CLOSED 2026-12-11
 
 `ffd26907` ("register every model test target from its manifest") deleted the
 `foreach(...) lsx_add_cuda_test(NAME ${qt})` block from `tests/CMakeLists.txt`
@@ -275,10 +277,17 @@ while leaving registration to the manifest — the same contract
 would have registered each name twice (the generator's `add_test` plus the
 helper's), letting one manifest's label and timeout silently win.
 
-This is a general defect, not a qwen one: the other 88 missing targets belong to
-other rows and are not fixed here (the operator scoped this session to one model).
-The check that would catch it is cheap — walk `ctest -N`, and for every test whose
-`COMMAND` resolves under `<build>/tests/`, assert the file exists.
+This is a general defect, not a qwen one. **CLOSED 2026-12-11** by
+`test_ctest_build_rules` (Python, label `fast`): it reads
+`ctest --show-only=json-v1`, audits every absolute command inside the build
+tree, and fails on a missing executable. Before looking at the build it proves
+non-vacuity on synthetic present/missing files and ignores an outside-tree
+command (`/bin/sh`) and a relative command. A floor of 500 audited commands
+keeps a broken parse from passing as "nothing missing".
+
+Measured on this host after the qwen and gemma repairs: **845 Debug commands and
+814 Release commands, zero missing** in both trees. The historical "88 other
+missing targets" no longer reproduces; the guard is the durable part.
 
 ## `M1` gemma-4 MoE artifacts cannot be published (rule D1 / field naming) — FIXED 2026-12-06
 

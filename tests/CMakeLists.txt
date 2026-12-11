@@ -7461,6 +7461,21 @@ add_test(NAME test_lsx_paths
 set_tests_properties(test_lsx_paths PROPERTIES LABELS fast)
 set_tests_properties(test_lsx_paths PROPERTIES TIMEOUT 120)
 
+# ── CTest build-rule coverage (host-only, label fast) ───────────────────────
+# A manifest can emit add_test without add_executable: the test is advertised,
+# then reports "Not Run" while looking covered. This audits the configured test
+# graph and requires every command that names a build-tree executable to have
+# one. The script self-tests a present file, a missing file and an outside-tree
+# command before it looks at this build.
+add_test(NAME test_ctest_build_rules
+         COMMAND "${LSX_PYTHON3}"
+                 "${PROJECT_SOURCE_DIR}/tools/test_ctest_build_rules.py"
+                 --build-dir "${CMAKE_BINARY_DIR}"
+                 --ctest "${CMAKE_CTEST_COMMAND}"
+         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+set_tests_properties(test_ctest_build_rules PROPERTIES LABELS fast)
+set_tests_properties(test_ctest_build_rules PROPERTIES TIMEOUT 120)
+
 # ── Artifact identity self-test (host-only, label fast) ──────────────────
 # A built profile's gates are evidence about one artifact.fb. This pins the
 # store check that catches a re-conversion which leaves the manifest's digest

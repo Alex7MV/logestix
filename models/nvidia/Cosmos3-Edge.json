@@ -21,9 +21,9 @@
     "bf16": {
       "status": "built",
       "artifact": {
-        "sha256": "abbcdd397e6799026914af80229802bf547c9262eb7650a16b8632336e2f92f2",
+        "sha256": "98ab03566cdcd44deb130a3a32cd13992fa787afa5b797ea7e1dd483b6b48a38",
         "bytes": 4408,
-        "tree_bytes": 3916604691,
+        "tree_bytes": 3916596527,
         "planes": 31,
         "store": "nvidia/Cosmos3-Edge/bf16",
         "target": "nvidia:sm_87"
@@ -42,7 +42,8 @@
           "logits_hash": "5a15463afa4eef20",
           "date": "2026-11-29"
         }
-      }
+      },
+      "notes": "Artifact identity re-verified on the RTX 5090 host 2026-12-11 after the Cosmos dense-plane loader was fixed to convert BF16 to FP16 again. The present tree passes SelfCheck x3 bit-exact here: logits_hash 4ad91a97d085dfd9, top1 1784, 'The capital of France is Paris.' This is identity evidence for the bytes now in the store, not a replacement for the sm_87 gate's 5a15463afa4eef20 hash."
     },
     "nvfp4": {
       "status": "built",

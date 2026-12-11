@@ -442,11 +442,35 @@ Evidence gathered before touching code (three standalone nvcc probes):
   previous attempt, the 5.25 GiB host copy of the PLE table plus its 2.62 GiB of
   accumulated codes sit beside ~10 GiB of cached file pages.
 
-This is a real defect and it is NOT yet fixed: the run depends on ambient cache
-state, so "it worked" is not a reproducible claim. The fix recorded for the next
-session is the one the plan already names as contingency — read the tensor in row
-blocks from the shard (5.25 GiB host -> a block window) instead of materialising
-the whole tensor, which removes the host copy entirely.
+At the time this was written, the defect was NOT yet fixed: the run depended on
+ambient cache state, so "it worked" was not a reproducible claim. The
+row-block source read landed in `960b0dd0` (after this section was written),
+together with per-layer source-page release in the Gemma converter. That removed
+the 5.25 GiB source copy and the first six failures did not recur in the
+following two Orin runs, but it did not remove the OUTPUT peak.
+
+### E3 — reconcile the current state (2026-12-11)
+
+The remaining term is the codes/output column, not the source. A real int8
+conversion of the same checkpoint on the RTX 5090 host (release `lsxforge`,
+temporary artifact root) measured:
+
+| quantity | value |
+|---|---|
+| wall / user / sys | 2:53 / 165.88 s / 7.42 s |
+| peak RSS | **10 283 116 KiB (9.81 GiB)** |
+| output | 7 517 314 491 B, 45 planes, mask 10 |
+| SelfCheck on the 5090 | PASS ×3 bit-exact, `7bd57ff61db4e55e`, top-1 818 |
+
+So the 5090 independently confirms the residual peak described in the Orin
+report. This item stays open: the next implementation step is a block-wise
+writer/chunked codes column, and only an Orin re-run can prove that the
+conversion is no longer ambient-cache dependent. The source-streaming part IS
+landed and verified; the output-writer part is not:
+
+- `test_gemma_dense_e4b_convert` passes, including the staging-bound case;
+- `test_int8_quant_blocked` passes (blocked output bit-identical to one-shot);
+- the converted temporary tree loads and passes SelfCheck on the 5090.
 
 ### Task 8: the gates on real weights (2026-12-08)
 
