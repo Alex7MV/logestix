@@ -1,8 +1,7 @@
 #include "lsxcudaq/cudaq_execution_backend.h"
 
-#include <cudaq.h>
-#include <cudaq/builder.h>
-#include <cudaq/host_config.h>
+#include "cudaq_shim_loader.h"
+
 #include <simdjson.h>
 
 #include <lsxtaskmosaic/quantum_router_dag.h>
@@ -151,6 +150,18 @@ std::map<std::string, std::int64_t> CountsToProbabilityMicros(
     return probabilities;
 }
 
+bool GpuTargetAvailable(std::string *reason)
+{
+    std::string error;
+    if (!CudaQShimAvailable(&error)) {
+        if (reason != nullptr) *reason = error;
+        return false;
+    }
+    if (CudaQTargetProbe("nvidia", &error)) return true;
+    if (reason != nullptr) *reason = error;
+    return false;
+}
+
 BackendExecutionResult CudaQExecutionBackend::Execute(
     const CircuitRequest &request, std::string_view backend_config_json)
 {
@@ -193,76 +204,76 @@ BackendExecutionResult CudaQExecutionBackend::Execute(
                        JoinErrors(operations.errors));
     }
 
-    std::optional<cudaq::detail::TargetSetter> target_setter;
-    try {
-        target_setter.emplace(target.c_str());
-        (void)target_setter;
-    } catch (const std::exception &error) {
-        return Failure(BackendExecutionResult::Status::kUnavailable,
-                       std::string("target selection failed: ") +
-                           error.what());
-    }
-
-    try {
-        const std::uint64_t started = NowMicros();
-        cudaq::set_random_seed(static_cast<std::size_t>(request.seed));
-        auto kernel = cudaq::make_kernel();
-        auto qubits = kernel.qalloc(
-            static_cast<std::size_t>(request.num_qubits));
-
-        for (const auto &op : *operations.value) {
-            if (op.gate == "h") {
-                kernel.h(qubits[op.targets[0]]);
-            } else if (op.gate == "x") {
-                kernel.x(qubits[op.targets[0]]);
-            } else if (op.gate == "y") {
-                kernel.y(qubits[op.targets[0]]);
-            } else if (op.gate == "z") {
-                kernel.z(qubits[op.targets[0]]);
-            } else if (op.gate == "rx") {
-                kernel.rx(static_cast<double>(op.params_micros[0]) / 1e6,
-                          qubits[op.targets[0]]);
-            } else if (op.gate == "ry") {
-                kernel.ry(static_cast<double>(op.params_micros[0]) / 1e6,
-                          qubits[op.targets[0]]);
-            } else if (op.gate == "rz") {
-                kernel.rz(static_cast<double>(op.params_micros[0]) / 1e6,
-                          qubits[op.targets[0]]);
-            } else if (op.gate == "cx") {
-                kernel.x<cudaq::ctrl>(qubits[op.controls[0]],
-                                      qubits[op.targets[0]]);
-            } else {
-                return Failure(BackendExecutionResult::Status::kFailed,
-                               "unsupported operation: " + op.gate);
-            }
+    // Translate the validated operation list into the shim's flat C form. Gate
+    // names and index rules were already checked by ParseCircuitOperations; an
+    // unknown name here would mean the two disagree, so it fails closed.
+    std::vector<lsx_cudaq_op> shim_ops;
+    shim_ops.reserve(operations.value->size());
+    for (const auto &op : *operations.value) {
+        lsx_cudaq_op translated{};
+        translated.target =
+            op.targets.empty() ? 0U : op.targets.front();
+        translated.control =
+            op.controls.empty() ? 0U : op.controls.front();
+        translated.angle_micros =
+            op.params_micros.empty() ? 0 : op.params_micros.front();
+        if (op.gate == "h") {
+            translated.gate = LSX_CUDAQ_GATE_H;
+        } else if (op.gate == "x") {
+            translated.gate = LSX_CUDAQ_GATE_X;
+        } else if (op.gate == "y") {
+            translated.gate = LSX_CUDAQ_GATE_Y;
+        } else if (op.gate == "z") {
+            translated.gate = LSX_CUDAQ_GATE_Z;
+        } else if (op.gate == "rx") {
+            translated.gate = LSX_CUDAQ_GATE_RX;
+        } else if (op.gate == "ry") {
+            translated.gate = LSX_CUDAQ_GATE_RY;
+        } else if (op.gate == "rz") {
+            translated.gate = LSX_CUDAQ_GATE_RZ;
+        } else if (op.gate == "cx") {
+            translated.gate = LSX_CUDAQ_GATE_CX;
+        } else {
+            return Failure(BackendExecutionResult::Status::kFailed,
+                           "unsupported operation: " + op.gate);
         }
-        kernel.mz(qubits);
-
-        auto counts = cudaq::sample(
-            static_cast<std::size_t>(request.shots), kernel);
-        const auto raw = counts.to_map();
-        std::map<std::string, std::uint64_t> sorted;
-        for (const auto &[state, count] : raw)
-            sorted.emplace(state, static_cast<std::uint64_t>(count));
-        std::map<std::string, std::int64_t> probabilities =
-            CountsToProbabilityMicros(sorted, request.shots);
-
-        QuantumMeasurementResult measurement;
-        measurement.shots = request.shots;
-        measurement.probabilities_micros = std::move(probabilities);
-        measurement.applied_seed = request.seed;
-        measurement.fidelity_micros = reported_fidelity;
-        measurement.backend_time_us =
-            static_cast<std::int64_t>(NowMicros() - started);
-
-        BackendExecutionResult result;
-        result.status = BackendExecutionResult::Status::kSuccess;
-        result.measurement = std::move(measurement);
-        return result;
-    } catch (const std::exception &error) {
-        return Failure(BackendExecutionResult::Status::kFailed,
-                       std::string("execution failed: ") + error.what());
+        shim_ops.push_back(translated);
     }
+
+    const std::uint64_t started = NowMicros();
+    lsx_cudaq_histogram histogram{};
+    std::string error;
+    const ShimStatus status =
+        CudaQSample(target, shim_ops.data(), shim_ops.size(),
+                    request.num_qubits, request.shots, request.seed,
+                    &histogram, &error);
+    if (status != ShimStatus::kOk) {
+        return Failure(status == ShimStatus::kUnavailable
+                           ? BackendExecutionResult::Status::kUnavailable
+                           : BackendExecutionResult::Status::kFailed,
+                       error);
+    }
+
+    std::map<std::string, std::uint64_t> counts;
+    for (std::uint64_t i = 0; i < histogram.size; ++i)
+        counts.emplace(histogram.entries[i].state, histogram.entries[i].count);
+    CudaQRelease(&histogram);
+
+    std::map<std::string, std::int64_t> probabilities =
+        CountsToProbabilityMicros(counts, request.shots);
+
+    QuantumMeasurementResult measurement;
+    measurement.shots = request.shots;
+    measurement.probabilities_micros = std::move(probabilities);
+    measurement.applied_seed = request.seed;
+    measurement.fidelity_micros = reported_fidelity;
+    measurement.backend_time_us =
+        static_cast<std::int64_t>(NowMicros() - started);
+
+    BackendExecutionResult result;
+    result.status = BackendExecutionResult::Status::kSuccess;
+    result.measurement = std::move(measurement);
+    return result;
 }
 
 }  // namespace lsxcudaq

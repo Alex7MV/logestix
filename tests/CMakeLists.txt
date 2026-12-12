@@ -121,6 +121,13 @@ lsx_add_test(NAME test_lsxcudaq_backend
     DEFINE "LSX_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"" ${lsx_adapter_test_define}
     LABEL inference SKIP TIMEOUT 120)
 set_tests_properties(test_lsxcudaq_backend PROPERTIES RESOURCE_LOCK gpu)
+if(LOGESTIX_ENABLE_CUDAQ)
+    # The adapter's runtime shim is a shared object loaded by path; the test
+    # gets that path from the adapter's own CMake, so the build tree layout
+    # lives in exactly one place.
+    set_tests_properties(test_lsxcudaq_backend PROPERTIES
+        ENVIRONMENT "LSX_QUANTUM_SHIM=${LSX_QUANTUM_SHIM_FILE}")
+endif()
 
 # ── deepseek model.index.json routing counts (host-only) ───────────────
 # The facade that keeps simdjson out of the deepseek .cu loaders: nvcc cannot

@@ -17,6 +17,12 @@ std::map<std::string, std::int64_t> CountsToProbabilityMicros(
     const std::map<std::string, std::uint64_t> &counts,
     std::uint64_t shots);
 
+// True when the CUDA-Q `nvidia` (GPU state-vector) target can be selected on
+// this host: a CUDA device plus the SDK's cuStateVec NVQIR plugin. The SDK
+// headers stay in this library's implementation, so callers probe by name
+// instead of including them. `reason` is filled in when the answer is false.
+bool GpuTargetAvailable(std::string *reason = nullptr);
+
 class CudaQExecutionBackend final
     : public taskmosaic::quantum::IQuantumExecutionBackend {
 public:
