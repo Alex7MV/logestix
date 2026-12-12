@@ -475,6 +475,32 @@ if(EXISTS "${_absfmtchk}")
 endif()
 unset(_absfmtchk)
 
+# Patch abseil's trivially-relocatable trait for NVCC (idempotent, same
+# patch-after-fetch pattern). AOCC 6 / clang 21 reports
+# `__builtin_is_cpp_trivially_relocatable` through __has_builtin, so Abseil
+# selects it for the host preprocessor; NVCC's device front end then rejects
+# the builtin in every .cu that includes <absl/meta/type_traits.h>. Abseil's
+# own comment says this trait does not work with NVCC and its older
+# __is_trivially_relocatable arm already excludes __NVCC__; apply the same
+# exclusion to the newer arm. Host AOCC compilation keeps the builtin.
+set(_abstriv "${abseil-cpp_SOURCE_DIR}/absl/meta/type_traits.h")
+if(EXISTS "${_abstriv}")
+    file(READ "${_abstriv}" _abstriv_content)
+    string(FIND "${_abstriv_content}"
+        "#if ABSL_HAVE_BUILTIN(__builtin_is_cpp_trivially_relocatable) && !defined(__NVCC__)"
+        _abstriv_marker)
+    if(_abstriv_marker EQUAL -1)
+        string(REPLACE
+            "#if ABSL_HAVE_BUILTIN(__builtin_is_cpp_trivially_relocatable)"
+            "#if ABSL_HAVE_BUILTIN(__builtin_is_cpp_trivially_relocatable) && !defined(__NVCC__)"
+            _abstriv_content "${_abstriv_content}")
+        file(WRITE "${_abstriv}" "${_abstriv_content}")
+    endif()
+    unset(_abstriv_marker)
+    unset(_abstriv_content)
+endif()
+unset(_abstriv)
+
 # ── DEPENDENCIES: simdjson via submodule (fast JSON parser) ───────────
 
 set(SIMDJSON_DEVELOPER_MODE OFF CACHE INTERNAL "")

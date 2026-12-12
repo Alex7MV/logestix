@@ -89,7 +89,7 @@
     },
     {
       "name": "linux-release-znver4-aocc",
-      "displayName": "Ubuntu 26.04 (Ninja/AOCC clang 17) - Release, EPYC 9V74 (Zen 4, 160t)",
+      "displayName": "Ubuntu 26.04 (Ninja/AOCC clang) - Release, EPYC 9V74 (Zen 4, 160t)",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/linux-release-znver4-aocc",
       "cacheVariables": {

@@ -5499,6 +5499,9 @@ lsx_copy_arrow_dlls(test_qwen_moe_exp_eos_selfcheck)
 # see spec 2026-11-03.
 lsx_add_test(NAME test_infrastructure_guard
     DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\""
+           # Abseil's NVCC compatibility patch is applied after FetchContent;
+           # the guard reads the actual configured header, not a source copy.
+           "LSX_ABSL_SOURCE_DIR=\"${abseil-cpp_SOURCE_DIR}\""
            # The cmake that configured this tree: the arch-validator probe runs
            # the real cmake/LsxArch.cmake through it, so the test and the build
            # cannot disagree about which pattern is in force.

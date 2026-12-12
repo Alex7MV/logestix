@@ -172,12 +172,12 @@ cmake --build --preset linux-release-znver4   # Ninja -j160
 ctest --preset linux-release-znver4
 ```
 
-The same configuration with **AOCC clang 17 as the host compiler** is
+The same configuration with **AOCC clang as the host compiler** is
 `linux-release-znver4-aocc`. It reads `AOCC_ROOT` from the environment, so the
 preset cannot be configured without it:
 
 ```bash
-export AOCC_ROOT=/path/to/aocc-compiler-5.2.0
+export AOCC_ROOT=/path/to/aocc-compiler-6.0.0
 cmake --preset linux-release-znver4-aocc
 cmake --build --preset linux-release-znver4-aocc -j64
 ```
