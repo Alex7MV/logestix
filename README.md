@@ -61,7 +61,7 @@ Blackwell and the RTX 5090, and to **AMD** for the EPYC 9V74 host.
 | FlatBuffers | v25.12.19 | submodule (`third_party/flatbuffers`) | Static |
 | libzmq | v4.3.5 | submodule (`third_party/libzmq`) | Static |
 | simdjson | v5.3.0 | submodule (`third_party/simdjson`) | Static (`.lib`) |
-| NVIDIA CUDA-Q | 0.17.0 | submodule (`third_party/cuda-quantum`) | Source-only; optional `lsxcudaq` adapter, not built by default |
+| NVIDIA CUDA-Q | 0.17.0 | prebuilt binary SDK (`install_cuda_quantum_cu13.x86_64`) + submodule (`third_party/cuda-quantum`) | Optional `lsxcudaq` adapter, not built by default; Bell/GHZ parity verified on an RTX 3090 |
 | NVIDIA CCCL | from CUDA Toolkit (band 2.5.0–3.5.x) | CUDA Toolkit bundle (`<include>/cccl`) | Header-only |
 | abseil-cpp | 20260817.0 | FetchContent (LTS August 2026) | Header-only + static libs |
 | Catch2 | v3.16.1 | FetchContent (test only) | Header-only |
@@ -73,7 +73,10 @@ The compiled dependency pins are enforced by `tests/test_core.cpp` →
 checked-out tag are guarded by `tests/test_infrastructure_guard.cpp`. The
 optional C++ adapter is confined to `libs/lsxcudaq/` and is built only with
 `LOGESTIX_ENABLE_CUDAQ=ON` + `CUDAQ_DIR`; the guard allows SDK markers there
-and nowhere else.
+and nowhere else. Because the CUDA-Q runtime is a libc++ build, the adapter
+reaches it through a plain C shim compiled by the compiler the CUDA-Q package
+ships, so the repository stays a libstdc++ build. Install, build, parity gate
+and troubleshooting: **[`docs/CUDAQ_INTEGRATION.md`](docs/CUDAQ_INTEGRATION.md)**.
 
 ### 📐 Why there is no "finished" state
 
@@ -347,6 +350,18 @@ Per-model narrative — `docs/model-reports/`.
 `taskmosaic` is an OpenAI-compatible HTTP/SSE bridge to a running `lsxfabric`.
 Start one GPU backend per model, point a bridge config at it, then use any
 OpenAI client:
+
+### Quantum routing over CUDA-Q
+
+TaskMosaic also owns the deterministic quantum/classical router
+(`libs/taskmosaic/`, `HybridQuantumClassicalDag`) and its optional CUDA-Q
+execution backend (`libs/lsxcudaq/`). The default build is source-only and the
+adapter's gate SKIPs; the opted-in path (`LOGESTIX_ENABLE_CUDAQ=ON` +
+`CUDAQ_DIR`, prebuilt CUDA-Q 0.17.0 SDK, verified Bell/GHZ parity on an RTX
+3090) is documented end to end — install, ABI boundary, build, gate and
+troubleshooting — in **[`docs/CUDAQ_INTEGRATION.md`](docs/CUDAQ_INTEGRATION.md)**.
+The declarative catalog and the runtime-free replay demo live in
+[`examples/cudaq_hybrid_router/`](examples/cudaq_hybrid_router/).
 
 ```bash
 # 1) GPU engine (one model per process); <org>/<model>/<profile> is the artifact

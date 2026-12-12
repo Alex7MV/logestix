@@ -21,17 +21,35 @@ git ls-tree HEAD third_party/
 | **Version** | 0.17.0 |
 | **Source** | https://github.com/NVIDIA/cuda-quantum.git |
 | **Tag** | `0.17.0` (no `v` prefix) |
-| **Integration** | Git submodule `third_party/cuda-quantum`; source-only by default. The optional `lsxcudaq` adapter under `libs/lsxcudaq/` links it only with `LOGESTIX_ENABLE_CUDAQ=ON` + `CUDAQ_DIR` |
+| **Integration** | Git submodule `third_party/cuda-quantum`, source-only by default. The optional `lsxcudaq` adapter under `libs/lsxcudaq/` is built with `LOGESTIX_ENABLE_CUDAQ=ON` + `CUDAQ_DIR` |
+| **Runtime** | The official prebuilt binary SDK, release asset `install_cuda_quantum_cu13.x86_64` (1 638 826 026 bytes, sha256 `9b4c9c76…b9654`), installed without root via `bash <asset> --accept -- --installpath <prefix>`; no LLVM/MLIR source build |
 | **Pinned commit** | `1750574c92c613ff76c52fdbaa9289d864a3d640` |
 | **License** | Apache-2.0; bundled components keep their own licenses under the submodule's `LICENSES/` directory |
-| **Local modifications** | **None** |
+| **Local modifications** | **None** (the binary SDK installs outside the tree; the submodule is never patched) |
 | **Guard** | `test_infrastructure_guard` verifies the `.gitmodules` path/URL, exact gitlink and checked-out tag, and confines SDK markers to `libs/lsxcudaq/` |
 
 The submodule is not built in the default configuration. The only optional
 consumer is `lsxcudaq` under `libs/lsxcudaq/`, built when the operator sets
 `LOGESTIX_ENABLE_CUDAQ=ON` and supplies `CUDAQ_DIR`. The source checkout stays
 unmodified; its `LICENSE`, `NOTICE` and `LICENSES/` files remain in place.
-Binary installers from the GitHub release are not vendored in this repository.
+Binary installers are not vendored in this repository — the operator installs
+one into a prefix outside it.
+
+**Two standard libraries, one boundary.** NVIDIA ships the CUDA-Q runtime built
+against **libc++** (`std::__1`), while this repository builds with libstdc++:
+`libcudaq` cannot be linked into a project TU. `libs/lsxcudaq/` therefore has two
+halves. `abi/lsx_cudaq_shim.cpp` is the only CUDA-Q-facing TU; it is compiled by
+the compiler the package itself ships (`<prefix>/lib/llvm/bin/clang++`,
+`-stdlib=libc++`) and exports a plain C contract — no `std::` type, no exception
+and no allocation from either side crosses it. `src/` is ordinary project C++
+that `dlopen`s that shared object with `RTLD_GLOBAL` (the NVQIR plugin resolves
+its QIR entry points from the loading image) and answers the
+`IQuantumExecutionBackend` SPI. A host without the runtime, the shared object or
+a usable `nvidia` target SKIPs the GPU cases with the shim's own message; it
+never reports a silent pass.
+
+**Working with CUDA-Q** — install (no root), build, the parity gate, measured
+timings and troubleshooting: **[`docs/CUDAQ_INTEGRATION.md`](docs/CUDAQ_INTEGRATION.md)**.
 
 ---
 

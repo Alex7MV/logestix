@@ -27,7 +27,9 @@ backend** that emits a valid two-state distribution; it is not a quantum
 simulator and the 26/42/18-qubit circuits are not executed. The optional
 `lsxcudaq` adapter is the only place the SDK can be linked. It is built only
 when `LOGESTIX_ENABLE_CUDAQ=ON` and `CUDAQ_DIR` point at a real CUDA-Q
-installation, and its tests stay SKIP until then.
+installation, and its tests stay SKIP until then. Installing that runtime and
+running the real Bell/GHZ parity gate is
+[`docs/CUDAQ_INTEGRATION.md`](../../docs/CUDAQ_INTEGRATION.md).
 
 ## Commands
 
@@ -50,13 +52,19 @@ never returned. `--check` validates only the two JSON documents.
 
 ## Optional CUDA-Q adapter
 
+The full guide — install without root, the libc++/libstdc++ boundary, build,
+parity gate and troubleshooting — is **[`docs/CUDAQ_INTEGRATION.md`](../../docs/CUDAQ_INTEGRATION.md)**.
+Short form:
+
 ```bash
-cmake --preset linux-debug \
+export CUDA_QUANTUM_PATH="$HOME/.local/opt/cudaq-0.17.0"
+source "$CUDA_QUANTUM_PATH/set_env.sh"
+cmake --preset linux-release-sm86 -B build/linux-release-sm86-cudaq \
   -DLOGESTIX_ENABLE_CUDAQ=ON \
-  -DCUDAQ_DIR=/path/to/cudaq/lib/cmake/cudaq
-cmake --build --preset linux-debug --target test_lsxcudaq_backend -j 160
+  -DCUDAQ_DIR="$CUDA_QUANTUM_PATH/lib/cmake/cudaq"
+cmake --build build/linux-release-sm86-cudaq -j 12 --target test_lsxcudaq_backend
 nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader
-ctest --test-dir build/linux-debug -R '^test_lsxcudaq_backend$' -V
+ctest --test-dir build/linux-release-sm86-cudaq -R '^test_lsxcudaq_backend$' -V
 ```
 
 The adapter selects the runtime target from each profile's
@@ -64,3 +72,8 @@ The adapter selects the runtime target from each profile's
 dynamic `kernel_builder` and converts counts to integer micro-probabilities.
 CUDA-Q sampling does not report physical fidelity; `reported_fidelity_micros`
 is a backend-reported configuration value, not an independent measurement.
+
+With the **prebuilt binary SDK** installed (not the pip wheel, which is a Python
+frontend only), the gate is no longer a SKIP: Bell 2q and GHZ 3q pass on both
+the `qpp_cpu_sim` and the `rtx5090_statevec` (`target: nvidia`) profile — 11
+cases, 397 assertions, verified on an RTX 3090 on 2026-12-12.
