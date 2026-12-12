@@ -1140,3 +1140,14 @@ TEST_CASE("ReadRecordBatchFromFile rejects a malformed map array instead of cras
 
     fs::remove_all(dir);
 }
+
+TEST_CASE("CheckInt8RowScaleCount validates one F32 scale per output row",
+          "[arrow_validation]")
+{
+    CHECK(av::CheckInt8RowScaleCount(0, 0, "empty").ok());
+    CHECK(av::CheckInt8RowScaleCount(4194304, 8192, "zaya gate").ok());
+    CHECK(av::CheckInt8RowScaleCount(536870912, 1048576, "embed").ok());
+    CHECK_FALSE(av::CheckInt8RowScaleCount(4194304, 8190, "odd").ok());
+    CHECK_FALSE(av::CheckInt8RowScaleCount(4194304, 0, "missing").ok());
+    CHECK_FALSE(av::CheckInt8RowScaleCount(100, 12, "ragged").ok());
+}

@@ -757,10 +757,10 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - geometry: `libs/lsxcommon/include/lsxcommon/zaya_moe_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-zaya-nvfp4`, forge `--zaya`
 - tokenizer kind 11
-- store `Zyphra/ZAYA1.5-8B-Diffusion` (env `LSX_TEST_ZAYA1_5_8B_DIFFUSION_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs bf16|f32|nvfp4, sha256 `d0dd16814d5b…`, selfcheck pass, fsi pass, code pass, det pass, mcp pass
+- store `Zyphra/ZAYA1.5-8B-Diffusion` (env `LSX_TEST_ZAYA1_5_8B_DIFFUSION_ROOT`); `nvfp4` — built for `nvidia:sm_120`, codecs bf16|f32|nvfp4, sha256 `d0dd16814d5b…`, selfcheck pass, fsi pass, code pass, det pass, mcp pass; `int8-w8a16` (preferred) — built for `nvidia:sm_87`, codecs f32|bf16|int8, sha256 `5145776e0ba3…`, selfcheck pass, fsi pass, code pass, det pass, mcp pass
 - lifecycle TUs: `zaya_moe_model.cpp`, `zaya_moe_inference.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
-- perf: 20.77 t/s (r3, 2026-12-11)
-- report: `docs/model-reports/2026-12-11-ZAYA1.5-8B-Diffusion.md`
-- notes: AR text backbone only (40 x CCA + top-1 MoE with a 17th skip class); the three diffusion draft tensors are counted, never executed. Routed experts use base + residual NVFP4 planes; dense planes and router BF16.
+- perf: 3.58 t/s (r3, 2026-12-12)
+- report: `docs/model-reports/2026-12-12-ZAYA1.5-8B-Diffusion-Orin-int8-w8a16.md`
+- notes: AR text backbone only; 3 diffusion draft heads counted, never executed. Profiles: nvfp4 (sm_120) and int8-w8a16 (sm_87).
 

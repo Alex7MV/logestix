@@ -18,6 +18,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "lsxcommon/lsx_gemv.h"
@@ -255,4 +256,115 @@ TEST_CASE("w8a16 gemv writes an f16 destination as the neutral gemv does")
         INFO("n=" << n);
         REQUIRE(__half2float(h[(size_t)n]) == rounded);
     }
+}
+
+namespace {
+
+struct ExpertFixture {
+    static constexpr int kExperts = 3;
+    std::vector<std::unique_ptr<DevBuf>> keep;
+    std::vector<gemv::Int8WeightPtrRow> rows;
+    // Three distinct matrices, each [kN, kK].
+    ExpertFixture()
+    {
+        rows.resize(kExperts);
+        for (int e = 0; e < kExperts; ++e) {
+            Problem p = MakeProblem(1);
+            auto w = std::make_unique<DevBuf>(p.w.size());
+            auto s = std::make_unique<DevBuf>(p.scale.size() * sizeof(float));
+            REQUIRE(cudaMemcpy(w->d, p.w.data(), p.w.size(),
+                               cudaMemcpyHostToDevice) == cudaSuccess);
+            REQUIRE(cudaMemcpy(s->d, p.scale.data(),
+                               p.scale.size() * sizeof(float),
+                               cudaMemcpyHostToDevice) == cudaSuccess);
+            rows[e].w = static_cast<const int8_t *>(w->d);
+            rows[e].scale = static_cast<const float *>(s->d);
+            keep.push_back(std::move(w));
+            keep.push_back(std::move(s));
+        }
+    }
+};
+
+} // namespace
+
+TEST_CASE("w8a16 expert gemv matches per-expert gemv for device-side ids")
+{
+    ExpertFixture fx;
+    const Problem x = MakeProblem(4);
+    const std::vector<int32_t> ids = {2, 0, 2, 1};
+    DevBuf d_rows(fx.rows.size() * sizeof(gemv::Int8WeightPtrRow));
+    DevBuf d_ids(ids.size() * sizeof(int32_t));
+    DevBuf d_x(x.x.size() * sizeof(__nv_bfloat16));
+    DevBuf d_y(static_cast<size_t>(ids.size()) * kN * sizeof(float));
+    REQUIRE(cudaMemcpy(d_rows.d, fx.rows.data(),
+                       fx.rows.size() * sizeof(gemv::Int8WeightPtrRow),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(d_ids.d, ids.data(), ids.size() * sizeof(int32_t),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(d_x.d, x.x.data(), x.x.size() * sizeof(__nv_bfloat16),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+
+    REQUIRE(gemv::RunLxGemmVecInt8Experts(
+                nullptr, static_cast<const gemv::Int8WeightPtrRow *>(d_rows.d),
+                static_cast<const int32_t *>(d_ids.d), d_x.d,
+                static_cast<int>(ids.size()), kN, kK, gemv::LxDtype::kBF16,
+                1.0f, d_y.d, gemv::LxDtype::kF32, 0.0f) == cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<float> got(static_cast<size_t>(ids.size()) * kN);
+    REQUIRE(cudaMemcpy(got.data(), d_y.d, got.size() * sizeof(float),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+
+    for (size_t t = 0; t < ids.size(); ++t) {
+        DevBuf one_y(static_cast<size_t>(kN) * sizeof(float));
+        const int e = ids[t];
+        // Reuse the exact stored matrix the expert call selected.
+        // (Its pointers are in fx.rows[e].)
+        REQUIRE(gemv::RunLxGemmVecInt8(
+                    nullptr, fx.rows[e].w, fx.rows[e].scale,
+                    static_cast<const uint8_t *>(d_x.d) +
+                        t * kK * sizeof(__nv_bfloat16),
+                    1, kN, kK, gemv::LxDtype::kBF16, 1.0f, one_y.d,
+                    gemv::LxDtype::kF32, 0.0f) == cudaSuccess);
+        REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+        std::vector<float> want(kN);
+        REQUIRE(cudaMemcpy(want.data(), one_y.d, want.size() * sizeof(float),
+                           cudaMemcpyDeviceToHost) == cudaSuccess);
+        for (int n = 0; n < kN; ++n) {
+            INFO("token=" << t << " expert=" << e << " n=" << n);
+            REQUIRE(got[t * kN + n] == want[n]);
+        }
+    }
+}
+
+TEST_CASE("w8a16 expert gemv rejects invalid arguments")
+{
+    ExpertFixture fx;
+    DevBuf d_rows(fx.rows.size() * sizeof(gemv::Int8WeightPtrRow));
+    DevBuf d_ids(sizeof(int32_t));
+    DevBuf d_x(kK * sizeof(__nv_bfloat16));
+    DevBuf d_y(kN * sizeof(float));
+    const auto *rows =
+        static_cast<const gemv::Int8WeightPtrRow *>(d_rows.d);
+    const auto *ids = static_cast<const int32_t *>(d_ids.d);
+    const auto call = [&](const gemv::Int8WeightPtrRow *r,
+                          const int32_t *i, const void *x, int tokens, int n,
+                          int k, void *y) {
+        return gemv::RunLxGemmVecInt8Experts(
+            nullptr, r, i, x, tokens, n, k, gemv::LxDtype::kBF16, 1.0f, y,
+            gemv::LxDtype::kF32, 0.0f);
+    };
+    CHECK(call(nullptr, ids, d_x.d, 1, kN, kK, d_y.d) ==
+          cudaErrorInvalidValue);
+    CHECK(call(rows, nullptr, d_x.d, 1, kN, kK, d_y.d) ==
+          cudaErrorInvalidValue);
+    CHECK(call(rows, ids, nullptr, 1, kN, kK, d_y.d) ==
+          cudaErrorInvalidValue);
+    CHECK(call(rows, ids, d_x.d, 0, kN, kK, d_y.d) ==
+          cudaErrorInvalidValue);
+    CHECK(call(rows, ids, d_x.d, 1, 0, kK, d_y.d) ==
+          cudaErrorInvalidValue);
+    CHECK(call(rows, ids, d_x.d, 1, kN, 0, d_y.d) ==
+          cudaErrorInvalidValue);
+    CHECK(call(rows, ids, d_x.d, 1, kN, kK, nullptr) ==
+          cudaErrorInvalidValue);
 }

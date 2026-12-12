@@ -122,6 +122,26 @@ bool zaya_tensor_is_nvfp4(ZayaTensorKind kind)
     return kind == K::ExpertsGateUp || kind == K::ExpertsDown;
 }
 
+bool zaya_tensor_is_int8(ZayaTensorKind kind)
+{
+    // int8-w8a16: the large matrix products. The tied token table and the
+    // attention projections are ordinary linear weights; the router matrices
+    // stay BF16 because top-1 routing is sensitive and they are only ~26 MB.
+    switch (kind) {
+    case K::Embed:
+    case K::AttnQ:
+    case K::AttnK:
+    case K::AttnVCurrent:
+    case K::AttnVDelayed:
+    case K::AttnO:
+    case K::ExpertsGateUp:
+    case K::ExpertsDown:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool zaya_tensor_is_routed_expert(ZayaTensorKind kind)
 {
     return kind == K::ExpertsGateUp || kind == K::ExpertsDown;
@@ -133,6 +153,7 @@ bool zaya_tensor_is_routed_expert(ZayaTensorKind kind)
 // ── Configuration / conversion ──────────────────────────────────────────────
 
 #include "lsxcommon/config_json.h"
+#include "lsxcommon/int8_quant.h"
 #include "lsxcommon/log.h"
 #include "lsxcommon/model_integrity.h"
 #include "lsxcommon/safetensors.h"
@@ -420,6 +441,9 @@ bool ParseIndexGeometry(simdjson::ondemand::object &root, ZayaTopology &top,
     if (auto v = root["nvfp4_tensor_count"].get_int64();
         v.error() == simdjson::SUCCESS)
         top.nvfp4_tensor_count = static_cast<int>(v.value());
+    if (auto v = root["int8_tensor_count"].get_int64();
+        v.error() == simdjson::SUCCESS)
+        top.int8_tensor_count = static_cast<int>(v.value());
     if (auto v = root["total_pinned_tensors"].get_int64();
         v.error() == simdjson::SUCCESS)
         top.total_pinned_tensors = static_cast<int>(v.value());
@@ -730,6 +754,7 @@ arrow::Status WriteZayaModelIndex(const std::string &output_root,
       << "  \"total_source_tensors\": " << top.total_source_tensors << ",\n"
       << "  \"expert_tensor_count\": " << top.expert_tensor_count << ",\n"
       << "  \"nvfp4_tensor_count\": " << top.nvfp4_tensor_count << ",\n"
+      << "  \"int8_tensor_count\": " << top.int8_tensor_count << ",\n"
       << "  \"residual_nvfp4_tensors\": " << (top.nvfp4_tensor_count / 2)
       << ",\n"
       << "  \"total_pinned_tensors\": " << top.total_pinned_tensors << ",\n"
@@ -741,6 +766,22 @@ arrow::Status WriteZayaModelIndex(const std::string &output_root,
 arrow::Status ConvertZayaModel(const std::string &input_dir,
                               const std::string &output_root)
 {
+    return ConvertZayaModel(input_dir, output_root, CodecProfile::kDefault);
+}
+
+arrow::Status ConvertZayaModel(const std::string &input_dir,
+                              const std::string &output_root,
+                              CodecProfile profile)
+{
+    if (profile == CodecProfile::kDefault)
+        profile = CodecProfile::kNvFp4;
+    if (profile != CodecProfile::kNvFp4 &&
+        profile != CodecProfile::kInt8W8A16)
+        return arrow::Status::Invalid(
+            "zaya implements only nvfp4 and int8-w8a16; got ",
+            CodecProfileName(profile));
+    const bool int8 = profile == CodecProfile::kInt8W8A16;
+
     ZayaTopology top = ParseZayaConfig(input_dir);
     if (!top.error_msg.empty())
         return arrow::Status::Invalid("zaya config error: ", top.error_msg);
@@ -816,7 +857,12 @@ arrow::Status ConvertZayaModel(const std::string &input_dir,
     top.total_source_tensors = top.active_tensors + top.speculative_tensors;
     top.expert_tensor_count = 0;
     for (int n : expert_fused_per_layer) top.expert_tensor_count += n;
-    top.nvfp4_tensor_count = top.num_layers * top.num_experts * 3 * 2;
+    top.nvfp4_tensor_count =
+        int8 ? 0 : top.num_layers * top.num_experts * 3 * 2;
+    top.int8_tensor_count =
+        int8 ? (top.num_layers * top.num_experts * 3 +
+                top.num_layers * 5 + 1)
+             : 0;
     // The source tensor inventory is the same; residual matrices are counted
     // by nvfp4_tensor_count, not as separate pinned source tensors.
     top.total_pinned_tensors = top.active_tensors;
@@ -880,21 +926,59 @@ arrow::Status ConvertZayaModel(const std::string &input_dir,
 
     std::vector<TensorRecord> global_raw;
     absl::btree_map<int, std::vector<TensorRecord>> raw_by_layer;
-    for (const auto &ref : raw) {
+    auto append_records = [&](std::vector<TensorRecord> &dst,
+                              const SrcRef &ref) -> arrow::Status {
         const auto &t = *ref.tensor;
         auto data = ReadTensorData(input_dir, *ref.shard, t);
         if (data.empty() || static_cast<int64_t>(data.size()) != t.byte_size())
             return arrow::Status::IOError("failed to read tensor ", t.name);
+        const ParsedZayaTensor p = classify_zaya_tensor(t.name);
+        if (int8 && zaya_tensor_is_int8(p.kind)) {
+            if (t.shape.size() != 2)
+                return arrow::Status::Invalid(
+                    "int8 tensor is not rank-2: ", t.name);
+            int8q::Int8BlockPlan plan;
+            std::vector<uint8_t> codes, scale_f32;
+            if (!int8q::QuantizeWeightToPlaneBlocked(
+                    data.data(), t.numel(), t.dtype, t.shape, plan, codes,
+                    scale_f32))
+                return arrow::Status::IOError(
+                    "int8 quantization failed for ", t.name);
+            TensorRecord w;
+            w.name = t.name;
+            w.dtype = "I8";
+            w.shape = t.shape;
+            w.data = std::move(codes);
+            TensorRecord sc;
+            sc.name = t.name + ".scale";
+            sc.dtype = "F32";
+            sc.shape = {t.shape[0]};
+            sc.data = std::move(scale_f32);
+            dst.push_back(std::move(w));
+            dst.push_back(std::move(sc));
+            if (plan.blocks_used > 1)
+                lsxcommon::log::info(absl::StrFormat(
+                    "zaya int8 %s: %d rows in %d blocks (window %lld MiB)",
+                    t.name.c_str(), static_cast<int>(t.shape[0]),
+                    plan.blocks_used,
+                    static_cast<long long>(plan.peak_device_bytes >> 20)));
+            return arrow::Status::OK();
+        }
         TensorRecord r;
         r.name = t.name;
         r.dtype = t.dtype;
         r.shape = t.shape;
         r.data = std::move(data);
+        dst.push_back(std::move(r));
+        return arrow::Status::OK();
+    };
+    for (const auto &ref : raw) {
+        const auto &t = *ref.tensor;
         if (classify_zaya_tensor(t.name).layer < 0)
-            global_raw.push_back(std::move(r));
+            ARROW_RETURN_NOT_OK(append_records(global_raw, ref));
         else
-            raw_by_layer[classify_zaya_tensor(t.name).layer].push_back(
-                std::move(r));
+            ARROW_RETURN_NOT_OK(append_records(
+                raw_by_layer[classify_zaya_tensor(t.name).layer], ref));
     }
     if (!global_raw.empty())
         ARROW_RETURN_NOT_OK(WriteBatch(PinnedSchema::MakeBatch(global_raw),
@@ -932,6 +1016,14 @@ arrow::Status ConvertZayaModel(const std::string &input_dir,
     const int64_t gate_up_elems = static_cast<int64_t>(2) * I * H;
     const int64_t gate_elems = static_cast<int64_t>(I) * H;
     const int64_t down_elems = static_cast<int64_t>(H) * I;
+    auto quantize_i8 = [&](const std::vector<uint8_t> &bytes, int64_t rows,
+                           int64_t cols, std::vector<uint8_t> &q,
+                           std::vector<uint8_t> &scale_f32) {
+        int8q::Int8BlockPlan plan;
+        return int8q::QuantizeWeightToPlaneBlocked(
+            bytes.data(), rows * cols, "BF16", {rows, cols}, plan, q,
+            scale_f32);
+    };
     int64_t expert_done = 0;
     const int64_t expert_total =
         static_cast<int64_t>(top.num_layers) * top.num_experts;
@@ -962,6 +1054,38 @@ arrow::Status ConvertZayaModel(const std::string &input_dir,
             if (!down_bytes.ok())
                 return arrow::Status::IOError(
                     "down slice read failed: ", down_bytes.detail);
+
+            if (int8) {
+                PackedExpert pe;
+                pe.dtype = "I8";
+                pe.w1_shape = {I, H};
+                pe.w2_shape = {H, I};
+                pe.w3_shape = {I, H};
+                pe.w1_global_scale = 1.0f;
+                pe.w2_global_scale = 1.0f;
+                pe.w3_global_scale = 1.0f;
+                if (!quantize_i8(gate_bytes.bytes, I, H, pe.w1_packed,
+                                 pe.w1_scales) ||
+                    !quantize_i8(down_bytes.bytes, H, I, pe.w2_packed,
+                                 pe.w2_scales) ||
+                    !quantize_i8(up_bytes.bytes, I, H, pe.w3_packed,
+                                 pe.w3_scales))
+                    return arrow::Status::IOError(
+                        "int8 quantization failed for layer ", l,
+                        " expert ", e);
+                // One profile, one encoding: an int8 tree must not retain a
+                // stale residual sibling from a previous NVFP4 conversion.
+                std::error_code rm_ec;
+                fs::remove(ZayaExpertResidualArrowPath(base, l, e), rm_ec);
+                ARROW_RETURN_NOT_OK(
+                    WriteExpertArrow(ExpertArrowPath(base, l, e), pe));
+                ++expert_done;
+                if (expert_total > 0 && expert_done % 64 == 0)
+                    lsxcommon::log::info(absl::StrFormat(
+                        "zaya experts: %d/%d", static_cast<int>(expert_done),
+                        static_cast<int>(expert_total)));
+                continue;
+            }
 
             DenseNvfp4Record gate, down, up;
             gate.name = absl::StrCat("model.layers.", l, ".mlp.experts.",
@@ -1070,18 +1194,20 @@ arrow::Status ConvertZayaModel(const std::string &input_dir,
             inventory.push_back({t.name, t.numel(), t.byte_size(),
                                  t.shape.size() >= 2 ? t.shape[0] : 0});
         }
-    top.vram = EstimateVram(
-        inventory,
-        {+[](const std::string &n) {
-             return zaya_tensor_is_nvfp4(classify_zaya_tensor(n).kind);
-         },
-         +[](const std::string &) { return VramTensorClass::Resident; },
-         nullptr,
-         +[](const std::string &n) {
-             return zaya_tensor_is_nvfp4(classify_zaya_tensor(n).kind);
-         },
-         1},
-        vg);
+    VramTensorPolicy vram_policy;
+    vram_policy.mem_class =
+        +[](const std::string &) { return VramTensorClass::Resident; };
+    if (int8) {
+        vram_policy.is_int8 = +[](const std::string &n) {
+            return zaya_tensor_is_int8(classify_zaya_tensor(n).kind);
+        };
+    } else {
+        vram_policy.is_nvfp4 = +[](const std::string &n) {
+            return zaya_tensor_is_nvfp4(classify_zaya_tensor(n).kind);
+        };
+        vram_policy.has_residual = vram_policy.is_nvfp4;
+    }
+    top.vram = EstimateVram(inventory, vram_policy, vg);
     return WriteZayaModelIndex(output_root, top);
 }
 

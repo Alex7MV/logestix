@@ -144,7 +144,7 @@ PipelineKind PipelineKindOf(Pipeline p)
     case Pipeline::kInklingLoop:
     case Pipeline::kInklingVarloop:
     case Pipeline::kZaya:
-        return PipelineKind::kMoe;
+        return PipelineKind::kZayaMoe;
     default:
         return PipelineKind::kDense;
     }
@@ -162,6 +162,7 @@ bool PipelineConsumesProfile(Pipeline p)
     case Pipeline::kQwenDense:
     case Pipeline::kGraniteSwitch:
     case Pipeline::kGemma4Dense:
+    case Pipeline::kZaya:
         return true;
     default:
         return false;
@@ -170,6 +171,9 @@ bool PipelineConsumesProfile(Pipeline p)
 
 bool PipelineImplementsProfile(Pipeline p, CodecProfile resolved)
 {
+    if (p == Pipeline::kZaya)
+        return resolved == CodecProfile::kNvFp4 ||
+               resolved == CodecProfile::kInt8W8A16;
     // One family implements a strict subset. granite-switch learned
     // `int8-w8a16` (the densest encoding GA10x executes, i.e. the only one an
     // Orin NX's unified pool can hold this checkpoint in) and keeps its
@@ -257,7 +261,8 @@ std::vector<lsx::storage::PlaneDecl> DeclaredPlanes(CodecProfile p,
         planes.push_back({"norm", kF32, "pinned/f32.planes", 0});
         if (fp8_passthrough)
             planes.push_back({"dense.fp8", kMxFp8, "pinned/fp8.planes", 0});
-        if (kind == PipelineKind::kMoe)
+        if (kind == PipelineKind::kMoe ||
+            kind == PipelineKind::kZayaMoe)
             planes.push_back({"expert.routed", kNvFp4, "experts", 0});
         return planes;
     }
@@ -265,20 +270,24 @@ std::vector<lsx::storage::PlaneDecl> DeclaredPlanes(CodecProfile p,
         std::vector<PlaneDecl> planes;
         planes.push_back({"dense.mlp", kBF16, "pinned/bf16.planes", 0});
         planes.push_back({"norm", kF32, "pinned/f32.planes", 0});
-        if (kind == PipelineKind::kMoe)
+        if (kind == PipelineKind::kMoe ||
+            kind == PipelineKind::kZayaMoe)
             planes.push_back({"expert.routed", kBF16, "experts", 0});
         return planes;
     }
     case CodecProfile::kInt8W8A16: {
         // Per-channel INT8 weights + F32 scale companions, activations and
-        // everything else BF16/F32 (design §2.6). Dense only: the expert plane
-        // needs its own int8 kernel path, so a MoE pipeline declares nothing and
-        // the CLI refuses it before any work starts.
-        if (kind != PipelineKind::kDense) return {};
+        // everything else BF16/F32 (design §2.6). Dense families use this
+        // as-is. The one MoE member with an int8 expert execution path is
+        // ZAYA (kZayaMoe); every other MoE pipeline declares nothing and the
+        // CLI refuses it before any work starts.
+        if (kind == PipelineKind::kMoe) return {};
         std::vector<PlaneDecl> planes;
         planes.push_back({"dense.mlp.int8", kI8Sym, "pinned/i8.planes", 0});
         planes.push_back({"dense.residual", kBF16, "pinned/bf16.planes", 0});
         planes.push_back({"norm", kF32, "pinned/f32.planes", 0});
+        if (kind == PipelineKind::kZayaMoe)
+            planes.push_back({"expert.routed", kI8Sym, "experts", 0});
         return planes;
     }
     }

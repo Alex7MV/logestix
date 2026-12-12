@@ -172,6 +172,15 @@ cudaError_t RunZayaInputAffine(cudaStream_t stream,
                                const __nv_bfloat16 *bias,
                                const int32_t *ids, float *out, int seq,
                                const ZayaDims &dims);
+
+// int8-w8a16 variant: one row per token gathered from an I8 table, scaled by
+// that row's F32 scale, then the same BF16 affine rounding points as above.
+cudaError_t RunZayaInputAffineInt8(cudaStream_t stream,
+                                   const gemv::DenseWeight &embed,
+                                   const __nv_bfloat16 *scale,
+                                   const __nv_bfloat16 *bias,
+                                   const int32_t *ids, float *out, int seq,
+                                   const ZayaDims &dims);
 cudaError_t RunZayaRmsNorm(cudaStream_t stream, const float *x,
                            const __nv_bfloat16 *w, __nv_bfloat16 *out,
                            int rows, int hidden, float eps);

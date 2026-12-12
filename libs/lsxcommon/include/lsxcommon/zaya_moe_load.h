@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "lsxcommon/lsx_gemv.h"
 #include "lsxcommon/lsx_inference_nvfp4.h"
 #include "lsxcommon/zaya_moe_convert.h"
 
@@ -25,16 +26,13 @@ struct ZayaExpertWeights {
     lsx_nvfp4::LsxNvfp4Weight gate_res;
     lsx_nvfp4::LsxNvfp4Weight down_res;
     lsx_nvfp4::LsxNvfp4Weight up_res;
+    // int8-w8a16 planes. `dtype == kI8` and both code/scale pointers are
+    // required; default-constructed means this is not an int8 tree.
+    gemv::DenseWeight gate_i8;
+    gemv::DenseWeight down_i8;
+    gemv::DenseWeight up_i8;
 
-    void Free()
-    {
-        gate.Free();
-        down.Free();
-        up.Free();
-        gate_res.Free();
-        down_res.Free();
-        up_res.Free();
-    }
+    void Free();
 };
 
 struct ZayaLayerWeights {
@@ -46,6 +44,13 @@ struct ZayaLayerWeights {
     const __nv_bfloat16 *v_current = nullptr;
     const __nv_bfloat16 *v_delayed = nullptr;
     const __nv_bfloat16 *o_proj = nullptr;
+    // int8-w8a16 companions of the five linear projections above. Invalid
+    // when the layer stores that projection in BF16 (the other profiles).
+    gemv::DenseWeight q_proj_i8;
+    gemv::DenseWeight k_proj_i8;
+    gemv::DenseWeight v_current_i8;
+    gemv::DenseWeight v_delayed_i8;
+    gemv::DenseWeight o_proj_i8;
     const __nv_bfloat16 *conv_depthwise_w = nullptr;
     const __nv_bfloat16 *conv_depthwise_b = nullptr;
     const __nv_bfloat16 *conv_grouped_w = nullptr;
@@ -79,6 +84,10 @@ struct ZayaLayerWeights {
     const lsx_nvfp4::LsxExpertPtrRow *d_gate_res_rows = nullptr;
     const lsx_nvfp4::LsxExpertPtrRow *d_up_res_rows = nullptr;
     const lsx_nvfp4::LsxExpertPtrRow *d_down_res_rows = nullptr;
+    // int8-w8a16 expert tables. Null in an nvfp4 tree.
+    const gemv::Int8WeightPtrRow *d_gate_i8_rows = nullptr;
+    const gemv::Int8WeightPtrRow *d_up_i8_rows = nullptr;
+    const gemv::Int8WeightPtrRow *d_down_i8_rows = nullptr;
 };
 
 struct ZayaPinnedWeights {
@@ -88,6 +97,8 @@ struct ZayaPinnedWeights {
     const __nv_bfloat16 *final_norm = nullptr;
     const __nv_bfloat16 *input_scale = nullptr;
     const __nv_bfloat16 *input_bias = nullptr;
+    // int8-w8a16: one table shared by token gather and the tied LM head.
+    gemv::DenseWeight embed_i8;
 
     std::vector<ZayaLayerWeights> layers;
 

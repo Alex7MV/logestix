@@ -1698,27 +1698,25 @@ target_link_libraries(test_zaya_moe_loader PRIVATE lsxcommon
     Catch2::Catch2WithMain)
 lsx_copy_arrow_dlls(test_zaya_moe_loader)
 
-# ── ZAYA1.5-8B-Diffusion kernels (CUDA object library) ──────────────────────
-add_library(test_zaya_cu OBJECT
-    test_zaya_moe_kernels.cu
-)
-set_target_properties(test_zaya_cu PROPERTIES
-    CUDA_SEPARABLE_COMPILATION OFF
-    CUDA_ARCHITECTURES OFF
-)
-target_compile_options(test_zaya_cu PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:${LSX_CUDA_GENCODE_FLAGS}>)
-target_compile_options(test_zaya_cu PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda;
-    $<$<PLATFORM_ID:Windows>:-Xcompiler=/utf-8>>)
-target_compile_definitions(test_zaya_cu PRIVATE
+# ── ZAYA1.5-8B-Diffusion kernels (host TU) ─────────────────────────────────
+# This suite contains only host code: it calls the zaya kernels through
+# lsxcommon's launch wrappers and verifies them against CPU references. There
+# is no __global__, no <<<>>>, no __device__ — a `.cu` suffix only routes it
+# through nvcc's device front end. On aarch64 + CUDA 12.6 that front end does
+# not finish this file (measured: killed at 420 s and again at 1800 s with no
+# output), while the same file is ordinary C++ to the host compiler. Same
+# precedent as test_muse_dense_kernels and test_int8_quant_blocked.
+add_executable(test_zaya_moe_kernels test_zaya_moe_kernels.cpp)
+target_compile_definitions(test_zaya_moe_kernels PRIVATE
     LSX_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
     TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
-target_include_directories(test_zaya_cu PRIVATE
+target_include_directories(test_zaya_moe_kernels PRIVATE
     "${PROJECT_SOURCE_DIR}/libs/lsxcommon/include"
     "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src"
     "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(test_zaya_cu PRIVATE Catch2::Catch2WithMain lsxcommon)
+target_link_libraries(test_zaya_moe_kernels PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+lsx_copy_arrow_dlls(test_zaya_moe_kernels)
 # ZAYA lifecycle gates (shared drivers: the model and the gate kind are
 # compile-time constants, the golden directory is CMake's decision).
 add_executable(test_zaya_moe_selfcheck test_selfcheck_driver.cpp)
@@ -1793,11 +1791,7 @@ target_link_libraries(test_zaya_moe_model PRIVATE lsxcommon
     Catch2::Catch2WithMain)
 lsx_copy_arrow_dlls(test_zaya_moe_model)
 
-add_executable(test_zaya_moe_kernels)
-set_target_properties(test_zaya_moe_kernels PROPERTIES LINKER_LANGUAGE CXX)
-target_link_libraries(test_zaya_moe_kernels PRIVATE test_zaya_cu lsxcommon
-    Catch2::Catch2WithMain)
-lsx_copy_arrow_dlls(test_zaya_moe_kernels)
+# The kernel executable is defined next to the other ZAYA build rules above.
 
 # ── Dory1.0-4B ChatML/tool framing (host-only, synthetic tokenizer) ──────────
 add_executable(test_dory_tool_framing test_dory_tool_framing.cpp)
@@ -2060,12 +2054,16 @@ lsx_add_test(NAME test_cuda_toolkit_rules LABEL fast
 foreach(qt
     test_lsx_nvfp4_dispatch
     test_lsx_gemv
-    test_lsx_gemv_int8
     test_gemm_w8a16
     test_perf_knobs_apply
     test_blackwell_micro_gemm)
     lsx_add_cuda_test(NAME ${qt})
 endforeach()
+
+# test_lsx_gemv_int8 is also a device-free host TU (it calls the int8 GEMV
+# launch wrappers and checks host references). Keep it out of the .cu loop:
+# nvcc 12.6's front end does not finish it on this aarch64 board.
+lsx_add_test(NAME test_lsx_gemv_int8 LINK lsxcommon)
 
 # ── Qwen3.5 dense kernel suite: build wiring, registration from the manifest ──
 #

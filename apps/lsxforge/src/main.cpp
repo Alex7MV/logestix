@@ -1431,8 +1431,10 @@ int main(int argc, char* argv[]) {
 
     case lsxforge::Pipeline::kZaya: {
         lsxcommon::log::info(
-            "Zyphra ZAYA1.5-8B-Diffusion pipeline (logestix-zaya-nvfp4 layout)");
-        auto st = lsxcommon::zaya::ConvertZayaModel(input_path, output_path);
+            "Zyphra ZAYA1.5-8B-Diffusion pipeline (logestix-zaya-nvfp4 or "
+            "int8-w8a16 layout)");
+        auto st = lsxcommon::zaya::ConvertZayaModel(input_path, output_path,
+                                                     codec_profile);
         if (!st.ok()) {
             lsxcommon::log::error(
                 absl::StrFormat("zaya conversion failed: %s", st.ToString()));

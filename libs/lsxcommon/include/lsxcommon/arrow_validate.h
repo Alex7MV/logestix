@@ -238,6 +238,32 @@ inline arrow::Status CheckExpertScaleCountBits(int64_t packed_bytes,
         " (block=", scale_block, ", MXFP8)");
 }
 
+// int8-w8a16 stores one F32 scale per output row (see int8_quant.h), not one
+// E4M3 scale per block. The expert schema has no shape column, so the
+// strongest generic invariant is: scale bytes are whole F32 values, and the
+// packed payload divides into that many equal rows. The loader checks the
+// exact row/column geometry against the model index.
+inline arrow::Status CheckInt8RowScaleCount(int64_t packed_bytes,
+                                            int64_t scale_bytes,
+                                            std::string_view name)
+{
+    if (packed_bytes == 0 && scale_bytes == 0)
+        return arrow::Status::OK();
+    if (packed_bytes <= 0 || scale_bytes <= 0 || scale_bytes % 4 != 0)
+        return arrow::Status::Invalid(
+            "int8 expert '", name, "' has ", scale_bytes,
+            " scale bytes for ", packed_bytes,
+            " packed bytes, expected a positive multiple of 4 (one F32 per "
+            "row)");
+    const int64_t rows = scale_bytes / 4;
+    if (packed_bytes % rows != 0)
+        return arrow::Status::Invalid(
+            "int8 expert '", name, "' has ", packed_bytes,
+            " packed bytes and ", rows,
+            " row scales, which does not describe an equal-width matrix");
+    return arrow::Status::OK();
+}
+
 // The uniform-NVFP4 spelling every pre-existing caller uses.
 inline arrow::Status CheckExpertScaleCount(int64_t packed_bytes,
                                            int64_t scale_bytes,
