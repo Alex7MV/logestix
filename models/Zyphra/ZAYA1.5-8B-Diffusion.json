@@ -69,7 +69,7 @@
     },
     "int8-w8a16": {
       "status": "built",
-      "notes": "Orin NX 16 GB (sm_87), JetPack 6.2.1 / CUDA 12.6, 15 W; converted and gated ON board 2026-12-12. INT8 experts/attention/tied embedding with F32 row scales; router, CCA convs, norms and affines BF16/F32; no residual plane. SelfCheck x3 hash 42991eab887ecd62; FSI/CODE/DET/MCP 3/3; tool round-trip, auto-path determinism and cooperative cancel pass. Peak RSS 1,972,272 KiB; verify problems=0; resident 8,486 MiB; perf 3.58 / r3 3.58 t/s at 2048 tokens (TTFT 833.06/821.12 ms, power not exposed).",
+      "notes": "Orin NX 16 GB (sm_87), JetPack 6.2.1 / CUDA 12.6, 15 W; converted and gated ON board 2026-12-12. INT8 experts/attention/tied embedding with F32 row scales; router, CCA convs, norms and affines BF16/F32; no residual plane. SelfCheck x3 hash 42991eab887ecd62; FSI/CODE/DET/MCP 3/3; tool round-trip, auto-path determinism and cooperative cancel pass. Peak RSS 1,972,272 KiB; verify problems=0; resident 8,486 MiB; perf 3.60 / r3 3.62 t/s at 2048 tokens (TTFT 838.59/833.68 ms, power not exposed).",
       "artifact": {
         "sha256": "5145776e0ba3f53c47a2520c63c8072ec6f236f80f8aa224de126f8450f0e4f5",
         "bytes": 89640,
