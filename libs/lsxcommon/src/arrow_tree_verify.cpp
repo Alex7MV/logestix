@@ -139,6 +139,20 @@ arrow::Status ValidateKind(TreeFileKind kind, const arrow::RecordBatch &batch,
     if (batch.num_rows() <= 0)
         return arrow::Status::Invalid("batch has no rows");
 
+    bool int8_row_scales = false;
+    if (kind == TreeFileKind::kExpert) {
+        const auto idx = batch.schema()->GetFieldIndex("dtype");
+        if (idx >= 0) {
+            auto col = std::dynamic_pointer_cast<arrow::StringArray>(
+                batch.column(idx));
+            if (col && col->length() > 0) {
+                int8_row_scales = true;
+                for (int64_t i = 0; i < col->length(); ++i)
+                    if (col->GetString(i) != "I8") int8_row_scales = false;
+            }
+        }
+    }
+
     switch (kind) {
     case TreeFileKind::kExpert:
     case TreeFileKind::kSharedExpert: {
@@ -171,13 +185,22 @@ arrow::Status ValidateKind(TreeFileKind kind, const arrow::RecordBatch &batch,
                 if (!offs)
                     return arrow::Status::TypeError(
                         "expert scale offsets not int32");
-                for (int64_t i = 0; i < batch.num_rows(); ++i)
-                    ARROW_RETURN_NOT_OK(CheckExpertScaleCountBits(
-                        static_cast<int64_t>(b->GetView(i).size()),
-                        offs->Value(i + 1) - offs->Value(i), 16,
-                        expert_elements_per_byte,
+                for (int64_t i = 0; i < batch.num_rows(); ++i) {
+                    const int64_t packed =
+                        static_cast<int64_t>(b->GetView(i).size());
+                    const int64_t scale_bytes =
+                        offs->Value(i + 1) - offs->Value(i);
+                    const std::string label =
                         std::string("expert[w") + std::to_string(w + 1) +
-                            "][" + std::to_string(i) + "]"));
+                        "][" + std::to_string(i) + "]";
+                    ARROW_RETURN_NOT_OK(
+                        int8_row_scales
+                            ? CheckInt8RowScaleCount(packed, scale_bytes,
+                                                     label)
+                            : CheckExpertScaleCountBits(
+                                  packed, scale_bytes, 16,
+                                  expert_elements_per_byte, label));
+                }
             }
         }
         auto gs = batch.column(6);

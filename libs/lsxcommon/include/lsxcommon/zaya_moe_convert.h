@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "lsxcommon/codec_profile.h"
 #include "lsxcommon/vram_estimate.h"
 #include "lsxcommon/zaya_moe_constants.h"
 
@@ -63,7 +64,8 @@ struct ZayaTopology {
     // this artifact does NOT contain, and therefore what never runs.
     std::vector<std::string> speculative_names;
     int expert_tensor_count = 0;   // source fused expert tensors
-    int nvfp4_tensor_count = 0;    // output per-expert matrices
+    int nvfp4_tensor_count = 0;    // NVFP4 profile: output matrices incl. residual
+    int int8_tensor_count = 0;     // int8-w8a16 profile: output matrices
     int total_pinned_tensors = 0;
 
     VramProfile vram;
@@ -118,6 +120,7 @@ struct ParsedZayaTensor {
 
 ParsedZayaTensor classify_zaya_tensor(const std::string &name);
 bool zaya_tensor_is_nvfp4(ZayaTensorKind kind);
+bool zaya_tensor_is_int8(ZayaTensorKind kind);
 bool zaya_tensor_is_routed_expert(ZayaTensorKind kind);
 
 ZayaTopology ParseZayaConfig(const std::string &input_dir);
@@ -125,8 +128,12 @@ ZayaTopology LoadZayaTopology(const std::string &model_path);
 arrow::Status WriteZayaModelIndex(const std::string &output_root,
                                   const ZayaTopology &top);
 
-// Converts one source checkpoint into the logestix-zaya-nvfp4 layout:
-// BF16/F32 dense planes + NVFP4 routed experts + counted speculative heads.
+// Converts one source checkpoint into the selected codec profile layout:
+// nvfp4 = BF16/F32 dense + NVFP4 routed experts (optionally residual);
+// int8-w8a16 = BF16/F32 sensitive params + INT8 expert/attention/embed.
+arrow::Status ConvertZayaModel(const std::string &input_dir,
+                              const std::string &output_root,
+                              CodecProfile profile);
 arrow::Status ConvertZayaModel(const std::string &input_dir,
                               const std::string &output_root);
 

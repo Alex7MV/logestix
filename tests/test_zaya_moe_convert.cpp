@@ -2,6 +2,7 @@
 // These tests are deliberately written before the converter implementation.
 #include <catch2/catch_test_macros.hpp>
 
+#include "lsxcommon/int8_quant.h"
 #include "lsxcommon/schema.h"
 #include "lsxcommon/zaya_moe_convert.h"
 
@@ -543,6 +544,187 @@ TEST_CASE("ConvertZayaModel rejects an unclassified tensor",
     INFO(st.ToString());
     CHECK_FALSE(st.ok());
     CHECK(st.ToString().find("mystery") != std::string::npos);
+    fs::remove_all(in);
+    fs::remove_all(out);
+}
+
+// ── int8-w8a16 profile (TDD) ────────────────────────────────────────────────
+namespace {
+
+const lsxcommon::TensorRecord *FindRecord(
+    const std::vector<lsxcommon::TensorRecord> &records,
+    const std::string &name)
+{
+    for (const auto &r : records)
+        if (r.name == name) return &r;
+    return nullptr;
+}
+
+std::vector<float> DequantInt8Rows(const lsxcommon::PackedExpert &pe,
+                                   int which, int64_t rows, int64_t cols)
+{
+    const std::vector<uint8_t> *q = &pe.w1_packed;
+    const std::vector<uint8_t> *s = &pe.w1_scales;
+    if (which == 2) { q = &pe.w2_packed; s = &pe.w2_scales; }
+    if (which == 3) { q = &pe.w3_packed; s = &pe.w3_scales; }
+    std::vector<float> out(static_cast<size_t>(rows * cols));
+    for (int64_t r = 0; r < rows; ++r) {
+        float scale = 0.0f;
+        std::memcpy(&scale, s->data() + r * 4, sizeof(float));
+        for (int64_t c = 0; c < cols; ++c)
+            out[static_cast<size_t>(r * cols + c)] =
+                static_cast<float>(
+                    static_cast<int8_t>((*q)[static_cast<size_t>(r * cols + c)])) *
+                scale;
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("ConvertZayaModel writes an int8-w8a16 tree without residual",
+          "[zaya-moe-convert]")
+{
+    namespace fs = std::filesystem;
+    const fs::path in = fs::temp_directory_path() / "lsx_zaya_int8_in";
+    const fs::path out = fs::temp_directory_path() / "lsx_zaya_int8_out";
+    fs::remove_all(in);
+    fs::remove_all(out);
+    REQUIRE(zayatest::BuildSyntheticCheckpoint(in, true) > 0);
+    const auto st = ConvertZayaModel(in.string(), out.string(),
+                                     lsxcommon::CodecProfile::kInt8W8A16);
+    INFO(st.ToString());
+    REQUIRE(st.ok());
+
+    const auto &cfg = zayatest::TestCfg();
+    for (int l = 0; l < cfg.layers; ++l)
+        for (int e = 0; e < cfg.experts; ++e) {
+            REQUIRE(fs::exists(out / "experts" /
+                               absl::StrCat("layer_", l) /
+                               absl::StrCat("exp_", e, ".arrow")));
+            REQUIRE_FALSE(fs::exists(
+                lsxcommon::zaya::ZayaExpertResidualArrowPath(out, l, e)));
+        }
+
+    auto exp_batch = lsxcommon::ReadRecordBatchFromFile(
+        out / "experts" / "layer_0" / "exp_0.arrow");
+    REQUIRE(exp_batch.ok());
+    auto exp = lsxcommon::ExpertSchema::UnpackBatch(*exp_batch);
+    REQUIRE(exp.ok());
+    CHECK(exp->dtype == "I8");
+    CHECK(exp->w1_packed.size() ==
+          static_cast<size_t>(cfg.intermediate) * cfg.hidden);
+    CHECK(exp->w1_scales.size() ==
+          static_cast<size_t>(cfg.intermediate) * sizeof(float));
+    CHECK(exp->w2_packed.size() ==
+          static_cast<size_t>(cfg.hidden) * cfg.intermediate);
+    CHECK(exp->w2_scales.size() == static_cast<size_t>(cfg.hidden) * 4);
+    CHECK(exp->w3_packed.size() ==
+          static_cast<size_t>(cfg.intermediate) * cfg.hidden);
+    CHECK(exp->w1_global_scale == 1.0f);
+
+    auto global_batch = lsxcommon::ReadRecordBatchFromFile(
+        out / "pinned" / "global.arrow");
+    REQUIRE(global_batch.ok());
+    auto globals = lsxcommon::PinnedSchema::UnpackBatch(*global_batch);
+    REQUIRE(globals.ok());
+    const auto *embed = FindRecord(*globals, "model.embed_tokens.weight");
+    const auto *embed_sc =
+        FindRecord(*globals, "model.embed_tokens.weight.scale");
+    REQUIRE(embed != nullptr);
+    REQUIRE(embed_sc != nullptr);
+    CHECK(embed->dtype == "I8");
+    CHECK(embed->shape == std::vector<int64_t>{cfg.vocab, cfg.hidden});
+    CHECK(embed_sc->dtype == "F32");
+    CHECK(embed_sc->shape == std::vector<int64_t>{cfg.vocab});
+    // Non-matrix parameters keep their source precision.
+    const auto *norm = FindRecord(*globals, "model.norm.weight");
+    REQUIRE(norm != nullptr);
+    CHECK(norm->dtype == "BF16");
+
+    auto layer_batch = lsxcommon::ReadRecordBatchFromFile(
+        out / "pinned" / "layer_0.arrow");
+    REQUIRE(layer_batch.ok());
+    auto layer = lsxcommon::PinnedSchema::UnpackBatch(*layer_batch);
+    REQUIRE(layer.ok());
+    for (const char *suffix : {"self_attn.qkv_proj.q_proj.weight",
+                               "self_attn.qkv_proj.k_proj.weight",
+                               "self_attn.qkv_proj.v_proj_current.weight",
+                               "self_attn.qkv_proj.v_proj_delayed.weight",
+                               "self_attn.o_proj.weight"}) {
+        const std::string name =
+            std::string("model.layers.0.") + suffix;
+        const auto *w = FindRecord(*layer, name);
+        const auto *s = FindRecord(*layer, name + ".scale");
+        REQUIRE(w != nullptr);
+        REQUIRE(s != nullptr);
+        CHECK(w->dtype == "I8");
+        CHECK(s->dtype == "F32");
+    }
+    const auto *router =
+        FindRecord(*layer, "model.layers.0.mlp.gate.down_proj.weight");
+    REQUIRE(router != nullptr);
+    CHECK(router->dtype == "BF16");
+    const auto *conv = FindRecord(
+        *layer, "model.layers.0.self_attn.qkv_proj.conv_qk_grouped.weight");
+    REQUIRE(conv != nullptr);
+    CHECK(conv->dtype == "BF16");
+
+    const auto top = LoadZayaTopology(out.string());
+    INFO(top.error_msg);
+    REQUIRE(top.error_msg.empty());
+    CHECK(top.nvfp4_tensor_count == 0);
+    CHECK(top.int8_tensor_count == cfg.layers * cfg.experts * 3 +
+                                      cfg.layers * 5 + 1);
+    CHECK(top.total_pinned_tensors == zayatest::ActiveTensorCount());
+    CHECK(top.vram.min_bytes > 0);
+    fs::remove_all(in);
+    fs::remove_all(out);
+}
+
+TEST_CASE("zaya int8 experts reconstruct the source within the int8 bound",
+          "[zaya-moe-convert]")
+{
+    namespace fs = std::filesystem;
+    const fs::path in = fs::temp_directory_path() / "lsx_zaya_int8q_in";
+    const fs::path out = fs::temp_directory_path() / "lsx_zaya_int8q_out";
+    fs::remove_all(in);
+    fs::remove_all(out);
+    REQUIRE(zayatest::BuildSyntheticCheckpoint(in, true) > 0);
+    REQUIRE(ConvertZayaModel(in.string(), out.string(),
+                             lsxcommon::CodecProfile::kInt8W8A16)
+                .ok());
+    const auto &cfg = zayatest::TestCfg();
+    const auto tensors = zayatest::Tensors();
+    auto batch = lsxcommon::ReadRecordBatchFromFile(
+        out / "experts" / "layer_0" / "exp_0.arrow");
+    REQUIRE(batch.ok());
+    auto pe = lsxcommon::ExpertSchema::UnpackBatch(*batch);
+    REQUIRE(pe.ok());
+    const int64_t gate_elems =
+        static_cast<int64_t>(cfg.intermediate) * cfg.hidden;
+    const auto source_gate =
+        SourceSlice(tensors, "model.layers.0.mlp.experts.gate_up_proj", 0,
+                    gate_elems);
+    const auto got = DequantInt8Rows(
+        *pe, 1, cfg.intermediate, cfg.hidden);
+    const double rel = RelL2(got, source_gate);
+    INFO("int8 expert rel-L2 " << rel);
+    CHECK(rel < 0.01);
+    // Per-row bound: the quantizer's own contract, plus 1 ulp of f32 slack.
+    for (int r = 0; r < cfg.intermediate; ++r) {
+        float peak = 0.0f;
+        for (int c = 0; c < cfg.hidden; ++c)
+            peak = std::max(peak,
+                            std::fabs(source_gate[static_cast<size_t>(
+                                r * cfg.hidden + c)]));
+        const float bound =
+            lsxcommon::int8q::Int8MaxAbsErrorBound(peak) + 1e-7f;
+        for (int c = 0; c < cfg.hidden; ++c) {
+            const size_t i = static_cast<size_t>(r * cfg.hidden + c);
+            CHECK(std::fabs(got[i] - source_gate[i]) <= bound);
+        }
+    }
     fs::remove_all(in);
     fs::remove_all(out);
 }

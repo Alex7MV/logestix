@@ -67,6 +67,138 @@ bool UploadView(const TensorBatchViews &views, const std::string &name,
     return true;
 }
 
+bool UploadInt8View(const TensorBatchViews &views, const std::string &name,
+                   int rows, int cols, std::vector<void *> &owned,
+                   std::uint64_t &resident, cudaStream_t stream,
+                   gemv::DenseWeight *dst, std::string &error)
+{
+    const TensorView *t = FindExact(views, name);
+    const TensorView *s = FindExact(views, name + ".scale");
+    if (!t || !s) {
+        error = "missing int8 tensor or scale: " + name;
+        return false;
+    }
+    if (t->dtype != "I8" || t->rank != 2 || t->shape[0] != rows ||
+        t->shape[1] != cols ||
+        t->bytes != static_cast<size_t>(rows) * cols) {
+        error = "invalid int8 tensor: " + name;
+        return false;
+    }
+    if (s->dtype != "F32" || s->rank != 1 || s->shape[0] != rows ||
+        s->bytes != static_cast<size_t>(rows) * 4) {
+        error = "invalid int8 row scales: " + name + ".scale";
+        return false;
+    }
+    void *dq = nullptr;
+    void *ds = nullptr;
+    cudaError_t e = cudaMalloc(&dq, t->bytes);
+    if (e == cudaSuccess) e = cudaMalloc(&ds, s->bytes);
+    if (e != cudaSuccess) {
+        if (dq) cudaFree(dq);
+        if (ds) cudaFree(ds);
+        error = absl::StrCat("int8 cudaMalloc(", name, "): ",
+                             cudaGetErrorString(e));
+        return false;
+    }
+    e = cudaMemcpyAsync(dq, t->data, t->bytes, cudaMemcpyHostToDevice, stream);
+    if (e == cudaSuccess)
+        e = cudaMemcpyAsync(ds, s->data, s->bytes, cudaMemcpyHostToDevice,
+                            stream);
+    if (e != cudaSuccess) {
+        cudaFree(dq);
+        cudaFree(ds);
+        error = absl::StrCat("int8 cudaMemcpyAsync(", name,
+                             "): ", cudaGetErrorString(e));
+        return false;
+    }
+    owned.push_back(dq);
+    owned.push_back(ds);
+    resident += t->bytes + s->bytes;
+    dst->d_data = dq;
+    dst->d_scale = static_cast<const float *>(ds);
+    dst->rows = rows;
+    dst->cols = cols;
+    dst->dtype = gemv::LxDtype::kI8;
+    return true;
+}
+
+bool UploadLinear(const TensorBatchViews &views, const std::string &name,
+                  int rows, int cols, std::vector<void *> &owned,
+                  std::uint64_t &resident, cudaStream_t stream,
+                  const __nv_bfloat16 **bf16, gemv::DenseWeight *i8,
+                  std::string &error)
+{
+    const TensorView *t = FindExact(views, name);
+    if (!t) {
+        error = "missing tensor: " + name;
+        return false;
+    }
+    if (t->dtype == "I8") {
+        if (bf16) *bf16 = nullptr;
+        return UploadInt8View(views, name, rows, cols, owned, resident, stream,
+                              i8, error);
+    }
+    if (i8) *i8 = gemv::DenseWeight{};
+    if (t->dtype != "BF16") {
+        error = absl::StrCat("tensor ", name, " has unsupported dtype ",
+                             t->dtype);
+        return false;
+    }
+    return UploadView(views, name, static_cast<size_t>(rows) * cols * 2,
+                      "BF16", owned, resident, stream, bf16, error);
+}
+
+bool UploadExpertInt8Plane(const std::vector<uint8_t> &codes,
+                           const std::vector<uint8_t> &scales, int rows,
+                           int cols, cudaStream_t stream,
+                           gemv::DenseWeight &w, std::uint64_t &resident,
+                           std::string &error)
+{
+    if (codes.size() != static_cast<size_t>(rows) * cols ||
+        scales.size() != static_cast<size_t>(rows) * 4) {
+        error = absl::StrCat("unexpected int8 expert plane sizes for [", rows,
+                             ",", cols, "]");
+        return false;
+    }
+    void *dq = nullptr;
+    void *ds = nullptr;
+    cudaError_t e = cudaMalloc(&dq, codes.size());
+    if (e == cudaSuccess) e = cudaMalloc(&ds, scales.size());
+    if (e != cudaSuccess) {
+        if (dq) cudaFree(dq);
+        if (ds) cudaFree(ds);
+        error = absl::StrCat("int8 expert cudaMalloc: ",
+                             cudaGetErrorString(e));
+        return false;
+    }
+    e = cudaMemcpyAsync(dq, codes.data(), codes.size(),
+                        cudaMemcpyHostToDevice, stream);
+    if (e == cudaSuccess)
+        e = cudaMemcpyAsync(ds, scales.data(), scales.size(),
+                            cudaMemcpyHostToDevice, stream);
+    if (e != cudaSuccess) {
+        cudaFree(dq);
+        cudaFree(ds);
+        error = absl::StrCat("int8 expert cudaMemcpyAsync: ",
+                             cudaGetErrorString(e));
+        return false;
+    }
+    w.d_data = dq;
+    w.d_scale = static_cast<const float *>(ds);
+    w.rows = rows;
+    w.cols = cols;
+    w.dtype = gemv::LxDtype::kI8;
+    resident += codes.size() + scales.size();
+    return true;
+}
+
+void FreeInt8Weight(gemv::DenseWeight &w)
+{
+    if (w.d_data) cudaFree(const_cast<void *>(w.d_data));
+    if (w.d_scale) cudaFree(const_cast<float *>(w.d_scale));
+    w = gemv::DenseWeight{};
+}
+
 bool UploadExpertPlane(const std::vector<uint8_t> &packed,
                        const std::vector<uint8_t> &scales, int rows, int cols,
                        float global_scale, cudaStream_t stream,
@@ -124,6 +256,19 @@ arrow::Result<PackedExpert> UnpackExpertRecord(const fs::path &path)
 
 } // namespace
 
+void ZayaExpertWeights::Free()
+{
+    gate.Free();
+    down.Free();
+    up.Free();
+    gate_res.Free();
+    down_res.Free();
+    up_res.Free();
+    FreeInt8Weight(gate_i8);
+    FreeInt8Weight(down_i8);
+    FreeInt8Weight(up_i8);
+}
+
 void ZayaPinnedWeights::Free()
 {
     for (auto &lw : layers)
@@ -137,6 +282,7 @@ void ZayaPinnedWeights::Free()
     final_norm = nullptr;
     input_scale = nullptr;
     input_bias = nullptr;
+    embed_i8 = gemv::DenseWeight{};
     resident_bytes = 0;
 }
 
@@ -176,10 +322,10 @@ bool LoadZayaWeights(const std::string &model_path,
     if (!global.ok())
         return fail("cannot read pinned/global.arrow: " +
                     global.status().ToString());
-    if (!UploadView(*global, "model.embed_tokens.weight",
-                    static_cast<size_t>(pw.top.vocab_size) * H * 2, "BF16",
-                    pw.owned_raw, pw.resident_bytes, stream, &pw.embed,
-                    error) ||
+    if (!UploadLinear(*global, "model.embed_tokens.weight",
+                      pw.top.vocab_size, H, pw.owned_raw,
+                      pw.resident_bytes, stream, &pw.embed, &pw.embed_i8,
+                      error) ||
         !UploadView(*global, "model.norm.weight", static_cast<size_t>(H) * 2,
                     "BF16", pw.owned_raw, pw.resident_bytes, stream,
                     &pw.final_norm, error) ||
@@ -190,9 +336,12 @@ bool LoadZayaWeights(const std::string &model_path,
                     static_cast<size_t>(H) * 2, "BF16", pw.owned_raw,
                     pw.resident_bytes, stream, &pw.input_bias, error))
         return fail(error);
+    (void)ReleaseFilePages(pinned / "global.arrow");
 
     pw.layers.assign(static_cast<size_t>(pw.top.num_layers),
                      ZayaLayerWeights{});
+    enum class ExpertEncoding { kUnknown, kNvfp4, kInt8 };
+    ExpertEncoding expert_encoding = ExpertEncoding::kUnknown;
     // The residual plane is optional so a legacy 4-bit-only artifact still
     // loads, but a tree must be all base+residual or all base: a missing file
     // in the middle of the set is a broken tree, not a smaller profile.
@@ -209,6 +358,25 @@ bool LoadZayaWeights(const std::string &model_path,
             return fail(absl::StrCat("cannot read ", layer_path.string(),
                                      ": ", raw.status().ToString()));
 
+        if (!UploadLinear(*raw, p + "self_attn.qkv_proj.q_proj.weight",
+                      Q, H, pw.owned_raw, pw.resident_bytes, stream,
+                      &lw.q_proj, &lw.q_proj_i8, error) ||
+            !UploadLinear(*raw, p + "self_attn.qkv_proj.k_proj.weight",
+                          KV, H, pw.owned_raw, pw.resident_bytes, stream,
+                          &lw.k_proj, &lw.k_proj_i8, error) ||
+            !UploadLinear(*raw,
+                          p + "self_attn.qkv_proj.v_proj_current.weight",
+                          KV / 2, H, pw.owned_raw, pw.resident_bytes, stream,
+                          &lw.v_current, &lw.v_current_i8, error) ||
+            !UploadLinear(*raw,
+                          p + "self_attn.qkv_proj.v_proj_delayed.weight",
+                          KV / 2, H, pw.owned_raw, pw.resident_bytes, stream,
+                          &lw.v_delayed, &lw.v_delayed_i8, error) ||
+            !UploadLinear(*raw, p + "self_attn.o_proj.weight", H, Q,
+                          pw.owned_raw, pw.resident_bytes, stream, &lw.o_proj,
+                          &lw.o_proj_i8, error))
+            return fail(absl::StrCat("layer ", l, ": ", error));
+
         struct RawReq {
             const char *suffix;
             const __nv_bfloat16 **dst;
@@ -218,15 +386,6 @@ bool LoadZayaWeights(const std::string &model_path,
             {"input_layernorm.weight", &lw.input_norm, static_cast<size_t>(H) * 2},
             {"post_attention_layernorm.weight", &lw.post_attention_norm,
              static_cast<size_t>(H) * 2},
-            {"self_attn.qkv_proj.q_proj.weight", &lw.q_proj,
-             static_cast<size_t>(Q) * H * 2},
-            {"self_attn.qkv_proj.k_proj.weight", &lw.k_proj,
-             static_cast<size_t>(KV) * H * 2},
-            {"self_attn.qkv_proj.v_proj_current.weight", &lw.v_current,
-             static_cast<size_t>(KV / 2) * H * 2},
-            {"self_attn.qkv_proj.v_proj_delayed.weight", &lw.v_delayed,
-             static_cast<size_t>(KV / 2) * H * 2},
-            {"self_attn.o_proj.weight", &lw.o_proj, static_cast<size_t>(H) * Q * 2},
             {"self_attn.qkv_proj.conv_qk_depthwise.weight",
              &lw.conv_depthwise_w, static_cast<size_t>(C) * 1 * pw.top.cca_time0 * 2},
             {"self_attn.qkv_proj.conv_qk_depthwise.bias",
@@ -305,6 +464,12 @@ bool LoadZayaWeights(const std::string &model_path,
             static_cast<size_t>(E));
         std::vector<lsx_nvfp4::LsxExpertPtrRow> down_res_rows(
             static_cast<size_t>(E));
+        std::vector<gemv::Int8WeightPtrRow> gate_i8_rows(
+            static_cast<size_t>(E));
+        std::vector<gemv::Int8WeightPtrRow> up_i8_rows(
+            static_cast<size_t>(E));
+        std::vector<gemv::Int8WeightPtrRow> down_i8_rows(
+            static_cast<size_t>(E));
         auto read_expert = [&](const fs::path &path, const char *kind,
                                PackedExpert &out) {
             auto pe = UnpackExpertRecord(path);
@@ -328,8 +493,52 @@ bool LoadZayaWeights(const std::string &model_path,
             PackedExpert pe;
             if (!read_expert(path, "expert", pe)) return false;
 
+            auto &ew = lw.experts[static_cast<size_t>(e_idx)];
+            const std::string where =
+                absl::StrCat("layer ", l, " expert ", e_idx);
+            const ExpertEncoding this_encoding =
+                pe.dtype == "I8"
+                    ? ExpertEncoding::kInt8
+                    : (pe.dtype == "NVFP4" ? ExpertEncoding::kNvfp4
+                                           : ExpertEncoding::kUnknown);
+            if (this_encoding == ExpertEncoding::kUnknown)
+                return fail(where + ": unknown expert dtype " + pe.dtype);
+            if (expert_encoding == ExpertEncoding::kUnknown)
+                expert_encoding = this_encoding;
+            else if (this_encoding != expert_encoding)
+                return fail(where +
+                            ": expert encoding differs from the rest of the "
+                            "artifact (mixed int8/nvfp4 tree)");
+
             const fs::path res_path =
                 ZayaExpertResidualArrowPath(base, l, e_idx);
+            if (this_encoding == ExpertEncoding::kInt8) {
+                if (fs::exists(res_path))
+                    return fail(where +
+                                ": int8 expert tree must not contain a "
+                                "residual file");
+                if (!UploadExpertInt8Plane(pe.w1_packed, pe.w1_scales, I, H,
+                                           stream, ew.gate_i8,
+                                           pw.resident_bytes, error) ||
+                    !UploadExpertInt8Plane(pe.w2_packed, pe.w2_scales, H, I,
+                                           stream, ew.down_i8,
+                                           pw.resident_bytes, error) ||
+                    !UploadExpertInt8Plane(pe.w3_packed, pe.w3_scales, I, H,
+                                           stream, ew.up_i8,
+                                           pw.resident_bytes, error))
+                    return fail(where + ": " + error);
+                gate_i8_rows[static_cast<size_t>(e_idx)] = {
+                    static_cast<const int8_t *>(ew.gate_i8.d_data),
+                    ew.gate_i8.d_scale};
+                up_i8_rows[static_cast<size_t>(e_idx)] = {
+                    static_cast<const int8_t *>(ew.up_i8.d_data),
+                    ew.up_i8.d_scale};
+                down_i8_rows[static_cast<size_t>(e_idx)] = {
+                    static_cast<const int8_t *>(ew.down_i8.d_data),
+                    ew.down_i8.d_scale};
+                continue;
+            }
+
             const bool have_res = fs::exists(res_path);
             if (!residual_known) {
                 residual_mode = have_res;
@@ -345,9 +554,6 @@ bool LoadZayaWeights(const std::string &model_path,
             if (residual_mode && !read_expert(res_path, "residual", rp))
                 return false;
 
-            auto &ew = lw.experts[static_cast<size_t>(e_idx)];
-            const std::string where =
-                absl::StrCat("layer ", l, " expert ", e_idx);
             if (!UploadExpertPlane(pe.w1_packed, pe.w1_scales, I, H,
                                    pe.w1_global_scale, stream, ew.gate,
                                    pw.resident_bytes, error) ||
@@ -390,6 +596,37 @@ bool LoadZayaWeights(const std::string &model_path,
                     ew.down_res.global_scale};
             }
         }
+        const size_t int8_table_bytes =
+            static_cast<size_t>(E) * sizeof(gemv::Int8WeightPtrRow);
+        if (expert_encoding == ExpertEncoding::kInt8) {
+            auto upload_i8_table =
+                [&](std::vector<gemv::Int8WeightPtrRow> &rows,
+                    const gemv::Int8WeightPtrRow **dst) {
+                    void *p = nullptr;
+                    cudaError_t e = cudaMalloc(&p, int8_table_bytes);
+                    if (e != cudaSuccess) {
+                        error = absl::StrCat("int8 expert table cudaMalloc: ",
+                                             cudaGetErrorString(e));
+                        return false;
+                    }
+                    e = cudaMemcpyAsync(p, rows.data(), int8_table_bytes,
+                                        cudaMemcpyHostToDevice, stream);
+                    if (e != cudaSuccess) {
+                        cudaFree(p);
+                        error = absl::StrCat("int8 expert table copy: ",
+                                             cudaGetErrorString(e));
+                        return false;
+                    }
+                    pw.owned_tables.push_back(p);
+                    pw.resident_bytes += int8_table_bytes;
+                    *dst = static_cast<const gemv::Int8WeightPtrRow *>(p);
+                    return true;
+                };
+            if (!upload_i8_table(gate_i8_rows, &lw.d_gate_i8_rows) ||
+                !upload_i8_table(up_i8_rows, &lw.d_up_i8_rows) ||
+                !upload_i8_table(down_i8_rows, &lw.d_down_i8_rows))
+                return fail(absl::StrCat("layer ", l, ": ", error));
+        } else {
         const size_t table_bytes =
             static_cast<size_t>(E) * sizeof(lsx_nvfp4::LsxExpertPtrRow);
         auto upload_table = [&](std::vector<lsx_nvfp4::LsxExpertPtrRow> &rows,
@@ -423,6 +660,21 @@ bool LoadZayaWeights(const std::string &model_path,
              !upload_table(up_res_rows, &lw.d_up_res_rows) ||
              !upload_table(down_res_rows, &lw.d_down_res_rows)))
             return fail(absl::StrCat("layer ", l, " residual: ", error));
+        }
+
+        // Unified memory: the weights are now device-resident, so drop the
+        // clean mmap page cache for this layer before the next one is read.
+        // On a 15.29 GiB Orin the page cache competes with cudaMalloc; leaving
+        // every tensor resident while continuing the load is what turned a
+        // fitting 8.3 GiB artifact into a layer-36 ENOMEM.
+        (void)ReleaseFilePages(layer_path);
+        for (int e_idx = 0; e_idx < E; ++e_idx) {
+            (void)ReleaseFilePages(
+                expert_dir / absl::StrCat("exp_", e_idx, ".arrow"));
+            if (residual_mode)
+                (void)ReleaseFilePages(
+                    ZayaExpertResidualArrowPath(base, l, e_idx));
+        }
     }
 
     const cudaError_t sync = cudaStreamSynchronize(stream);

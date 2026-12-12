@@ -89,5 +89,24 @@ cudaError_t RunLxGemmVecInt8(cudaStream_t stream, const int8_t *w,
                              int N, int K, LxDtype xdt, float alpha, void *y,
                              LxDtype ydt, float beta);
 
+// ── MoE expert-pointer form ────────────────────────────────────────────────
+//
+// `rows[e]` names expert e's [N,K] row-major int8 plane and its N f32 row
+// scales. Token t uses expert `expert_ids[t]` (device memory), so a top-1 or
+// top-k router's ids stay on the device and no host round-trip or per-token
+// synchronisation is needed. Geometry and arithmetic are exactly the same as
+// RunLxGemmVecInt8: one warp per (token, output row), lane-strided K, one f32
+// warp-shuffle reduction. This is the int8-w8a16 counterpart of the NVFP4
+// expert-batch entry, in the same model-neutral layer.
+struct Int8WeightPtrRow {
+    const int8_t *w = nullptr;
+    const float *scale = nullptr;
+};
+
+cudaError_t RunLxGemmVecInt8Experts(
+    cudaStream_t stream, const Int8WeightPtrRow *rows,
+    const int32_t *expert_ids, const void *x, int tokens, int N, int K,
+    LxDtype xdt, float alpha, void *y, LxDtype ydt, float beta);
+
 } // namespace gemv
 } // namespace lsxcommon

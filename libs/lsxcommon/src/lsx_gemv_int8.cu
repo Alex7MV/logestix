@@ -96,6 +96,51 @@ __global__ void GemvInt8Kernel(const int8_t *__restrict__ w,
 }
 
 template <typename XT, int kOutKind>
+__global__ void GemvInt8ExpertKernel(
+    const Int8WeightPtrRow *__restrict__ rows,
+    const int32_t *__restrict__ expert_ids,
+    const XT *__restrict__ x, int tokens, int N, int K, float alpha,
+    void *__restrict__ y, float beta)
+{
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = warp;
+    const int t = blockIdx.y;
+    if (row >= N || t >= tokens) return;
+    const int e = expert_ids[t];
+    const int8_t *wr = rows[e].w + static_cast<int64_t>(row) * K;
+    const float scale = rows[e].scale[row];
+    const XT *xr = x + static_cast<int64_t>(t) * K;
+    float acc = 0.0f;
+    for (int k = lane; k < K; k += 32)
+        acc += (static_cast<float>(wr[k]) * scale) * ToF32(xr[k]);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0) {
+        const int64_t o = static_cast<int64_t>(t) * N + row;
+        float v = alpha * acc;
+        if (beta != 0.0f) v += beta * LoadOut<kOutKind>(y, o);
+        StoreOut<kOutKind>(y, o, v);
+    }
+}
+
+template <typename XT, int kOutKind>
+cudaError_t LaunchExperts(cudaStream_t stream,
+                          const Int8WeightPtrRow *rows,
+                          const int32_t *ids, const void *x, int tokens, int N,
+                          int K, float alpha, void *y, float beta)
+{
+    constexpr int kThreads = 256;  // 8 warps/block, one row per warp
+    constexpr int kRowsPerBlock = kThreads / 32;
+    const int grid_x = (N + kRowsPerBlock - 1) / kRowsPerBlock;
+    dim3 grid(grid_x, tokens);
+    GemvInt8ExpertKernel<XT, kOutKind><<<grid, kThreads, 0, stream>>>(
+        rows, ids, static_cast<const XT *>(x), tokens, N, K, alpha, y, beta);
+    return cudaGetLastError();
+}
+
+template <typename XT, int kOutKind>
 cudaError_t Launch(cudaStream_t stream, const int8_t *w, const float *w_scale,
                    const void *x, int seq, int N, int K, float alpha, void *y,
                    float beta)
@@ -129,6 +174,26 @@ cudaError_t DispatchOut(cudaStream_t stream, const int8_t *w,
     }
 }
 
+template <typename XT>
+cudaError_t DispatchOutExperts(cudaStream_t stream,
+                               const Int8WeightPtrRow *rows,
+                               const int32_t *ids, const void *x, int tokens,
+                               int N, int K, float alpha, void *y,
+                               LxDtype ydt, float beta)
+{
+    switch (OutKind(ydt)) {
+    case 0:
+        return LaunchExperts<XT, 0>(stream, rows, ids, x, tokens, N, K, alpha,
+                                    y, beta);
+    case 1:
+        return LaunchExperts<XT, 1>(stream, rows, ids, x, tokens, N, K, alpha,
+                                    y, beta);
+    default:
+        return LaunchExperts<XT, 2>(stream, rows, ids, x, tokens, N, K, alpha,
+                                    y, beta);
+    }
+}
+
 } // namespace
 
 cudaError_t RunLxGemmVecInt8(cudaStream_t stream, const int8_t *w,
@@ -149,6 +214,30 @@ cudaError_t RunLxGemmVecInt8(cudaStream_t stream, const int8_t *w,
     case LxDtype::kF32:
         return DispatchOut<float>(stream, w, w_scale, x, seq, N, K, alpha, y,
                                   ydt, beta);
+    }
+    return cudaErrorInvalidValue;
+}
+
+cudaError_t RunLxGemmVecInt8Experts(
+    cudaStream_t stream, const Int8WeightPtrRow *rows,
+    const int32_t *expert_ids, const void *x, int tokens, int N, int K,
+    LxDtype xdt, float alpha, void *y, LxDtype ydt, float beta)
+{
+    if (rows == nullptr || expert_ids == nullptr || x == nullptr ||
+        y == nullptr)
+        return cudaErrorInvalidValue;
+    if (tokens <= 0 || N <= 0 || K <= 0) return cudaErrorInvalidValue;
+    switch (xdt) {
+    case LxDtype::kF16:
+        return DispatchOutExperts<__half>(stream, rows, expert_ids, x, tokens,
+                                          N, K, alpha, y, ydt, beta);
+    case LxDtype::kBF16:
+        return DispatchOutExperts<__nv_bfloat16>(stream, rows, expert_ids, x,
+                                                 tokens, N, K, alpha, y, ydt,
+                                                 beta);
+    case LxDtype::kF32:
+        return DispatchOutExperts<float>(stream, rows, expert_ids, x, tokens, N,
+                                         K, alpha, y, ydt, beta);
     }
     return cudaErrorInvalidValue;
 }

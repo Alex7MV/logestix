@@ -84,7 +84,7 @@ TEST_CASE("the nvfp4 profile declares nvfp4 planes, the bf16 one does not",
     CHECK_FALSE(AnyCodec(bf, static_cast<uint64_t>(PlaneCodec::kNvFp4)));
 }
 
-TEST_CASE("int8-w8a16 declares I8 weights plus BF16/F32 companions, dense only",
+TEST_CASE("int8-w8a16 declares I8 weights plus BF16/F32 companions",
           "[forge_profile]") {
     const auto dense =
         DeclaredPlanes(CodecProfile::kInt8W8A16, PipelineKind::kDense, 40);
@@ -93,10 +93,35 @@ TEST_CASE("int8-w8a16 declares I8 weights plus BF16/F32 companions, dense only",
     CHECK(AnyCodec(dense, Mask(PlaneCodec::kBF16)));
     CHECK(AnyCodec(dense, Mask(PlaneCodec::kF32)));
     CHECK_FALSE(AnyCodec(dense, Mask(PlaneCodec::kNvFp4)));
-    // MoE experts have no int8 kernel path yet, so the profile must refuse the
-    // pipeline BEFORE a conversion starts rather than publish a tree no loader
-    // can execute.
-    CHECK(DeclaredPlanes(CodecProfile::kInt8W8A16, PipelineKind::kMoe, 40).empty());
+    // Generic MoE pipelines still have no int8 expert path, so they must be
+    // refused before work starts. ZAYA is the one family with the neutral
+    // int8 expert GEMV, and its declaration also carries the expert plane.
+    CHECK(DeclaredPlanes(CodecProfile::kInt8W8A16, PipelineKind::kMoe, 40)
+              .empty());
+    const auto zaya =
+        DeclaredPlanes(CodecProfile::kInt8W8A16, PipelineKind::kZayaMoe, 40);
+    REQUIRE_FALSE(zaya.empty());
+    CHECK(AnyCodec(zaya, Mask(PlaneCodec::kI8Sym)));
+    CHECK(AnyCodec(zaya, Mask(PlaneCodec::kBF16)));
+    CHECK(AnyCodec(zaya, Mask(PlaneCodec::kF32)));
+    CHECK_FALSE(AnyCodec(zaya, Mask(PlaneCodec::kNvFp4)));
+    bool has_int8_experts = false;
+    for (const auto &p : zaya)
+        if (p.role == "expert.routed" &&
+            p.codec_bit == Mask(PlaneCodec::kI8Sym))
+            has_int8_experts = true;
+    CHECK(has_int8_experts);
+}
+
+TEST_CASE("zaya consumes nvfp4 and int8 and refuses bf16", "[forge_profile]") {
+    CHECK(PipelineKindOf(Pipeline::kZaya) == PipelineKind::kZayaMoe);
+    CHECK(PipelineConsumesProfile(Pipeline::kZaya));
+    CHECK(ProfileRefusal(Pipeline::kZaya, CodecProfile::kInt8W8A16).empty());
+    CHECK_FALSE(
+        ProfileRefusal(Pipeline::kZaya, CodecProfile::kBf16).empty());
+    CHECK_FALSE(ProfileRefusal(Pipeline::kQwen35Moe,
+                               CodecProfile::kInt8W8A16)
+                    .empty());
 }
 
 TEST_CASE("no profile declares a ballast plane, for any pipeline",

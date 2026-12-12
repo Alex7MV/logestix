@@ -74,6 +74,33 @@ __global__ void input_affine_kernel(const __nv_bfloat16 *__restrict__ embed,
     }
 }
 
+// int8-w8a16 token gather. The dequantized embedding value is the intended
+// weight value (one f32 scale per row), so it is not rounded to BF16 first;
+// the affine's own addition and multiplication keep their BF16 roundings.
+__global__ void input_affine_int8_kernel(
+    const int8_t *__restrict__ embed, const float *__restrict__ row_scale,
+    const __nv_bfloat16 *__restrict__ scale,
+    const __nv_bfloat16 *__restrict__ bias, const int32_t *__restrict__ ids,
+    float *__restrict__ out, int seq, int hidden)
+{
+    const int64_t total = static_cast<int64_t>(seq) * hidden;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x +
+                     threadIdx.x;
+         i < total; i += static_cast<int64_t>(gridDim.x) * blockDim.x)
+    {
+        const int t = static_cast<int>(i / hidden);
+        const int h = static_cast<int>(i % hidden);
+        const int32_t id = ids[t];
+        const float e = static_cast<float>(
+                            embed[static_cast<int64_t>(id) * hidden + h]) *
+                        row_scale[id];
+        const float b = Bf2F(bias[h]);
+        const float s = Bf2F(scale[h]);
+        const float add = Bf2F(F2Bf(e + b));
+        out[i] = Bf2F(F2Bf(add * s));
+    }
+}
+
 // out = bf16(bf16(x * rsqrt(mean(x^2) + eps)) * bf16(w)) for a BF16 source row.
 __global__ void rmsnorm_bf16_kernel(const __nv_bfloat16 *__restrict__ x,
                                     const __nv_bfloat16 *__restrict__ w,
@@ -677,6 +704,28 @@ int GridFor(std::int64_t total, int threads = 256)
     return static_cast<int>(blocks > 65535 ? 65535 : (blocks < 1 ? 1 : blocks));
 }
 
+// One linear projection, either storage encoding. The int8 handle is invalid
+// in an nvfp4/bf16 tree and the BF16 pointer is null in an int8 tree, so both
+// present or both absent is a loader bug rather than a runtime choice.
+cudaError_t RunZayaLinear(cudaStream_t stream, const __nv_bfloat16 *bf16_w,
+                          const gemv::DenseWeight &i8_w,
+                          const __nv_bfloat16 *x, int seq, int N, int K,
+                          __nv_bfloat16 *y, float beta = 0.0f)
+{
+    if (i8_w.valid()) {
+        if (!i8_w.is_int8() || bf16_w != nullptr)
+            return cudaErrorInvalidValue;
+        return gemv::RunLxGemmVecInt8(
+            stream, static_cast<const int8_t *>(i8_w.d_data), i8_w.d_scale,
+            x, seq, N, K, gemv::LxDtype::kBF16, 1.0f, y,
+            gemv::LxDtype::kBF16, beta);
+    }
+    if (bf16_w == nullptr) return cudaErrorInvalidValue;
+    return gemv::RunLxGemmVec(stream, bf16_w, x, seq, N, K,
+                              gemv::LxDtype::kBF16, gemv::LxDtype::kBF16,
+                              1.0f, y, gemv::LxDtype::kBF16, beta);
+}
+
 } // namespace
 
 // ── session state ──────────────────────────────────────────────────────────
@@ -969,6 +1018,23 @@ cudaError_t RunZayaInputAffine(cudaStream_t stream,
     return cudaGetLastError();
 }
 
+cudaError_t RunZayaInputAffineInt8(cudaStream_t stream,
+                                   const gemv::DenseWeight &embed,
+                                   const __nv_bfloat16 *scale,
+                                   const __nv_bfloat16 *bias,
+                                   const int32_t *ids, float *out, int seq,
+                                   const ZayaDims &dims)
+{
+    if (!embed.valid() || !embed.is_int8() || !scale || !bias || !ids ||
+        !out || seq <= 0 || dims.hidden <= 0)
+        return cudaErrorInvalidValue;
+    const std::int64_t total = static_cast<std::int64_t>(seq) * dims.hidden;
+    input_affine_int8_kernel<<<GridFor(total), 256, 0, stream>>>(
+        static_cast<const int8_t *>(embed.d_data), embed.d_scale, scale, bias,
+        ids, out, seq, dims.hidden);
+    return cudaGetLastError();
+}
+
 cudaError_t RunZayaRmsNorm(cudaStream_t stream, const float *x,
                            const __nv_bfloat16 *w, __nv_bfloat16 *out,
                            int rows, int hidden, float eps)
@@ -997,13 +1063,11 @@ cudaError_t RunZayaCca(cudaStream_t stream, const ZayaLayerWeights &lw,
     const int pad = ws.conv_pad > 0 ? ws.conv_pad : K;
     const int vw = KV / 2;
 
-    cudaError_t e = gemv::RunLxGemmVec(
-        stream, lw.q_proj, x, seq, Q, H, gemv::LxDtype::kBF16,
-        gemv::LxDtype::kBF16, 1.0f, ws.d_q, gemv::LxDtype::kBF16, 0.0f);
+    cudaError_t e = RunZayaLinear(stream, lw.q_proj, lw.q_proj_i8, x, seq, Q, H,
+                                  ws.d_q);
     if (e != cudaSuccess) return e;
-    e = gemv::RunLxGemmVec(stream, lw.k_proj, x, seq, KV, H,
-                           gemv::LxDtype::kBF16, gemv::LxDtype::kBF16, 1.0f,
-                           ws.d_k, gemv::LxDtype::kBF16, 0.0f);
+    e = RunZayaLinear(stream, lw.k_proj, lw.k_proj_i8, x, seq, KV, H,
+                      ws.d_k);
     if (e != cudaSuccess) return e;
 
     // conv stream: [history (K rows) | current raw qk]
@@ -1044,13 +1108,11 @@ cudaError_t RunZayaCca(cudaStream_t stream, const ZayaLayerWeights &lw,
     if (e != cudaSuccess) return e;
 
     // value path: current half from v_proj_current, delayed half one token back
-    e = gemv::RunLxGemmVec(stream, lw.v_current, x, seq, vw, H,
-                           gemv::LxDtype::kBF16, gemv::LxDtype::kBF16, 1.0f,
-                           ws.d_aux, gemv::LxDtype::kBF16, 0.0f);
+    e = RunZayaLinear(stream, lw.v_current, lw.v_current_i8, x, seq, vw, H,
+                      ws.d_aux);
     if (e != cudaSuccess) return e;
-    e = gemv::RunLxGemmVec(stream, lw.v_delayed, x, seq, vw, H,
-                           gemv::LxDtype::kBF16, gemv::LxDtype::kBF16, 1.0f,
-                           ws.d_attn, gemv::LxDtype::kBF16, 0.0f);
+    e = RunZayaLinear(stream, lw.v_delayed, lw.v_delayed_i8, x, seq, vw, H,
+                      ws.d_attn);
     if (e != cudaSuccess) return e;
     assemble_value_kernel<<<GridFor(static_cast<std::int64_t>(seq) * KV), 256,
                             0, stream>>>(
@@ -1226,6 +1288,43 @@ cudaError_t RunZayaExpert(cudaStream_t stream, const ZayaLayerWeights &lw,
     if (!x || !selected || !selected_weight || !out || seq <= 0 ||
         ws.capacity < seq)
         return cudaErrorInvalidValue;
+    const int H = dims.hidden, I = dims.intermediate, E = dims.experts;
+
+    bf16_to_f16_kernel<<<GridFor(static_cast<std::int64_t>(seq) * H), 256, 0,
+                         stream>>>(x, ws.d_x_h,
+                                   static_cast<std::int64_t>(seq) * H);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return e;
+
+    const bool has_i8 = lw.d_gate_i8_rows != nullptr ||
+                        lw.d_up_i8_rows != nullptr ||
+                        lw.d_down_i8_rows != nullptr;
+    if (has_i8) {
+        if (!lw.d_gate_i8_rows || !lw.d_up_i8_rows || !lw.d_down_i8_rows)
+            return cudaErrorInvalidValue;
+        e = gemv::RunLxGemmVecInt8Experts(
+            stream, lw.d_gate_i8_rows, selected, ws.d_x_h, seq, I, H,
+            gemv::LxDtype::kF16, 1.0f, ws.d_gate, gemv::LxDtype::kF16, 0.0f);
+        if (e != cudaSuccess) return e;
+        e = gemv::RunLxGemmVecInt8Experts(
+            stream, lw.d_up_i8_rows, selected, ws.d_x_h, seq, I, H,
+            gemv::LxDtype::kF16, 1.0f, ws.d_up, gemv::LxDtype::kF16, 0.0f);
+        if (e != cudaSuccess) return e;
+        const std::int64_t inter = static_cast<std::int64_t>(seq) * I;
+        swiglu_kernel<<<GridFor(inter), 256, 0, stream>>>(
+            ws.d_gate, ws.d_up, ws.d_gate, inter);
+        e = cudaGetLastError();
+        if (e != cudaSuccess) return e;
+        e = gemv::RunLxGemmVecInt8Experts(
+            stream, lw.d_down_i8_rows, selected, ws.d_gate, seq, H, I,
+            gemv::LxDtype::kF16, 1.0f, ws.d_down, gemv::LxDtype::kF16, 0.0f);
+        if (e != cudaSuccess) return e;
+        expert_weight_kernel<<<GridFor(static_cast<std::int64_t>(seq) * H),
+                               256, 0, stream>>>(ws.d_down, selected_weight,
+                                                out, seq, H);
+        return cudaGetLastError();
+    }
+
     if (!lw.d_gate_rows || !lw.d_up_rows || !lw.d_down_rows)
         return cudaErrorInvalidValue;
     const bool has_residual = lw.d_gate_res_rows != nullptr ||
@@ -1234,13 +1333,6 @@ cudaError_t RunZayaExpert(cudaStream_t stream, const ZayaLayerWeights &lw,
     if (has_residual &&
         (!lw.d_gate_res_rows || !lw.d_up_res_rows || !lw.d_down_res_rows))
         return cudaErrorInvalidValue;
-    const int H = dims.hidden, I = dims.intermediate, E = dims.experts;
-
-    bf16_to_f16_kernel<<<GridFor(static_cast<std::int64_t>(seq) * H), 256, 0,
-                         stream>>>(x, ws.d_x_h,
-                                   static_cast<std::int64_t>(seq) * H);
-    cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) return e;
 
     for (int start = 0; start < seq; start += kExpertBatchMax)
     {
@@ -1356,8 +1448,10 @@ cudaError_t RunZayaForward(cudaStream_t stream, const ZayaPinnedWeights &pw,
                            const ZayaForwardOutput &out)
 {
     if (!ids || seq <= 0 || pos_base < 0) return cudaErrorInvalidValue;
-    if (pw.layers.empty() || pw.embed == nullptr || pw.final_norm == nullptr ||
-        pw.input_scale == nullptr || pw.input_bias == nullptr)
+    if (pw.layers.empty() ||
+        (pw.embed == nullptr && !pw.embed_i8.valid()) ||
+        pw.final_norm == nullptr || pw.input_scale == nullptr ||
+        pw.input_bias == nullptr)
         return cudaErrorInvalidValue;
     const ZayaDims dims = DimsFromTopology(pw.top);
     const int layers = static_cast<int>(pw.layers.size());
@@ -1388,8 +1482,13 @@ cudaError_t RunZayaForward(cudaStream_t stream, const ZayaPinnedWeights &pw,
         if (e != cudaSuccess) return e;
     }
 
-    e = RunZayaInputAffine(stream, pw.embed, pw.input_scale, pw.input_bias,
-                           ws.d_ids, ws.d_residual, seq, dims);
+    e = pw.embed_i8.valid()
+             ? RunZayaInputAffineInt8(stream, pw.embed_i8, pw.input_scale,
+                                      pw.input_bias, ws.d_ids, ws.d_residual,
+                                      seq, dims)
+             : RunZayaInputAffine(stream, pw.embed, pw.input_scale,
+                                  pw.input_bias, ws.d_ids, ws.d_residual,
+                                  seq, dims);
     if (e != cudaSuccess) return e;
 
     // The router hidden state spans adjacent layers for the current forward
@@ -1410,10 +1509,8 @@ cudaError_t RunZayaForward(cudaStream_t stream, const ZayaPinnedWeights &pw,
         e = RunZayaAttention(stream, ws.d_q, ws.d_k, ws.d_v, ws.d_attn,
                              session.kv, l, seq, pos_base, dims);
         if (e != cudaSuccess) return e;
-        e = gemv::RunLxGemmVec(stream, lw.o_proj, ws.d_attn, seq, dims.hidden,
-                               dims.q_size, gemv::LxDtype::kBF16,
-                               gemv::LxDtype::kBF16, 1.0f, ws.d_branch,
-                               gemv::LxDtype::kBF16, 0.0f);
+        e = RunZayaLinear(stream, lw.o_proj, lw.o_proj_i8, ws.d_attn, seq,
+                      dims.hidden, dims.q_size, ws.d_branch);
         if (e != cudaSuccess) return e;
         e = RunZayaResidualAffine(
             stream, ws.d_branch, ws.d_residual, lw.post_attn_hidden_scale,
@@ -1457,12 +1554,20 @@ cudaError_t RunZayaForward(cudaStream_t stream, const ZayaPinnedWeights &pw,
     if (out.logits == nullptr) return cudaSuccess;
 
     // Tied embedding LM head, final position only, FP32 accumulation.
-    e = gemv::RunLxGemmVec(
+    if (pw.embed_i8.valid()) {
+        if (!pw.embed_i8.is_int8()) return cudaErrorInvalidValue;
+        return gemv::RunLxGemmVecInt8(
+            stream, static_cast<const int8_t *>(pw.embed_i8.d_data),
+            pw.embed_i8.d_scale,
+            ws.d_normed + static_cast<std::int64_t>(seq - 1) * dims.hidden,
+            1, dims.vocab, dims.hidden, gemv::LxDtype::kBF16, 1.0f,
+            out.logits, gemv::LxDtype::kF32, 0.0f);
+    }
+    return gemv::RunLxGemmVec(
         stream, pw.embed,
         ws.d_normed + static_cast<std::int64_t>(seq - 1) * dims.hidden, 1,
         dims.vocab, dims.hidden, gemv::LxDtype::kBF16,
         gemv::LxDtype::kBF16, 1.0f, out.logits, gemv::LxDtype::kF32, 0.0f);
-    return e;
 }
 
 cudaError_t RunZayaGeneration(cudaStream_t stream, const ZayaPinnedWeights &pw,

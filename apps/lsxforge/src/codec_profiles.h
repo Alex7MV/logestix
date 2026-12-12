@@ -43,8 +43,9 @@ using lsxcommon::ParseCodecProfile;
 // Which conversion pipeline a profile is being applied to. Pipelines differ in
 // the subtrees they write (experts, shared, ple), not in their codec rules.
 enum class PipelineKind {
-    kDense,   // phi, qwen dense, granite dense, ...
-    kMoe,     // qwen/ornith/glm/nemotron/... expert families
+    kDense,    // phi, qwen dense, granite dense, ...
+    kMoe,      // qwen/ornith/glm/nemotron/... expert families
+    kZayaMoe,  // zaya: int8 routed experts use the neutral expert GEMV
 };
 
 // The profile an EMITTER should build for a given parse result.

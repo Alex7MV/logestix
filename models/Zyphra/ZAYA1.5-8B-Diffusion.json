@@ -15,7 +15,7 @@
     "dir": "ZAYA1.5-8B-Diffusion",
     "env": "LSX_TEST_ZAYA1_5_8B_DIFFUSION_ROOT"
   },
-  "preferred_profile": "nvfp4",
+  "preferred_profile": "int8-w8a16",
   "resource_lock": "gpu",
   "profiles": {
     "nvfp4": {
@@ -64,6 +64,58 @@
           "cases": "3/3",
           "exact": true,
           "date": "2026-12-11"
+        }
+      }
+    },
+    "int8-w8a16": {
+      "status": "built",
+      "notes": "Orin NX 16 GB (sm_87), JetPack 6.2.1 / CUDA 12.6, 15 W; converted and gated ON board 2026-12-12. INT8 experts/attention/tied embedding with F32 row scales; router, CCA convs, norms and affines BF16/F32; no residual plane. SelfCheck x3 hash 42991eab887ecd62; FSI/CODE/DET/MCP 3/3; tool round-trip, auto-path determinism and cooperative cancel pass. Peak RSS 1,972,272 KiB; verify problems=0; resident 8,486 MiB; perf 3.58 / r3 3.58 t/s at 2048 tokens (TTFT 833.06/821.12 ms, power not exposed).",
+      "artifact": {
+        "sha256": "5145776e0ba3f53c47a2520c63c8072ec6f236f80f8aa224de126f8450f0e4f5",
+        "bytes": 89640,
+        "tree_bytes": 8947592393,
+        "planes": 683,
+        "store": "Zyphra/ZAYA1.5-8B-Diffusion/int8-w8a16"
+      },
+      "codecs": [
+        "f32",
+        "bf16",
+        "int8"
+      ],
+      "codec_mask": 11,
+      "target": "nvidia:sm_87",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 107,
+          "text": "Paris",
+          "logits_hash": "42991eab887ecd62",
+          "date": "2026-12-12",
+          "device": "Jetson Orin NX 16 GB (sm_87), JetPack 6.2.1 / CUDA 12.6, 15 W",
+          "note": "converted and gated ON the target board; the nvfp4 hash b6a1dc1b738c5332 belongs to a different profile and device"
+        },
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-12"
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-12"
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-12"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-12"
         }
       }
     }
@@ -152,8 +204,8 @@
     "model_type": "zaya",
     "architectures": "ZayaForCausalLM"
   },
-  "report": "docs/model-reports/2026-12-11-ZAYA1.5-8B-Diffusion.md",
-  "notes": "AR text backbone only (40 x CCA + top-1 MoE with a 17th skip class); the three diffusion draft tensors are counted, never executed. Routed experts use base + residual NVFP4 planes; dense planes and router BF16.",
+  "report": "docs/model-reports/2026-12-12-ZAYA1.5-8B-Diffusion-Orin-int8-w8a16.md",
+  "notes": "AR text backbone only; 3 diffusion draft heads counted, never executed. Profiles: nvfp4 (sm_120) and int8-w8a16 (sm_87).",
   "selfcheck_max_gen": 320,
   "selfcheck_bit_exact": false,
   "selfcheck_frame_prompt": true,

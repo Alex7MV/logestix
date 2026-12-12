@@ -242,12 +242,14 @@ struct ConvertedFixture {
     ZayaDims dims;
     bool ready = false;
 
-    ConvertedFixture()
+    explicit ConvertedFixture(
+        lsxcommon::CodecProfile profile = lsxcommon::CodecProfile::kNvFp4)
     {
         fs::remove_all(in);
         fs::remove_all(out);
         REQUIRE(zayatest::BuildSyntheticCheckpoint(in, true) > 0);
-        auto st = lsxcommon::zaya::ConvertZayaModel(in.string(), out.string());
+        auto st = lsxcommon::zaya::ConvertZayaModel(in.string(), out.string(),
+                                                     profile);
         INFO(st.ToString());
         REQUIRE(st.ok());
         std::string err;
@@ -959,4 +961,79 @@ TEST_CASE("zaya routed expert uses gate/up/down and honors a zero route",
     for (auto v : got) any = any || (ToFloat(v) != 0.0f);
     CHECK(any);
     ws.Free();
+}
+TEST_CASE("zaya int8 CCA and expert paths match the NVFP4 reference path",
+          "[zaya-moe-kernels]")
+{
+    ConvertedFixture nv(lsxcommon::CodecProfile::kNvFp4);
+    ConvertedFixture i8(lsxcommon::CodecProfile::kInt8W8A16);
+    const auto &d = i8.dims;
+    const int H = d.hidden;
+    const int Q = d.q_size;
+    const int KV = d.kv_size;
+    REQUIRE(i8.pw.layers[0].d_gate_i8_rows != nullptr);
+    REQUIRE(i8.pw.layers[0].q_proj_i8.valid());
+
+    std::vector<float> x_f(static_cast<size_t>(H));
+    for (int i = 0; i < H; ++i) x_f[i] = 0.01f * (i % 17 - 8);
+    const auto x = Bf(x_f);
+    DevBuf dx(x.size() * 2);
+    Upload(x, dx.as<__nv_bfloat16>());
+
+    ZayaSession s_nv, s_i8;
+    REQUIRE(s_nv.Allocate(nv.dims, nv.pw.layers.size(), 64, nullptr) ==
+            cudaSuccess);
+    REQUIRE(s_i8.Allocate(i8.dims, i8.pw.layers.size(), 64, nullptr) ==
+            cudaSuccess);
+    s_nv.Reset(nullptr);
+    s_i8.Reset(nullptr);
+    ZayaWorkspace w_nv, w_i8;
+    REQUIRE(EnsureZayaWorkspace(w_nv, nv.dims, 1) == cudaSuccess);
+    REQUIRE(EnsureZayaWorkspace(w_i8, i8.dims, 1) == cudaSuccess);
+
+    REQUIRE(RunZayaCca(nullptr, nv.pw.layers[0], dx.as<__nv_bfloat16>(), 0, 1,
+                       nv.dims, s_nv.cca, w_nv) == cudaSuccess);
+    REQUIRE(RunZayaCca(nullptr, i8.pw.layers[0], dx.as<__nv_bfloat16>(), 0, 1,
+                       i8.dims, s_i8.cca, w_i8) == cudaSuccess);
+    const auto q_nv = DownloadBf16F(w_nv.d_q, Q);
+    const auto q_i8 = DownloadBf16F(w_i8.d_q, Q);
+    const auto k_nv = DownloadBf16F(w_nv.d_k, KV);
+    const auto k_i8 = DownloadBf16F(w_i8.d_k, KV);
+    const auto v_nv = DownloadBf16F(w_nv.d_v, KV);
+    const auto v_i8 = DownloadBf16F(w_i8.d_v, KV);
+    CheckNear(q_i8, q_nv, 0.05f, "int8 q projection");
+    CheckNear(k_i8, k_nv, 0.05f, "int8 k projection");
+    CheckNear(v_i8, v_nv, 0.05f, "int8 v projection");
+
+    const int32_t id = 1;
+    const float route = 0.75f;
+    DevBuf did(sizeof(int32_t)), dw(sizeof(float));
+    DevBuf d_nv(static_cast<size_t>(H) * 2), d_i8(static_cast<size_t>(H) * 2);
+    Upload(std::vector<int32_t>{id}, did.as<int32_t>());
+    Upload(std::vector<float>{route}, dw.as<float>());
+    REQUIRE(RunZayaExpert(nullptr, nv.pw.layers[0], dx.as<__nv_bfloat16>(),
+                          did.as<int32_t>(), dw.as<float>(),
+                          d_nv.as<__nv_bfloat16>(), 1, nv.dims,
+                          w_nv) == cudaSuccess);
+    REQUIRE(RunZayaExpert(nullptr, i8.pw.layers[0], dx.as<__nv_bfloat16>(),
+                          did.as<int32_t>(), dw.as<float>(),
+                          d_i8.as<__nv_bfloat16>(), 1, i8.dims,
+                          w_i8) == cudaSuccess);
+    const auto e_nv = DownloadBf16F(d_nv.as<__nv_bfloat16>(), H);
+    const auto e_i8 = DownloadBf16F(d_i8.as<__nv_bfloat16>(), H);
+    CheckNear(e_i8, e_nv, 0.05f, "int8 expert path");
+
+    const float zero_route = 0.0f;
+    Upload(std::vector<float>{zero_route}, dw.as<float>());
+    REQUIRE(RunZayaExpert(nullptr, i8.pw.layers[0], dx.as<__nv_bfloat16>(),
+                          did.as<int32_t>(), dw.as<float>(),
+                          d_i8.as<__nv_bfloat16>(), 1, i8.dims,
+                          w_i8) == cudaSuccess);
+    const auto zero = DownloadBf16F(d_i8.as<__nv_bfloat16>(), H);
+    for (float v : zero) CHECK(v == 0.0f);
+
+    w_nv.Free();
+    w_i8.Free();
+    s_nv.Free();
+    s_i8.Free();
 }
