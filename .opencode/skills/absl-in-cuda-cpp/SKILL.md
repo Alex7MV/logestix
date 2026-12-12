@@ -1,6 +1,6 @@
 ---
 name: absl-in-cuda-cpp
-description: Use when choosing containers or strings in logestix host C++, adding includes to headers reachable from .cu/.cuh, hitting abseil compile errors under NVCC (C2794/C2938 in raw_hash_map), or writing absl::StrFormat calls. Covers the std:: to absl priority table, the NVCC container incompatibility and its reachability rule, the printf-vs-fmt format contract, and the CMake wiring.
+description: Use when choosing containers or strings in logestix host C++, adding includes to headers reachable from .cu/.cuh, hitting abseil compile errors under NVCC (C2794/C2938 in raw_hash_map, or AOCC 6's __builtin_is_cpp_trivially_relocatable), or writing absl::StrFormat calls. Covers the std:: to absl priority table, the NVCC container incompatibility and its reachability rule, the printf-vs-fmt format contract, and the CMake wiring.
 ---
 
 # Abseil in a CUDA C++ project
@@ -124,6 +124,15 @@ the same check. Automated as `test_absl_container_guard.cpp` (next to
   `#if 0 && ...` in `absl/strings/internal/str_format/checker.h`, matching GCC
   behaviour for Clang/AOCC. **Do not remove it** — an AOCC build treats a stray
   `{}` as a hard compile error without it.
+- **NVCC trivially-relocatable patch** (idempotent): appends
+  `&& !defined(__NVCC__)` to the
+  `ABSL_HAVE_BUILTIN(__builtin_is_cpp_trivially_relocatable)` branch in
+  `absl/meta/type_traits.h`. AOCC 6 / clang 21 advertises that builtin to the
+  host preprocessor, but NVCC's device front end rejects it. Abseil already
+  excludes `__NVCC__` from the older `__is_trivially_relocatable` arm; the new
+  arm needs the same exclusion. Host AOCC keeps the builtin, device TUs take
+  the `std::is_trivially_copyable` fallback, and `test_infrastructure_guard`
+  reads the configured header so the patch cannot silently disappear.
 - Links: `absl::flat_hash_map` + `absl::span` + `absl::strings` are PUBLIC on
   `lsxcommon`; `absl::flat_hash_map` + `absl::btree` are PUBLIC on `lsxnetwork`
   (the `btree` target provides `btree_map.h`/`btree_set.h`); each CUDA OBJECT

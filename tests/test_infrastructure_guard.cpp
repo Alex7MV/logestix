@@ -27,6 +27,10 @@ namespace fs = std::filesystem;
 #define LSX_CMAKE_COMMAND "cmake"
 #endif
 
+#ifndef LSX_ABSL_SOURCE_DIR
+#define LSX_ABSL_SOURCE_DIR ""
+#endif
+
 // Fallback for standalone compilation; the CTest target injects the Git
 // executable CMake found at configure time.
 #ifndef LSX_GIT_COMMAND
@@ -567,6 +571,31 @@ TEST_CASE("infra guard: the root CMakeLists stamps the build toolkit",
     INFO("stamp rule problems (" << problems.size() << "):\n"
                                  << JoinHits(problems));
     REQUIRE(problems.empty());
+}
+
+// AOCC 6 / clang 21 advertises __builtin_is_cpp_trivially_relocatable to
+// Abseil's host preprocessor, but NVCC's device front end cannot parse it.
+// Abseil already excludes NVCC from the older __is_trivially_relocatable arm;
+// the newer arm needs the same exclusion. Read the configured header so a
+// missing patch fails here even if the current compiler happens not to expose
+// the builtin.
+TEST_CASE("infra guard: abseil trivially-relocatable builtin is off for NVCC",
+          "[guard][infra]")
+{
+    const fs::path header =
+        fs::path(LSX_ABSL_SOURCE_DIR) / "absl/meta/type_traits.h";
+    REQUIRE(fs::exists(header));
+    bool found = false;
+    for (const auto &line : Lines(ReadFile(header))) {
+        if (line.rfind(
+                "#if ABSL_HAVE_BUILTIN(__builtin_is_cpp_trivially_relocatable)",
+                0) != 0)
+            continue;
+        found = true;
+        INFO("Abseil branch: " << line);
+        CHECK(line.find("&& !defined(__NVCC__)") != std::string::npos);
+    }
+    CHECK(found);
 }
 
 // Rule 9: the family-specific arch suffix must never reach CUDA_ARCHITECTURES.

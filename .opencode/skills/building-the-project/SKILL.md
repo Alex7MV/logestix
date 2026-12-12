@@ -45,19 +45,22 @@ generic `linux-debug`/`linux-release` presets stay `-march`-free.
 
 ## Linux release — AOCC
 
-Alternative host compiler (clang 17.0.6) used as NVCC's `-ccbin`. The
-`linux-release-znver4-aocc` preset reads the install root from `AOCC_ROOT`:
+Alternative host compiler (currently AOCC 6.0.0 / clang 21.1.8) used as NVCC's
+`-ccbin`. The `linux-release-znver4-aocc` preset reads the install root from
+`AOCC_ROOT`:
 
 ```bash
-export AOCC_ROOT=/path/to/aocc-compiler-5.2.0   # your AOCC install root
+export AOCC_ROOT=/path/to/aocc-compiler-6.0.0   # your AOCC install root
 cmake --preset linux-release-znver4-aocc
 cmake --build --preset linux-release-znver4-aocc
 ctest --preset linux-release-znver4-aocc        # fast label only
 ```
 
 Without `AOCC_ROOT` the preset falls back to `$penv{AOCC_ROOT}/bin/clang++`,
-i.e. `/bin/clang++` — which does not exist; a system clang on `PATH` needs the
-manual configure below with `-DCMAKE_CXX_COMPILER=clang++` etc. The preset
+i.e. `/bin/clang++` — which may be absent or a different system clang, not the
+AOCC toolchain this preset names. Export `AOCC_ROOT`; for a system clang on
+`PATH`, use the manual configure below with `-DCMAKE_CXX_COMPILER=clang++` etc.
+The preset
 already carries the two load-bearing flags described under the next heading
 (`CMAKE_BUILD_WITH_INSTALL_RPATH` + `$ORIGIN`-relative `CMAKE_INSTALL_RPATH`,
 and `CMAKE_CXX_FLAGS_RELEASE=-DNDEBUG`).
@@ -112,7 +115,7 @@ Both are load-bearing, and dropping either fails differently:
   Release build (NDEBUG)"* — which reads like "no weights in the vault" and is not.
   Pass `-DNDEBUG` only (not `-O3 -DNDEBUG`): `-O3` and `-flto=thin` are appended
   separately by the `lsx_tune` path, and overwriting the whole variable fights it.
-  Note AOCC clang 17 warns `Unsupported lto mode -flto=thin, falling back to
+  Note AOCC clang 17/21 warns `Unsupported lto mode -flto=thin, falling back to
   -flto=full`; that is expected.
 
 Also: **pin `CMAKE_C_COMPILER` too** (the preset does). Leaving it unset only

@@ -13,8 +13,9 @@ compiler into NVCC, a CMake 4.x policy change, or a bundled dependency that
 predates C++20. This skill collects the non-obvious ones so they are not
 rediscovered.
 
-Abseil-specific build patches (crc32 SIMD, format checker) live in the
-`absl-in-cuda-cpp` skill — cross-referenced, not duplicated here.
+Abseil-specific build patches (crc32 SIMD, format checker,
+trivially-relocatable) live in the `absl-in-cuda-cpp` skill — cross-referenced,
+not duplicated here.
 
 ## CMake
 
@@ -182,6 +183,7 @@ becomes a **silent no-op**:
 | bundled fmt (in spdlog) | nvcc 13.x on Windows | replaces the `U"…"` `fractional_part_rounding_thresholds` literal (code points > U+10FFFF, rejected by the nvcc front end) with a `uint32_t` array; marker `gNvccRoundingThresholds` |
 | abseil crc32 SIMD | MSVC + `/arch:AVX512` | disables the GCC/Clang-only VPCLMULQDQ inline asm |
 | abseil str_format checker | Clang/AOCC | `#if 0 &&` so a fmt-style `{}` is not a hard compile error |
+| abseil trivially-relocatable builtin | AOCC 6 / clang 21 + NVCC | appends `&& !defined(__NVCC__)` so the host-advertised builtin never reaches NVCC's device front end; guarded by `test_infrastructure_guard` |
 
 After a bump, confirm each rewritten file actually contains the patch (or that
 the build no longer needs it). The spdlog/fmt patch's own comment still says
@@ -226,6 +228,7 @@ grep that finds nothing.
 | Symptom | Cause |
 |---|---|
 | `C2794` / `C2938` in `raw_hash_map` while compiling a `.cu` | an abseil container became reachable from a device TU → `absl-in-cuda-cpp` |
+| `absl/meta/type_traits.h`: `__builtin_is_cpp_trivially_relocatable` is undefined / "type name is not allowed" under AOCC 6 + NVCC | AOCC 6 / clang 21 advertises the builtin to Abseil's host preprocessor, but NVCC's device front end does not implement it — apply the `!defined(__NVCC__)` patch in root `CMakeLists.txt` |
 | "cannot parse `__asm__`" / VPCLMULQDQ in abseil CRC on MSVC | `__AVX__` from `/arch:AVX512` (crc32 patch) |
 | Host flag applied to device code | flag came from `add_compile_options` or an ungated INTERFACE library instead of `CMAKE_CXX_FLAGS` / generator expressions |
 | Nested `enable_language(CUDA)` error under CMake 4.x | CUDA must be enabled at the top level |
