@@ -934,15 +934,14 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
 
 void ExpExpertStore::Free()
 {
-    // All layer slabs share one pinned arena; release it once.
-    if (arena_base) {
-        cudaFreeHost(arena_base);
-        arena_base = nullptr;
-    }
-    arena_bytes = 0;
-    for (auto &p : h_slabs)
-        p = nullptr;
-    slab_bytes.clear();
+    // Payload: the neutral store's mmap views (releases the mappings, the
+    // parsed batches and the LRU). Nothing is pinned here to release.
+    experts.entries.clear();
+    experts.mmaps.clear();
+    experts.batches.clear();
+    experts.paths.clear();
+    experts.planes.clear();
+    experts.lru.clear();
     records.clear();
     if (d_seg_wgs) cudaFree(d_seg_wgs);
     d_seg_wgs = nullptr;
@@ -984,150 +983,99 @@ bool LoadQwen4ExpExpertStore(const std::string &model_path,
     }
     store.num_layers = max_layer + 1;
     store.records.resize(static_cast<size_t>(store.num_layers));
-    store.h_slabs.assign(static_cast<size_t>(store.num_layers), nullptr);
-    store.slab_bytes.assign(static_cast<size_t>(store.num_layers), 0);
 
-    // First pass: build all records with GLOBAL arena offsets and measure
-    // per-layer sizes so a single pinned arena can back every slab.
-    // Per-layer cudaMallocHost of ~1.4GB slabs costs ~660ms page-locking
-    // each (31.8s over 48 layers); one big allocation pays it exactly once.
-    size_t arena_bytes = 0;
-    std::vector<size_t> layer_totals(static_cast<size_t>(store.num_layers), 0);
-    for (int l = 0; l < store.num_layers; ++l) {
-        const fs::path layer_dir = experts_dir / absl::StrCat("layer_", l);
-
-        // Expert count from files present in layer 0; strict afterwards.
-        int E = store.num_experts;
-        if (E <= 0) {
-            E = 0;
-            for (fs::directory_iterator it(layer_dir), end; it != end; ++it) {
-                const std::string name = it->path().filename().string();
-                if (name.rfind("exp_", 0) == 0 && name.find(".arrow") != std::string::npos) {
-                    int e = 0;
-                    if (absl::SimpleAtoi(name.substr(4, name.find('.') - 4), &e))
-                        E = std::max(E, e + 1);
-                }
-            }
-            store.num_experts = E;
+    // Expert count from the files present in layer 0; every layer must agree.
+    {
+        int e_max = -1;
+        const fs::path first_dir = experts_dir / "layer_0";
+        for (fs::directory_iterator it(first_dir), end; it != end; ++it) {
+            const std::string name = it->path().filename().string();
+            if (name.rfind("exp_", 0) != 0) continue;
+            const std::size_t dot = name.find('.');
+            if (dot == std::string::npos) continue;
+            int e = 0;
+            if (absl::SimpleAtoi(name.substr(4, dot - 4), &e))
+                e_max = std::max(e_max, e);
         }
-        if (E <= 0) {
-            error = absl::StrCat("no expert files in layer_", l);
-            return false;
-        }
-        if (store.num_experts != E) {
-            error = absl::StrCat("layer_", l, ": expert count ", E,
-                                 " != ", store.num_experts);
-            return false;
-        }
-
-        auto &recs = store.records[static_cast<size_t>(l)];
-        recs.assign(static_cast<size_t>(E), {});
-        size_t total = 0;
-        for (int e = 0; e < E; ++e) {
-            const std::string path =
-                (layer_dir / absl::StrCat("exp_", e, ".arrow")).string();
-            auto batch_res = ReadRecordBatchFromFile(path);
-            if (!batch_res.ok()) {
-                error = absl::StrCat("read failed: ", path);
-                return false;
-            }
-            auto pe_res = ExpertSchema::UnpackBatch(*batch_res, kNVFP4BlockSize);
-            if (!pe_res.ok()) {
-                error = absl::StrCat("unpack failed: ", path);
-                return false;
-            }
-            auto &pe = *pe_res;
-            auto &r = recs[static_cast<size_t>(e)];
-            // Arena layout mirrors the device slot layout EXACTLY
-            // ([w13 = w1|w3][w2] packed, [s13 = s1|s3][s2] scales): expert
-            // miss staging then needs just 2 memcpyAsync (pack + scales)
-            // instead of 6 segment copies — the single largest host-side
-            // decode cost at high miss rates.
-            r.slab_w1_off = static_cast<int64_t>(arena_bytes + total);
-            r.w1_bytes = static_cast<int64_t>(pe.w1_packed.size());
-            total += r.w1_bytes;
-            r.slab_w3_off = static_cast<int64_t>(arena_bytes + total);
-            r.w3_bytes = static_cast<int64_t>(pe.w3_packed.size());
-            total += r.w3_bytes;
-            r.slab_w2_off = static_cast<int64_t>(arena_bytes + total);
-            r.w2_bytes = static_cast<int64_t>(pe.w2_packed.size());
-            total += r.w2_bytes;
-            r.gs1 = pe.w1_global_scale;
-            r.gs2 = pe.w2_global_scale;
-            r.gs3 = pe.w3_global_scale;
-            // Scales stored after the packed region with 16B alignment.
-            total = AlignUp(total, 16);
-            r.slab_s1_off = static_cast<int64_t>(arena_bytes + total);
-            r.s1_bytes = static_cast<int64_t>(pe.w1_scales.size());
-            total += r.s1_bytes;
-            r.slab_s3_off = static_cast<int64_t>(arena_bytes + total);
-            r.s3_bytes = static_cast<int64_t>(pe.w3_scales.size());
-            total += r.s3_bytes;
-            r.slab_s2_off = static_cast<int64_t>(arena_bytes + total);
-            r.s2_bytes = static_cast<int64_t>(pe.w2_scales.size());
-            total += r.s2_bytes;
-        }
-        layer_totals[static_cast<size_t>(l)] = total;
-        store.slab_bytes[static_cast<size_t>(l)] = total;
-        arena_bytes += total;
+        store.num_experts = e_max + 1;
     }
-
-    // Single pinned arena backing all layer slabs; every slab points at the
-    // arena base and record offsets are already global.
-    uint8_t *arena = nullptr;
-    if (cudaMallocHost(reinterpret_cast<void **>(&arena), arena_bytes) !=
-        cudaSuccess) {
-        error = absl::StrCat("pinned expert arena alloc failed (",
-                             arena_bytes, " bytes)");
+    if (store.num_experts <= 0) {
+        error = absl::StrCat("no expert files in layer_0 under ",
+                             experts_dir.string());
         return false;
     }
-    store.arena_base = arena;
-    store.arena_bytes = arena_bytes;
 
-    // Second pass: stream expert payloads straight into the arena.
-    for (int l = 0; l < store.num_layers; ++l) {
-        const fs::path layer_dir = experts_dir / absl::StrCat("layer_", l);
-        const int E = store.num_experts;
-        auto &recs = store.records[static_cast<size_t>(l)];
-        for (int e = 0; e < E; ++e) {
-            const std::string path =
-                (layer_dir / absl::StrCat("exp_", e, ".arrow")).string();
-            auto batch_res = ReadRecordBatchFromFile(path);
-            if (!batch_res.ok()) {
-                error = absl::StrCat("read failed: ", path);
-                return false;
-            }
-            auto pe_res = ExpertSchema::UnpackBatch(*batch_res, kNVFP4BlockSize);
-            if (!pe_res.ok()) {
-                error = absl::StrCat("unpack failed: ", path);
-                return false;
-            }
-            auto &pe = *pe_res;
-            const auto &r = recs[static_cast<size_t>(e)];
-            std::memcpy(arena + r.slab_w1_off, pe.w1_packed.data(), r.w1_bytes);
-            std::memcpy(arena + r.slab_w3_off, pe.w3_packed.data(), r.w3_bytes);
-            std::memcpy(arena + r.slab_w2_off, pe.w2_packed.data(), r.w2_bytes);
-            std::memcpy(arena + r.slab_s1_off, pe.w1_scales.data(), r.s1_bytes);
-            std::memcpy(arena + r.slab_s3_off, pe.w3_scales.data(), r.s3_bytes);
-            std::memcpy(arena + r.slab_s2_off, pe.w2_scales.data(), r.s2_bytes);
-        }
-        store.h_slabs[static_cast<size_t>(l)] = arena;
-        log::info(absl::StrCat("[qwen_moe_exp_load] layer_", l, ": ", E,
-                               " experts, ", layer_totals[static_cast<size_t>(l)] >> 10,
-                               " KiB pinned (shared arena)"));
+    // One encoding per tree, decided by the artifact rather than a flag: an
+    // int8 expert carries one F32 scale per output ROW, so the per-16 block
+    // arithmetic must be off or every expert reads as malformed.
+    const bool int8_tree = [&]() {
+        const std::string probe =
+            (experts_dir / "layer_0" / "exp_0.arrow").string();
+        auto batch = ReadRecordBatchFromFile(probe);
+        if (!batch.ok()) return false;
+        auto dtype = batch.ValueOrDie()->GetColumnByName("dtype");
+        if (!dtype || dtype->length() == 0) return false;
+        std::string tag;
+        auto sc = dtype->GetScalar(0);
+        if (!sc.ok()) return false;
+        return sc.ValueOrDie()->ToString() == "I8";
+    }();
+
+    moe::MoEExpertDb &db = store.experts;
+    db.num_layers = store.num_layers;
+    db.experts_per_layer = store.num_experts;
+    // max_open IS the host-memory knob: peak mapped bytes ~ max_open x expert
+    // size. Overridable so an operator can trade RSS against re-mapping churn
+    // without a rebuild.
+    db.max_open = 512;
+    if (const char *env = std::getenv("LSX_QWEN4_EXPERT_MAX_OPEN")) {
+        const long v = std::atol(env);
+        if (v > 0) db.max_open = static_cast<size_t>(v);
+    }
+    db.scale_block_size = int8_tree ? 0 : kNVFP4BlockSize;
+    if (!db.Load(model_path, /*fallback=*/false)) {
+        error = absl::StrCat("expert store load failed: ", model_path);
+        return false;
     }
 
-    // Device-side per-expert {gs1, gs3} pairs for the fused w13 GEMM
-    // epilogue: the kernel treats a non-null seg_wgs with null bounds as a
-    // two-segment split at N/2 (gate | up).
+    for (int l = 0; l < store.num_layers; ++l) {
+        auto &recs = store.records[static_cast<size_t>(l)];
+        recs.assign(static_cast<size_t>(store.num_experts), {});
+        for (int e = 0; e < store.num_experts; ++e) {
+            EnsureMoEExpertView(db, l, e, nullptr);
+            const size_t idx = static_cast<size_t>(l) *
+                                   static_cast<size_t>(store.num_experts) +
+                               static_cast<size_t>(e);
+            if (idx >= db.entries.size() || !db.entries[idx].host_w1) {
+                error = absl::StrCat("expert read failed: layer_", l, "/exp_",
+                                     e);
+                return false;
+            }
+            const moe::MoEExpertEntry &v = db.entries[idx];
+            auto &r = recs[static_cast<size_t>(e)];
+            r.w1_bytes = v.w1_bytes;
+            r.w2_bytes = v.w2_bytes;
+            r.w3_bytes = v.w3_bytes;
+            r.s1_bytes = v.w1_scales_bytes;
+            r.s2_bytes = v.w2_scales_bytes;
+            r.s3_bytes = v.w3_scales_bytes;
+            r.gs1 = v.w1_global_scale;
+            r.gs2 = v.w2_global_scale;
+            r.gs3 = v.w3_global_scale;
+        }
+        log::info(absl::StrCat("[qwen_moe_exp_load] layer_", l, ": ",
+                               store.num_experts, " experts mapped",
+                               int8_tree ? " (int8)" : ""));
+    }
+
+    // Device-side per-expert {gs1, gs3} pairs for the fused w13 GEMM epilogue.
     const int flats = store.num_layers * store.num_experts;
     if (flats > 0) {
         std::vector<float> hw(static_cast<size_t>(flats) * 2);
         for (int l = 0; l < store.num_layers; ++l)
             for (int e = 0; e < store.num_experts; ++e) {
-                const auto &r =
-                    store.records[static_cast<size_t>(l)]
-                                 [static_cast<size_t>(e)];
+                const auto &r = store.records[static_cast<size_t>(l)]
+                                             [static_cast<size_t>(e)];
                 hw[(static_cast<size_t>(l) * store.num_experts + e) * 2] =
                     static_cast<float>(r.gs1);
                 hw[(static_cast<size_t>(l) * store.num_experts + e) * 2 + 1] =
@@ -1148,7 +1096,7 @@ bool AllocateQwen4ExpExpertCache(ExpExpertStore &store, int slots,
                                  std::string &error)
 {
     if (slots <= 0 || store.num_layers <= 0 || store.num_experts <= 0 ||
-        store.h_slabs.empty() || !store.h_slabs[0]) {
+        store.experts.entries.empty()) {
         error = "expert store not loaded";
         return false;
     }
@@ -1270,36 +1218,52 @@ int EnsureQwen4ExpExpertResident(ExpExpertStore &store, int layer, int eid,
         store.gemv_ready = false;  // invalidate until re-uploaded
     }
 
-    const uint8_t *slab = store.h_slabs[static_cast<size_t>(layer)];
-    if (!slab) {
-        error = "expert slab not allocated";
+    // Stage from the neutral store's mmap views. The slot layout is FUSED for
+    // inference and mirrors the record order: [w13 = w1|w3][w2] packed and
+    // [s13 = s1|s3][s2] scales are each one contiguous blob in the DEVICE slot,
+    // so a miss is 2 memcpyAsync per segment group instead of 6 unrelated ones.
+    EnsureMoEExpertView(store.experts, layer, eid, stream);
+    const size_t eidx = static_cast<size_t>(layer) *
+                            static_cast<size_t>(store.num_experts) +
+                        static_cast<size_t>(eid);
+    if (eidx >= store.experts.entries.size() ||
+        store.experts.entries[eidx].host_w1 == nullptr) {
+        error = absl::StrCat("expert view unavailable: layer ", layer, " eid ",
+                             eid);
         return -1;
     }
-    const auto &r = store.records[static_cast<size_t>(layer)]
-                                  [static_cast<size_t>(eid)];
+    const moe::MoEExpertEntry &v = store.experts.entries[eidx];
     uint8_t *dst_pack =
         cache.d_pack + static_cast<int64_t>(slot) * cache.pack_stride;
     uint8_t *dst_scale =
         cache.d_scale + static_cast<int64_t>(slot) * cache.scale_stride;
-    // Slot layout is FUSED for inference and MIRRORS the pinned arena layout
-    // exactly: [w13 = w1|w3][w2] packed and [s13 = s1|s3][s2] scales are each
-    // ONE contiguous blob on the host, so miss staging is 2 memcpyAsync total
-    // (pack + scales) instead of 6 segment copies. The gate/up projections
-    // then run as ONE GEMM with per-segment global scales (RunMoERoutedFFN).
     cudaStream_t copy_stream = h2d_stream ? h2d_stream : stream;
-    const int64_t pack_blob = r.w1_bytes + r.w3_bytes + r.w2_bytes;
-    const int64_t scale_blob = r.s1_bytes + r.s3_bytes + r.s2_bytes;
-    if (cudaMemcpyAsync(dst_pack, slab + r.slab_w1_off,
-                        static_cast<size_t>(pack_blob),
-                        cudaMemcpyHostToDevice, copy_stream) != cudaSuccess) {
-        error = "expert H2D pack staging failed";
-        return -1;
+    struct Seg { const uint8_t *src; int64_t bytes; };
+    const Seg psegs[3] = {{v.host_w1, v.w1_bytes},
+                          {v.host_w3, v.w3_bytes},
+                          {v.host_w2, v.w2_bytes}};
+    const Seg ssegs[3] = {{v.host_w1_scales, v.w1_scales_bytes},
+                          {v.host_w3_scales, v.w3_scales_bytes},
+                          {v.host_w2_scales, v.w2_scales_bytes}};
+    uint8_t *pk = dst_pack;
+    for (const auto &seg : psegs) {
+        if (seg.bytes <= 0) continue;
+        if (cudaMemcpyAsync(pk, seg.src, static_cast<size_t>(seg.bytes),
+                            cudaMemcpyHostToDevice, copy_stream) != cudaSuccess) {
+            error = "expert H2D pack staging failed";
+            return -1;
+        }
+        pk += seg.bytes;
     }
-    if (cudaMemcpyAsync(dst_scale, slab + r.slab_s1_off,
-                        static_cast<size_t>(scale_blob),
-                        cudaMemcpyHostToDevice, copy_stream) != cudaSuccess) {
-        error = "expert H2D scale staging failed";
-        return -1;
+    uint8_t *sc = dst_scale;
+    for (const auto &seg : ssegs) {
+        if (seg.bytes <= 0) continue;
+        if (cudaMemcpyAsync(sc, seg.src, static_cast<size_t>(seg.bytes),
+                            cudaMemcpyHostToDevice, copy_stream) != cudaSuccess) {
+            error = "expert H2D scale staging failed";
+            return -1;
+        }
+        sc += seg.bytes;
     }
     return slot;
 }

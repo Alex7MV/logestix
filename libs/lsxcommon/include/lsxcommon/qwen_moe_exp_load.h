@@ -185,17 +185,22 @@ using ExpExpertMetaDev = moe::MoEExpertMetaDev;
 // moe::EnsureMoEExpertResident family) consume it directly — no
 // reinterpret_cast pairing, no layout-drift bug class.
 struct ExpExpertStore : public lsxcommon::moe::MoEExpertStore {
-    // Single pinned arena backing every layer slab (one page-lock instead
-    // of num_layers; per-slab cudaMallocHost cost ~660ms each on load).
-    // All h_slabs entries point at arena_base; record offsets are global.
-    uint8_t *arena_base = nullptr;
-    size_t arena_bytes = 0;
-
+    // Payload lives in the base type's neutral store (`experts`: mmap views,
+    // LRU-bounded by `max_open`), NOT in a pinned arena. The routed set is
+    // 32.2 B parameters — 32.2 GB at int8 — so an arena pinned the whole tree
+    // into host RAM, which is the defect class `docs/OPEN_TASKS.md` §V retired
+    // for qwen MoE / ornith / mistral. `records` keeps geometry and the global
+    // scales only.
     void Free();
 };
 
-// Loads every experts/layer_<l>/exp_<e>.arrow under
-// <model_path>/logestix/ into pinned host memory. Strict errors.
+// Maps every experts/layer_<l>/exp_<e>.arrow under <model_path> through the
+// neutral store. Host memory is bounded by the store's `max_open`, not by the
+// model. Strict errors.
+//
+// The tree's encoding decides the scale validation: `nvfp4` experts carry
+// per-16 block scales, `int8-w8a16` experts carry one F32 scale per output ROW
+// (so `scale_block_size` is 0 and the block arithmetic is skipped).
 bool LoadQwen4ExpExpertStore(const std::string &model_path,
                              ExpExpertStore &store, std::string &error);
 

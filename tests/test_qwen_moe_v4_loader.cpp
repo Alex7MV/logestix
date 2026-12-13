@@ -293,3 +293,59 @@ TEST_CASE("a residual plane reconstructs the source at least 2x better",
     REQUIRE(rel_base < 0.15);            // not a broken codec
     REQUIRE(rel_sum < rel_base * 0.5);   // >= 2x better
 }
+
+TEST_CASE("v4 expert store maps views instead of pinning the whole tree",
+          "[qwen-v4-loader]")
+{
+    // The routed-expert set is 32.2 B parameters: 18.1 GB at NVFP4 and 32.2 GB
+    // at int8. A pinned arena holding all of it costs the tree in host RAM,
+    // which is why this family must reach its experts through the neutral mmap
+    // store (docs/OPEN_TASKS.md §V; the arena class is what the expert-store
+    // guard's legacy list used to hold for qwen3.8-flash-next).
+    Tree tree;
+    ExpExpertStore store;
+    std::string error;
+    REQUIRE(LoadQwen4ExpExpertStore(tree.out.string(), store, error));
+
+    // Geometry is the loaded tree's, not a second copy of the passport.
+    REQUIRE(store.num_layers == qwen_moe_v4_test::V4Cfg().num_layers);
+    REQUIRE(store.num_experts == qwen_moe_v4_test::V4Cfg().num_experts);
+    // Payload lives in the neutral store as mmap views...
+    const size_t flats = static_cast<size_t>(store.num_layers) *
+                         static_cast<size_t>(store.num_experts);
+    REQUIRE(store.experts.entries.size() == flats);
+    REQUIRE(store.experts.entries[0].host_w1 != nullptr);
+    REQUIRE(store.experts.entries[flats - 1].host_w1 != nullptr);
+    // ...bounded by the cap, not by the model...
+    REQUIRE(store.experts.max_open > 0);
+    // ...and the records keep only geometry plus the scales the kernels read.
+    REQUIRE(store.records.size() == static_cast<size_t>(store.num_layers));
+    REQUIRE(store.records[0].size() ==
+            static_cast<size_t>(store.num_experts));
+    REQUIRE(store.records[0][0].w1_bytes > 0);
+    store.Free();
+}
+
+TEST_CASE("v4 expert staging works from a view-backed store",
+          "[qwen-v4-loader]")
+{
+    Tree tree;
+    ExpExpertStore store;
+    std::string error;
+    REQUIRE(LoadQwen4ExpExpertStore(tree.out.string(), store, error));
+    lsxcommon::gpu::ExpertDeviceCache cache{};
+    REQUIRE(AllocateQwen4ExpExpertCache(store, 6, cache, error));
+    bool missed = false;
+    const int slot = EnsureQwen4ExpExpertResident(store, 1, 3, cache, nullptr,
+                                                  error, nullptr, &missed);
+    REQUIRE(slot >= 0);
+    CHECK(missed);
+    // A second request is a hit: the payload is in a device slot, not re-mapped.
+    bool missed2 = true;
+    const int slot2 = EnsureQwen4ExpExpertResident(store, 1, 3, cache, nullptr,
+                                                   error, nullptr, &missed2);
+    CHECK(slot2 == slot);
+    CHECK_FALSE(missed2);
+    FreeQwen4ExpExpertCache(cache);
+    store.Free();
+}

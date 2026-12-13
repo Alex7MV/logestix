@@ -111,38 +111,22 @@ const char *const kTransientPayloadMaps[] = {
     "libs/lsxcommon/src/deepseek_moe_v41_load.cu",
 };
 
-// Known consumers of the legacy all-experts-in-pinned-slabs store. Frozen:
-// adding an entry is a migration decision recorded in docs/open-tasks/2026-10-23-doc-hygiene-and-non-defect-records.md,
+// Known ARENA consumers. Frozen: adding an entry is a migration decision
+// recorded in docs/open-tasks/2026-10-23-doc-hygiene-and-non-defect-records.md,
 // not a rename. Paths are relative to LSX_SOURCE_DIR.
+//
+// Scoped to the arena itself (`h_slabs` + the `slab_*_off` record fields), the
+// defect this guard exists for. Everything else that names
+// `MoEExpertStore` derives from the neutral runtime and reaches its experts
+// through `experts` — the mmap `ExpertStore` — which is the shape the rule
+// asks for.
 const char *const kLegacyConsumers[] = {
-    // neutral layer: the definition and the shared kernels
+    // the neutral layer: the definition of the legacy arena and the kernels
+    // that still branch on it
     "libs/lsxcommon/include/lsxcommon/lsx_moe_inference.h",
     "libs/lsxcommon/src/lsx_moe_inference.cu",
-    // qwen MoE
-    "libs/lsxcommon/include/lsxcommon/qwen_moe_load.h",
-    "libs/lsxcommon/src/qwen_moe_load.cpp",
-    "libs/lsxcommon/src/qwen_moe_model.h",
-    "libs/lsxcommon/src/qwen_moe_model.cpp",
-    "libs/lsxcommon/include/lsxcommon/qwen_moe_inference_pipeline.h",
-    "libs/lsxcommon/src/qwen_moe_inference_pipeline.cu",
-    // qwen3.8-flash-next (the 64 GiB arena)
-    "libs/lsxcommon/include/lsxcommon/qwen_moe_exp_load.h",
-    "libs/lsxcommon/src/qwen_moe_exp_load.cpp",
-    // ornith (shares the qwen loader)
-    "libs/lsxcommon/include/lsxcommon/ornith_moe_load.h",
-    "libs/lsxcommon/src/ornith_moe_model.h",
-    "libs/lsxcommon/src/ornith_moe_model.cpp",
-    "libs/lsxcommon/include/lsxcommon/ornith_moe_inference_pipeline.h",
-    "libs/lsxcommon/src/ornith_moe_inference_pipeline.cu",
-    // shared qwen/ornith contour (dedup Ф6): the MoEExpertStore& parameter
-    // moved here verbatim from the two family pipelines above — same legacy
-    // consumer, new address. See docs/open-tasks/2026-11-20-dedup-full-audit-closed.md.
-    "libs/lsxcommon/include/lsxcommon/lsx_moe_inference_pipeline.h",
-    "libs/lsxcommon/src/lsx_moe_inference_pipeline.cu",
-    // mistral (61 GiB)
-    "libs/lsxcommon/include/lsxcommon/mistral_moe_load.h",
-    "libs/lsxcommon/src/mistral_moe_load.cpp",
-    // glm flash
+    // glm-5.3-flash: the last family still loading every expert into pinned
+    // slabs (docs/OPEN_TASKS.md §V)
     "libs/lsxcommon/include/lsxcommon/glm_moe_flash_load.h",
     "libs/lsxcommon/include/lsxcommon/glm_moe_flash_inference.h",
     "libs/lsxcommon/src/glm_moe_flash_load.cpp",
@@ -210,7 +194,8 @@ struct Scan {
     std::vector<std::string> missing_alias;      // rule 3
     std::vector<std::string> legacy_spread;      // rule 4
     std::size_t entry_views = 0;
-    std::size_t legacy_hits = 0;
+    std::size_t legacy_hits = 0;   // files naming the runtime type (vacuity)
+    std::size_t arena_hits = 0;    // files touching the pinned arena (rule 4)
 };
 
 Scan ScanTree(const fs::path &root, bool with_legacy_allowlist)
@@ -253,9 +238,27 @@ Scan ScanTree(const fs::path &root, bool with_legacy_allowlist)
                 s.missing_alias.push_back(rel);
         }
 
-        // rule 4 — the legacy pinned-arena store must not spread
-        if (code.find("MoEExpertStore") != std::string::npos) {
-            ++s.legacy_hits;
+        // rule 4 — the legacy pinned-arena store must not spread.
+        //
+        // The defect is the ARENA, not the type name: `MoEExpertStore` is the
+        // neutral runtime that CONTAINS the mmap `ExpertStore` (`experts`), and
+        // a family reaches its experts through that field by deriving from it.
+        // What must not spread is holding every expert in pinned slabs, which
+        // is spelled `h_slabs` +(the `slab_*_off` record fields). Until
+        // 2026-12-13 this rule matched the type name, so a family that migrated
+        // its payload to the neutral store but kept the base type (qwen4-35b-a3b
+        // does exactly that, and qwen3.8-flash-next before it) was reported as a
+        // new arena consumer. The type-name count stays as the vacuity signal.
+        if (code.find("MoEExpertStore") != std::string::npos) ++s.legacy_hits;
+        const bool uses_arena = code.find("h_slabs") != std::string::npos ||
+                                code.find("slab_w1_off") != std::string::npos ||
+                                code.find("slab_w2_off") != std::string::npos ||
+                                code.find("slab_w3_off") != std::string::npos ||
+                                code.find("slab_s1_off") != std::string::npos ||
+                                code.find("slab_s2_off") != std::string::npos ||
+                                code.find("slab_s3_off") != std::string::npos;
+        if (uses_arena) {
+            ++s.arena_hits;
             const bool allowed =
                 with_legacy_allowlist &&
                 (InList(rel, kLegacyConsumers) || InUnder(rel, "tests"));
@@ -302,9 +305,11 @@ TEST_CASE("expert store guard: scan is not vacuous", "[expert][guard][unit]")
     const Scan s = CachedScan(LSX_SOURCE_DIR, true);
     // The neutral store must be adopted somewhere, and the legacy store must
     // have real consumers, otherwise every rule below passes on an empty set.
-    INFO("entry views: " << s.entry_views << ", legacy hits: " << s.legacy_hits);
+    INFO("entry views: " << s.entry_views << ", legacy hits: " << s.legacy_hits
+                          << ", arena users: " << s.arena_hits);
     REQUIRE(s.entry_views >= 8);
     REQUIRE(s.legacy_hits >= 10);
+    REQUIRE(s.arena_hits >= 2);  // the definition + glm: the rule is not dead
 }
 
 TEST_CASE("expert store guard: no owning expert-payload container outside the "

@@ -33,7 +33,7 @@ struct LoaderEnv {
 
 } // namespace
 
-TEST_CASE("expert store loads synthetic 8-expert slabs", "[qwen-exp-loader]")
+TEST_CASE("expert store maps synthetic 8-expert views", "[qwen-exp-loader]")
 {
     LoaderEnv env;
     ExpExpertStore store;
@@ -42,7 +42,12 @@ TEST_CASE("expert store loads synthetic 8-expert slabs", "[qwen-exp-loader]")
     REQUIRE(err.empty());
     REQUIRE(store.num_layers == qwen_moe_exp_test::ExpCfg().num_layers);
     REQUIRE(store.num_experts == qwen_moe_exp_test::ExpCfg().num_experts);
-    REQUIRE(store.h_slabs.size() == static_cast<size_t>(store.num_layers));
+    // Payload lives in the neutral store as mmap views, NOT in pinned slabs:
+    // the real expert set is 18 GB (nvfp4) / 32 GB (int8), which a pinned arena
+    // cannot hold on the hosts this profile targets.
+    REQUIRE(store.experts.entries.size() ==
+            static_cast<size_t>(store.num_layers) * store.num_experts);
+    REQUIRE(store.experts.entries[0].host_w1 != nullptr);
     // Per-expert payload present: w1/w2/w3 + scales offsets sane.
     const auto &rec = store.records[0][0];
     REQUIRE(rec.w1_bytes > 0);
