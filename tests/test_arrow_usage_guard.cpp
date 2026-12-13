@@ -116,8 +116,12 @@ const std::map<std::string, std::string> kUnpackVerdict = {
     {"ling_moe_load.cpp", "retained-legacy"},
     {"mistral_moe_load.cpp", "retained-legacy"},
     {"nemotron_moe_nvfp4_convert.cpp", "transient"},
-    {"qwen_moe_exp_load.cpp", "retained-legacy"},
     {"xing_moe_load.cpp", "retained-legacy"},
+    // qwen_moe_exp_load.cpp is deliberately ABSENT: it used to unpack owning
+    // `PackedExpert` records into the pinned arena, and the 2026-12-13 migration
+    // moved every payload to Arrow mmap views through the neutral ExpertStore.
+    // The guard's other direction (a verdict with no call site) is what keeps
+    // this list honest, so the entry had to go with the code.
     // ZAYA: each ExpertSchema record is unpacked per expert, its three matrices
     // uploaded into the layer's resident NVFP4 planes, and the batch goes out of
     // scope — no Arrow-derived payload is retained.
