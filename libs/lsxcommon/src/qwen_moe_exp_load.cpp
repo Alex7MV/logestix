@@ -398,10 +398,9 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
             error = "global.arrow read failed: " + probe.status().ToString();
             return false;
         }
-        if (const auto *e = fastload::FindTensorSuffix(
-                *probe, "embed_tokens.weight");
-            e != nullptr && e->dtype == "I8")
-            pw.is_int8 = true;
+        const auto *emb = fastload::FindTensorSuffix(
+            *probe, "embed_tokens.weight");
+        if (emb != nullptr && emb->dtype == "I8") pw.is_int8 = true;
     }
     if (pw.is_int8) {
         std::error_code ec;

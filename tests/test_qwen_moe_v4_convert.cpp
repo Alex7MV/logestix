@@ -5,6 +5,9 @@
 
 #include "test_qwen_moe_v4_fixture.h"
 #include "lsxcommon/codec_profile.h"
+#include "lsxcommon/converter.h"
+#include "lsxcommon/safetensors.h"
+#include "lsxcommon/int8_quant.h"
 #include "lsxcommon/qwen_moe_v4_convert.h"
 #include "lsxcommon/schema.h"
 
@@ -205,6 +208,92 @@ TEST_CASE("v4 conversion writes an int8-w8a16 tree with no residual plane",
     CHECK(static_cast<int64_t>(pe->w3_packed.size()) == I * H);
     CHECK(static_cast<int64_t>(pe->w1_scales.size()) == I * 4);
     CHECK(static_cast<int64_t>(pe->w2_scales.size()) == H * 4);
+
+    // DECODE THE WRITTEN RECORD ON THE HOST AND COMPARE IT WITH THE SOURCE.
+    // This is the stage-2 bug checklist item: a converter that writes codes
+    // with the wrong scale stride, the wrong row order or a transposed view
+    // produces a tree that loads and generates plausible garbage, and only a
+    // source comparison catches it. Eight bits are expected to land two orders
+    // of magnitude below the 4-bit band (relL2 ~0.09).
+    {
+        const std::string target =
+            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight";
+        auto model = lsxcommon::scan_directory(env.in.string());
+        std::vector<uint8_t> src;
+        std::vector<int64_t> shape;
+        for (const auto &shard : model.shards)
+            for (const auto &ti : shard.tensors)
+                if (ti.name == target) {
+                    src = lsxcommon::ReadTensorData(env.in.string(), shard, ti);
+                    shape = ti.shape;
+                }
+        REQUIRE(!src.empty());
+        REQUIRE(shape.size() == 2);
+        const int64_t rows = shape[0], cols = shape[1];
+
+        auto batch = lsxcommon::ReadRecordBatchFromFile(
+            env.out / "pinned" / "layer_0.arrow");
+        REQUIRE(batch.ok());
+        const auto tbl = batch.ValueOrDie();
+        auto find_row = [&](const std::string &name) {
+            auto names = tbl->GetColumnByName("name");
+            for (int64_t i = 0; i < names->length(); ++i)
+                if (names->GetScalar(i).ValueOrDie()->ToString() == name)
+                    return i;
+            return int64_t{-1};
+        };
+        const int64_t wr = find_row(target);
+        const int64_t sr = find_row(target + ".scale");
+        REQUIRE(wr >= 0);
+        REQUIRE(sr >= 0);
+        auto bytes_of = [&](int64_t row, const char *col_name) {
+            auto sc = tbl->GetColumnByName(col_name)->GetScalar(row).ValueOrDie();
+            auto buf = std::static_pointer_cast<arrow::LargeBinaryScalar>(sc)
+                           ->value->ToString();
+            return std::vector<uint8_t>(buf.begin(), buf.end());
+        };
+        const std::vector<uint8_t> codes = bytes_of(wr, "data");
+        const std::vector<uint8_t> scales = bytes_of(sr, "data");
+        REQUIRE(static_cast<int64_t>(codes.size()) == rows * cols);
+        REQUIRE(static_cast<int64_t>(scales.size()) == rows * sizeof(float));
+
+        const auto *c8 = reinterpret_cast<const int8_t *>(codes.data());
+        const auto *sf = reinterpret_cast<const float *>(scales.data());
+        double num = 0.0, den = 0.0;
+        double worst = 0.0, bound = 0.0;
+        const auto *bsrc = reinterpret_cast<const uint16_t *>(src.data());
+        for (int64_t r = 0; r < rows; ++r) {
+            float amax = 0.0f;
+            for (int64_t c = 0; c < cols; ++c) {
+                const uint32_t bits =
+                    static_cast<uint32_t>(bsrc[r * cols + c]) << 16;
+                float v;
+                std::memcpy(&v, &bits, sizeof(v));
+                amax = std::max(amax, std::fabs(v));
+            }
+            for (int64_t c = 0; c < cols; ++c) {
+                const uint32_t bits =
+                    static_cast<uint32_t>(bsrc[r * cols + c]) << 16;
+                float v;
+                std::memcpy(&v, &bits, sizeof(v));
+                const float deq =
+                    static_cast<float>(c8[r * cols + c]) * sf[r];
+                const double d = static_cast<double>(deq) - v;
+                num += d * d;
+                den += static_cast<double>(v) * v;
+                worst = std::max(worst, static_cast<double>(std::fabs(deq - v)));
+            }
+            bound = std::max(bound, static_cast<double>(
+                                        lsxcommon::int8q::Int8MaxAbsErrorBound(
+                                            amax)));
+        }
+        const double relL2 = std::sqrt(num / std::max(den, 1e-30));
+        INFO("int8 relL2=" << relL2 << " worst=" << worst << " bound=" << bound);
+        REQUIRE(relL2 < 0.01);
+        // Half a step per element is the documented bound (int8_quant.h); a
+        // wrong scale stride blows straight through it.
+        REQUIRE(worst <= bound * 1.0001);
+    }
 
     // The index declares the encoding, so the loader never has to guess.
     const std::string idx = ReadText(env.out / "model.index.json");

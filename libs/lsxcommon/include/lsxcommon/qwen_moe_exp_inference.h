@@ -176,8 +176,9 @@ cudaError_t RunExpPleInjectInt8(cudaStream_t stream, ExpPleState &st,
                                 const uint8_t *d_norm_key,
                                 const uint8_t *d_norm_query,
                                 const uint8_t *d_norm_conv,
-                                const uint8_t *d_ple_conv_bf16, int heads,
-                                int head_dim, float eps,
+                                const uint8_t *d_ple_conv_bf16,
+                                const float *d_emb_row, int heads, int head_dim,
+                                float eps,
                                 __half *d_hidden /*[hc*H] in/out*/);
 
 cudaError_t RunExpRouterTop10(cudaStream_t stream, const uint8_t *d_router_bf16,

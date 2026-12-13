@@ -1143,8 +1143,8 @@ LSX_EXP_NOINLINE cudaError_t RunExpPleInjectInt8(
     cudaStream_t stream, ExpPleState &st, const gemv::DenseWeight &key_proj,
     const gemv::DenseWeight &value_proj, const uint8_t *d_norm_key,
     const uint8_t *d_norm_query, const uint8_t *d_norm_conv,
-    const uint8_t *d_ple_conv_bf16, int heads, int head_dim, float eps,
-    __half *d_hidden)
+    const uint8_t *d_ple_conv_bf16, const float *d_emb_row, int heads,
+    int head_dim, float eps, __half *d_hidden)
 {
     (void)heads;
     (void)head_dim;
@@ -1184,14 +1184,14 @@ LSX_EXP_NOINLINE cudaError_t RunExpPleInjectInt8(
                              stream>>>(
         Int8RowView{static_cast<const int8_t *>(key_proj.d_data),
                     key_proj.d_scale, key_proj.cols},
-        st.d_scratch, n, st.d_scratch, false);
+        d_emb_row, n, st.d_scratch, false);
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) return e;
     ple_row_proj_kernel_i8<<<(H + proj_block - 1) / proj_block, proj_block, 0,
                              stream>>>(
         Int8RowView{static_cast<const int8_t *>(value_proj.d_data),
                     value_proj.d_scale, value_proj.cols},
-        st.d_scratch, H, st.d_scratch + 4 * n, false);
+        d_emb_row, H, st.d_scratch + 4 * n, false);
     e = cudaGetLastError();
     if (e != cudaSuccess) return e;
 
@@ -1199,7 +1199,7 @@ LSX_EXP_NOINLINE cudaError_t RunExpPleInjectInt8(
     // in the scratch), so empty views are the correct argument here.
     const Nvfp4RowView none{nullptr, nullptr, 0.f, 0};
     LaunchPleInjectKernel(none, none, none, none, d_norm_key, d_norm_query,
-                          d_norm_conv, d_conv_w, st.d_scratch, d_hidden,
+                          d_norm_conv, d_conv_w, d_emb_row, d_hidden,
                           st.d_window, st.d_scratch, st.state_len, H, hc, 4, 3,
                           eps, stream);
     return cudaGetLastError();
@@ -1892,8 +1892,8 @@ cudaError_t RunExpGeneration(
     result = qwen::GenerationResult{};
 
     if (H <= 0 || V <= 0 || prompt.empty() || max_new <= 0 || eos_id < 0 ||
-        E <= 0 || K <= 0 || I <= 0 || SI <= 0 || !pw.embed.d_packed ||
-        !pw.d_head_f16) {
+        E <= 0 || K <= 0 || I <= 0 || SI <= 0 || !pw.d_head_f16 ||
+        (pw.is_int8 ? !pw.embed_i8.valid() : !pw.embed.d_packed)) {
         result.error_msg = "invalid qwen4_exp generation inputs";
         return cudaErrorInvalidValue;
     }
@@ -2375,7 +2375,7 @@ cudaError_t RunExpGeneration(
                     e = RunExpPleInjectInt8(
                         stream, ple, lw.ple_key_i8, lw.ple_value_i8,
                         lw.d_ple_norm_key, lw.d_ple_norm_query,
-                        lw.d_ple_norm_conv, lw.d_ple_conv_bf16,
+                        lw.d_ple_norm_conv, lw.d_ple_conv_bf16, d_emb_rows,
                         pw.ple_meta.num_heads, pw.ple_meta.head_dim, (float)eps,
                         d_hyper);
                     if (e != cudaSuccess) { result.error_msg = "ple-int8"; break; }
