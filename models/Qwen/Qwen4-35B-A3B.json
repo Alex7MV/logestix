@@ -15,7 +15,7 @@
     "dir": "Qwen4-35B-A3B",
     "env": "LSX_TEST_QWEN4_35B_A3B_ROOT"
   },
-  "preferred_profile": "nvfp4",
+  "preferred_profile": "int8-w8a16",
   "profiles": {
     "nvfp4": {
       "status": "built",
@@ -69,6 +69,51 @@
         }
       },
       "target": "nvidia:sm_120"
+    },
+    "int8-w8a16": {
+      "status": "built",
+      "artifact": {
+        "sha256": "29ab00dd2062ec34b1685cd88823e4c2a1e46eb2d2129a17476c9156d5181081",
+        "bytes": 1380824,
+        "tree_bytes": 76711169074,
+        "planes": 10493,
+        "store": "Qwen/Qwen4-35B-A3B/int8-w8a16",
+        "target": "nvidia:sm_86"
+      },
+      "codecs": [
+        "bf16",
+        "f32",
+        "int8"
+      ],
+      "codec_mask": 11,
+      "target": "nvidia:sm_86",
+      "notes": "RTX 3090 (sm_86, 24 GB, CUDA 13.5). Converted and gated ON the card 2026-12-13. Routed experts (32.2 B params) are mmap-streamed through the neutral ExpertStore with a 17 GB device slot cache: peak conversion RSS was 5.9 GiB, load resident 3.2 GiB. No residual plane: eight bits ARE the body on this profile, and a .res file beside an I8 plane is a load error.",
+      "gates": {
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-13",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5",
+          "note": "Greener than the nvfp4 profile: the two forks that profile loses on a 0.125 / 1.375 margin are taken correctly at 8 bits."
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-13"
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-13"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-13"
+        }
+      }
     }
   },
   "lifecycle_tu": [
@@ -154,5 +199,5 @@
     "architectures": "Qwen4MoeForConditionalGeneration"
   },
   "report": "docs/model-reports/2026-12-04-Qwen4-35B-A3B.md",
-  "notes": "qwen4_moe sibling of qwen3.8-flash-next; nvfp4 profile"
+  "notes": "qwen4_moe sibling of qwen3.8-flash-next; two profiles: nvfp4 (sm_120) and int8-w8a16 (sm_86, the only one GA10x executes)"
 }

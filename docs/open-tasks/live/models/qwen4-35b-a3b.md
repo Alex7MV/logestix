@@ -1,10 +1,47 @@
 # qwen4-35b-a3b
 
-Status: **ingested, two open items** (2026-12-04). RTX 5090, NVFP4 profile,
-62.8 GB artifact at `Qwen/Qwen4-35B-A3B/nvfp4` (the dense side carries a residual
-NVFP4 plane). CODE/DET/MCP pass, SelfCheck "Paris" is bit-exact x3, perf is
-74.64 t/s. Open: `R1` (two measured FSI near-ties) and `R2` (a >38-logit tool
-round-trip divergence).
+Status: **ingested, two profiles** (2026-12-13). RTX 5090 `nvfp4` (62.8 GB,
+selfcheck bit-exact x3, 74.64 t/s) and — new — RTX 3090 `int8-w8a16` (72 GB,
+fsi/code/det/mcp pass, see `R5`). Open: `R1` (two measured FSI near-ties on the
+**nvfp4** profile only), `R2` (a >38-logit tool round-trip divergence), and `R5`
+(the 3090 profile's SelfCheck probe is red).
+
+## R5 — the int8-w8a16 profile's SelfCheck probe is red on the 3090
+
+Measured 2026-12-13 on the RTX 3090, `linux-release-sm86`, artifact
+`Qwen/Qwen4-35B-A3B/int8-w8a16` (sha256 `29ab00dd2062…`).
+
+The probe this model's manifest declares is the **unframed** BPE prompt
+(`selfcheck_frame_prompt: false`) with a 2-token budget. On the 3090 profile it
+answers token 220 (`'1'`) instead of the Paris token, so `selfcheck_passed` is
+false and `logits_hash` is `edf803f122b542a9`. The nvfp4 row's recorded pass
+(`a1cc808a9a797f1c`) comes from the framed path and a different expert-cache
+occupancy, so the two are not the same question and neither may be copied onto
+the other.
+
+Everything else on this profile is green and measured: FSI 3/3 (including both
+forks the nvfp4 profile loses at 0.125 / 1.375 logits), CODE 3/3, DET 3/3
+deterministic, MCP 3/3 exact. The converter's own artefact is clean (host decode
+of the written record: relL2 6.9e-16, worst element inside
+`int8q::Int8MaxAbsErrorBound`), so this is not a codec defect in the tree.
+
+Localising it is the next step and it is the same procedure `R2` used: dump the
+per-layer taps (`LSX_EXP_DUMP_LAYERS`) and compare against a BF16 oracle at the
+first generated position. Two candidates are already visible and neither is a
+quantisation argument:
+
+1. **expert-cache occupancy.** The 3090 run reported `hit_rate 0.389` with 586
+   misses per token at 3125 slots, i.e. the routing set does not fit the cache.
+   `R3`'s sibling question (does the probe's answer depend on which experts are
+   resident?) has never been answered for either profile; with 32.2 B parameters
+   of experts and a 17 GB cache it is finally a measurable one.
+2. **the probe itself.** Seventeen families declare `selfcheck_frame_prompt:
+   true` and this one declares false; the nvfp4 row's pass was recorded through
+   the framed path. Whichever is right, the manifest and the row must agree, and
+   today they do not — that disagreement is the defect to close first, because it
+   is cheap and it decides whether (1) is even asked of an unanswered question.
+
+Not debt, and not a golden to rewrite: the gate runs and reports red.
 
 ## R1 — FSI-01/02 are red on measured near-ties (0.125 and 1.375 logits)
 
