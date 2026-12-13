@@ -2255,14 +2255,10 @@ void MoEInt8FfnScratch::Free()
     if (d_up) cudaFree(d_up);
     if (d_prod) cudaFree(d_prod);
     if (d_down) cudaFree(d_down);
-    if (d_ids) cudaFree(d_ids);
-    if (d_coeff) cudaFree(d_coeff);
     d_gate = nullptr;
     d_up = nullptr;
     d_prod = nullptr;
     d_down = nullptr;
-    d_ids = nullptr;
-    d_coeff = nullptr;
     tokens = 0;
     inter = 0;
     hidden = 0;
@@ -2280,12 +2276,9 @@ bool AllocMoEInt8FfnScratch(MoEInt8FfnScratch &s, int tokens, int inter,
         return true;
     s.Free();
     const size_t bytes = static_cast<size_t>(tokens) * inter * sizeof(__half);
-    const size_t route = static_cast<size_t>(tokens) * sizeof(float);
     if (cudaMalloc(reinterpret_cast<void **>(&s.d_gate), bytes) != cudaSuccess ||
         cudaMalloc(reinterpret_cast<void **>(&s.d_up), bytes) != cudaSuccess ||
         cudaMalloc(reinterpret_cast<void **>(&s.d_prod), bytes) != cudaSuccess ||
-        cudaMalloc(reinterpret_cast<void **>(&s.d_ids), route) != cudaSuccess ||
-        cudaMalloc(reinterpret_cast<void **>(&s.d_coeff), route) != cudaSuccess ||
         cudaMalloc(reinterpret_cast<void **>(&s.d_down),
                    static_cast<size_t>(tokens) * hidden * sizeof(__half)) !=
             cudaSuccess) {

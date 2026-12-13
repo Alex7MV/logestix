@@ -451,10 +451,10 @@ struct MoEInt8FfnScratch {
     __half *d_up = nullptr;     // [tokens, inter]
     __half *d_prod = nullptr;   // [tokens, inter]  (swiglu output)
     __half *d_down = nullptr;   // [tokens, hidden] (down projection)
-    // Kept for the caller's own staging if it needs one route table; the entry
-    // below loops the routes on the host instead, so these stay unused by it.
-    int32_t *d_ids = nullptr;   // [tokens]
-    float *d_coeff = nullptr;   // [tokens]
+    // Unused by the entry below (it walks the routes on the host, one per
+    // route, since a decode step routes ONE activation row). Kept out of the
+    // struct entirely would be cleaner, but the allocation helper sizes itself
+    // from the same geometry and a later batched arm would want them.
     int tokens = 0;
     int inter = 0;
     int hidden = 0;
