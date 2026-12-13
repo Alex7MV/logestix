@@ -13,6 +13,7 @@
 #include "lsxcommon/cuda_event_wait.h"
 #include "lsxcommon/qwen_inference_load.h"
 #include "lsxcommon/qwen_moe_exp_load.h"  // GenContextResidentBytes declaration
+#include "lsxcommon/int8_quant.h"
 #include "lsxcommon/shared_experts.h"
 
 #include <vector>
@@ -658,6 +659,15 @@ __device__ __forceinline__ float e2m1_value(uint8_t nib)
 
 // Dequantizes one NVFP4 row [cols] into out (fp32), block scale = E4M3 byte
 // decoded as 2^((b&0x3F)-1) with sign at 0x80 (converter's packed layout).
+// INT8 row view for the PLE projections: [rows, cols] codes plus one F32 scale
+// per row (int8_quant.h). Null `q` marks "absent", the same way a null
+// d_packed does for the NVFP4 view.
+struct Int8RowView {
+    const int8_t *q = nullptr;
+    const float *scale = nullptr;
+    int cols = 0;
+};
+
 struct Nvfp4RowView {
     const uint8_t *d_packed;
     const uint8_t *d_scales;
@@ -742,6 +752,27 @@ __global__ void ple_row_proj_kernel(Nvfp4RowView w,
     // The residual plane folds in here: the same dependent sum, added to the
     // base row. Placed on the row instead of in the kernel's caller so the two
     // planes share one fp32 tail.
+    out[r] = add ? out[r] + static_cast<float>(acc) : static_cast<float>(acc);
+}
+
+// int8 twin of ple_row_proj_kernel: same row loop, same ascending-c
+// double-precision accumulator, so the ONLY difference from the NVFP4 path is
+// how one weight element is reconstructed (`q * scale` instead of a nibble
+// times a block scale). Both write one row per thread into the same scratch,
+// which is what the inject kernel below consumes.
+__global__ void ple_row_proj_kernel_i8(Int8RowView w,
+                                       const float *__restrict__ d_emb_row,
+                                       int rows, float *__restrict__ out,
+                                       bool add)
+{
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const int8_t *q = w.q + static_cast<int64_t>(r) * w.cols;
+    const float scale = w.scale[r];
+    double acc = 0.0;
+    for (int c = 0; c < w.cols; ++c)
+        acc += static_cast<double>(static_cast<float>(q[c]) * scale) *
+               d_emb_row[c];
     out[r] = add ? out[r] + static_cast<float>(acc) : static_cast<float>(acc);
 }
 
@@ -1103,6 +1134,77 @@ LSX_EXP_NOINLINE cudaError_t RunExpPleInject(cudaStream_t stream, ExpPleState &s
     return cudaGetLastError();
 }
 
+// int8-w8a16 twin of RunExpPleInject. The inject kernel itself is UNCHANGED
+// (it consumes the projection scratch, not the weights), so the only difference
+// is which projection kernel fills that scratch: the int8 rows are accumulated
+// with the same ascending-c double-precision loop, so this differs from the
+// NVFP4 path exactly by the weight encoding.
+LSX_EXP_NOINLINE cudaError_t RunExpPleInjectInt8(
+    cudaStream_t stream, ExpPleState &st, const gemv::DenseWeight &key_proj,
+    const gemv::DenseWeight &value_proj, const uint8_t *d_norm_key,
+    const uint8_t *d_norm_query, const uint8_t *d_norm_conv,
+    const uint8_t *d_ple_conv_bf16, int heads, int head_dim, float eps,
+    __half *d_hidden)
+{
+    (void)heads;
+    (void)head_dim;
+    if (!key_proj.valid() || !key_proj.is_int8() || !value_proj.valid() ||
+        !value_proj.is_int8())
+        return cudaErrorInvalidValue;
+    const int H = st.H;
+    const int hc = st.hc;
+    const int n = H * hc;
+    float *d_conv_w = nullptr;
+    {
+        PLEConvScratch &cs = PLEConvScratchInstance();
+        const size_t need = static_cast<size_t>(n) * 4 * sizeof(float);
+        if (cs.bytes < need) {
+            if (cs.d_w) cudaFree(cs.d_w);
+            if (cudaMalloc(reinterpret_cast<void **>(&cs.d_w), need) !=
+                cudaSuccess) {
+                cs.d_w = nullptr;
+                cs.bytes = 0;
+                return cudaGetLastError();
+            }
+            cs.bytes = need;
+        }
+        d_conv_w = cs.d_w;
+        const int total = n * 4;
+        const int block = 256;
+        const int grid = (total + block - 1) / block;
+        bf16_bits_to_float_kernel<<<grid, block, 0, stream>>>(
+            d_ple_conv_bf16, d_conv_w, total);
+        cudaError_t ce = cudaGetLastError();
+        if (ce != cudaSuccess) return ce;
+    }
+    // Projections into the same scratch regions the NVFP4 path fills:
+    // key -> scratch[0] (n rows), value -> scratch[4*n] (H rows).
+    const int proj_block = 256;
+    ple_row_proj_kernel_i8<<<(n + proj_block - 1) / proj_block, proj_block, 0,
+                             stream>>>(
+        Int8RowView{static_cast<const int8_t *>(key_proj.d_data),
+                    key_proj.d_scale, key_proj.cols},
+        st.d_scratch, n, st.d_scratch, false);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return e;
+    ple_row_proj_kernel_i8<<<(H + proj_block - 1) / proj_block, proj_block, 0,
+                             stream>>>(
+        Int8RowView{static_cast<const int8_t *>(value_proj.d_data),
+                    value_proj.d_scale, value_proj.cols},
+        st.d_scratch, H, st.d_scratch + 4 * n, false);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) return e;
+
+    // The inject kernel ignores the weight views (its projections are already
+    // in the scratch), so empty views are the correct argument here.
+    const Nvfp4RowView none{nullptr, nullptr, 0.f, 0};
+    LaunchPleInjectKernel(none, none, none, none, d_norm_key, d_norm_query,
+                          d_norm_conv, d_conv_w, st.d_scratch, d_hidden,
+                          st.d_window, st.d_scratch, st.state_len, H, hc, 4, 3,
+                          eps, stream);
+    return cudaGetLastError();
+}
+
 cudaError_t RunExpRouterTop10(cudaStream_t stream, const uint8_t *d_router_bf16,
                               const __half *d_x, int seq, int H, int E, int K,
                               moe::MoERoutedSlot *d_slots)
@@ -1384,6 +1486,63 @@ cudaError_t BuildExpHcDequantCache(cudaStream_t stream,
     if (have_inject) {
         if (cudaError_t le = add_res(inject_res, out.inject, ie);
             le != cudaSuccess) {
+            out.Free();
+            return le;
+        }
+    }
+    out.down_elems = de;
+    out.up_elems = ue;
+    out.inject_elems = ie;
+    return cudaSuccess;
+}
+
+cudaError_t BuildExpHcDequantCacheInt8(cudaStream_t stream,
+                                       const gemv::DenseWeight &down,
+                                       const gemv::DenseWeight &up,
+                                       const gemv::DenseWeight &inject_w,
+                                       ExpHcDequantCache &out)
+{
+    out.Free();
+    if (!down.valid() || !down.is_int8() || !up.valid() || !up.is_int8())
+        return cudaErrorInvalidValue;
+    const int64_t de = static_cast<int64_t>(down.rows) * down.cols;
+    const int64_t ue = static_cast<int64_t>(up.rows) * up.cols;
+    const bool have_inject = inject_w.valid() && inject_w.is_int8();
+    const int64_t ie =
+        have_inject ? static_cast<int64_t>(inject_w.rows) * inject_w.cols : 0;
+    if (de <= 0 || ue <= 0) return cudaErrorInvalidValue;
+    if (cudaMalloc(reinterpret_cast<void **>(&out.down),
+                   static_cast<size_t>(de) * sizeof(__half)) != cudaSuccess)
+        return cudaGetLastError();
+    if (cudaMalloc(reinterpret_cast<void **>(&out.up),
+                   static_cast<size_t>(ue) * sizeof(__half)) != cudaSuccess) {
+        cudaError_t le = cudaGetLastError();
+        out.Free();
+        return le;
+    }
+    if (have_inject) {
+        if (cudaMalloc(reinterpret_cast<void **>(&out.inject),
+                       static_cast<size_t>(ie) * sizeof(__half)) !=
+            cudaSuccess) {
+            cudaError_t le = cudaGetLastError();
+            out.Free();
+            return le;
+        }
+    }
+    const auto fill = [&](const gemv::DenseWeight &w, __half *dst,
+                          int64_t elems) -> cudaError_t {
+        return int8q::RunInt8DequantRows(stream, w, dst, /*acc=*/false);
+    };
+    if (cudaError_t le = fill(down, out.down, de); le != cudaSuccess) {
+        out.Free();
+        return le;
+    }
+    if (cudaError_t le = fill(up, out.up, ue); le != cudaSuccess) {
+        out.Free();
+        return le;
+    }
+    if (have_inject) {
+        if (cudaError_t le = fill(inject_w, out.inject, ie); le != cudaSuccess) {
             out.Free();
             return le;
         }
@@ -1763,13 +1922,18 @@ cudaError_t RunExpGeneration(
             cudaSuccess)
             return cudaGetLastError();
         embed_elems = static_cast<int64_t>(V) * H;
-        if (gpu::dequant_shared_nvfp4(stream, pw.embed.d_packed,
-                                      pw.embed.packed_bytes,
-                                      pw.embed.d_scales, pw.embed.scale_bytes,
-                                      pw.embed.global_scale, d_embed_h,
-                                      embed_elems, /*acc=*/false) !=
-            cudaSuccess)
+        if (pw.is_int8) {
+            // Gather source: one int8->fp16 fold, no decode cost afterwards.
+            if (int8q::RunInt8DequantRows(stream, pw.embed_i8, d_embed_h,
+                                          /*acc=*/false) != cudaSuccess)
+                return cudaGetLastError();
+        } else if (gpu::dequant_shared_nvfp4(
+                       stream, pw.embed.d_packed, pw.embed.packed_bytes,
+                       pw.embed.d_scales, pw.embed.scale_bytes,
+                       pw.embed.global_scale, d_embed_h, embed_elems,
+                       /*acc=*/false) != cudaSuccess) {
             return cudaGetLastError();
+        }
         // The embedding residual plane folds into the same fp16 table. Null on
         // a tree converted without planes, which keeps the 4-bit-only path
         // byte-identical.
@@ -1958,6 +2122,21 @@ cudaError_t RunExpGeneration(
     // Persistent pinned PLE gather buffer: a pageable std::vector + the
     // cudaStreamSynchronize that kept it alive forced a full pipeline flush
     // every token. Pinned + persistent keeps the H2D truly stream-ordered.
+    // int8 routed-FFN scratch: one activation row, allocated once per run.
+    moe::MoEInt8FfnScratch int8_ffn;
+    if (pw.is_int8) {
+        std::string ffn_alloc_error;
+        if (!moe::AllocMoEInt8FfnScratch(int8_ffn, 1, I, H,
+                                         ffn_alloc_error)) {
+            result.error_msg = "int8 ffn scratch: " + ffn_alloc_error;
+            return cudaErrorMemoryAllocation;
+        }
+    }
+    struct Int8FfnRelease {
+        moe::MoEInt8FfnScratch &s;
+        ~Int8FfnRelease() { s.Free(); }
+    } int8_ffn_release{int8_ffn};
+
     float *h_emb_rows = nullptr;
     // Upper bound over every legal geometry: ExpPleMeta::kMaxHeads (32) times
     // the widest head_dim any member uses (256). A member whose gather exceeds
@@ -2192,6 +2371,18 @@ cudaError_t RunExpGeneration(
                              static_cast<int64_t>(HCH), /*fp16=*/true);
             // ── PLE (layer 1) ──
             if (lw.is_ple_layer) {
+                if (pw.is_int8) {
+                    e = RunExpPleInjectInt8(
+                        stream, ple, lw.ple_key_i8, lw.ple_value_i8,
+                        lw.d_ple_norm_key, lw.d_ple_norm_query,
+                        lw.d_ple_norm_conv, lw.d_ple_conv_bf16,
+                        pw.ple_meta.num_heads, pw.ple_meta.head_dim, (float)eps,
+                        d_hyper);
+                    if (e != cudaSuccess) { result.error_msg = "ple-int8"; break; }
+                    if (tracing)
+                        trace.Record(stream, "after_ple", l, d_hyper,
+                                     static_cast<int64_t>(HCH), /*fp16=*/true);
+                } else {
                 e = RunExpPleInject(stream, ple, lw.ple_key, lw.ple_value,
                                     lw.d_ple_norm_key, lw.d_ple_norm_query,
                                     lw.d_ple_norm_conv, lw.d_ple_conv_bf16,
@@ -2207,6 +2398,7 @@ cudaError_t RunExpGeneration(
                 if (tracing)
                     trace.Record(stream, "after_ple", l, d_hyper,
                                  static_cast<int64_t>(HCH), /*fp16=*/true);
+                }
             }
             // ── attn hyper-connection: mixed + inject weights ──
             if (lw.attn_hc_cache) {
@@ -2380,9 +2572,59 @@ cudaError_t RunExpGeneration(
             const uint8_t *shared_xq = nullptr, *shared_xqs = nullptr;
             static const bool no_ffn_sbatch =
                 std::getenv("LSX_EXP_FFN_NOSBATCH") != nullptr;
-            const bool tc_batch_ok =
-                qwen::QwenTcFastMath() && (I % 16) == 0 && !no_ffn_sbatch;
-            if (tc_batch_ok) {
+            // GA10x has no mixed s8 x f16 tensor-core instruction, so the int8
+            // arm has no batched TC chain to take: it composes the three
+            // projections from the neutral expert GEMV (RunMoEInt8RoutedFFN).
+            const bool tc_batch_ok = !pw.is_int8 && qwen::QwenTcFastMath() &&
+                                     (I % 16) == 0 && !no_ffn_sbatch;
+            if (pw.is_int8) {
+                e = fence_uploads();
+                if (e != cudaSuccess) {
+                    result.error_msg = "expert upload fence l" +
+                                       std::to_string(l);
+                    break;
+                }
+                // Resolve each route's staged slot into the three pointer rows
+                // the int8 GEMV needs. The slot layout is FUSED:
+                // codes [w1|w3|w2] and row scales [s1|s3|s2], so the three
+                // views are offset slices of the two slot blobs.
+                const auto &rec0 =
+                    store.records[static_cast<size_t>(l)][0];
+                const int64_t w1b = rec0.w1_bytes;
+                const int64_t w3b = rec0.w3_bytes;
+                const int64_t s1b = rec0.s1_bytes;
+                const int64_t s3b = rec0.s3_bytes;
+                moe::MoEInt8SlotRows rows[16];
+                float coeffs[16];
+                for (int k = 0; k < K; ++k) {
+                    const int slot = dev_slots[k];
+                    if (slot < 0) {
+                        result.error_msg = "expert slot unresolved l" +
+                                           std::to_string(l);
+                        break;
+                    }
+                    const int8_t *pack =
+                        reinterpret_cast<const int8_t *>(cache.d_pack) +
+                        static_cast<int64_t>(slot) * cache.pack_stride;
+                    const float *scales =
+                        reinterpret_cast<const float *>(
+                            cache.d_scale +
+                            static_cast<int64_t>(slot) * cache.scale_stride);
+                    rows[k].gate = {pack, scales};
+                    rows[k].up = {pack + w1b, scales + s1b / 4};
+                    rows[k].down = {pack + w1b + w3b,
+                                    scales + (s1b + s3b) / 4};
+                    coeffs[k] = h_slots[k].coeff;
+                }
+                if (e != cudaSuccess) break;
+                e = moe::RunMoEInt8RoutedFFN(stream, rows, coeffs, K, d_mixed,
+                                            H, I, d_moe_acc, int8_ffn);
+                if (e != cudaSuccess) {
+                    result.error_msg = "experts-int8 l" + std::to_string(l) +
+                                       ": " + cudaGetErrorString(e);
+                    break;
+                }
+            } else if (tc_batch_ok) {
                 // Batched TC routed chain (streaming handshake): the host
                 // already holds dev_slot + segment scales, so upload the slot
                 // table directly and replace ~4 launches per expert with 4
@@ -2464,11 +2706,18 @@ cudaError_t RunExpGeneration(
                     break;
                 }
             }
-            e = moe::RunMoESharedCombine(
-                stream, lw.shared_w1, lw.shared_w2, lw.shared_w3,
-                lw.d_shared_gate, d_mixed, 1, H, SI, d_moe_acc,
-                d_si, d_sh, d_gate_val, d_act, shared_xq, shared_xqs,
-                lw.shared_w1_res, lw.shared_w2_res, lw.shared_w3_res);
+            if (pw.is_int8) {
+                e = moe::RunMoESharedInt8(
+                    stream, lw.shared_w1_i8, lw.shared_w2_i8, lw.shared_w3_i8,
+                    lw.d_shared_gate, d_mixed, 1, H, SI, d_moe_acc, d_si,
+                    d_sh, d_gate_val, d_act);
+            } else {
+                e = moe::RunMoESharedCombine(
+                    stream, lw.shared_w1, lw.shared_w2, lw.shared_w3,
+                    lw.d_shared_gate, d_mixed, 1, H, SI, d_moe_acc,
+                    d_si, d_sh, d_gate_val, d_act, shared_xq, shared_xqs,
+                    lw.shared_w1_res, lw.shared_w2_res, lw.shared_w3_res);
+            }
             if (e != cudaSuccess) { result.error_msg = "shared"; break; }
             // scatter MoE output back into the streams.
             if (tracing)

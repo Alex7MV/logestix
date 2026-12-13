@@ -243,3 +243,80 @@ TEST_CASE("the realised f32 bound holds on an adversarial tie", "[int8][quant]")
     // ... so a function named "error bound" has to include the ulp it costs.
     CHECK(err <= bound);
 }
+
+TEST_CASE("int8 table dequant is exact per row and accumulates", "[int8-quant]")
+{
+    // The gather-source dequant: `out[r,c] = (float)q[r,c] * scale[r]`, stored
+    // f16. Used to fold an INT8 embedding / hyper-connection table into the
+    // fp16 buffer the decode reads, so the values must be the plain per-row
+    // product rounded once (not a re-quantization).
+    const int rows = 4, cols = 8;
+    std::vector<int8_t> q(static_cast<size_t>(rows) * cols);
+    std::vector<float> scale = {1.0f, 0.5f, 2.0f, 3.0f};
+    for (int i = 0; i < rows * cols; ++i)
+        q[static_cast<size_t>(i)] = static_cast<int8_t>((i % 11) - 5);
+
+    int8_t *d_q = nullptr;
+    float *d_s = nullptr;
+    __half *d_out = nullptr;
+    REQUIRE(cudaMalloc(&d_q, q.size()) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_s, scale.size() * sizeof(float)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_out, q.size() * sizeof(__half)) == cudaSuccess);
+    REQUIRE(cudaMemcpy(d_q, q.data(), q.size(), cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+    REQUIRE(cudaMemcpy(d_s, scale.data(), scale.size() * sizeof(float),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+
+    lsxcommon::gemv::DenseWeight w;
+    w.d_data = d_q;
+    w.d_scale = d_s;
+    w.rows = rows;
+    w.cols = cols;
+    w.dtype = lsxcommon::gemv::LxDtype::kI8;
+
+    REQUIRE(lsxcommon::int8q::RunInt8DequantRows(nullptr, w, d_out,
+                                                 /*acc=*/false) == cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<__half> got(q.size());
+    REQUIRE(cudaMemcpy(got.data(), d_out, q.size() * sizeof(__half),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < cols; ++c) {
+            const size_t i = static_cast<size_t>(r) * cols + c;
+            const float want =
+                __half2float(__float2half_rn(static_cast<float>(q[i]) *
+                                             scale[static_cast<size_t>(r)]));
+            INFO("r=" << r << " c=" << c);
+            REQUIRE(__half2float(got[i]) == want);
+        }
+
+    // acc=true adds into the existing fp16 buffer (the residual fold-in shape).
+    REQUIRE(lsxcommon::int8q::RunInt8DequantRows(nullptr, w, d_out,
+                                                 /*acc=*/true) == cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<__half> twice(q.size());
+    REQUIRE(cudaMemcpy(twice.data(), d_out, q.size() * sizeof(__half),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (size_t i = 0; i < q.size(); ++i)
+        REQUIRE(__half2float(twice[i]) ==
+                __half2float(__float2half_rn(__half2float(got[i]) +
+                                             __half2float(got[i]))));
+
+    cudaFree(d_q);
+    cudaFree(d_s);
+    cudaFree(d_out);
+}
+
+TEST_CASE("int8 table dequant rejects a non-int8 handle", "[int8-quant]")
+{
+    __half buf[8] = {};
+    lsxcommon::gemv::DenseWeight w;   // default: absent
+    REQUIRE(lsxcommon::int8q::RunInt8DequantRows(nullptr, w, buf, false) ==
+            cudaErrorInvalidValue);
+    w.d_data = buf;
+    w.rows = 1;
+    w.cols = 8;
+    w.dtype = lsxcommon::gemv::LxDtype::kF16;   // valid() but not int8
+    REQUIRE(lsxcommon::int8q::RunInt8DequantRows(nullptr, w, buf, false) ==
+            cudaErrorInvalidValue);
+}

@@ -30,6 +30,16 @@ struct ExpHcDequantCache {
 // skip one. When present they are folded into the fp16 cache with acc=true, so
 // the cache carries ~8 effective bits at ZERO decode cost — the hc path already
 // consumes these caches instead of the NVFP4 planes.
+// int8-w8a16 counterpart: the same fp16 caches, filled by the int8 table
+// dequant. Every hc consumer reads these caches, so the decode arithmetic is
+// IDENTICAL between profiles and only the weight values differ — which is what
+// makes a cross-profile gate comparison meaningful.
+cudaError_t BuildExpHcDequantCacheInt8(cudaStream_t stream,
+                                       const gemv::DenseWeight &down,
+                                       const gemv::DenseWeight &up,
+                                       const gemv::DenseWeight &inject_w,
+                                       ExpHcDequantCache &out);
+
 cudaError_t BuildExpHcDequantCache(cudaStream_t stream,
                                    const lsx_nvfp4::LsxNvfp4Weight &down,
                                    const lsx_nvfp4::LsxNvfp4Weight &up,

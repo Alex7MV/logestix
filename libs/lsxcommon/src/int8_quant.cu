@@ -140,6 +140,46 @@ cudaError_t RunInt8QuantizePerChannel(cudaStream_t stream, const void *src,
     return cudaErrorInvalidValue;
 }
 
+// ── Table dequant (see int8_quant.h) ───────────────────────────────────────
+
+namespace {
+
+__global__ void int8_dequant_rows_kernel(const int8_t *__restrict__ q,
+                                         const float *__restrict__ scale,
+                                         __half *__restrict__ out, int rows,
+                                         int cols, bool acc)
+{
+    const int64_t total = static_cast<int64_t>(rows) * cols;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x +
+                     threadIdx.x;
+         i < total;
+         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int r = static_cast<int>(i / cols);
+        const float v = static_cast<float>(q[i]) * scale[r];
+        out[i] = acc ? __float2half_rn(__half2float(out[i]) + v)
+                     : __float2half_rn(v);
+    }
+}
+
+} // namespace
+
+cudaError_t RunInt8DequantRows(cudaStream_t stream, const gemv::DenseWeight &w,
+                               __half *out, bool acc)
+{
+    // A non-int8 handle is a caller bug, not a fallback: the whole point of the
+    // handle is that it says which encoding it holds.
+    if (!w.valid() || !w.is_int8() || out == nullptr) return cudaErrorInvalidValue;
+    const int64_t total = static_cast<int64_t>(w.rows) * w.cols;
+    if (total <= 0) return cudaErrorInvalidValue;
+    const int block = 256;
+    const int64_t want = (total + block - 1) / block;
+    const int grid = static_cast<int>(want > 65535 ? 65535 : want);
+    int8_dequant_rows_kernel<<<grid, block, 0, stream>>>(
+        static_cast<const int8_t *>(w.d_data), w.d_scale, out, w.rows, w.cols,
+        acc);
+    return cudaGetLastError();
+}
+
 float Int8MaxAbsErrorBound(float max_abs_per_channel)
 {
     if (!(max_abs_per_channel > 0.0f)) return 0.0f;

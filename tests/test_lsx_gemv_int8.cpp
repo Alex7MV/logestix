@@ -474,115 +474,75 @@ struct FfnFixture {
 TEST_CASE("neutral int8 routed FFN matches a host reference over three experts")
 {
     FfnFixture fx;
-    // Routing: token 0 -> expert 0, token 1 -> expert 2 (two tokens, K = 1).
-    const std::vector<moe::MoERoutedSlot> slots = {{0, 0.75f}, {2, 1.0f}};
-    const std::vector<int> ids = {0, 2};
+    // Two routes of ONE decode token (the shape the engine uses): expert 0 with
+    // weight 0.75, then expert 2 with weight 1.0, both reading the same
+    // activation row.
     const std::vector<float> coeff = {0.75f, 1.0f};
+    const std::vector<int> ids = {0, 2};
+    const int n_routes = static_cast<int>(coeff.size());
 
-    // Upload the expert planes in the store's fused [w13][w2] shape.
-    std::vector<std::vector<uint8_t>> blobs(FfnFixture::kExperts);
+    // Upload the three experts' planes exactly as the device cache stages them:
+    // one fused codes blob [w1|w3|w2] and one fused scales blob [s1|s3|s2].
+    const int64_t w1b = FfnFixture::kInter * FfnFixture::kHidden;
+    const int64_t w3b = w1b;
+    const int64_t s1b = FfnFixture::kInter * 4;
+    const int64_t s3b = s1b;
     std::vector<std::unique_ptr<DevBuf>> keep;
     for (int e = 0; e < FfnFixture::kExperts; ++e) {
-        const int64_t w13 = 2 * FfnFixture::kInter * FfnFixture::kHidden;
-        const int64_t w2 = FfnFixture::kHidden * FfnFixture::kInter;
-        std::vector<uint8_t> pack(static_cast<size_t>(w13 + w2));
-        int64_t off = 0;
-        auto put = [&](const std::vector<int8_t> &src) {
-            std::memcpy(pack.data() + off, src.data(), src.size());
-            off += static_cast<int64_t>(src.size());
+        std::vector<uint8_t> pack;
+        auto put = [&pack](const std::vector<int8_t> &src) {
+            pack.insert(pack.end(), src.begin(), src.end());
         };
         put(fx.w1[e]);
         put(fx.w3[e]);
         put(fx.w2[e]);
-        // Row scales, 16-byte aligned like the arena.
-        const int64_t s13 = 2 * FfnFixture::kInter * 4;
-        const int64_t s2 = FfnFixture::kHidden * 4;
-        off = (off + 15) & ~int64_t(15);
-        pack.resize(static_cast<size_t>(off));
-        std::vector<uint8_t> scale(static_cast<size_t>(s13 + s2));
-        std::memcpy(scale.data(), fx.s1[e].data(),
-                    fx.s1[e].size() * sizeof(float));
-        std::memcpy(scale.data() + FfnFixture::kInter * 4, fx.s3[e].data(),
-                    fx.s3[e].size() * sizeof(float));
-        std::memcpy(scale.data() + s13, fx.s2[e].data(),
-                    fx.s2[e].size() * sizeof(float));
-
+        std::vector<uint8_t> scale;
+        auto puts = [&scale](const std::vector<float> &src) {
+            const auto *b = reinterpret_cast<const uint8_t *>(src.data());
+            scale.insert(scale.end(), b, b + src.size() * sizeof(float));
+        };
+        puts(fx.s1[e]);
+        puts(fx.s3[e]);
+        puts(fx.s2[e]);
         auto p = std::make_unique<DevBuf>(pack.size());
-        auto s = std::make_unique<DevBuf>(scale.size());
+        auto sc = std::make_unique<DevBuf>(scale.size());
         REQUIRE(cudaMemcpy(p->d, pack.data(), pack.size(),
                            cudaMemcpyHostToDevice) == cudaSuccess);
-        REQUIRE(cudaMemcpy(s->d, scale.data(), scale.size(),
+        REQUIRE(cudaMemcpy(sc->d, scale.data(), scale.size(),
                            cudaMemcpyHostToDevice) == cudaSuccess);
         keep.push_back(std::move(p));
-        keep.push_back(std::move(s));
+        keep.push_back(std::move(sc));
     }
-    // Pointers are captured after the buffers exist, so no reallocation moves
-    // them out from under the kernel.
-    std::vector<gemv::Int8WeightPtrRow> gate(FfnFixture::kExperts),
-        up(FfnFixture::kExperts), down(FfnFixture::kExperts);
-    const int64_t s13 = 2 * FfnFixture::kInter * 4;
-    for (int e = 0; e < FfnFixture::kExperts; ++e) {
-        const auto *pack =
-            static_cast<const int8_t *>(keep[2 * e]->d);
+    // Route k reads expert ids[k]'s staged slot.
+    moe::MoEInt8SlotRows rows[2];
+    for (int k = 0; k < n_routes; ++k) {
+        const int e = ids[static_cast<size_t>(k)];
+        const auto *pack = static_cast<const int8_t *>(keep[2 * e]->d);
         const auto *scale = static_cast<const float *>(keep[2 * e + 1]->d);
-        gate[e] = {pack, scale};
-        up[e] = {pack + FfnFixture::kInter * FfnFixture::kHidden,
-                 scale + FfnFixture::kInter};
-        down[e] = {pack + 2 * FfnFixture::kInter * FfnFixture::kHidden,
-                   scale + s13 / 4};
+        rows[k].gate = {pack, scale};
+        rows[k].up = {pack + w1b, scale + s1b / 4};
+        rows[k].down = {pack + w1b + w3b, scale + (s1b + s3b) / 4};
     }
 
-    std::vector<gemv::Int8WeightPtrRow> d_gate(keep.size()), d_up(keep.size()),
-        d_down(keep.size());
-    DevBuf b_gate(FfnFixture::kExperts * sizeof(gemv::Int8WeightPtrRow));
-    DevBuf b_up(FfnFixture::kExperts * sizeof(gemv::Int8WeightPtrRow));
-    DevBuf b_down(FfnFixture::kExperts * sizeof(gemv::Int8WeightPtrRow));
-    REQUIRE(cudaMemcpy(b_gate.d, gate.data(),
-                       gate.size() * sizeof(gemv::Int8WeightPtrRow),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
-    REQUIRE(cudaMemcpy(b_up.d, up.data(),
-                       up.size() * sizeof(gemv::Int8WeightPtrRow),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
-    REQUIRE(cudaMemcpy(b_down.d, down.data(),
-                       down.size() * sizeof(gemv::Int8WeightPtrRow),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
-
-    DevBuf d_slots(slots.size() * sizeof(moe::MoERoutedSlot));
-    REQUIRE(cudaMemcpy(d_slots.d, slots.data(),
-                       slots.size() * sizeof(moe::MoERoutedSlot),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
-    // One activation row PER routed slot: `d_x` is [tokens, hidden], the same
-    // contract the nvfp4 arm takes. Passing one row and two slots leaves the
-    // second slot reading past the buffer.
-    DevBuf d_x(static_cast<size_t>(slots.size()) *
-               FfnFixture::kHidden * sizeof(__nv_bfloat16));
+    DevBuf d_x(FfnFixture::kHidden * sizeof(__half));
     {
-        std::vector<__nv_bfloat16> bx(slots.size() * FfnFixture::kHidden);
-        for (size_t t = 0; t < slots.size(); ++t)
-            for (int i = 0; i < FfnFixture::kHidden; ++i)
-                bx[t * FfnFixture::kHidden + i] = __float2bfloat16(fx.x[i]);
-        REQUIRE(cudaMemcpy(d_x.d, bx.data(),
-                           bx.size() * sizeof(__nv_bfloat16),
+        std::vector<__half> bx(FfnFixture::kHidden);
+        for (int i = 0; i < FfnFixture::kHidden; ++i)
+            bx[i] = __float2half_rn(fx.x[i]);
+        REQUIRE(cudaMemcpy(d_x.d, bx.data(), bx.size() * sizeof(__half),
                            cudaMemcpyHostToDevice) == cudaSuccess);
     }
 
-    // The FFN entry owns its scratch: gate/up are [tokens, I], the weighted
-    // accumulator is fp32 [H].
     lsxcommon::moe::MoEInt8FfnScratch scratch;
     std::string scratch_error;
     REQUIRE(lsxcommon::moe::AllocMoEInt8FfnScratch(
-        scratch, static_cast<int>(slots.size()), FfnFixture::kInter,
-        FfnFixture::kHidden, scratch_error));
+        scratch, 1, FfnFixture::kInter, FfnFixture::kHidden, scratch_error));
     DevBuf d_acc(FfnFixture::kHidden * sizeof(float));
     REQUIRE(cudaMemset(d_acc.d, 0, FfnFixture::kHidden * sizeof(float)) ==
             cudaSuccess);
     REQUIRE(lsxcommon::moe::RunMoEInt8RoutedFFN(
-                nullptr, static_cast<const gemv::Int8WeightPtrRow *>(b_gate.d),
-                static_cast<const gemv::Int8WeightPtrRow *>(b_up.d),
-                static_cast<const gemv::Int8WeightPtrRow *>(b_down.d),
-                slots.data(),
-                static_cast<const __nv_bfloat16 *>(d_x.d),
-                static_cast<int>(slots.size()), FfnFixture::kHidden,
+                nullptr, rows, coeff.data(), n_routes,
+                static_cast<const __half *>(d_x.d), FfnFixture::kHidden,
                 FfnFixture::kInter, static_cast<float *>(d_acc.d),
                 scratch) == cudaSuccess);
     REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
@@ -593,24 +553,27 @@ TEST_CASE("neutral int8 routed FFN matches a host reference over three experts")
     const std::vector<float> want = fx.Reference(ids, coeff);
     for (int n = 0; n < FfnFixture::kHidden; ++n) {
         INFO("n=" << n << " got=" << got[(size_t)n] << " want=" << want[(size_t)n]);
-        INFO("n=" << n << " got=" << got[(size_t)n] << " want=" << want[(size_t)n]);
-        REQUIRE(std::fabs(got[n] - want[n]) <= 2e-3f * (1.0f + std::fabs(want[n])));
+        REQUIRE(std::fabs(got[n] - want[n]) <=
+                2e-3f * (1.0f + std::fabs(want[n])));
     }
+    scratch.Free();
 }
 
 TEST_CASE("neutral int8 routed FFN rejects an incomplete expert table")
 {
     lsxcommon::moe::MoEInt8FfnScratch scratch;
-    const auto call = [&](const gemv::Int8WeightPtrRow *gate,
-                          const gemv::Int8WeightPtrRow *up,
-                          const gemv::Int8WeightPtrRow *down,
-                          const moe::MoERoutedSlot *slots,
-                          const __nv_bfloat16 *x, int tokens, int hidden,
-                          int inter, float *acc) {
-        return lsxcommon::moe::RunMoEInt8RoutedFFN(
-            nullptr, gate, up, down, slots, x, tokens, hidden, inter, acc,
-            scratch);
+    const auto call = [&](const moe::MoEInt8SlotRows *rows, const float *coeffs,
+                          int n, const __half *x, int hidden, int inter,
+                          float *acc) {
+        return lsxcommon::moe::RunMoEInt8RoutedFFN(nullptr, rows, coeffs, n, x,
+                                                   hidden, inter, acc, scratch);
     };
-    CHECK(call(nullptr, nullptr, nullptr, nullptr, nullptr, 1, 8, 4, nullptr) ==
+    CHECK(call(nullptr, nullptr, 1, nullptr, 8, 4, nullptr) ==
           cudaErrorInvalidValue);
+    moe::MoEInt8SlotRows empty[1];
+    const float c[1] = {1.0f};
+    __half x[8] = {};
+    float acc[8] = {};
+    // A slot with null pointers must be refused, not read.
+    CHECK(call(empty, c, 1, x, 8, 4, acc) == cudaErrorInvalidValue);
 }

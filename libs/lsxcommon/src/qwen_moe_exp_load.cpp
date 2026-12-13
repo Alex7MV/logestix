@@ -635,6 +635,23 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
                 pw.Free();
                 return false;
             }
+            // The mixer has no inject tail; an empty handle keeps the cache's
+            // inject slot null, which is what the cached mixer expects.
+            pw.mixer_hc_cache = new (std::nothrow) ExpHcDequantCache();
+            if (!pw.mixer_hc_cache) {
+                error = "global hc mixer cache alloc failed";
+                pw.Free();
+                return false;
+            }
+            cudaError_t mi =
+                BuildExpHcDequantCacheInt8(stream, pw.mixer_down_i8,
+                                           pw.mixer_up_i8, gemv::DenseWeight{},
+                                           *pw.mixer_hc_cache);
+            if (mi != cudaSuccess) {
+                error = "global hc mixer int8 dequant cache build failed";
+                pw.Free();
+                return false;
+            }
         } else if (auto nv_res =
                        LoadDenseNvfp4BatchViews(pinned_dir /
                                                 "global_nvfp4.arrow");
@@ -926,6 +943,11 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
                     pw.Free();
                     return false;
                 }
+                // The fp16 caches are built AFTER this layer's arena upload
+                // (see the flush at the end of the loop): an
+                // AppendStoredPlaneJobs handle carries its dtype before its
+                // device pointers exist, so building here would dequant a null
+                // plane.
             } else {
             e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "attn_hyper_connection.input_mix_weight_down.weight"), lw.attn_hc_down, stream, ring, bytes_acc, &job_error);
             if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "attn_hyper_connection.input_mix_weight_up.weight"), lw.attn_hc_up, stream, ring, bytes_acc, &job_error);
@@ -1216,6 +1238,35 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
             if (ae != cudaSuccess) {
                 error = absl::StrCat("layer_", l, ": int8 arena upload failed: ",
                                      arena_error);
+                pw.Free();
+                return false;
+            }
+            // The hc dequant caches are built HERE: the upload above is what
+            // fills the handles' device pointers, and an AppendStoredPlaneJobs
+            // handle has its dtype set before its pointers exist. Building the
+            // cache earlier asks for a dequant of a null plane.
+            lw.attn_hc_cache = new (std::nothrow) ExpHcDequantCache();
+            lw.mlp_hc_cache = new (std::nothrow) ExpHcDequantCache();
+            if (!lw.attn_hc_cache || !lw.mlp_hc_cache) {
+                error = absl::StrCat("layer_", l, ": hc cache alloc failed");
+                pw.Free();
+                return false;
+            }
+            cudaError_t ci = BuildExpHcDequantCacheInt8(
+                stream, lw.attn_hc_down_i8, lw.attn_hc_up_i8,
+                lw.attn_hc_inject_i8, *lw.attn_hc_cache);
+            if (ci == cudaSuccess)
+                ci = BuildExpHcDequantCacheInt8(
+                    stream, lw.mlp_hc_down_i8, lw.mlp_hc_up_i8,
+                    lw.mlp_hc_inject_i8, *lw.mlp_hc_cache);
+            if (ci != cudaSuccess) {
+                error = absl::StrCat(
+                    "layer_", l, ": hc int8 dequant cache build failed: ",
+                    cudaGetErrorString(ci), " (down ", lw.attn_hc_down_i8.rows,
+                    "x", lw.attn_hc_down_i8.cols, " up ",
+                    lw.attn_hc_up_i8.rows, "x", lw.attn_hc_up_i8.cols,
+                    " inject ", lw.attn_hc_inject_i8.rows, "x",
+                    lw.attn_hc_inject_i8.cols, ")");
                 pw.Free();
                 return false;
             }

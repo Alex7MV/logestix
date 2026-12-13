@@ -168,6 +168,18 @@ cudaError_t RunExpHeadGemm(cudaStream_t stream, const __half *d_head_f16,
                            int V);
 
 // Router top-10 (thin wrapper over the parameterized qwen router kernel).
+// int8-w8a16 twin of the PLE inject above: the inject kernel is unchanged and
+// consumes the projection scratch, so only the projection encoding differs.
+cudaError_t RunExpPleInjectInt8(cudaStream_t stream, ExpPleState &st,
+                                const gemv::DenseWeight &key_proj,
+                                const gemv::DenseWeight &value_proj,
+                                const uint8_t *d_norm_key,
+                                const uint8_t *d_norm_query,
+                                const uint8_t *d_norm_conv,
+                                const uint8_t *d_ple_conv_bf16, int heads,
+                                int head_dim, float eps,
+                                __half *d_hidden /*[hc*H] in/out*/);
+
 cudaError_t RunExpRouterTop10(cudaStream_t stream, const uint8_t *d_router_bf16,
                               const __half *d_x, int seq, int H, int E, int K,
                               moe::MoERoutedSlot *d_slots);

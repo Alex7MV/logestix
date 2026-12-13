@@ -451,10 +451,8 @@ struct MoEInt8FfnScratch {
     __half *d_up = nullptr;     // [tokens, inter]
     __half *d_prod = nullptr;   // [tokens, inter]  (swiglu output)
     __half *d_down = nullptr;   // [tokens, hidden] (down projection)
-    // Per-token routing, de-interleaved from the caller's slot array: the
-    // expert GEMV indexes `expert_ids` as a DENSE int32 array, while a
-    // MoERoutedSlot is 8 bytes (eid + f32 coeff), so passing `&slot->eid`
-    // strides 8 bytes and reads the next slot's coeff bits as an expert id.
+    // Kept for the caller's own staging if it needs one route table; the entry
+    // below loops the routes on the host instead, so these stay unused by it.
     int32_t *d_ids = nullptr;   // [tokens]
     float *d_coeff = nullptr;   // [tokens]
     int tokens = 0;
@@ -465,16 +463,57 @@ struct MoEInt8FfnScratch {
 bool AllocMoEInt8FfnScratch(MoEInt8FfnScratch &s, int tokens, int inter,
                             int hidden, std::string &error);
 
-// `h_slots` is a HOST array of `tokens` routed slots (the contract the nvfp4
-// arm uses); the ids and coefficients are de-interleaved into the scratch and
-// uploaded, so no kernel ever sees the 8-byte slot stride.
+// int8-w8a16 shared expert: gate/up -> SwiGLU -> down, then the scalar gate and
+// the combine with the routed accumulator. Same kernels and rounding points as
+// RunMoESharedCombine's scalar arm, so the two profiles differ only by weight
+// quantization. `d_scratch_i` holds [seq, 2*SI] (gate then up) and needs
+// `d_scratch_h` at least [seq, max(SI, H)] beside it.
+cudaError_t RunMoESharedInt8(cudaStream_t stream,
+                             const gemv::DenseWeight &sw1,
+                             const gemv::DenseWeight &sw2,
+                             const gemv::DenseWeight &sw3,
+                             const __half *d_shared_gate, const __half *d_x,
+                             int seq, int H, int SI,
+                             const float *d_routed_acc, __half *d_scratch_i,
+                             __half *d_scratch_h, float *d_gate_val,
+                             __half *d_out);
+
+// One routed route as the int8 arm needs it: the DEVICE CACHE SLOT holding this
+// expert's staged planes, plus the renormalized routing weight.
+//
+// A slot, not an expert id: the int8 planes live in the slot the staging step
+// filled, so the pointers this call hands the GEMV are the slot's, and the
+// expert id never has to be resolved again on the device. `gate_rows` /
+// `up_rows` / `down_rows` are HOST arrays of `cache.slots` entries describing
+// those pointers (see MoEInt8SlotRows below).
+struct MoEInt8Route {
+    int slot = -1;     // device cache slot holding this expert's staged planes
+    float coeff = 0.0f;
+};
+
+// The per-slot pointer tables. One entry per device cache slot; the packed slot
+// layout is [w13 = w1|w3][w2] codes and [s13 = s1|s3][s2] row scales, which is
+// exactly what the staging step writes and what this splits back apart.
+struct MoEInt8SlotRows {
+    gemv::Int8WeightPtrRow gate;  // w1 codes + [inter] row scales
+    gemv::Int8WeightPtrRow up;    // w3
+    gemv::Int8WeightPtrRow down;  // w2
+};
+
 // `d_acc` is fp32 [hidden] and ACCUMULATES: the caller zeroes it once per layer
-// and calls this per routed slot, exactly as RunMoERoutedFFN does.
+// and calls this once with every route of the token, exactly as
+// RunMoERoutedFFN does. `d_x` is the token's hidden row [1, hidden] and is
+// shared by every route (a decode step routes ONE activation to K experts).
+//
+// Arithmetic: per route, gate/up GEMV -> one f16 store of the SwiGLU product ->
+// down GEMV, then `acc[n] += coeff * down[n]` in fp32, in route order. Both
+// profiles therefore differ only by weight quantization.
+// `rows[k]` / `coeffs[k]` describe route k (the caller resolves them from its
+// own staging step); they are HOST arrays, one entry per route, and the entry
+// walks them in order.
 cudaError_t RunMoEInt8RoutedFFN(
-    cudaStream_t stream, const gemv::Int8WeightPtrRow *gate_rows,
-    const gemv::Int8WeightPtrRow *up_rows,
-    const gemv::Int8WeightPtrRow *down_rows, const MoERoutedSlot *h_slots,
-    const __nv_bfloat16 *d_x, int tokens, int hidden, int inter, float *d_acc,
+    cudaStream_t stream, const MoEInt8SlotRows *rows, const float *coeffs,
+    int n_routes, const __half *d_x, int hidden, int inter, float *d_acc,
     MoEInt8FfnScratch &scratch);
 
 }  // namespace lsxcommon::moe

@@ -38,6 +38,7 @@
 #include <string>
 #include <vector>
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include "lsxcommon/lsx_gemv.h"
@@ -139,6 +140,23 @@ bool QuantizeRowBlockToPlane(const uint8_t *raw_block, int64_t n_rows,
                              int64_t cols, const std::string &dtype,
                              std::vector<uint8_t> &q,
                              std::vector<uint8_t> &scale_f32);
+
+// ── Table dequant (gather sources) ─────────────────────────────────────────
+//
+// `out[r, c] = (float)q[r, c] * scale[r]`, stored f16; with @p acc the product
+// is ADDED into the existing f16 contents. This is the fold-in used where a
+// table is a GATHER source rather than a product: the engine dequantizes such a
+// table ONCE into the f16 buffer the decode reads, so storing it as int8 costs
+// no decode time at all.
+//
+// Row-major, one thread per element, grid-strided, no atomics and no workspace:
+// two runs produce the same bits, and the value is the plain per-row product
+// rounded once — a caller must not expect a second quantisation step.
+//
+// `acc` accumulates in f16 (one rounding of the sum), which is what makes it
+// the exact counterpart of the NVFP4 fold-in it replaces.
+cudaError_t RunInt8DequantRows(cudaStream_t stream, const gemv::DenseWeight &w,
+                               __half *out, bool acc);
 
 // Bound on |dequant(q) - w| for a row whose maximum absolute weight is
 // `max_abs_per_channel`: half a quantisation step plus one ulp of the f32

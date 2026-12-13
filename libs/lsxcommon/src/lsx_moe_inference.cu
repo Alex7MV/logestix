@@ -1732,6 +1732,57 @@ cudaError_t RunMoEAccInitForTest(cudaStream_t stream,
     return cudaGetLastError();
 }
 
+// ── int8-w8a16 shared expert (see the header) ──────────────────────────────
+cudaError_t RunMoESharedInt8(cudaStream_t stream,
+                             const gemv::DenseWeight &sw1,
+                             const gemv::DenseWeight &sw2,
+                             const gemv::DenseWeight &sw3,
+                             const __half *d_shared_gate, const __half *d_x,
+                             int seq, int H, int SI,
+                             const float *d_routed_acc, __half *d_scratch_i,
+                             __half *d_scratch_h, float *d_gate_val,
+                             __half *d_out)
+{
+    if (!sw1.valid() || !sw1.is_int8() || !sw2.valid() || !sw2.is_int8() ||
+        !sw3.valid() || !sw3.is_int8() || !d_shared_gate || !d_x ||
+        !d_routed_acc || !d_scratch_i || !d_scratch_h || !d_gate_val || !d_out ||
+        seq <= 0 || H <= 0 || SI <= 0)
+        return cudaErrorInvalidValue;
+
+    // Same three projections, same SwiGLU flavour, same gate/combine kernels as
+    // the NVFP4 arm — only the weight encoding differs. `d_scratch_i` holds
+    // gate then up (the caller's arena places them adjacently, SI <= H).
+    if (gemv::RunLxGemmVecInt8(
+            stream, static_cast<const int8_t *>(sw1.d_data), sw1.d_scale, d_x,
+            seq, SI, H, gemv::LxDtype::kF16, 1.0f, d_scratch_i,
+            gemv::LxDtype::kF16, 0.0f) != cudaSuccess)
+        return cudaGetLastError();
+    if (gemv::RunLxGemmVecInt8(
+            stream, static_cast<const int8_t *>(sw3.d_data), sw3.d_scale, d_x,
+            seq, SI, H, gemv::LxDtype::kF16, 1.0f, d_scratch_h,
+            gemv::LxDtype::kF16, 0.0f) != cudaSuccess)
+        return cudaGetLastError();
+    {
+        ::lsxcommon::kernels::SwigluKernel<__half,
+                                           ::lsxcommon::kernels::ExpFlavor::Precise, false>
+            <<<EltGrid(seq * SI), kEltBlock, 0, stream>>>(
+                d_scratch_i, d_scratch_h, d_scratch_i, seq * SI, 0.f);
+        cudaError_t se = cudaGetLastError();
+        if (se != cudaSuccess) return se;
+    }
+    if (gemv::RunLxGemmVecInt8(
+            stream, static_cast<const int8_t *>(sw2.d_data), sw2.d_scale,
+            d_scratch_i, seq, H, SI, gemv::LxDtype::kF16, 1.0f, d_scratch_h,
+            gemv::LxDtype::kF16, 0.0f) != cudaSuccess)
+        return cudaGetLastError();
+    moe_shared_gate_kernel<<<seq, kEltBlock, kEltBlock * sizeof(float),
+                             stream>>>(d_shared_gate, d_x, H, d_gate_val);
+    if (cudaGetLastError() != cudaSuccess) return cudaGetLastError();
+    moe_combine_kernel<<<EltGrid(seq * H), kEltBlock, 0, stream>>>(
+        d_routed_acc, d_gate_val, d_scratch_h, d_out, seq * H, H);
+    return cudaGetLastError();
+}
+
 void EnsureMoEExpertView(moe::MoEExpertDb &db, int layer, int eid,
                          cudaStream_t stream)
 {
@@ -2181,27 +2232,19 @@ __global__ void moe_int8_swiglu_kernel(const __half *__restrict__ gate,
     }
 }
 
-// d_acc[n] += sum_t coeff[t] * down[t][n] in fp32.
+// d_acc[n] += coeff * down[n] for ONE route, fp32.
 //
-// ONE writer per output element: the token loop is inside the kernel, not a
-// grid dimension. A block-per-token shape would have two blocks doing a
-// read-modify-write on the same acc[n] — a lost update that reads as "an
-// expert contributed nothing" and is invisible on a fast run. Token order is
-// fixed, so two runs produce the same bits and a decode step equals its
-// batched self.
-__global__ void moe_int8_accumulate_kernel(const __half *__restrict__ down,
-                                           const float *__restrict__ coeffs,
-                                           float *__restrict__ acc, int tokens,
-                                           int hidden)
+// ONE writer per output element by construction: the route loop lives in the
+// caller on one stream, in route order. A block-per-route grid would have two
+// blocks doing a read-modify-write on the same acc[n] — a lost update that
+// reads as "an expert contributed nothing" and is invisible on a fast run.
+__global__ void moe_int8_accumulate_one_kernel(
+    const __half *__restrict__ down, float coeff, float *__restrict__ acc,
+    int hidden)
 {
     for (int n = blockIdx.x * blockDim.x + threadIdx.x; n < hidden;
-         n += blockDim.x * gridDim.x) {
-        float sum = acc[n];
-        for (int t = 0; t < tokens; ++t)
-            sum += coeffs[t] *
-                   __half2float(down[static_cast<int64_t>(t) * hidden + n]);
-        acc[n] = sum;
-    }
+         n += blockDim.x * gridDim.x)
+        acc[n] += coeff * __half2float(down[n]);
 }
 
 } // namespace
@@ -2256,72 +2299,62 @@ bool AllocMoEInt8FfnScratch(MoEInt8FfnScratch &s, int tokens, int inter,
     return true;
 }
 
-cudaError_t RunMoEInt8RoutedFFN(
-    cudaStream_t stream, const gemv::Int8WeightPtrRow *gate_rows,
-    const gemv::Int8WeightPtrRow *up_rows,
-    const gemv::Int8WeightPtrRow *down_rows, const MoERoutedSlot *h_slots,
-    const __nv_bfloat16 *d_x, int tokens, int hidden, int inter, float *d_acc,
-    MoEInt8FfnScratch &scratch)
+cudaError_t RunMoEInt8RoutedFFN(cudaStream_t stream,
+                                 const MoEInt8SlotRows *rows,
+                                 const float *coeffs, int n_routes,
+                                 const __half *d_x, int hidden,
+                                 int inter, float *d_acc,
+                                 MoEInt8FfnScratch &scratch)
 {
-    // All-or-none: a partially populated expert table would decode some slots
+    // All-or-none: a partially populated slot table would decode some routes
     // with null weights, which reads as a fluent-but-wrong answer rather than
     // as a failure.
-    if (!gate_rows || !up_rows || !down_rows || !h_slots || !d_x || !d_acc ||
-        tokens <= 0 || hidden <= 0 || inter <= 0)
+    if (!rows || !coeffs || !d_x || !d_acc || n_routes <= 0 || hidden <= 0 ||
+        inter <= 0)
         return cudaErrorInvalidValue;
     if (!scratch.d_gate || !scratch.d_up || !scratch.d_prod ||
-        !scratch.d_down || !scratch.d_ids || !scratch.d_coeff ||
-        scratch.tokens < tokens || scratch.inter < inter ||
-        scratch.hidden < hidden)
+        !scratch.d_down || scratch.inter < inter || scratch.hidden < hidden)
         return cudaErrorInvalidValue;
+    if (scratch.tokens < 1) return cudaErrorInvalidValue;
 
-    // De-interleave the slot array once per call (a few bytes): the expert GEMV
-    // indexes a dense int32 id table, and the accumulator reads bare coeffs.
-    {
-        std::vector<int32_t> ids(static_cast<size_t>(tokens));
-        std::vector<float> coeff(static_cast<size_t>(tokens));
-        for (int t = 0; t < tokens; ++t) {
-            ids[static_cast<size_t>(t)] = h_slots[t].eid;
-            coeff[static_cast<size_t>(t)] = h_slots[t].coeff;
-        }
-        cudaError_t ce = cudaMemcpyAsync(
-            scratch.d_ids, ids.data(),
-            static_cast<size_t>(tokens) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, stream);
-        if (ce != cudaSuccess) return ce;
-        ce = cudaMemcpyAsync(scratch.d_coeff, coeff.data(),
-                             static_cast<size_t>(tokens) * sizeof(float),
-                             cudaMemcpyHostToDevice, stream);
-        if (ce != cudaSuccess) return ce;
+    for (int k = 0; k < n_routes; ++k) {
+        const float coeff = coeffs[k];
+        const MoEInt8SlotRows &s = rows[k];
+        if (s.gate.w == nullptr || s.gate.scale == nullptr ||
+            s.up.w == nullptr || s.up.scale == nullptr || s.down.w == nullptr ||
+            s.down.scale == nullptr)
+            return cudaErrorInvalidValue;
+
+        // gate/up: one activation row, [inter, hidden] codes.
+        cudaError_t e = gemv::RunLxGemmVecInt8(
+            stream, s.gate.w, s.gate.scale, d_x, 1, inter, hidden,
+            gemv::LxDtype::kF16, 1.0f, scratch.d_gate, gemv::LxDtype::kF16,
+            0.0f);
+        if (e != cudaSuccess) return e;
+        e = gemv::RunLxGemmVecInt8(stream, s.up.w, s.up.scale, d_x, 1, inter,
+                                   hidden, gemv::LxDtype::kF16, 1.0f,
+                                   scratch.d_up, gemv::LxDtype::kF16, 0.0f);
+        if (e != cudaSuccess) return e;
+
+        moe_int8_swiglu_kernel<<<(inter + 255) / 256, 256, 0, stream>>>(
+            scratch.d_gate, scratch.d_up, scratch.d_prod, inter);
+        e = cudaGetLastError();
+        if (e != cudaSuccess) return e;
+
+        e = gemv::RunLxGemmVecInt8(stream, s.down.w, s.down.scale,
+                                   scratch.d_prod, 1, hidden, inter,
+                                   gemv::LxDtype::kF16, 1.0f, scratch.d_down,
+                                   gemv::LxDtype::kF16, 0.0f);
+        if (e != cudaSuccess) return e;
+
+        // Same dependent order as the nvfp4 arm's combine: one f32 multiply-add
+        // per route, in route order, so a decode step is bit-reproducible.
+        moe_int8_accumulate_one_kernel<<<(hidden + 255) / 256, 256, 0, stream>>>(
+            scratch.d_down, coeff, d_acc, hidden);
+        e = cudaGetLastError();
+        if (e != cudaSuccess) return e;
     }
-
-    // Device-side ids: the per-slot expert index lives in the kv table, so the
-    // GEMV picks its row without a host round-trip and without a per-token
-    // synchronisation.
-    cudaError_t e = gemv::RunLxGemmVecInt8Experts(
-        stream, gate_rows, scratch.d_ids, d_x, tokens, inter, hidden,
-        gemv::LxDtype::kBF16, 1.0f, scratch.d_gate, gemv::LxDtype::kF16, 0.0f);
-    if (e != cudaSuccess) return e;
-    e = gemv::RunLxGemmVecInt8Experts(
-        stream, up_rows, scratch.d_ids, d_x, tokens, inter, hidden,
-        gemv::LxDtype::kBF16, 1.0f, scratch.d_up, gemv::LxDtype::kF16, 0.0f);
-    if (e != cudaSuccess) return e;
-
-    const int64_t total = static_cast<int64_t>(tokens) * inter;
-    moe_int8_swiglu_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0,
-                             stream>>>(scratch.d_gate, scratch.d_up,
-                                       scratch.d_prod, total);
-    e = cudaGetLastError();
-    if (e != cudaSuccess) return e;
-
-    e = gemv::RunLxGemmVecInt8Experts(
-        stream, down_rows, scratch.d_ids, scratch.d_prod, tokens, hidden, inter,
-        gemv::LxDtype::kF16, 1.0f, scratch.d_down, gemv::LxDtype::kF16, 0.0f);
-    if (e != cudaSuccess) return e;
-
-    moe_int8_accumulate_kernel<<<(hidden + 255) / 256, 256, 0, stream>>>(
-        scratch.d_down, scratch.d_coeff, d_acc, tokens, hidden);
-    return cudaGetLastError();
+    return cudaSuccess;
 }
 
 } // namespace moe
