@@ -93,6 +93,7 @@ only thing the row could tell you.
 | Qwen3.5-9B (Orin NX, `int8-w8a16`) | `2026-12-03-Qwen3.5-9B-orin-int8-w8a16.md` |
 | Granite-Switch-4.1-8B (Orin NX, `int8-w8a16`) | `2026-12-04-Granite-Switch-4.1-8B-orin-int8-w8a16.md` |
 | Qwen4-35B-A3B | `2026-12-04-Qwen4-35B-A3B.md` |
+| Qwen4-35B-A3B (RTX 3090, `int8-w8a16`) | `2026-12-13-Qwen4-35B-A3B-RTX3090-int8-w8a16.md` |
 | Qwen 35B-A3B, three generations (comparison) | `2026-12-04-Qwen-3.5-vs-3.6-vs-4-35B-A3B-Comparison.md` |
 | CUDA 13.5 driver-unlock (capability, not a model) | `2026-12-05-cuda-13.5-driver-unlock.md` |
 | GigaChat3.5-Omni-432B-A28B (text tower) | `2026-12-06-GigaChat3.5-Omni-432B-A28B.md` |

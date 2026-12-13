@@ -87,8 +87,18 @@
       ],
       "codec_mask": 11,
       "target": "nvidia:sm_86",
-      "notes": "RTX 3090 (sm_86, 24 GB, CUDA 13.5), converted and gated ON the card 2026-12-13. Routed experts (32.2 B params) are mmap-streamed through the neutral ExpertStore: peak conversion RSS 5.9 GiB, load resident 3.2 GiB. No residual plane. PERF: 38.58 t/s (r3 38.86), TTFT 1830.7 ms, 2048 tokens, 204.3 W avg, expert cache 3125/10240 slots at a 99.2% hit rate (2.5 misses/token) -- the disk is the load path, not the decode path, which is why 38 t/s beats the 3-6 t/s streaming estimate.",
+      "notes": "RTX 3090 (sm_86, 24 GB, CUDA 13.5), converted and gated ON the card 2026-12-13. Routed experts (32.2 B params) are mmap-streamed through the neutral ExpertStore: peak conversion RSS 5.9 GiB, load resident 3.2 GiB. No residual plane. PERF: 38.58 t/s (r3 38.86), TTFT 1830.7 ms, 2048 tokens, 204.3 W avg, expert cache 3125/10240 slots at a 99.2% hit rate (2.5 misses/token). SelfCheck is RED — codec-precision debt R5, not artifact corruption or profile mixing — and the same target's native tool round-trip case is RED (R2).",
       "gates": {
+        "selfcheck": {
+          "result": "fail",
+          "top1_token": 2894,
+          "text": "important ___",
+          "logits_hash": "5901a1d38e421c62",
+          "reason": "Unframed 2-token probe does not answer Paris. Codec precision: the 565-tensor source audit found every I8 tensor at its real source name, worst relL2 0.068886 with the worst element still inside Int8MaxAbsErrorBound; sampled experts were 0.0074-0.0115. Same-tree A/B gives nvfp4 Paris (11751) versus int8 2894 (Paris rank ~1154, logits cosine 0.6244). A GDN A/B BF16 rescue did not change top-1 and was reverted. The earlier edf803f122b542a9 note is superseded by this re-measurement on the restored artifact and current tree.",
+          "date": "2026-12-13",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5",
+          "note": "The native tool round-trip in the SAME target is also red: the int8 model emits a bare <function=get_weather> call without the mandatory <tool_call> wrapper, so ParseQwenTokenCalls returns no calls. That is R2, not part of the SelfCheck hash."
+        },
         "fsi": {
           "result": "pass",
           "cases": "3/3",
@@ -198,6 +208,6 @@
     "model_type": "qwen4_moe",
     "architectures": "Qwen4MoeForConditionalGeneration"
   },
-  "report": "docs/model-reports/2026-12-04-Qwen4-35B-A3B.md",
+  "report": "docs/model-reports/2026-12-13-Qwen4-35B-A3B-RTX3090-int8-w8a16.md",
   "notes": "qwen4_moe sibling of qwen3.8-flash-next; two profiles: nvfp4 (sm_120) and int8-w8a16 (sm_86, the only one GA10x executes)"
 }

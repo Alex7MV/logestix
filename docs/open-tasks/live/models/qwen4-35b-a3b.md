@@ -13,33 +13,54 @@ Measured 2026-12-13 on the RTX 3090, `linux-release-sm86`, artifact
 
 The probe this model's manifest declares is the **unframed** BPE prompt
 (`selfcheck_frame_prompt: false`) with a 2-token budget. On the 3090 profile it
-answers token 220 (`'1'`) instead of the Paris token, so `selfcheck_passed` is
-false and `logits_hash` is `edf803f122b542a9`. The nvfp4 row's recorded pass
-(`a1cc808a9a797f1c`) comes from the framed path and a different expert-cache
-occupancy, so the two are not the same question and neither may be copied onto
-the other.
+answers token 2894 (checked text prefix `important ___`) instead of the Paris
+token, so `selfcheck_passed` is false and `logits_hash` is `5901a1d38e421c62`.
+This is the repeatable re-measurement on the restored artifact + current tree and
+supersedes the earlier `edf803f122b542a9` figure.
 
-Everything else on this profile is green and measured: FSI 3/3 (including both
-forks the nvfp4 profile loses at 0.125 / 1.375 logits), CODE 3/3, DET 3/3
-deterministic, MCP 3/3 exact. The converter's own artefact is clean (host decode
-of the written record: relL2 6.9e-16, worst element inside
-`int8q::Int8MaxAbsErrorBound`), so this is not a codec defect in the tree.
+**Root cause established by the follow-up review: codec precision, not a
+corrupt artifact, an int8 execution bug, or nvfp4/int8 mixing.** Evidence:
 
-Localising it is the next step and it is the same procedure `R2` used: dump the
-per-layer taps (`LSX_EXP_DUMP_LAYERS`) and compare against a BF16 oracle at the
-first generated position. Two candidates are already visible and neither is a
-quantisation argument:
+1. **Artifact-vs-source audit of the real int8 weights.** The same quantizer
+   wrote the tree, but the audit reread 565 emitted dense tensors from the
+   artifact, matched every one to its source checkpoint tensor by full name, and
+   measured relative L2 against the actual source values: worst
+   `model.language_model.layers.36.linear_attn.in_proj_b.weight` = **0.068886**.
+   The worst element still sat inside `Int8MaxAbsErrorBound` (worst/bound
+   **0.999974**), so the codec honours its own contract. Sampled routed experts
+   were much healthier: relL2 **0.0074–0.0115** over gate/up/down planes at
+   layers {0,1,2,4,10,20,30,39} and experts {0,1,7,137,255}. This is a property
+   of **one scale per output row**: a wide row loses 3–7 % even for tensors whose
+   worst element is inside the formal int8 bound.
+2. **Direct A/B on the same tree, engine and probe.** With the same raw ids,
+   nvfp4 selects Paris (`11751`, logit **16.830**) while int8-w8a16 selects
+   `2894` (logit **17.154**, Paris **5.655**, rank ~1154). Logit cosine between
+   the two profiles is **0.6244** (ChatML prompt: **0.5954**). The divergence is
+   therefore real; it is not only a framing or golden-path discrepancy.
+3. **A narrow precision rescue was measured and reverted.** Keeping only GDN
+   `in_proj_a`/`in_proj_b` in BF16 (the worst per-row offenders in the audit)
+   still selected `2894` (logit **17.677**, Paris **7.091**, cosine **0.6235**):
+   the error is spread across the dense projection stack, not one tensor pair.
+   Those experimental BF16 records are not in the shipped artifact.
 
-1. **expert-cache occupancy.** The 3090 run reported `hit_rate 0.389` with 586
-   misses per token at 3125 slots, i.e. the routing set does not fit the cache.
-   `R3`'s sibling question (does the probe's answer depend on which experts are
-   resident?) has never been answered for either profile; with 32.2 B parameters
-   of experts and a 17 GB cache it is finally a measurable one.
-2. **the probe itself.** Seventeen families declare `selfcheck_frame_prompt:
-   true` and this one declares false; the nvfp4 row's pass was recorded through
-   the framed path. Whichever is right, the manifest and the row must agree, and
-   today they do not — that disagreement is the defect to close first, because it
-   is cheap and it decides whether (1) is even asked of an unanswered question.
+The ChatML gates on this profile are green (FSI 3/3, CODE 3/3, DET 3/3,
+MCP 3/3), and the int8 engine passes its loader/model/kernel stages; the unframed
+short-answer probe is simply the sensitive fork. That does not make it a valid
+green gate. It is recorded as codec-precision debt, and the gate still runs red.
+
+**What is not established:** there is no source-BF16 inference oracle on this
+host, so the review does not claim to know whether the source's own raw-prompt
+top-1 is Paris. It does establish that two lossless-artifact encodings of the
+same checkpoint make the engine answer differently. Closing R5 means giving the
+int8 profile a measured precision remedy (sensitive-tensor BF16 placement by
+**group**, block-scaled int8, or residual planes), then re-converting and
+re-running the whole lifecycle. A probe/golden rewrite is not a remedy.
+
+**Unrelated framing defect, deliberately not used to explain R5.**
+`BuildPromptInputIds` is not overridden by `Qwen4ModelBase`, so the call used by
+the generic path returns the raw 5 BPE ids; `BuildConversationInputIds` renders
+27 ChatML ids and the model then reasons correctly. This is a real framing gap,
+but it is not R5's cause: the nvfp4 profile answers this same unframed probe.
 
 Not debt, and not a golden to rewrite: the gate runs and reports red.
 
@@ -167,6 +188,15 @@ with the same probe: per-token expert-cache **misses** (this run had 6731 misses
 over the prompt, and a mis-staged slot at the 17th step would perturb that step
 only), and the hc injection weights at that layer. Both are step-local, unlike
 weight quantization, which is uniform.
+
+**The int8-w8a16 profile is red on the same native tool gate, with a different
+malformed shape.** On the 2026-12-13 run it generated
+`<function=get_weather><parameter=city>Paris</parameter></function>` without the
+mandatory `<tool_call>` wrapper. `ParseQwenTokenCalls` scans for that wrapper and
+returns an empty call list (the parse itself succeeds). This is not the NVFP4
+profile's invented `<function_calls>` dialect and it is not a parser miss on a
+valid call, so it needs its own localisation rather than being waved through as
+"the same R2".
 
 
 ## R3 — the declared 1 048 576-token window is not shipped
