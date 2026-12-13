@@ -349,3 +349,110 @@ TEST_CASE("v4 expert staging works from a view-backed store",
     FreeQwen4ExpExpertCache(cache);
     store.Free();
 }
+
+namespace {
+
+// A synthetic `int8-w8a16` tree: same checkpoint, int8 profile.
+struct Int8Tree {
+    fs::path in;
+    fs::path out;
+    Int8Tree()
+        : in(fs::temp_directory_path() / "lsx_q4_i8_in"),
+          out(fs::temp_directory_path() / "lsx_q4_i8_out")
+    {
+        std::error_code ec;
+        fs::remove_all(in, ec);
+        fs::remove_all(out, ec);
+        fs::create_directories(out);
+        qwen_moe_v4_test::SetEnv("LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY", "1");
+        qwen_moe_v4_test::BuildCheckpoint(in);
+        auto st = lsxcommon::qwen_moe_v4::ConvertQwen4MoeModel(
+            in.string(), out.string(), lsxcommon::CodecProfile::kInt8W8A16);
+        qwen_moe_v4_test::UnsetEnv("LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY");
+        REQUIRE(st.ok());
+    }
+    ~Int8Tree()
+    {
+        std::error_code ec;
+        fs::remove_all(in, ec);
+        fs::remove_all(out, ec);
+    }
+};
+
+std::string ReadIndex(const fs::path &dir)
+{
+    std::ifstream f(dir / "model.index.json");
+    return std::string((std::istreambuf_iterator<char>(f)),
+                       std::istreambuf_iterator<char>());
+}
+
+} // namespace
+
+TEST_CASE("v4 loader reads an int8 tree into the stored-plane handles",
+          "[qwen-v4-loader]")
+{
+    Int8Tree tree;
+    ExpPinnedWeights pw;
+    std::string error;
+    const bool loaded = LoadQwen4ExpDenseWeights(tree.out.string(), pw,
+                                                nullptr, error);
+    INFO("loader error: " << error);
+    REQUIRE(loaded);
+
+    // The tree says what it is, and the loader agrees.
+    REQUIRE(pw.is_int8);
+    // Attention projections land on the stored handles, scales included, and
+    // the NVFP4 handle stays empty: ONE encoding per projection.
+    const auto &lw0 = pw.layers[0];
+    REQUIRE(lw0.attn.qkv_bf16.is_int8());
+    REQUIRE(lw0.attn.qkv_bf16.d_scale != nullptr);
+    REQUIRE(lw0.attn.qkv.d_packed == nullptr);
+    REQUIRE(lw0.attn.out_bf16.is_int8());
+    // qwen4-local projections have their own int8 handles.
+    REQUIRE(lw0.shared_w1_i8.is_int8());
+    REQUIRE(lw0.shared_w2_i8.is_int8());
+    REQUIRE(lw0.shared_w3_i8.is_int8());
+    REQUIRE(lw0.attn_hc_down_i8.is_int8());
+    REQUIRE(lw0.mlp_hc_up_i8.is_int8());
+    // Globals: the embedding is an int8 gather source; the head stays BF16.
+    REQUIRE(pw.embed_i8.is_int8());
+    REQUIRE(pw.embed.d_packed == nullptr);
+    REQUIRE(pw.d_head_f16 != nullptr);
+    REQUIRE(pw.mixer_down_i8.is_int8());
+    // No residual plane is possible on this profile.
+    REQUIRE(lw0.attn.qkv_res.d_packed == nullptr);
+    // Resident accounting is reported and counted once per plane.
+    REQUIRE(pw.resident_bytes > 0);
+    pw.Free();
+}
+
+TEST_CASE("v4 loader refuses an incomplete or mixed int8 tree",
+          "[qwen-v4-loader]")
+{
+    // (a) A missing `<name>.scale` companion: the pair is uploaded together, so
+    // a loader that fell back to a null scale would multiply codes by garbage.
+    {
+        Int8Tree tree;
+        std::error_code ec;
+        fs::remove(tree.out / "pinned" / "layer_0.arrow", ec);
+        REQUIRE_FALSE(ec);
+        ExpPinnedWeights pw;
+        std::string error;
+        REQUIRE_FALSE(
+            LoadQwen4ExpDenseWeights(tree.out.string(), pw, nullptr, error));
+        REQUIRE_FALSE(error.empty());
+        pw.Free();
+    }
+    // (b) A residual file beside an I8 plane: int8 has no residual semantics.
+    {
+        Int8Tree tree;
+        fs::copy_file(tree.out / "pinned" / "layer_0.arrow",
+                      tree.out / "pinned" / "layer_0_res.arrow");
+        ExpPinnedWeights pw;
+        std::string error;
+        REQUIRE_FALSE(
+            LoadQwen4ExpDenseWeights(tree.out.string(), pw, nullptr, error));
+        REQUIRE(error.find("residual") != std::string::npos);
+        pw.Free();
+    }
+}

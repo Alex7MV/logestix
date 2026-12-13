@@ -96,6 +96,31 @@ struct ExpLayerWeights {
     int64_t ple_conv_bytes = 0;
     int ple_conv_state_len = 0;
     bool is_ple_layer = false;
+
+    // ── int8-w8a16 companions ─────────────────────────────────────────────
+    //
+    // ONE encoding per projection: on an int8 tree the NVFP4 members above are
+    // null and these hold the I8 codes plus their F32 row scales (the attention
+    // projections use the `attn::LayerWeights::*_bf16` stored handles instead,
+    // which is where the qwen-dense loader puts them). `is_int8()` is false for
+    // a default-constructed handle, which is how the decode picks its arm
+    // without a second flag.
+    gemv::DenseWeight indexer_qk_i8;
+    gemv::DenseWeight attn_hc_down_i8;
+    gemv::DenseWeight attn_hc_up_i8;
+    gemv::DenseWeight attn_hc_inject_i8;
+    gemv::DenseWeight mlp_hc_down_i8;
+    gemv::DenseWeight mlp_hc_up_i8;
+    gemv::DenseWeight mlp_hc_inject_i8;
+    gemv::DenseWeight shared_w1_i8;   // gate_proj [SI, H]
+    gemv::DenseWeight shared_w2_i8;   // down_proj [H, SI]
+    gemv::DenseWeight shared_w3_i8;   // up_proj   [SI, H]
+    gemv::DenseWeight ple_key_i8;     // [hc*H, ple_embed]
+    gemv::DenseWeight ple_value_i8;   // [H, ple_embed]
+    // Device arena backing those handles (one allocation per layer, like the
+    // attn block's BF16 arena). Null on an nvfp4 tree.
+    void *d_arena_i8 = nullptr;
+    size_t arena_bytes_i8 = 0;
 };
 
 // PLE n-gram hash meta: multipliers (bit-exact splitmix64) + per-head prime
@@ -158,6 +183,17 @@ struct ExpPinnedWeights {
     std::vector<ExpLayerWeights> layers;
     ExpPleMeta ple_meta;
     std::size_t resident_bytes = 0;
+
+    // ── int8-w8a16 (see ExpLayerWeights' companions) ──────────────────────
+    // The embedding is a gather source: the engine dequantizes it ONCE into its
+    // fp16 gather table, so int8 costs no decode time. `d_head_f16` stays what
+    // it was on every profile — the head is never quantized (logit noise).
+    bool is_int8 = false;
+    gemv::DenseWeight embed_i8;       // [vocab, H]
+    gemv::DenseWeight mixer_down_i8;  // [lowrank, hc*H]
+    gemv::DenseWeight mixer_up_i8;    // [hc*H, lowrank]
+    void *d_arena_i8 = nullptr;
+    size_t arena_bytes_i8 = 0;
 
     void Free();
 };

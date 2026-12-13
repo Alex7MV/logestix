@@ -1,4 +1,6 @@
 #include "lsxcommon/qwen_moe_exp_load.h"
+
+#include <deque>
 #include "qwen_moe_exp_constants.h"
 
 #include "lsxcommon/log.h"
@@ -301,6 +303,22 @@ void ExpLayerWeightsFree(ExpLayerWeights &lw)
     lw.ple_conv_state_len = 0;
     lw.is_ple_layer = false;
     lw.moe_loaded = false;
+    // int8 arena: one allocation backs every int8 handle of this layer, so it
+    // is released once here rather than per handle.
+    if (lw.d_arena_i8) { cudaFree(lw.d_arena_i8); lw.d_arena_i8 = nullptr; }
+    lw.arena_bytes_i8 = 0;
+    lw.indexer_qk_i8 = {};
+    lw.attn_hc_down_i8 = {};
+    lw.attn_hc_up_i8 = {};
+    lw.attn_hc_inject_i8 = {};
+    lw.mlp_hc_down_i8 = {};
+    lw.mlp_hc_up_i8 = {};
+    lw.mlp_hc_inject_i8 = {};
+    lw.shared_w1_i8 = {};
+    lw.shared_w2_i8 = {};
+    lw.shared_w3_i8 = {};
+    lw.ple_key_i8 = {};
+    lw.ple_value_i8 = {};
 }
 
 void ExpPinnedWeights::Free()
@@ -323,6 +341,12 @@ void ExpPinnedWeights::Free()
     layers.clear();
     ple_meta = {};
     resident_bytes = 0;
+    if (d_arena_i8) { cudaFree(d_arena_i8); d_arena_i8 = nullptr; }
+    arena_bytes_i8 = 0;
+    is_int8 = false;
+    embed_i8 = {};
+    mixer_down_i8 = {};
+    mixer_up_i8 = {};
 }
 
 void FreeQwen4ExpPinnedWeights(ExpPinnedWeights &pw) { pw.Free(); }
@@ -360,6 +384,85 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
         return false;
     }
     std::uint64_t bytes_acc = 0;
+
+    // ── Which encoding does this tree hold? ───────────────────────────────
+    //
+    // Decided from the ARTIFACT, not from a flag: the embedding record's dtype
+    // is the tree's own statement. ONE encoding per tree is the contract, so a
+    // tree that disagrees with itself (int8 embedding beside nvfp4 layer files,
+    // or a `.res` plane beside an I8 plane) is refused here rather than
+    // decoded half-way.
+    {
+        auto probe = LoadTensorBatchViews(pinned_dir / "global.arrow");
+        if (!probe.ok()) {
+            error = "global.arrow read failed: " + probe.status().ToString();
+            return false;
+        }
+        if (const auto *e = fastload::FindTensorSuffix(
+                *probe, "embed_tokens.weight");
+            e != nullptr && e->dtype == "I8")
+            pw.is_int8 = true;
+    }
+    if (pw.is_int8) {
+        std::error_code ec;
+        if (fs::exists(pinned_dir / "global_nvfp4.arrow", ec)) {
+            error = "tree mixes encodings: global_nvfp4.arrow is present "
+                    "beside an int8 embedding";
+            pw.Free();
+            return false;
+        }
+        for (const auto &entry : fs::directory_iterator(pinned_dir, ec)) {
+            const std::string name = entry.path().filename().string();
+            if (name.find("_nvfp4.arrow") != std::string::npos) {
+                error = absl::StrCat(
+                    "tree mixes encodings: ", name,
+                    " is present beside an int8 embedding");
+                pw.Free();
+                return false;
+            }
+            // Int8 has no residual semantics: eight bits ARE the body, so a
+            // `.res` sibling is a foreign file, not an ignored one.
+            if (name.find("_res.arrow") != std::string::npos ||
+                name.find(".res.") != std::string::npos) {
+                error = absl::StrCat(
+                    "residual plane ", name,
+                    " beside an int8 tree: int8-w8a16 has no residual plane");
+                pw.Free();
+                return false;
+            }
+        }
+    }
+    log::info(absl::StrCat("[qwen_moe_exp_load] encoding: ",
+                           pw.is_int8 ? "int8-w8a16" : "nvfp4"));
+
+    // One projection, whichever encoding the tree holds. On an int8 tree the
+    // pair (I8 + `<suffix>.scale`) becomes an UploadJob set into the layer's
+    // int8 arena; on an nvfp4 tree this is the historical upload call, byte for
+    // byte. Exactly one handle is populated, so the decode needs no flag.
+    std::vector<UploadJob> i8_jobs;
+    const auto upload_proj = [&](const DenseNvfp4BatchViews *nv,
+                                 const TensorBatchViews &raw,
+                                 const char *suffix,
+                                 lsx_nvfp4::LsxNvfp4Weight &nv_handle,
+                                 gemv::DenseWeight &i8_handle) -> cudaError_t {
+        if (!pw.is_int8) {
+            if (nv == nullptr) return cudaSuccess;  // caller supplies it
+            std::string job_error;
+            return UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, suffix),
+                                     nv_handle, stream, ring, bytes_acc,
+                                     &job_error);
+        }
+        if (fastload::AppendStoredPlaneJobs(raw, suffix, &i8_handle, i8_jobs))
+            return cudaSuccess;
+        // Not a stored plane: either absent (a `.res` sibling, or a projection
+        // this profile does not quantize) or an I8 plane whose scale companion
+        // is missing/wrong-typed. An I8 record with no readable scale is a
+        // REFUSAL, never a silent null scale.
+        const auto *w = fastload::FindTensorSuffix(raw, suffix);
+        if (w != nullptr && w->dtype == "I8" && !i8_handle.valid())
+            return cudaErrorInvalidValue;
+        return cudaSuccess;
+    };
 
     // Globals: final norm (BF16->FP16), embed (NVFP4) + lm_head (BF16 raw).
     {
@@ -419,24 +522,60 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
         }
     }
     {
-        auto nv_res = LoadDenseNvfp4BatchViews(pinned_dir / "global_nvfp4.arrow");
-        if (!nv_res.ok()) {
-            error = "global_nvfp4.arrow read failed: " +
-                    nv_res.status().ToString();
+        auto raw_res = LoadTensorBatchViews(pinned_dir / "global.arrow");
+        if (!raw_res.ok()) {
+            error = "global.arrow read failed: " + raw_res.status().ToString();
             pw.Free();
             return false;
         }
-        std::string dummy;
-        cudaError_t e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv_res, "embed_tokens.weight"),
-                                          pw.embed, stream, ring, bytes_acc, &dummy);
-        if (e == cudaSuccess)
-            e = UploadNvfp4Weight(
-                fastload::FindNvfp4Suffix(*nv_res, "embed_tokens.weight.res"),
-                pw.embed_res, stream, ring, bytes_acc, &dummy);
-        if (e != cudaSuccess || !pw.embed.d_packed) {
-            error = "embed missing or upload failed";
-            pw.Free();
-            return false;
+        if (pw.is_int8) {
+            // Gather source: dequantized once into the fp16 table the decode
+            // reads, so int8 costs no decode time here.
+            if (!fastload::AppendStoredPlaneJobs(*raw_res,
+                                                 "embed_tokens.weight",
+                                                 &pw.embed_i8, i8_jobs)) {
+                error = "embed_tokens.weight is not a readable I8 plane with "
+                        "its .scale companion";
+                pw.Free();
+                return false;
+            }
+            cudaError_t e = RunUploadJobs(std::move(i8_jobs), &pw.d_arena_i8,
+                                          &pw.arena_bytes_i8, stream, ring,
+                                          bytes_acc, nullptr);
+            i8_jobs.clear();
+            if (e != cudaSuccess) {
+                error = "embed int8 upload failed";
+                pw.Free();
+                return false;
+            }
+            if (!pw.embed_i8.valid()) {
+                error = "embed int8 plane incomplete";
+                pw.Free();
+                return false;
+            }
+        } else {
+            auto nv_res =
+                LoadDenseNvfp4BatchViews(pinned_dir / "global_nvfp4.arrow");
+            if (!nv_res.ok()) {
+                error = "global_nvfp4.arrow read failed: " +
+                        nv_res.status().ToString();
+                pw.Free();
+                return false;
+            }
+            std::string dummy;
+            cudaError_t e = UploadNvfp4Weight(
+                fastload::FindNvfp4Suffix(*nv_res, "embed_tokens.weight"),
+                pw.embed, stream, ring, bytes_acc, &dummy);
+            if (e == cudaSuccess)
+                e = UploadNvfp4Weight(
+                    fastload::FindNvfp4Suffix(*nv_res,
+                                              "embed_tokens.weight.res"),
+                    pw.embed_res, stream, ring, bytes_acc, &dummy);
+            if (e != cudaSuccess || !pw.embed.d_packed) {
+                error = "embed missing or upload failed";
+                pw.Free();
+                return false;
+            }
         }
     }
 
@@ -465,8 +604,41 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
                 }
             }
         }
-        auto nv_res = LoadDenseNvfp4BatchViews(pinned_dir / "global_nvfp4.arrow");
-        if (nv_res.ok()) {
+        if (pw.is_int8) {
+            // The mixer's two projections are the int8 planes of this bundle;
+            // there is no dequant cache to build (it pre-dequantizes NVFP4 so
+            // the per-token hc mix does not re-expand nibbles, and an int8 GEMV
+            // has nothing to pre-expand).
+            auto gres = LoadTensorBatchViews(pinned_dir / "global.arrow");
+            if (!gres.ok()) {
+                error = "global.arrow read failed";
+                pw.Free();
+                return false;
+            }
+            std::vector<UploadJob> mjobs;
+            if (!fastload::AppendStoredPlaneJobs(
+                    *gres,
+                    "hyper_connection_mixer.input_mix_weight_down.weight",
+                    &pw.mixer_down_i8, mjobs) ||
+                !fastload::AppendStoredPlaneJobs(
+                    *gres, "hyper_connection_mixer.input_mix_weight_up.weight",
+                    &pw.mixer_up_i8, mjobs)) {
+                error = "global hc mixer int8 planes incomplete";
+                pw.Free();
+                return false;
+            }
+            cudaError_t e = RunUploadJobs(std::move(mjobs), &pw.d_arena_i8,
+                                          &pw.arena_bytes_i8, stream, ring,
+                                          bytes_acc, nullptr);
+            if (e != cudaSuccess) {
+                error = "global hc mixer int8 upload failed";
+                pw.Free();
+                return false;
+            }
+        } else if (auto nv_res =
+                       LoadDenseNvfp4BatchViews(pinned_dir /
+                                                "global_nvfp4.arrow");
+                   nv_res.ok()) {
             std::string job_error;
             cudaError_t e = UploadNvfp4Weight(
                 fastload::FindNvfp4Suffix(*nv_res, "hyper_connection_mixer.input_mix_weight_down.weight"),
@@ -558,17 +730,31 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
         const std::string nv_name =
             (pinned_dir / absl::StrCat("layer_", l, "_nvfp4.arrow")).string();
 
+        // Views the int8 upload jobs point INTO, kept alive until the layer's
+        // arena flush. A job stores raw pointers into the Arrow buffers, so a
+        // view that dies before the flush leaves the upload reading freed
+        // memory — the decoder then stages plausible garbage.
+        std::deque<TensorBatchViews> i8_views;
+
         auto raw = LoadTensorBatchViews(raw_name);
         if (!raw.ok()) {
             error = absl::StrCat("layer_", l, ".arrow read failed");
             pw.Free();
             return false;
         }
-        auto nv = LoadDenseNvfp4BatchViews(nv_name);
-        if (!nv.ok()) {
-            error = absl::StrCat("layer_", l, "_nvfp4.arrow read failed");
-            pw.Free();
-            return false;
+        // An int8 tree has no per-layer NVFP4 file; an nvfp4 tree must have
+        // one. Asking for it anyway is how a mixed tree would load half-way.
+        DenseNvfp4BatchViews nv_host;
+        const DenseNvfp4BatchViews *nvp = nullptr;
+        if (!pw.is_int8) {
+            auto nv = LoadDenseNvfp4BatchViews(nv_name);
+            if (!nv.ok()) {
+                error = absl::StrCat("layer_", l, "_nvfp4.arrow read failed");
+                pw.Free();
+                return false;
+            }
+            nv_host = std::move(*nv);
+            nvp = &nv_host;
         }
 
         bool is_linear = true;
@@ -635,32 +821,36 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
         }
 
         if (is_linear) {
-            e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "linear_attn.in_proj_qkv.weight"), lw.attn.qkv, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "linear_attn.in_proj_z.weight"), lw.attn.z, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "linear_attn.in_proj_b.weight"), lw.attn.b, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "linear_attn.in_proj_a.weight"), lw.attn.a, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "linear_attn.out_proj.weight"), lw.attn.out, stream, ring, bytes_acc, &job_error);
+            e = upload_proj(nvp, *raw, "linear_attn.in_proj_qkv.weight", lw.attn.qkv, lw.attn.qkv_bf16);
+            if (e == cudaSuccess) e = upload_proj(nvp, *raw, "linear_attn.in_proj_z.weight", lw.attn.z, lw.attn.z_bf16);
+            if (e == cudaSuccess) e = upload_proj(nvp, *raw, "linear_attn.in_proj_b.weight", lw.attn.b, lw.attn.b_bf16);
+            if (e == cudaSuccess) e = upload_proj(nvp, *raw, "linear_attn.in_proj_a.weight", lw.attn.a, lw.attn.a_bf16);
+            if (e == cudaSuccess) e = upload_proj(nvp, *raw, "linear_attn.out_proj.weight", lw.attn.out, lw.attn.out_bf16);
         } else {
-            e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "self_attn.q_proj.weight"), lw.attn.q, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "self_attn.k_proj.weight"), lw.attn.k, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "self_attn.v_proj.weight"), lw.attn.v, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "self_attn.o_proj.weight"), lw.attn.o, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "self_attn.indexer.index_qk_proj.weight"), lw.indexer_qk, stream, ring, bytes_acc, &job_error);
+            e = upload_proj(nvp, *raw, "self_attn.q_proj.weight", lw.attn.q, lw.attn.q_bf16);
+            if (e == cudaSuccess) e = upload_proj(nvp, *raw, "self_attn.k_proj.weight", lw.attn.k, lw.attn.k_bf16);
+            if (e == cudaSuccess) e = upload_proj(nvp, *raw, "self_attn.v_proj.weight", lw.attn.v, lw.attn.v_bf16);
+            if (e == cudaSuccess) e = upload_proj(nvp, *raw, "self_attn.o_proj.weight", lw.attn.o, lw.attn.o_bf16);
+            if (e == cudaSuccess) e = upload_proj(nvp, *raw, "self_attn.indexer.index_qk_proj.weight", lw.indexer_qk, lw.indexer_qk_i8);
         }
         // Residual planes. Optional by construction: a tree converted without
         // them has no `.res` record, UploadNvfp4Weight(nullptr) is a no-op, and
-        // the member stays null so the decode skips the accumulate pass.
-        if (e == cudaSuccess && is_linear) {
-            e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "linear_attn.in_proj_qkv.weight.res"), lw.attn.qkv_res, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "linear_attn.in_proj_z.weight.res"), lw.attn.z_res, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "linear_attn.in_proj_b.weight.res"), lw.attn.b_res, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "linear_attn.in_proj_a.weight.res"), lw.attn.a_res, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "linear_attn.out_proj.weight.res"), lw.attn.out_res, stream, ring, bytes_acc, &job_error);
+        // the member stays null so the decode skips the accumulate pass. An
+        // int8 tree cannot have one (refused at load), so this block is an
+        // nvfp4-only path.
+        if (e == cudaSuccess && pw.is_int8) {
+            // nothing: int8 has no residual plane
+        } else if (e == cudaSuccess && is_linear) {
+            e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "linear_attn.in_proj_qkv.weight.res"), lw.attn.qkv_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "linear_attn.in_proj_z.weight.res"), lw.attn.z_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "linear_attn.in_proj_b.weight.res"), lw.attn.b_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "linear_attn.in_proj_a.weight.res"), lw.attn.a_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "linear_attn.out_proj.weight.res"), lw.attn.out_res, stream, ring, bytes_acc, &job_error);
         } else if (e == cudaSuccess) {
-            e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "self_attn.q_proj.weight.res"), lw.attn.q_res, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "self_attn.k_proj.weight.res"), lw.attn.k_res, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "self_attn.v_proj.weight.res"), lw.attn.v_res, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "self_attn.o_proj.weight.res"), lw.attn.o_res, stream, ring, bytes_acc, &job_error);
+            e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "self_attn.q_proj.weight.res"), lw.attn.q_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "self_attn.k_proj.weight.res"), lw.attn.k_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "self_attn.v_proj.weight.res"), lw.attn.v_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "self_attn.o_proj.weight.res"), lw.attn.o_res, stream, ring, bytes_acc, &job_error);
         }
         if (e != cudaSuccess) {
             error = absl::StrCat("layer_", l, ": ", job_error);
@@ -668,10 +858,16 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
             return false;
         }
 
-        const bool attn_ok = is_linear
-            ? (lw.attn.qkv.d_packed && lw.attn.out.d_packed)
-            : (lw.attn.q.d_packed && lw.attn.k.d_packed &&
-               lw.attn.v.d_packed && lw.attn.o.d_packed);
+        const bool attn_ok = pw.is_int8
+            ? (is_linear ? (lw.attn.qkv_bf16.is_int8() &&
+                            lw.attn.out_bf16.is_int8())
+                         : (lw.attn.q_bf16.is_int8() &&
+                            lw.attn.k_bf16.is_int8() &&
+                            lw.attn.v_bf16.is_int8() &&
+                            lw.attn.o_bf16.is_int8()))
+            : (is_linear ? (lw.attn.qkv.d_packed && lw.attn.out.d_packed)
+                         : (lw.attn.q.d_packed && lw.attn.k.d_packed &&
+                            lw.attn.v.d_packed && lw.attn.o.d_packed));
         // qwen4_exp has NO input/post layernorms — residual normalization is
         // the hyper-connection group-RMSNorm. Require only the projections.
         if (!attn_ok) {
@@ -710,19 +906,40 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
                 return false;
             }
 
-            e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "attn_hyper_connection.input_mix_weight_down.weight"), lw.attn_hc_down, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "attn_hyper_connection.input_mix_weight_up.weight"), lw.attn_hc_up, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "attn_hyper_connection.block_inject_weight.weight"), lw.attn_hc_inject, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "mlp_hyper_connection.input_mix_weight_down.weight"), lw.mlp_hc_down, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "mlp_hyper_connection.input_mix_weight_up.weight"), lw.mlp_hc_up, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "mlp_hyper_connection.block_inject_weight.weight"), lw.mlp_hc_inject, stream, ring, bytes_acc, &job_error);
+            if (pw.is_int8) {
+                // Six int8 planes, same order as their NVFP4 twins. No dequant
+                // cache: it exists to pre-expand NVFP4 nibbles, and an int8 GEMV
+                // has nothing to pre-expand.
+                e = upload_proj(nvp, *raw, "attn_hyper_connection.input_mix_weight_down.weight", lw.attn_hc_down, lw.attn_hc_down_i8);
+                if (e == cudaSuccess) e = upload_proj(nvp, *raw, "attn_hyper_connection.input_mix_weight_up.weight", lw.attn_hc_up, lw.attn_hc_up_i8);
+                if (e == cudaSuccess) e = upload_proj(nvp, *raw, "attn_hyper_connection.block_inject_weight.weight", lw.attn_hc_inject, lw.attn_hc_inject_i8);
+                if (e == cudaSuccess) e = upload_proj(nvp, *raw, "mlp_hyper_connection.input_mix_weight_down.weight", lw.mlp_hc_down, lw.mlp_hc_down_i8);
+                if (e == cudaSuccess) e = upload_proj(nvp, *raw, "mlp_hyper_connection.input_mix_weight_up.weight", lw.mlp_hc_up, lw.mlp_hc_up_i8);
+                if (e == cudaSuccess) e = upload_proj(nvp, *raw, "mlp_hyper_connection.block_inject_weight.weight", lw.mlp_hc_inject, lw.mlp_hc_inject_i8);
+                if (e != cudaSuccess || !lw.attn_hc_down_i8.is_int8() ||
+                    !lw.attn_hc_up_i8.is_int8() ||
+                    !lw.attn_hc_inject_i8.is_int8() ||
+                    !lw.mlp_hc_down_i8.is_int8() ||
+                    !lw.mlp_hc_up_i8.is_int8() ||
+                    !lw.mlp_hc_inject_i8.is_int8()) {
+                    error = absl::StrCat("layer_", l, ": hc int8 weights incomplete");
+                    pw.Free();
+                    return false;
+                }
+            } else {
+            e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "attn_hyper_connection.input_mix_weight_down.weight"), lw.attn_hc_down, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "attn_hyper_connection.input_mix_weight_up.weight"), lw.attn_hc_up, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "attn_hyper_connection.block_inject_weight.weight"), lw.attn_hc_inject, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "mlp_hyper_connection.input_mix_weight_down.weight"), lw.mlp_hc_down, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "mlp_hyper_connection.input_mix_weight_up.weight"), lw.mlp_hc_up, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "mlp_hyper_connection.block_inject_weight.weight"), lw.mlp_hc_inject, stream, ring, bytes_acc, &job_error);
             // Residual planes for the mixes (optional; no-op when absent).
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "attn_hyper_connection.input_mix_weight_down.weight.res"), lw.attn_hc_down_res, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "attn_hyper_connection.input_mix_weight_up.weight.res"), lw.attn_hc_up_res, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "attn_hyper_connection.block_inject_weight.weight.res"), lw.attn_hc_inject_res, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "mlp_hyper_connection.input_mix_weight_down.weight.res"), lw.mlp_hc_down_res, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "mlp_hyper_connection.input_mix_weight_up.weight.res"), lw.mlp_hc_up_res, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nv, "mlp_hyper_connection.block_inject_weight.weight.res"), lw.mlp_hc_inject_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "attn_hyper_connection.input_mix_weight_down.weight.res"), lw.attn_hc_down_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "attn_hyper_connection.input_mix_weight_up.weight.res"), lw.attn_hc_up_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "attn_hyper_connection.block_inject_weight.weight.res"), lw.attn_hc_inject_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "mlp_hyper_connection.input_mix_weight_down.weight.res"), lw.mlp_hc_down_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "mlp_hyper_connection.input_mix_weight_up.weight.res"), lw.mlp_hc_up_res, stream, ring, bytes_acc, &job_error);
+            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*nvp, "mlp_hyper_connection.block_inject_weight.weight.res"), lw.mlp_hc_inject_res, stream, ring, bytes_acc, &job_error);
             if (e != cudaSuccess || !lw.attn_hc_down.d_packed ||
                 !lw.attn_hc_up.d_packed || !lw.attn_hc_inject.d_packed ||
                 !lw.mlp_hc_down.d_packed || !lw.mlp_hc_up.d_packed ||
@@ -768,6 +985,7 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
                 pw.Free();
                 return false;
             }
+            }
         }
 
         // MoE extras: router (BF16 raw), shared expert trio + scalar gate.
@@ -803,25 +1021,59 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
                 return false;
             }
 
-            const std::string shared_nv =
-                (base / "shared" / absl::StrCat("layer_", l, "_nvfp4.arrow")).string();
-            auto sv = LoadDenseNvfp4BatchViews(shared_nv);
-            if (!sv.ok()) {
-                error = absl::StrCat("shared/layer_", l, "_nvfp4.arrow read failed");
-                pw.Free();
-                return false;
-            }
-            e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.gate_proj.weight"), lw.shared_w1, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.down_proj.weight"), lw.shared_w2, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.up_proj.weight"), lw.shared_w3, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.gate_proj.weight.res"), lw.shared_w1_res, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.down_proj.weight.res"), lw.shared_w2_res, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.up_proj.weight.res"), lw.shared_w3_res, stream, ring, bytes_acc, &job_error);
-            if (e != cudaSuccess || !lw.shared_w1.d_packed ||
-                !lw.shared_w2.d_packed || !lw.shared_w3.d_packed) {
-                error = absl::StrCat("shared/layer_", l, ": weights incomplete");
-                pw.Free();
-                return false;
+            if (pw.is_int8) {
+                // The shared expert's planes live in `shared/layer_<l>_gate
+                // .arrow` — the same file as the scalar gate — because that is
+                // the bucket the int8 converter emits into (the NVFP4 path
+                // splits them across a `_nvfp4` sibling, which an int8 tree
+                // does not have).
+                const std::string sg_path =
+                    (base / "shared" /
+                     absl::StrCat("layer_", l, "_gate.arrow")).string();
+                auto sg = LoadTensorBatchViews(sg_path);
+                if (!sg.ok()) {
+                    error = absl::StrCat("shared/layer_", l,
+                                         "_gate.arrow read failed");
+                    pw.Free();
+                    return false;
+                }
+                i8_views.push_back(std::move(*sg));
+                const TensorBatchViews &sgv = i8_views.back();
+                e = upload_proj(nvp, sgv, "shared_expert.gate_proj.weight", lw.shared_w1, lw.shared_w1_i8);
+                if (e == cudaSuccess) e = upload_proj(nvp, sgv, "shared_expert.down_proj.weight", lw.shared_w2, lw.shared_w2_i8);
+                if (e == cudaSuccess) e = upload_proj(nvp, sgv, "shared_expert.up_proj.weight", lw.shared_w3, lw.shared_w3_i8);
+                if (e != cudaSuccess || !lw.shared_w1_i8.is_int8() ||
+                    !lw.shared_w2_i8.is_int8() ||
+                    !lw.shared_w3_i8.is_int8()) {
+                    error = absl::StrCat("shared/layer_", l,
+                                         ": int8 weights incomplete");
+                    pw.Free();
+                    return false;
+                }
+            } else {
+                const std::string shared_nv =
+                    (base / "shared" /
+                     absl::StrCat("layer_", l, "_nvfp4.arrow")).string();
+                auto sv = LoadDenseNvfp4BatchViews(shared_nv);
+                if (!sv.ok()) {
+                    error = absl::StrCat("shared/layer_", l,
+                                         "_nvfp4.arrow read failed");
+                    pw.Free();
+                    return false;
+                }
+                e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.gate_proj.weight"), lw.shared_w1, stream, ring, bytes_acc, &job_error);
+                if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.down_proj.weight"), lw.shared_w2, stream, ring, bytes_acc, &job_error);
+                if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.up_proj.weight"), lw.shared_w3, stream, ring, bytes_acc, &job_error);
+                if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.gate_proj.weight.res"), lw.shared_w1_res, stream, ring, bytes_acc, &job_error);
+                if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.down_proj.weight.res"), lw.shared_w2_res, stream, ring, bytes_acc, &job_error);
+                if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*sv, "shared_expert.up_proj.weight.res"), lw.shared_w3_res, stream, ring, bytes_acc, &job_error);
+                if (e != cudaSuccess || !lw.shared_w1.d_packed ||
+                    !lw.shared_w2.d_packed || !lw.shared_w3.d_packed) {
+                    error = absl::StrCat("shared/layer_", l,
+                                         ": weights incomplete");
+                    pw.Free();
+                    return false;
+                }
             }
 
             const std::string gate_path =
@@ -860,23 +1112,52 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
 
         // PLE projections (only on the PLE layer).
         if (l == ple_layer) {
-            const std::string ple_nv =
-                (base / "ple" / absl::StrCat("layer_", l, "_nvfp4.arrow")).string();
-            auto pv = LoadDenseNvfp4BatchViews(ple_nv);
-            if (!pv.ok()) {
-                error = absl::StrCat("ple/layer_", l, "_nvfp4.arrow read failed");
-                pw.Free();
-                return false;
-            }
-            e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*pv, "ple.key_proj.weight"), lw.ple_key, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*pv, "ple.value_proj.weight"), lw.ple_value, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*pv, "ple.key_proj.weight.res"), lw.ple_key_res, stream, ring, bytes_acc, &job_error);
-            if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*pv, "ple.value_proj.weight.res"), lw.ple_value_res, stream, ring, bytes_acc, &job_error);
-            if (e != cudaSuccess || !lw.ple_key.d_packed ||
-                !lw.ple_value.d_packed) {
-                error = absl::StrCat("ple/layer_", l, ": projections incomplete");
-                pw.Free();
-                return false;
+            if (pw.is_int8) {
+                // PLE key/value on the layer's raw file.
+                auto pr_i8 = LoadTensorBatchViews(
+                    (base / "ple" /
+                     absl::StrCat("layer_", l, ".arrow")).string());
+                if (!pr_i8.ok()) {
+                    error = absl::StrCat("ple/layer_", l, ".arrow read failed");
+                    pw.Free();
+                    return false;
+                }
+                i8_views.push_back(std::move(*pr_i8));
+                const TensorBatchViews &prv = i8_views.back();
+                e = upload_proj(nvp, prv, "ple.key_proj.weight",
+                                lw.ple_key, lw.ple_key_i8);
+                if (e == cudaSuccess)
+                    e = upload_proj(nvp, prv, "ple.value_proj.weight",
+                                    lw.ple_value, lw.ple_value_i8);
+                if (e != cudaSuccess || !lw.ple_key_i8.is_int8() ||
+                    !lw.ple_value_i8.is_int8()) {
+                    error = absl::StrCat("ple/layer_", l,
+                                         ": int8 projections incomplete");
+                    pw.Free();
+                    return false;
+                }
+            } else {
+                const std::string ple_nv =
+                    (base / "ple" /
+                     absl::StrCat("layer_", l, "_nvfp4.arrow")).string();
+                auto pv = LoadDenseNvfp4BatchViews(ple_nv);
+                if (!pv.ok()) {
+                    error = absl::StrCat("ple/layer_", l,
+                                         "_nvfp4.arrow read failed");
+                    pw.Free();
+                    return false;
+                }
+                e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*pv, "ple.key_proj.weight"), lw.ple_key, stream, ring, bytes_acc, &job_error);
+                if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*pv, "ple.value_proj.weight"), lw.ple_value, stream, ring, bytes_acc, &job_error);
+                if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*pv, "ple.key_proj.weight.res"), lw.ple_key_res, stream, ring, bytes_acc, &job_error);
+                if (e == cudaSuccess) e = UploadNvfp4Weight(fastload::FindNvfp4Suffix(*pv, "ple.value_proj.weight.res"), lw.ple_value_res, stream, ring, bytes_acc, &job_error);
+                if (e != cudaSuccess || !lw.ple_key.d_packed ||
+                    !lw.ple_value.d_packed) {
+                    error = absl::StrCat("ple/layer_", l,
+                                         ": projections incomplete");
+                    pw.Free();
+                    return false;
+                }
             }
             auto pr = LoadTensorBatchViews(
                 (base / "ple" / absl::StrCat("layer_", l, ".arrow")).string());
@@ -921,6 +1202,23 @@ bool LoadQwen4ExpDenseWeights(const std::string &model_path,
             lw.ple_conv_state_len =
                 (pw.exp_top.ple_conv_kernel_size - 1) * pw.exp_top.ngram_size;
             lw.is_ple_layer = true;
+        }
+
+        // One device arena per layer backs every int8 handle it holds (the
+        // same shape the attention block uses for its BF16 planes), so a layer
+        // is 1-2 allocations instead of a dozen.
+        if (pw.is_int8 && !i8_jobs.empty()) {
+            std::string arena_error;
+            cudaError_t ae = RunUploadJobs(std::move(i8_jobs), &lw.d_arena_i8,
+                                           &lw.arena_bytes_i8, stream, ring,
+                                           bytes_acc, &arena_error);
+            i8_jobs.clear();
+            if (ae != cudaSuccess) {
+                error = absl::StrCat("layer_", l, ": int8 arena upload failed: ",
+                                     arena_error);
+                pw.Free();
+                return false;
+            }
         }
 
         lw.moe_loaded = true;
