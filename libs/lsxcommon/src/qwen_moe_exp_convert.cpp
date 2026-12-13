@@ -5,6 +5,8 @@
 #include "lsxcommon/converter.h"
 #include "lsxcommon/log.h"
 #include "lsxcommon/model_integrity.h"
+#include "lsxcommon/codec_profile.h"
+#include "lsxcommon/int8_quant.h"
 #include "lsxcommon/safetensors.h"
 #include "lsxcommon/safetensors_gpu.h"
 #include "lsxcommon/schema.h"
@@ -114,6 +116,25 @@ int parse_ple_shard_index(const std::string &body)
             std::string_view(body).substr(start, end - start), shard))
         return -1;  // malformed / implausible index -> not a PLE shard
     return shard;
+}
+
+// INT8 counterpart of QuantizeSliceBf16: per-output-channel symmetric codes
+// plus one F32 scale per row, stored in the record's packed/scales members so
+// the expert staging path stays encoding-agnostic (the flush reads those two
+// members for both profiles). Blocked, so one expert never needs its whole
+// source on the device at once — the int8_quant.h window contract.
+bool QuantizeSliceInt8(const uint8_t *data, const std::string &dtype,
+                       int64_t rows, int64_t cols, DenseNvfp4Record &r)
+{
+    int8q::Int8BlockPlan plan;
+    std::vector<uint8_t> scale_bytes;
+    if (!int8q::QuantizeWeightToPlaneBlocked(data, rows * cols, dtype,
+                                             {rows, cols}, plan, r.packed,
+                                             scale_bytes))
+        return false;
+    r.scales = std::move(scale_bytes);
+    r.dtype = "I8";
+    return true;
 }
 
 bool is_ple_meta_body(const std::string &body)
@@ -518,9 +539,19 @@ int PleEmbedFloats(const Qwen4ExpTopology &exp) { return exp.ple_embed_dim; }
 arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
                                       const std::string &output_root,
                                       const Qwen4ConvertSpec &spec,
+                                      CodecProfile profile,
                                       ConvertStats *stats)
 {
     namespace fs = std::filesystem;
+
+    // Two profiles, and a refusal for every other one: a bf16 tree of this
+    // checkpoint is ~106 GB and no card in the supported set executes it, so
+    // writing one would publish an artifact nobody can gate.
+    if (!ProfileUsesNvfp4Weights(profile) &&
+        profile != CodecProfile::kInt8W8A16)
+        return arrow::Status::Invalid(
+            "qwen4 implements nvfp4 and int8-w8a16; got ",
+            CodecProfileName(profile));
 
     // (1) Topology: config.json is mandatory and authoritative.
     Qwen4ExpTopology top = ParseQwen4ExpConfig(input_dir);
@@ -647,15 +678,77 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
         fs::create_directories(d, ec);
     }
 
-    // One NVFP4 emit, optionally followed by its residual plane. Centralised so
-    // the placement decision is made ONCE (the predicate) instead of at four
+    // The weight encoding this run writes. ONE branch decides it (design §2.6),
+    // and every emit site below asks this instead of re-deriving it: a tree with
+    // two encodings for one projection decodes plausible garbage, so there is
+    // exactly one answer per run.
+    const bool int8_weights = profile == CodecProfile::kInt8W8A16;
+    // Converter-side INT8 window: the ceiling on device bytes ONE block may
+    // hold. 0 selects the 256 MiB default, which the smallest board in the
+    // supported set fits with room for the decode arena beside it — the same
+    // contract gemma-4's PLE table needed (int8_quant.h).
+    int8q::Int8BlockPlan int8_plan;
+
+    // An int8 conversion into a directory that already holds an NVFP4 tree
+    // would leave both encodings on disk for the same projections. Refuse it
+    // before writing anything: the loader reads whichever it finds, and a
+    // half-mixed tree has no defined meaning.
+    if (int8_weights) {
+        std::error_code ec;
+        const fs::path old_global = pinned_dir / "global_nvfp4.arrow";
+        if (fs::is_regular_file(old_global, ec))
+            return arrow::Status::Invalid(
+                "int8-w8a16 conversion refused: ", old_global.string(),
+                " already holds an nvfp4 tree; a tree must hold one encoding "
+                "per projection, so remove the directory or convert elsewhere");
+        for (const auto &entry : fs::directory_iterator(pinned_dir, ec)) {
+            const std::string name = entry.path().filename().string();
+            if (name.find("_nvfp4.arrow") != std::string::npos)
+                return arrow::Status::Invalid(
+                    "int8-w8a16 conversion refused: ", entry.path().string(),
+                    " already holds an nvfp4 tree; one encoding per projection");
+        }
+    }
+
+    // One quantized emit, optionally followed by its residual plane. Centralised
+    // so the placement decision is made ONCE (the predicate) instead of at four
     // call sites, and so the source bytes are read for the residual BEFORE
     // `data` is moved into the base record.
+    //
+    // `raw_bucket` is the profile's other half: an `int8-w8a16` tree stores the
+    // I8 codes and their F32 row scales in the SAME PinnedSchema file as the
+    // layer's high-precision tensors (the qwen-dense layout, so the loader's
+    // stored-plane path reads them unchanged), which is why the bucket is passed
+    // in rather than chosen here.
     const auto push_nvfp4 =
-        [&spec](const ParsedExpTensor &p, const TensorInfo &t,
-                std::vector<uint8_t> &data,
-                std::vector<DenseNvfp4Record> &bucket,
-                arrow::Status &status) -> bool {
+        [&spec, &int8_plan, int8_weights](const ParsedExpTensor &p,
+                              const TensorInfo &t,
+                              std::vector<uint8_t> &data,
+                              std::vector<DenseNvfp4Record> &bucket,
+                              std::vector<TensorRecord> &raw_bucket,
+                              arrow::Status &status) -> bool {
+        if (int8_weights) {
+            TensorRecord r;
+            r.name = t.name;
+            r.shape = t.shape;
+            r.dtype = "I8";
+            std::vector<uint8_t> scale_bytes;
+            if (!int8q::QuantizeWeightToPlaneBlocked(
+                    data.data(), t.numel(), t.dtype, t.shape, int8_plan,
+                    r.data, scale_bytes)) {
+                status = arrow::Status::IOError("int8 quantization failed for ",
+                                                t.name);
+                return false;
+            }
+            TensorRecord srec;
+            srec.name = t.name + ".scale";
+            srec.dtype = "F32";
+            srec.shape = {t.shape[0]};
+            srec.data = std::move(scale_bytes);
+            raw_bucket.push_back(std::move(r));
+            raw_bucket.push_back(std::move(srec));
+            return true;
+        }
         DenseNvfp4Record r;
         r.name = t.name;
         r.shape = t.shape;
@@ -810,14 +903,14 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
             }
             case ExpTensorKind::Embed: {
                 arrow::Status st;
-                if (!push_nvfp4(p, t, data, global_nvfp4, st)) return st;
+                if (!push_nvfp4(p, t, data, global_nvfp4, global_raw, st)) return st;
                 ++total_pinned;
                 break;
             }
             case ExpTensorKind::GlobalMixerDown:
             case ExpTensorKind::GlobalMixerUp: {
                 arrow::Status st;
-                if (!push_nvfp4(p, t, data, global_nvfp4, st)) return st;
+                if (!push_nvfp4(p, t, data, global_nvfp4, global_raw, st)) return st;
                 ++total_pinned;
                 break;
             }
@@ -864,7 +957,7 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
             case ExpTensorKind::MlpHcUp:
             case ExpTensorKind::MlpHcBlockInject: {
                 arrow::Status st;
-                if (!push_nvfp4(p, t, data, nvfp4_by_layer[p.layer], st))
+                if (!push_nvfp4(p, t, data, nvfp4_by_layer[p.layer], raw_by_layer[p.layer], st))
                     return st;
                 ++total_pinned;
                 break;
@@ -881,7 +974,7 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
             case ExpTensorKind::SharedUpProj:
             case ExpTensorKind::SharedDownProj: {
                 arrow::Status st;
-                if (!push_nvfp4(p, t, data, shared_nvfp4_by_layer[p.layer], st))
+                if (!push_nvfp4(p, t, data, shared_nvfp4_by_layer[p.layer], shared_gate_by_layer[p.layer], st))
                     return st;
                 ++total_pinned;
                 break;
@@ -897,7 +990,7 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
             case ExpTensorKind::PleKeyProj:
             case ExpTensorKind::PleValueProj: {
                 arrow::Status st;
-                if (!push_nvfp4(p, t, data, ple_nvfp4_by_layer[p.layer], st))
+                if (!push_nvfp4(p, t, data, ple_nvfp4_by_layer[p.layer], ple_raw_by_layer[p.layer], st))
                     return st;
                 ++total_pinned;
                 break;
@@ -947,18 +1040,25 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
                 return arrow::Status::Invalid(
                     "missing fused-expert half: layer ", l, " expert ", e);
             PackedExpert pe;
+            // The staged records already hold this run's encoding in their
+            // packed/scales members (NVFP4 nibbles + block scales, or INT8
+            // codes + F32 row scales), so only the dtype tag and the shapes
+            // differ between profiles.
+            pe.dtype = int8_weights ? "I8" : gu->second.first.dtype;
             pe.w1_packed = gu->second.first.packed;
             pe.w1_scales = gu->second.first.scales;
-            pe.w1_shape = gu->second.first.shape;
-            pe.w1_global_scale = gu->second.first.global_scale;
+            pe.w1_shape = {I, H};
+            pe.w1_global_scale = int8_weights ? 1.0f
+                                              : gu->second.first.global_scale;
             pe.w3_packed = gu->second.second.packed;
             pe.w3_scales = gu->second.second.scales;
-            pe.w3_shape = gu->second.second.shape;
-            pe.w3_global_scale = gu->second.second.global_scale;
+            pe.w3_shape = {I, H};
+            pe.w3_global_scale = int8_weights ? 1.0f
+                                              : gu->second.second.global_scale;
             pe.w2_packed = dn->second.packed;
             pe.w2_scales = dn->second.scales;
-            pe.w2_shape = dn->second.shape;
-            pe.w2_global_scale = dn->second.global_scale;
+            pe.w2_shape = {H, I};
+            pe.w2_global_scale = int8_weights ? 1.0f : dn->second.global_scale;
             ARROW_RETURN_NOT_OK(WriteExpertArrow(ExpertArrowPath(base, l, e), pe));
         }
         for (int e = 0; e < E; ++e) {
@@ -1003,14 +1103,24 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
                     w1r.shape = {I, H}; w1r.dtype = t.dtype;
                     w3r.name = absl::StrCat(t.name, ".w3.e", e);
                     w3r.shape = {I, H}; w3r.dtype = t.dtype;
-                    if (!QuantizeSliceBf16(data.data() + g_off,
-                                        static_cast<int64_t>(I) * H, w1r))
-                        return arrow::Status::IOError("quantize failed w1 ",
-                                                      t.name, " e", e);
-                    if (!QuantizeSliceBf16(data.data() + g_off + I * row_bytes,
-                                        static_cast<int64_t>(I) * H, w3r))
-                        return arrow::Status::IOError("quantize failed w3 ",
-                                                      t.name, " e", e);
+                    if (int8_weights) {
+                        if (!QuantizeSliceInt8(data.data() + g_off, t.dtype, I, H, w1r) ||
+                            !QuantizeSliceInt8(
+                                data.data() + g_off + I * row_bytes, t.dtype,
+                                I, H, w3r))
+                            return arrow::Status::IOError(
+                                "int8 quantize failed w1/w3 ", t.name, " e", e);
+                    } else {
+                        if (!QuantizeSliceBf16(data.data() + g_off,
+                                            static_cast<int64_t>(I) * H, w1r))
+                            return arrow::Status::IOError("quantize failed w1 ",
+                                                          t.name, " e", e);
+                        if (!QuantizeSliceBf16(
+                                data.data() + g_off + I * row_bytes,
+                                static_cast<int64_t>(I) * H, w3r))
+                            return arrow::Status::IOError("quantize failed w3 ",
+                                                          t.name, " e", e);
+                    }
                     gate_up_w1_w3.emplace(
                         std::piecewise_construct,
                         std::forward_as_tuple(p.layer, e),
@@ -1024,10 +1134,15 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
                     DenseNvfp4Record w2r;
                     w2r.name = absl::StrCat(t.name, ".w2.e", e);
                     w2r.shape = {H, I}; w2r.dtype = t.dtype;
-                    if (!QuantizeSliceBf16(data.data() + d_off,
-                                        static_cast<int64_t>(H) * I, w2r))
+                    if (int8_weights) {
+                        if (!QuantizeSliceInt8(data.data() + d_off, t.dtype, H, I, w2r))
+                            return arrow::Status::IOError(
+                                "int8 quantize failed w2 ", t.name, " e", e);
+                    } else if (!QuantizeSliceBf16(data.data() + d_off,
+                                        static_cast<int64_t>(H) * I, w2r)) {
                         return arrow::Status::IOError("quantize failed w2 ",
                                                       t.name, " e", e);
+                    }
                     down_w2.insert_or_assign(std::make_pair(p.layer, e),
                                              std::move(w2r));
                 }
@@ -1128,11 +1243,16 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
                         pinned_dir / "global_nvfp4.arrow"));
     }
     for (auto &[layer, recs] : nvfp4_by_layer) {
+        // An empty bucket is not a plane: the profile that did not use this
+        // bucket still had its key default-constructed at the call site, and an
+        // empty arrow file reads back as a broken artifact.
+        if (recs.empty()) continue;
         ARROW_RETURN_NOT_OK(WriteBatch(
             DenseNvfp4Schema::MakeBatch(recs),
             pinned_dir / absl::StrCat("layer_", layer, "_nvfp4.arrow")));
     }
     for (auto &[layer, recs] : raw_by_layer) {
+        if (recs.empty()) continue;
         ARROW_RETURN_NOT_OK(WriteBatch(
             PinnedSchema::MakeBatch(recs),
             pinned_dir / absl::StrCat("layer_", layer, ".arrow")));
@@ -1143,6 +1263,7 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
             router_dir / absl::StrCat("layer_", layer, ".arrow")));
     }
     for (auto &[layer, recs] : shared_nvfp4_by_layer) {
+        if (recs.empty()) continue;
         ARROW_RETURN_NOT_OK(WriteBatch(
             DenseNvfp4Schema::MakeBatch(recs),
             shared_dir / absl::StrCat("layer_", layer, "_nvfp4.arrow")));
@@ -1153,6 +1274,7 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
             shared_dir / absl::StrCat("layer_", layer, "_gate.arrow")));
     }
     for (auto &[layer, recs] : ple_nvfp4_by_layer) {
+        if (recs.empty()) continue;
         ARROW_RETURN_NOT_OK(WriteBatch(
             DenseNvfp4Schema::MakeBatch(recs),
             ple_dir / absl::StrCat("layer_", layer, "_nvfp4.arrow")));
@@ -1225,6 +1347,11 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
           << ",\n  \"ple_shards\": " << ple_shard_count
           << ",\n  \"tokenizer\": \"" << (tokenizer_ok ? "binary" : "fixture")
           << "\""
+          << ",\n  \"profile\": \"" << CodecProfileName(profile) << "\""
+          << ",\n  \"nvfp4_tensor_count\": "
+          << (int8_weights ? 0 : static_cast<int>(total_pinned))
+          << ",\n  \"int8_tensor_count\": "
+          << (int8_weights ? static_cast<int>(total_pinned) : 0)
           << ",\n  \"total_pinned_tensors\": " << top.total_pinned_tensors
           << "\n}";
         std::ofstream out(base / "model.index.json");
@@ -1284,7 +1411,8 @@ arrow::Status ConvertQwen38FlashNextModel(const std::string &input_dir,
         /*make_ngram_divisor=*/frozen::kPleRowDivisor,
         /*tokenizer_subdir=*/nullptr, /*record_bos=*/false,
         /*residual_plane=*/false};
-    return ConvertQwen4ModelCommon(input_dir, output_root, kSpec);
+    return ConvertQwen4ModelCommon(input_dir, output_root, kSpec,
+                                   CodecProfile::kNvFp4);
 }
 
 } // namespace lsxcommon::qwen_moe_exp

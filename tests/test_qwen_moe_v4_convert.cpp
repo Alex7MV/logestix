@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "test_qwen_moe_v4_fixture.h"
+#include "lsxcommon/codec_profile.h"
 #include "lsxcommon/qwen_moe_v4_convert.h"
 #include "lsxcommon/schema.h"
 
@@ -11,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <regex>
 #include <set>
 #include <string>
@@ -98,8 +100,9 @@ TEST_CASE("v4 conversion releases each PLE shard instead of holding the table",
     using lsxcommon::qwen_moe_exp::ConvertStats;
     Env env("stream");
     ConvertStats stats;
-    const auto st = ConvertQwen4MoeModel(env.in.string(), env.out.string(),
-                                        &stats);
+    const auto st = ConvertQwen4MoeModel(
+        env.in.string(), env.out.string(), lsxcommon::CodecProfile::kNvFp4,
+        &stats);
     if (!st.ok()) FAIL(st.ToString());
     REQUIRE(st.ok());
 
@@ -130,6 +133,113 @@ TEST_CASE("v4 conversion releases each PLE shard instead of holding the table",
     // And the whole run never held more than one layer of experts either: the
     // fixture's expert payloads are written per layer as they complete.
     REQUIRE(stats.peak_host_bytes < stats.total_source_bytes);
+}
+
+TEST_CASE("v4 conversion writes an int8-w8a16 tree with no residual plane",
+          "[qwen-v4-convert]")
+{
+    // `int8-w8a16` is the only profile GA10x executes: no FP4 tensor core, so
+    // the nvfp4 tree is refused there by the codec gate. The tree shape is the
+    // qwen-dense one — I8 codes plus one F32 row scale per projection, in the
+    // same PinnedSchema file as the layer's high-precision tensors — and the
+    // routed experts carry I8 planes with F32 scales instead of NVFP4 nibbles.
+    using lsxcommon::qwen_moe_exp::ConvertStats;
+    Env env("int8");
+    ConvertStats stats;
+    const auto st = ConvertQwen4MoeModel(env.in.string(), env.out.string(),
+                                        lsxcommon::CodecProfile::kInt8W8A16,
+                                        &stats);
+    if (!st.ok()) FAIL(st.ToString());
+    REQUIRE(st.ok());
+
+    // One encoding per tree: no NVFP4 layer file exists at all.
+    for (int l = 0; l < qwen_moe_v4_test::V4Cfg().num_layers; ++l) {
+        const fs::path nv = env.out / "pinned" /
+                            ("layer_" + std::to_string(l) + "_nvfp4.arrow");
+        INFO(nv.string());
+        REQUIRE_FALSE(fs::is_regular_file(nv));
+    }
+
+    // The dense layer file holds an I8 weight record and its F32 scale sibling.
+    auto records = [](const fs::path &arrow) {
+        std::map<std::string, std::pair<std::string, std::vector<int64_t>>> out;
+        auto batch = lsxcommon::ReadRecordBatchFromFile(arrow);
+        REQUIRE(batch.ok());
+        auto names = batch.ValueOrDie()->GetColumnByName("name");
+        auto dtypes = batch.ValueOrDie()->GetColumnByName("dtype");
+        REQUIRE(names != nullptr);
+        REQUIRE(dtypes != nullptr);
+        for (int64_t i = 0; i < names->length(); ++i)
+            out[names->GetScalar(i).ValueOrDie()->ToString()] = {
+                dtypes->GetScalar(i).ValueOrDie()->ToString(), {}};
+        return out;
+    };
+    const auto dense = records(env.out / "pinned" / "layer_0.arrow");
+    REQUIRE(dense.count("model.language_model.layers.0.linear_attn.in_proj_qkv.weight") == 1);
+    CHECK(dense.at("model.language_model.layers.0.linear_attn.in_proj_qkv.weight").first == "I8");
+    REQUIRE(dense.count("model.language_model.layers.0.linear_attn.in_proj_qkv.weight.scale") == 1);
+    CHECK(dense.at("model.language_model.layers.0.linear_attn.in_proj_qkv.weight.scale").first == "F32");
+    // Everything that must stay high precision does: the GDN norm, the conv
+    // kernel and the router gate are not quantized by either profile.
+    CHECK(dense.at("model.language_model.layers.0.linear_attn.norm.weight").first == "BF16");
+    CHECK(dense.at("model.language_model.layers.0.linear_attn.conv1d.weight").first == "BF16");
+
+    // Experts: I8 planes, F32 row scales, and no residual sibling.
+    const auto space = qwen_moe_v4_test::V4Cfg();
+    const int64_t I = space.moe_intermediate_size;
+    const int64_t H = space.hidden_size;
+    REQUIRE(fs::is_regular_file(env.out / "experts" / "layer_0" / "exp_0.arrow"));
+    REQUIRE_FALSE(fs::is_regular_file(env.out / "experts" / "layer_0" /
+                                      "exp_0_res.arrow"));
+    // scale_block 0: an I8 expert has one F32 scale per output ROW, so the
+    // NVFP4 block-scale arithmetic (the argument here) does not apply — the
+    // same reason the loader disables it for this profile.
+    auto pe = lsxcommon::ExpertSchema::UnpackBatch(
+        *lsxcommon::ReadRecordBatchFromFile(env.out / "experts" / "layer_0" /
+                                            "exp_0.arrow"),
+        0);
+    REQUIRE(pe.ok());
+    CHECK(pe->dtype == "I8");
+    CHECK(static_cast<int64_t>(pe->w1_packed.size()) == I * H);
+    CHECK(static_cast<int64_t>(pe->w2_packed.size()) == H * I);
+    CHECK(static_cast<int64_t>(pe->w3_packed.size()) == I * H);
+    CHECK(static_cast<int64_t>(pe->w1_scales.size()) == I * 4);
+    CHECK(static_cast<int64_t>(pe->w2_scales.size()) == H * 4);
+
+    // The index declares the encoding, so the loader never has to guess.
+    const std::string idx = ReadText(env.out / "model.index.json");
+    REQUIRE(idx.find("\"profile\": \"int8-w8a16\"") != std::string::npos);
+    REQUIRE(idx.find("\"nvfp4_tensor_count\": 0") != std::string::npos);
+    REQUIRE(idx.find("\"int8_tensor_count\": ") != std::string::npos);
+    REQUIRE(idx.find("\"int8_tensor_count\": 0") == std::string::npos);
+}
+
+TEST_CASE("v4 conversion refuses a profile or a tree it cannot honour",
+          "[qwen-v4-convert]")
+{
+    // bf16 is not a product this converter measures: a bf16 tree of this
+    // checkpoint is ~106 GB and the profile exists for no card here.
+    {
+        Env env("int8_bf16");
+        const auto st = ConvertQwen4MoeModel(
+            env.in.string(), env.out.string(),
+            lsxcommon::CodecProfile::kBf16);
+        REQUIRE_FALSE(st.ok());
+        REQUIRE(st.ToString().find("int8-w8a16") != std::string::npos);
+    }
+    // An int8 conversion into a directory that already holds an NVFP4 tree
+    // would publish a tree with two encodings for the same projection.
+    {
+        Env env("int8_mixed");
+        const auto nv = ConvertQwen4MoeModel(env.in.string(), env.out.string());
+        REQUIRE(nv.ok());
+        REQUIRE(fs::is_regular_file(env.out / "pinned" / "layer_0_nvfp4.arrow"));
+        const auto st = ConvertQwen4MoeModel(
+            env.in.string(), env.out.string(),
+            lsxcommon::CodecProfile::kInt8W8A16);
+        REQUIRE_FALSE(st.ok());
+        REQUIRE(st.ToString().find("nvfp4") != std::string::npos);
+    }
 }
 
 TEST_CASE("v4 conversion refuses a checkpoint whose n-gram divisor disagrees",

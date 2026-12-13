@@ -317,3 +317,28 @@ TEST_CASE("forge codec profile: every pipeline has a distinct CLI label",
                                          lsxforge::CodecProfile::kBf16)
                     .empty());
 }
+
+TEST_CASE("forge codec profile: qwen4moe accepts nvfp4 and int8-w8a16 only",
+          "[forge][codec]")
+{
+    // qwen4-35b-a3b is the second family whose int8 routed experts run through
+    // the neutral expert GEMV, so its kind is kZayaMoe — not kMoe, which is the
+    // kind that refuses int8 for every other MoE family and must keep doing so.
+    CHECK(PipelineKindOf(Pipeline::kQwen4Moe) == PipelineKind::kZayaMoe);
+    CHECK(ProfileRefusal(Pipeline::kQwen4Moe, CodecProfile::kDefault).empty());
+    CHECK(ProfileRefusal(Pipeline::kQwen4Moe, CodecProfile::kNvFp4).empty());
+    CHECK(ProfileRefusal(Pipeline::kQwen4Moe, CodecProfile::kInt8W8A16).empty());
+    // bf16 is not a product this converter measures: ~106 GB of weights and no
+    // card in the supported set would run it.
+    CHECK_FALSE(ProfileRefusal(Pipeline::kQwen4Moe, CodecProfile::kBf16).empty());
+    // The declared planes match what the int8 converter writes: quantized
+    // dense planes, the BF16 head/embedding side, F32 norms and I8 experts.
+    const auto planes =
+        DeclaredPlanes(CodecProfile::kInt8W8A16, PipelineKind::kZayaMoe, 40);
+    CHECK(AnyCodec(planes, Mask(PlaneCodec::kI8Sym)));
+    CHECK(AnyCodec(planes, Mask(PlaneCodec::kF32)));
+    CHECK(AnyCodec(planes, Mask(PlaneCodec::kBF16)));
+    CHECK(HasExpertsPlane(planes));
+    // And the shared kMoe kind still refuses int8 for every other family.
+    CHECK(DeclaredPlanes(CodecProfile::kInt8W8A16, PipelineKind::kMoe, 40).empty());
+}

@@ -155,20 +155,25 @@ bool CheckFrozenGeometryV4(const qwen_moe_exp::Qwen4ExpTopology &top,
 
 arrow::Status ConvertQwen4MoeModel(const std::string &input_dir,
                                    const std::string &output_root,
+                                   CodecProfile profile,
                                    qwen_moe_exp::ConvertStats *stats)
 {
-    constexpr qwen_moe_exp::Qwen4ConvertSpec kSpec = {
+    qwen_moe_exp::Qwen4ConvertSpec spec = {
         "logestix-qwen4moe", "Qwen4-35B-A3B",
         &check_frozen_geometry_v4, /*ple_seed=*/1234,
         /*make_ngram_divisor=*/512,
         /*tokenizer_subdir=*/kQwen4TokenizerSubdir, /*record_bos=*/true,
-        // ON: the dense side carries the residual plane. Measured base relL2 of
-        // this artifact is 0.093 (the valid 4-bit band), so the remaining
-        // parity gap is quantization margin, not a codec defect — see
+        // ON for nvfp4 only: the dense side carries the residual plane. Measured
+        // base relL2 of that artifact is 0.093 (the valid 4-bit band), so the
+        // remaining parity gap is quantization margin, not a codec defect — see
         // docs/model-reports/2026-12-04-Qwen4-35B-A3B.md.
-        /*residual_plane=*/true};
+        //
+        // int8-w8a16 has NO residual semantics: eight bits are the body, and a
+        // `.res` sibling beside an I8 plane is a load error rather than an
+        // ignored file. The profile decides it here, once.
+        /*residual_plane=*/lsxcommon::ProfileUsesNvfp4Weights(profile)};
     return qwen_moe_exp::ConvertQwen4ModelCommon(input_dir, output_root,
-                                                kSpec, stats);
+                                                spec, profile, stats);
 }
 
 } // namespace lsxcommon::qwen_moe_v4

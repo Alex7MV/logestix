@@ -8,6 +8,7 @@
 
 #include <string>
 
+#include "lsxcommon/codec_profile.h"
 #include "lsxcommon/qwen_moe_exp_convert.h"
 
 namespace lsxcommon::qwen_moe_v4 {
@@ -22,12 +23,15 @@ inline constexpr const char *kQwen4TokenizerSubdir = "tokenizer-compat";
 // Converts a Qwen4-35B-A3B checkpoint (33 BF16 shards + config.json + the
 // tokenizer-compat/ BPE files) into the unified artifact layout.
 // Format tag: logestix-qwen4moe.
+// `profile` selects the weight encoding: `nvfp4` (the sm_120 artifact) or
+// `int8-w8a16` (the only profile GA10x executes). Every other profile is
+// refused before a byte is read.
 // `stats` (optional) receives the run's measured host-memory shape; see
 // ConvertStats.
-arrow::Status ConvertQwen4MoeModel(const std::string &input_dir,
-                                   const std::string &output_root,
-                                   lsxcommon::qwen_moe_exp::ConvertStats *stats =
-                                       nullptr);
+arrow::Status ConvertQwen4MoeModel(
+    const std::string &input_dir, const std::string &output_root,
+    CodecProfile profile = CodecProfile::kNvFp4,
+    qwen_moe_exp::ConvertStats *stats = nullptr);
 
 // Cross-checks a parsed topology against this model's frozen passport.
 // Exposed for the real-config test, which must prove the passport still

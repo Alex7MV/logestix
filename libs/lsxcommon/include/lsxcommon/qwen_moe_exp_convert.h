@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "lsxcommon/codec_profile.h"
 #include "lsxcommon/vram_estimate.h"
 
 namespace lsxcommon::qwen_moe_exp {
@@ -223,6 +224,7 @@ struct ConvertStats {
 arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
                                       const std::string &output_root,
                                       const Qwen4ConvertSpec &spec,
+                                      CodecProfile profile,
                                       ConvertStats *stats = nullptr);
 
 } // namespace lsxcommon::qwen_moe_exp

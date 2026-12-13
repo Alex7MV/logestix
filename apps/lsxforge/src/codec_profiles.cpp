@@ -163,6 +163,10 @@ bool PipelineConsumesProfile(Pipeline p)
     case Pipeline::kGraniteSwitch:
     case Pipeline::kGemma4Dense:
     case Pipeline::kZaya:
+    // qwen4-35b-a3b: nvfp4 (the sm_120 artifact) and int8-w8a16 (the only
+    // profile GA10x executes). Its kind is kZayaMoe because the int8 routed
+    // experts run through the same neutral expert GEMV.
+    case Pipeline::kQwen4Moe:
         return true;
     default:
         return false;
@@ -189,6 +193,11 @@ bool PipelineImplementsProfile(Pipeline p, CodecProfile resolved)
     // keeps `--codec-profile bf16` from reaching a converter that would
     // otherwise write an nvfp4 tree under a bf16 flag.
     if (p == Pipeline::kGemma4Dense) return resolved != CodecProfile::kBf16;
+    // qwen4-35b-a3b is the same shape: nvfp4 (the sm_120 artifact) and
+    // int8-w8a16 (the only profile GA10x executes). A bf16 tree of this
+    // checkpoint is ~106 GB of weights — larger than any host pool this profile
+    // targets — so writing one would publish an artifact nobody can gate.
+    if (p == Pipeline::kQwen4Moe) return resolved != CodecProfile::kBf16;
     return true;
 }
 

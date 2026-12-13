@@ -1757,8 +1757,8 @@ int main(int argc, char* argv[]) {
     case lsxforge::Pipeline::kQwen4Moe: {
         lsxcommon::log::info(
             "Qwen4-35B-A3B pipeline (unified logestix layout)");
-        auto st = lsxcommon::qwen_moe_v4::ConvertQwen4MoeModel(input_path,
-                                                              output_path);
+        auto st = lsxcommon::qwen_moe_v4::ConvertQwen4MoeModel(
+            input_path, output_path, codec_profile);
         if (!st.ok()) {
             lsxcommon::log::error(absl::StrFormat(
                 "Qwen4-MoE conversion failed: %s", st.ToString()));
