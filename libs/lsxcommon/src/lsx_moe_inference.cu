@@ -2352,4 +2352,3 @@ cudaError_t RunMoEInt8RoutedFFN(cudaStream_t stream,
 
 } // namespace moe
 } // namespace lsxcommon
-
