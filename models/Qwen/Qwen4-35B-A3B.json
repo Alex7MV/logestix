@@ -87,7 +87,7 @@
       ],
       "codec_mask": 11,
       "target": "nvidia:sm_86",
-      "notes": "RTX 3090 (sm_86, 24 GB, CUDA 13.5). Converted and gated ON the card 2026-12-13. Routed experts (32.2 B params) are mmap-streamed through the neutral ExpertStore with a 17 GB device slot cache: peak conversion RSS was 5.9 GiB, load resident 3.2 GiB. No residual plane: eight bits ARE the body on this profile, and a .res file beside an I8 plane is a load error.",
+      "notes": "RTX 3090 (sm_86, 24 GB, CUDA 13.5), converted and gated ON the card 2026-12-13. Routed experts (32.2 B params) are mmap-streamed through the neutral ExpertStore: peak conversion RSS 5.9 GiB, load resident 3.2 GiB. No residual plane. PERF: 38.24 t/s (r3 38.86), TTFT 1427.74 ms, 2048 tokens, 203.5 W avg, expert cache 3125/10240 slots at a 99.2% hit rate (2.5 misses/token) -- the disk is the load path, not the decode path, which is why 38 t/s beats the 3-6 t/s streaming estimate.",
       "gates": {
         "fsi": {
           "result": "pass",
