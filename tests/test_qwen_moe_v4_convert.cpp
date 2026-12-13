@@ -329,6 +329,24 @@ TEST_CASE("v4 conversion refuses a profile or a tree it cannot honour",
         REQUIRE_FALSE(st.ok());
         REQUIRE(st.ToString().find("nvfp4") != std::string::npos);
     }
+    // And the other way: an nvfp4 conversion into a directory that already
+    // holds an int8-w8a16 tree must refuse too. The profiles are separate
+    // directories, but the converter has no business relying on that, and the
+    // int8 file NAMES (layer_N.arrow) would otherwise be read as the nvfp4
+    // tree's raw plane.
+    {
+        Env env("nvfp4_over_int8");
+        const auto i8 = ConvertQwen4MoeModel(
+            env.in.string(), env.out.string(),
+            lsxcommon::CodecProfile::kInt8W8A16);
+        REQUIRE(i8.ok());
+        REQUIRE(fs::is_regular_file(env.out / "model.index.json"));
+        const auto st = ConvertQwen4MoeModel(
+            env.in.string(), env.out.string(),
+            lsxcommon::CodecProfile::kNvFp4);
+        REQUIRE_FALSE(st.ok());
+        REQUIRE(st.ToString().find("int8-w8a16") != std::string::npos);
+    }
 }
 
 TEST_CASE("v4 conversion refuses a checkpoint whose n-gram divisor disagrees",

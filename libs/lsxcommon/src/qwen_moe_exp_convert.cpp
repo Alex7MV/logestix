@@ -689,10 +689,28 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
     // contract gemma-4's PLE table needed (int8_quant.h).
     int8q::Int8BlockPlan int8_plan;
 
-    // An int8 conversion into a directory that already holds an NVFP4 tree
-    // would leave both encodings on disk for the same projections. Refuse it
-    // before writing anything: the loader reads whichever it finds, and a
-    // half-mixed tree has no defined meaning.
+    // A conversion into a directory that already holds the OTHER profile's
+    // tree would leave both encodings on disk for the same projections.
+    // Refuse it before writing anything: the loader reads whichever it finds,
+    // and a half-mixed tree has no defined meaning. Both directions, because
+    // the two profiles use the SAME raw file names (layer_N.arrow) and only the
+    // nvfp4 profile adds `_nvfp4` siblings.
+    if (!int8_weights) {
+        std::error_code ec;
+        const fs::path index = base / "model.index.json";
+        if (fs::is_regular_file(index, ec)) {
+            std::ifstream in(index);
+            const std::string text((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+            if (text.find("\"profile\": \"int8-w8a16\"") !=
+                std::string::npos) {
+                return arrow::Status::Invalid(
+                    "nvfp4 conversion refused: ", index.string(),
+                    " declares an int8-w8a16 tree; one directory holds one "
+                    "encoding, so remove it or convert elsewhere");
+            }
+        }
+    }
     if (int8_weights) {
         std::error_code ec;
         const fs::path old_global = pinned_dir / "global_nvfp4.arrow";
