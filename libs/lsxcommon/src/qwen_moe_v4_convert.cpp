@@ -154,7 +154,8 @@ bool CheckFrozenGeometryV4(const qwen_moe_exp::Qwen4ExpTopology &top,
 }
 
 arrow::Status ConvertQwen4MoeModel(const std::string &input_dir,
-                                   const std::string &output_root)
+                                   const std::string &output_root,
+                                   qwen_moe_exp::ConvertStats *stats)
 {
     constexpr qwen_moe_exp::Qwen4ConvertSpec kSpec = {
         "logestix-qwen4moe", "Qwen4-35B-A3B",
@@ -167,7 +168,7 @@ arrow::Status ConvertQwen4MoeModel(const std::string &input_dir,
         // docs/model-reports/2026-12-04-Qwen4-35B-A3B.md.
         /*residual_plane=*/true};
     return qwen_moe_exp::ConvertQwen4ModelCommon(input_dir, output_root,
-                                                kSpec);
+                                                kSpec, stats);
 }
 
 } // namespace lsxcommon::qwen_moe_v4

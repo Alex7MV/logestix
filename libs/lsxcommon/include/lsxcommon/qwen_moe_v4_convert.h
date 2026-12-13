@@ -22,8 +22,12 @@ inline constexpr const char *kQwen4TokenizerSubdir = "tokenizer-compat";
 // Converts a Qwen4-35B-A3B checkpoint (33 BF16 shards + config.json + the
 // tokenizer-compat/ BPE files) into the unified artifact layout.
 // Format tag: logestix-qwen4moe.
+// `stats` (optional) receives the run's measured host-memory shape; see
+// ConvertStats.
 arrow::Status ConvertQwen4MoeModel(const std::string &input_dir,
-                                   const std::string &output_root);
+                                   const std::string &output_root,
+                                   lsxcommon::qwen_moe_exp::ConvertStats *stats =
+                                       nullptr);
 
 // Cross-checks a parsed topology against this model's frozen passport.
 // Exposed for the real-config test, which must prove the passport still

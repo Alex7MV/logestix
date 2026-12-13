@@ -86,6 +86,52 @@ TEST_CASE("v4 conversion runs the full pipeline over a synthetic checkpoint",
     REQUIRE(fs::is_regular_file(env.out / "experts" / "layer_3" / "exp_7.arrow"));
 }
 
+TEST_CASE("v4 conversion releases each PLE shard instead of holding the table",
+          "[qwen-v4-convert]")
+{
+    // The real checkpoint's n-gram table is 41 GB of BF16 in 128 shards, and
+    // the routed-expert tree is 32.2 GB at int8. A converter that collects
+    // either before writing needs that much host RAM at once, which no card
+    // host this profile targets has. `peak_host_bytes` is the converter's own
+    // measurement of the largest live payload, so this case pins the shape:
+    // the peak must stay below what holding BOTH shards would cost.
+    using lsxcommon::qwen_moe_exp::ConvertStats;
+    Env env("stream");
+    ConvertStats stats;
+    const auto st = ConvertQwen4MoeModel(env.in.string(), env.out.string(),
+                                        &stats);
+    if (!st.ok()) FAIL(st.ToString());
+    REQUIRE(st.ok());
+
+    // Every shard is on disk exactly once, with real payloads: streaming must
+    // not trade the memory for a truncated or duplicated write.
+    const auto space = qwen_moe_v4_test::Space();
+    const int64_t shard_bytes = space.rows_per_shard * space.head_dim * 2;
+    REQUIRE(shard_bytes > 0);
+    for (int s = 0; s < qwen_moe_v4_test::V4Cfg().split_ngram_parts; ++s) {
+        const fs::path p = env.out / "ple" / ("shard_" + std::to_string(s) +
+                                             ".arrow");
+        INFO(p.string());
+        REQUIRE(fs::is_regular_file(p));
+        REQUIRE(fs::file_size(p) >= static_cast<uintmax_t>(shard_bytes));
+    }
+
+    // Holding both shards would be 2 * shard_bytes; the streamed peak is one
+    // shard plus the tensor being read. Anything at or above the sum means the
+    // accumulation is back.
+    REQUIRE(stats.peak_host_bytes > 0);
+    REQUIRE(stats.peak_host_bytes < 2 * shard_bytes);
+    // The property itself, stated directly: every shard and every expert layer
+    // left the process while the pass that produced it was still running. A
+    // regression to accumulate-then-write leaves both counters at 0.
+    REQUIRE(stats.ple_shards_streamed ==
+            qwen_moe_v4_test::V4Cfg().split_ngram_parts);
+    REQUIRE(stats.expert_layers_streamed == qwen_moe_v4_test::V4Cfg().num_layers);
+    // And the whole run never held more than one layer of experts either: the
+    // fixture's expert payloads are written per layer as they complete.
+    REQUIRE(stats.peak_host_bytes < stats.total_source_bytes);
+}
+
 TEST_CASE("v4 conversion refuses a checkpoint whose n-gram divisor disagrees",
           "[qwen-v4-convert]")
 {

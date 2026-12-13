@@ -517,7 +517,8 @@ int PleEmbedFloats(const Qwen4ExpTopology &exp) { return exp.ple_embed_dim; }
 
 arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
                                       const std::string &output_root,
-                                      const Qwen4ConvertSpec &spec)
+                                      const Qwen4ConvertSpec &spec,
+                                      ConvertStats *stats)
 {
     namespace fs = std::filesystem;
 
@@ -588,6 +589,16 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
     // written. The payload is not read here: the tensors this converter needs
     // are read next, and reading them twice was a second pass over the weights.
     ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_dir, model));
+
+    // Payload bytes this run will read in total: the denominator the streaming
+    // property is measured against (a run that never approaches it is a run
+    // that never held the tree).
+    int64_t total_source_bytes = 0;
+    for (const auto &shard : model.shards)
+        for (const auto &t : shard.tensors)
+            if (classify_qwen4_exp_tensor(t.name).kind != ExpTensorKind::Visual)
+                total_source_bytes += t.byte_size();
+    if (stats) stats->total_source_bytes = total_source_bytes;
 
     // Unified vault convention: <output_root>/logestix.
     const fs::path base = fs::path(output_root);
@@ -680,11 +691,59 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
     absl::btree_map<int, std::vector<TensorRecord>> shared_gate_by_layer;
     absl::btree_map<int, std::vector<DenseNvfp4Record>> ple_nvfp4_by_layer;
     absl::btree_map<int, std::vector<TensorRecord>> ple_raw_by_layer;
-    absl::btree_map<int, std::vector<TensorRecord>> ple_shard_by_idx;
     std::vector<TensorRecord> ple_meta_records;
     std::vector<DenseNvfp4Record> global_nvfp4;
     std::vector<TensorRecord> global_raw;
     int64_t mtp_dropped = 0;
+
+    // Routed-expert staging. Populated by the expert pass below and FLUSHED per
+    // layer: the gate/up and down halves of layer l are written and released as
+    // soon as both are present, so the live payload is at most two layers of
+    // experts (~1.5 GB at int8 for the real checkpoint) instead of the whole
+    // 32.2 GB tree.
+    using ExpertKey = std::pair<int, int>;                  // (layer, eid)
+    absl::btree_map<ExpertKey, std::pair<DenseNvfp4Record, DenseNvfp4Record>>
+        gate_up_w1_w3;
+    absl::btree_map<ExpertKey, DenseNvfp4Record> down_w2;
+
+    // Bytes of quantized records currently held, measured rather than modelled:
+    // every bucket is summed, so a bucket that starts accumulating shows up as
+    // a peak instead of as a silent OOM on a smaller host.
+    auto live_record_bytes = [&]() {
+        int64_t n = 0;
+        auto add_nv = [&n](const std::vector<DenseNvfp4Record> &v) {
+            for (const auto &r : v) n += static_cast<int64_t>(r.packed.size()) +
+                                        static_cast<int64_t>(r.scales.size());
+        };
+        auto add_raw = [&n](const std::vector<TensorRecord> &v) {
+            for (const auto &r : v) n += static_cast<int64_t>(r.data.size());
+        };
+        for (const auto &[k, v] : nvfp4_by_layer) add_nv(v);
+        for (const auto &[k, v] : shared_nvfp4_by_layer) add_nv(v);
+        for (const auto &[k, v] : ple_nvfp4_by_layer) add_nv(v);
+        for (const auto &[k, v] : raw_by_layer) add_raw(v);
+        for (const auto &[k, v] : router_by_layer) add_raw(v);
+        for (const auto &[k, v] : shared_gate_by_layer) add_raw(v);
+        for (const auto &[k, v] : ple_raw_by_layer) add_raw(v);
+        add_raw(ple_meta_records);
+        add_nv(global_nvfp4);
+        add_raw(global_raw);
+        for (const auto &[k, v] : gate_up_w1_w3) {
+            n += static_cast<int64_t>(v.first.packed.size()) +
+                 static_cast<int64_t>(v.first.scales.size()) +
+                 static_cast<int64_t>(v.second.packed.size()) +
+                 static_cast<int64_t>(v.second.scales.size());
+        }
+        for (const auto &[k, v] : down_w2)
+            n += static_cast<int64_t>(v.packed.size()) +
+                 static_cast<int64_t>(v.scales.size());
+        return n;
+    };
+    auto note_live = [&](int64_t source_bytes) {
+        if (!stats) return;
+        const int64_t live = live_record_bytes() + source_bytes;
+        if (live > stats->peak_host_bytes) stats->peak_host_bytes = live;
+    };
 
     int64_t total_pinned = 0;
 
@@ -699,6 +758,7 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
                 static_cast<int64_t>(data.size()) != t.byte_size())
                 return arrow::Status::IOError("failed to read tensor data: ",
                                               t.name);
+            note_live(static_cast<int64_t>(data.size()));
 
             // MTP subtree: never applied at inference (HF parity —
             // modeling_qwen4_exp.py ignores ^mtp.* on load) and therefore not
@@ -709,12 +769,23 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
                 continue;
             }
 
-            // PLE n-gram shards: raw BF16 passthrough (mmap-only at load).
+            // PLE n-gram shards: raw BF16 passthrough (mmap-only at load). This
+            // table is 41 GB on the real checkpoint, so each shard is written
+            // and released HERE rather than collected for a later pass: the
+            // accumulation was the single largest host-memory cost of a
+            // conversion, and it is the reason a 13 GB host could not convert
+            // this model at all.
             if (p.kind == ExpTensorKind::PleNgramShard) {
                 TensorRecord r;
                 r.name = t.name; r.dtype = t.dtype; r.shape = t.shape;
-                r.data = std::move(data);
-                ple_shard_by_idx[p.shard].push_back(std::move(r));
+                std::vector<TensorRecord> one;
+                one.push_back(std::move(r));
+                one.front().data = std::move(data);
+                ARROW_RETURN_NOT_OK(WriteBatch(
+                    PinnedSchema::MakeBatch(one),
+                    ple_dir / absl::StrCat("shard_", p.shard, ".arrow")));
+                if (stats) ++stats->ple_shards_streamed;
+                note_live(0);
                 continue;
             }
             // PLE meta buffers: raw I64 passthrough.
@@ -849,6 +920,9 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
                 return arrow::Status::Invalid("unhandled tensor kind: ",
                                               t.name);
             }
+            // Everything this tensor became is now in its bucket, so the live
+            // figure here is the real one for this iteration.
+            note_live(0);
         }
     }
 
@@ -859,10 +933,48 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
     const int I = top.moe_intermediate_size;
     const int H = top.hidden_size;
     const int64_t row_bytes = static_cast<int64_t>(H) * 2;  // BF16 row
-    using ExpertKey = std::pair<int, int>;                  // (layer, eid)
-    absl::btree_map<ExpertKey, std::pair<DenseNvfp4Record, DenseNvfp4Record>>
-        gate_up_w1_w3;
-    absl::btree_map<ExpertKey, DenseNvfp4Record> down_w2;
+
+    // Writes layer `l` as soon as both halves are complete, then releases them.
+    // The two halves are separate tensors that can live in different shards, so
+    // "both present" is the only correct ready condition; every layer is
+    // complete exactly once, and a half that never arrives still names its
+    // layer and expert at the end.
+    auto flush_expert_layer = [&](int l) -> arrow::Status {
+        for (int e = 0; e < E; ++e) {
+            auto gu = gate_up_w1_w3.find({l, e});
+            auto dn = down_w2.find({l, e});
+            if (gu == gate_up_w1_w3.end() || dn == down_w2.end())
+                return arrow::Status::Invalid(
+                    "missing fused-expert half: layer ", l, " expert ", e);
+            PackedExpert pe;
+            pe.w1_packed = gu->second.first.packed;
+            pe.w1_scales = gu->second.first.scales;
+            pe.w1_shape = gu->second.first.shape;
+            pe.w1_global_scale = gu->second.first.global_scale;
+            pe.w3_packed = gu->second.second.packed;
+            pe.w3_scales = gu->second.second.scales;
+            pe.w3_shape = gu->second.second.shape;
+            pe.w3_global_scale = gu->second.second.global_scale;
+            pe.w2_packed = dn->second.packed;
+            pe.w2_scales = dn->second.scales;
+            pe.w2_shape = dn->second.shape;
+            pe.w2_global_scale = dn->second.global_scale;
+            ARROW_RETURN_NOT_OK(WriteExpertArrow(ExpertArrowPath(base, l, e), pe));
+        }
+        for (int e = 0; e < E; ++e) {
+            gate_up_w1_w3.erase({l, e});
+            down_w2.erase({l, e});
+        }
+        note_live(0);
+        return arrow::Status::OK();
+    };
+    // Layers whose gates/ups have all arrived, so a down tensor completing one
+    // can flush it immediately (the common case: the halves of one layer are
+    // adjacent in the same shard).
+    std::vector<int> gate_up_layers;
+    std::vector<int> down_layers;
+    std::vector<int> written_layers;
+
     for (auto &shard : model.shards) {
         for (auto &t : shard.tensors) {
             auto p = classify_qwen4_exp_tensor(t.name);
@@ -874,6 +986,7 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
                 static_cast<int64_t>(data.size()) != t.byte_size())
                 return arrow::Status::IOError("failed to read tensor data: ",
                                               t.name);
+            note_live(static_cast<int64_t>(data.size()));
             if (t.shape.size() != 3 || t.shape[0] != E)
                 return arrow::Status::Invalid("bad fused-expert shape: ",
                                               t.name);
@@ -919,32 +1032,38 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
                                              std::move(w2r));
                 }
             }
+            note_live(0);
+            // Flush as soon as this layer has both halves. Track which layers
+            // are complete on one side so a late half triggers a flush without
+            // scanning the buckets.
+            auto &mine = p.kind == ExpTensorKind::FusedExpertsGateUp
+                             ? gate_up_layers
+                             : down_layers;
+            auto &other = p.kind == ExpTensorKind::FusedExpertsGateUp
+                              ? down_layers
+                              : gate_up_layers;
+            if (std::find(mine.begin(), mine.end(), p.layer) == mine.end())
+                mine.push_back(p.layer);
+            if (std::find(other.begin(), other.end(), p.layer) !=
+                    other.end()) {
+                ARROW_RETURN_NOT_OK(flush_expert_layer(p.layer));
+                if (stats) ++stats->expert_layers_streamed;
+                written_layers.push_back(p.layer);
+                mine.erase(std::remove(mine.begin(), mine.end(), p.layer),
+                           mine.end());
+                other.erase(std::remove(other.begin(), other.end(), p.layer),
+                            other.end());
+            }
         }
     }
 
-    // Join gate_up halves with down halves and write per-expert files.
+    // Anything still staged at the end is a layer whose other half never
+    // arrived: name it rather than shipping a tree with a hole in it.
     for (int l = 0; l < top.num_layers; ++l) {
-        for (int e = 0; e < E; ++e) {
-            auto gu = gate_up_w1_w3.find({l, e});
-            auto dn = down_w2.find({l, e});
-            if (gu == gate_up_w1_w3.end() || dn == down_w2.end())
-                return arrow::Status::Invalid("missing fused-expert half: layer ",
-                                              l, " expert ", e);
-            PackedExpert pe;
-            pe.w1_packed = gu->second.first.packed;
-            pe.w1_scales = gu->second.first.scales;
-            pe.w1_shape = gu->second.first.shape;
-            pe.w1_global_scale = gu->second.first.global_scale;
-            pe.w3_packed = gu->second.second.packed;
-            pe.w3_scales = gu->second.second.scales;
-            pe.w3_shape = gu->second.second.shape;
-            pe.w3_global_scale = gu->second.second.global_scale;
-            pe.w2_packed = dn->second.packed;
-            pe.w2_scales = dn->second.scales;
-            pe.w2_shape = dn->second.shape;
-            pe.w2_global_scale = dn->second.global_scale;
-            ARROW_RETURN_NOT_OK(WriteExpertArrow(ExpertArrowPath(base, l, e), pe));
-        }
+        if (std::find(written_layers.begin(), written_layers.end(), l) !=
+            written_layers.end())
+            continue;
+        ARROW_RETURN_NOT_OK(flush_expert_layer(l));
     }
 
     // PLE meta cross-check: recompute multipliers + prime sizes and compare
@@ -1043,11 +1162,7 @@ arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
             PinnedSchema::MakeBatch(recs),
             ple_dir / absl::StrCat("layer_", layer, ".arrow")));
     }
-    for (auto &[shard_idx, recs] : ple_shard_by_idx) {
-        ARROW_RETURN_NOT_OK(WriteBatch(
-            PinnedSchema::MakeBatch(recs),
-            ple_dir / absl::StrCat("shard_", shard_idx, ".arrow")));
-    }
+    // PLE n-gram shards were written as they were read (see the read loop).
     if (!ple_meta_records.empty()) {
         ARROW_RETURN_NOT_OK(WriteBatch(PinnedSchema::MakeBatch(ple_meta_records),
                                         ple_dir / "meta.arrow"));

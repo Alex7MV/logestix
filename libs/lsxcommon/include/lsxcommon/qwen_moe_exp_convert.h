@@ -199,8 +199,30 @@ struct Qwen4ConvertSpec {
     // every residual member null.
     bool residual_plane;
 };
+
+// Host-memory shape of one conversion run, measured by the converter itself.
+//
+// The qwen4 checkpoint is 41 GB of PLE n-gram table plus 32.2 GB of routed
+// experts, and the profile this exists for runs on hosts with tens of GB, not
+// hundreds. A converter that collects either before writing needs the whole
+// thing resident; `peak_host_bytes` is the largest live payload the run
+// actually reached, so the streaming property is a measured number rather than
+// a reading of the source. `test_qwen_moe_v4_convert` pins it below what
+// holding the PLE table would cost.
+struct ConvertStats {
+    int64_t peak_host_bytes = 0;      // max(live quantized records + source)
+    int64_t total_source_bytes = 0;   // sum of consumed tensor payloads
+    // Payloads emitted DURING the pass that read them, which is the streaming
+    // property itself and cannot be inferred from the peak: an accumulate path
+    // can have a small peak in one bucket and a huge one in another, but it
+    // always emits at the end. A regression to accumulation drops these to 0.
+    int ple_shards_streamed = 0;      // PLE n-gram shards written while reading
+    int expert_layers_streamed = 0;   // expert layers written before the pass ended
+};
+
 arrow::Status ConvertQwen4ModelCommon(const std::string &input_dir,
                                       const std::string &output_root,
-                                      const Qwen4ConvertSpec &spec);
+                                      const Qwen4ConvertSpec &spec,
+                                      ConvertStats *stats = nullptr);
 
 } // namespace lsxcommon::qwen_moe_exp
