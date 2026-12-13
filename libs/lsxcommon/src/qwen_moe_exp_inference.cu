@@ -2029,7 +2029,16 @@ cudaError_t RunExpGeneration(
         if (cudaMalloc(&arena, need) != cudaSuccess) {
             arena = nullptr;
             arena_cap = 0;
-            result.error_msg = "arena alloc failed";
+            // Name the numbers: a bare "out of memory" on a card that reports
+            // free bytes is unactionable, and this allocation is the one the
+            // expert-cache sizing reserve exists to protect.
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            result.error_msg = std::string("arena alloc failed: need ") +
+                               std::to_string(need >> 20) + " MiB at max_seq " +
+                               std::to_string(max_seq) + " with " +
+                               std::to_string(free_b >> 20) + " of " +
+                               std::to_string(total_b >> 20) + " MiB free";
             return cudaGetLastError();
         }
         arena_cap = need;
@@ -2119,9 +2128,6 @@ cudaError_t RunExpGeneration(
     int32_t *h_ids = nullptr;
     bool have_pinned = cudaMallocHost(&h_ids, sizeof(int32_t) * 4) ==
                        cudaSuccess;
-    // Persistent pinned PLE gather buffer: a pageable std::vector + the
-    // cudaStreamSynchronize that kept it alive forced a full pipeline flush
-    // every token. Pinned + persistent keeps the H2D truly stream-ordered.
     // int8 routed-FFN scratch: one activation row, allocated once per run.
     moe::MoEInt8FfnScratch int8_ffn;
     if (pw.is_int8) {
@@ -2137,6 +2143,9 @@ cudaError_t RunExpGeneration(
         ~Int8FfnRelease() { s.Free(); }
     } int8_ffn_release{int8_ffn};
 
+    // Persistent pinned PLE gather buffer: a pageable std::vector + the
+    // cudaStreamSynchronize that kept it alive forced a full pipeline flush
+    // every token. Pinned + persistent keeps the H2D truly stream-ordered.
     float *h_emb_rows = nullptr;
     // Upper bound over every legal geometry: ExpPleMeta::kMaxHeads (32) times
     // the widest head_dim any member uses (256). A member whose gather exceeds
