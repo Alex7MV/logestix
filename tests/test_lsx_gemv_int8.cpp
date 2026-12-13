@@ -16,14 +16,20 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <vector>
 
 #include "lsxcommon/lsx_gemv.h"
+#include "lsxcommon/lsx_moe_inference.h"
+
+#include "lsxcommon/lsx_gemv.h"
 
 namespace gemv = lsxcommon::gemv;
+namespace moe = lsxcommon::moe;
 
 namespace {
 
@@ -366,5 +372,245 @@ TEST_CASE("w8a16 expert gemv rejects invalid arguments")
     CHECK(call(rows, ids, d_x.d, 1, kN, 0, d_y.d) ==
           cudaErrorInvalidValue);
     CHECK(call(rows, ids, d_x.d, 1, kN, kK, nullptr) ==
+          cudaErrorInvalidValue);
+}
+
+// ── Neutral int8 routed-expert FFN ─────────────────────────────────────────
+//
+// The qwen4 engine's routed FFN runs gate/up -> SwiGLU -> down per selected
+// expert and accumulates the weighted results into a [seq, H] output. The nvfp4
+// arm of that lives in moe::RunMoERoutedFFN (fused TC chain); this is its int8
+// counterpart, composed from the expert GEMV above so the two profiles differ
+// only by weight quantization and not by rounding structure.
+namespace {
+
+// Builds `n` int8 experts of [rows, cols] from a deterministic pattern, and the
+// host reference for their FFN at one token.
+struct FfnFixture {
+    static constexpr int kExperts = 3;
+    static constexpr int kHidden = 8;
+    static constexpr int kInter = 4;
+    std::vector<std::vector<int8_t>> w1, w2, w3;
+    std::vector<std::vector<float>> s1, s2, s3;
+    std::vector<float> x;
+
+    FfnFixture()
+    {
+        w1.resize(kExperts);
+        w2.resize(kExperts);
+        w3.resize(kExperts);
+        s1.resize(kExperts);
+        s2.resize(kExperts);
+        s3.resize(kExperts);
+        auto pat = [](int seed, int i) {
+            return static_cast<float>(((seed * 31 + i * 17) % 61) - 30) / 30.0f;
+        };
+        for (int e = 0; e < kExperts; ++e) {
+            auto build = [&](int rows, int cols, int seed,
+                             std::vector<int8_t> &q, std::vector<float> &s) {
+                q.resize(static_cast<size_t>(rows) * cols);
+                s.resize(rows);
+                for (int r = 0; r < rows; ++r) {
+                    float amax = 0.0f;
+                    for (int c = 0; c < cols; ++c)
+                        amax = std::max(
+                            amax, std::fabs(pat(seed + r, c + r * cols)));
+                    s[r] = amax > 0.0f ? amax / 127.0f : 0.0f;
+                    for (int c = 0; c < cols; ++c) {
+                        const float v = pat(seed + r, c + r * cols);
+                        const float scaled = s[r] > 0.0f ? v / s[r] : 0.0f;
+                        q[static_cast<size_t>(r) * cols + c] =
+                            static_cast<int8_t>(std::lrint(fmaxf(
+                                -127.0f, fminf(127.0f, scaled))));
+                    }
+                }
+            };
+            build(kInter, kHidden, 1 + e, w1[e], s1[e]);
+            build(kInter, kHidden, 7 + e, w3[e], s3[e]);
+            build(kHidden, kInter, 13 + e, w2[e], s2[e]);
+        }
+        // The kernel's activations are BF16 (W8A16 never quantizes them), so
+        // the reference must round the same way or it grades the round-trip
+        // rather than the arithmetic.
+        x.resize(kHidden);
+        for (int i = 0; i < kHidden; ++i)
+            x[i] = __bfloat162float(__float2bfloat16(
+                static_cast<float>((i * 7) % 13 - 6) / 6.0f));
+    }
+
+    // y[n] = sum_e coeff * down(silu(gate(x)) * up(x)) with float arithmetic.
+    std::vector<float> Reference(const std::vector<int> &ids,
+                                 const std::vector<float> &coeff) const
+    {
+        std::vector<float> y(kHidden, 0.0f);
+        for (size_t t = 0; t < ids.size(); ++t) {
+            const int e = ids[t];
+            std::vector<float> g(kInter), u(kInter);
+            for (int r = 0; r < kInter; ++r) {
+                float acc_g = 0.0f, acc_u = 0.0f;
+                for (int c = 0; c < kHidden; ++c) {
+                    acc_g += static_cast<float>(w1[e][r * kHidden + c]) *
+                             s1[e][r] * x[c];
+                    acc_u += static_cast<float>(w3[e][r * kHidden + c]) *
+                             s3[e][r] * x[c];
+                }
+                g[r] = acc_g / (1.0f + std::exp(-acc_g));
+                u[r] = acc_u;
+            }
+            for (int n = 0; n < kHidden; ++n) {
+                float acc = 0.0f;
+                for (int r = 0; r < kInter; ++r)
+                    acc += static_cast<float>(w2[e][n * kInter + r]) *
+                           s2[e][n] * g[r] * u[r];
+                y[n] += coeff[t] * acc;
+            }
+        }
+        return y;
+    }
+};
+
+} // namespace
+
+TEST_CASE("neutral int8 routed FFN matches a host reference over three experts")
+{
+    FfnFixture fx;
+    // Routing: token 0 -> expert 0, token 1 -> expert 2 (two tokens, K = 1).
+    const std::vector<moe::MoERoutedSlot> slots = {{0, 0.75f}, {2, 1.0f}};
+    const std::vector<int> ids = {0, 2};
+    const std::vector<float> coeff = {0.75f, 1.0f};
+
+    // Upload the expert planes in the store's fused [w13][w2] shape.
+    std::vector<std::vector<uint8_t>> blobs(FfnFixture::kExperts);
+    std::vector<std::unique_ptr<DevBuf>> keep;
+    for (int e = 0; e < FfnFixture::kExperts; ++e) {
+        const int64_t w13 = 2 * FfnFixture::kInter * FfnFixture::kHidden;
+        const int64_t w2 = FfnFixture::kHidden * FfnFixture::kInter;
+        std::vector<uint8_t> pack(static_cast<size_t>(w13 + w2));
+        int64_t off = 0;
+        auto put = [&](const std::vector<int8_t> &src) {
+            std::memcpy(pack.data() + off, src.data(), src.size());
+            off += static_cast<int64_t>(src.size());
+        };
+        put(fx.w1[e]);
+        put(fx.w3[e]);
+        put(fx.w2[e]);
+        // Row scales, 16-byte aligned like the arena.
+        const int64_t s13 = 2 * FfnFixture::kInter * 4;
+        const int64_t s2 = FfnFixture::kHidden * 4;
+        off = (off + 15) & ~int64_t(15);
+        pack.resize(static_cast<size_t>(off));
+        std::vector<uint8_t> scale(static_cast<size_t>(s13 + s2));
+        std::memcpy(scale.data(), fx.s1[e].data(),
+                    fx.s1[e].size() * sizeof(float));
+        std::memcpy(scale.data() + FfnFixture::kInter * 4, fx.s3[e].data(),
+                    fx.s3[e].size() * sizeof(float));
+        std::memcpy(scale.data() + s13, fx.s2[e].data(),
+                    fx.s2[e].size() * sizeof(float));
+
+        auto p = std::make_unique<DevBuf>(pack.size());
+        auto s = std::make_unique<DevBuf>(scale.size());
+        REQUIRE(cudaMemcpy(p->d, pack.data(), pack.size(),
+                           cudaMemcpyHostToDevice) == cudaSuccess);
+        REQUIRE(cudaMemcpy(s->d, scale.data(), scale.size(),
+                           cudaMemcpyHostToDevice) == cudaSuccess);
+        keep.push_back(std::move(p));
+        keep.push_back(std::move(s));
+    }
+    // Pointers are captured after the buffers exist, so no reallocation moves
+    // them out from under the kernel.
+    std::vector<gemv::Int8WeightPtrRow> gate(FfnFixture::kExperts),
+        up(FfnFixture::kExperts), down(FfnFixture::kExperts);
+    const int64_t s13 = 2 * FfnFixture::kInter * 4;
+    for (int e = 0; e < FfnFixture::kExperts; ++e) {
+        const auto *pack =
+            static_cast<const int8_t *>(keep[2 * e]->d);
+        const auto *scale = static_cast<const float *>(keep[2 * e + 1]->d);
+        gate[e] = {pack, scale};
+        up[e] = {pack + FfnFixture::kInter * FfnFixture::kHidden,
+                 scale + FfnFixture::kInter};
+        down[e] = {pack + 2 * FfnFixture::kInter * FfnFixture::kHidden,
+                   scale + s13 / 4};
+    }
+
+    std::vector<gemv::Int8WeightPtrRow> d_gate(keep.size()), d_up(keep.size()),
+        d_down(keep.size());
+    DevBuf b_gate(FfnFixture::kExperts * sizeof(gemv::Int8WeightPtrRow));
+    DevBuf b_up(FfnFixture::kExperts * sizeof(gemv::Int8WeightPtrRow));
+    DevBuf b_down(FfnFixture::kExperts * sizeof(gemv::Int8WeightPtrRow));
+    REQUIRE(cudaMemcpy(b_gate.d, gate.data(),
+                       gate.size() * sizeof(gemv::Int8WeightPtrRow),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(b_up.d, up.data(),
+                       up.size() * sizeof(gemv::Int8WeightPtrRow),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(b_down.d, down.data(),
+                       down.size() * sizeof(gemv::Int8WeightPtrRow),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+
+    DevBuf d_slots(slots.size() * sizeof(moe::MoERoutedSlot));
+    REQUIRE(cudaMemcpy(d_slots.d, slots.data(),
+                       slots.size() * sizeof(moe::MoERoutedSlot),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    // One activation row PER routed slot: `d_x` is [tokens, hidden], the same
+    // contract the nvfp4 arm takes. Passing one row and two slots leaves the
+    // second slot reading past the buffer.
+    DevBuf d_x(static_cast<size_t>(slots.size()) *
+               FfnFixture::kHidden * sizeof(__nv_bfloat16));
+    {
+        std::vector<__nv_bfloat16> bx(slots.size() * FfnFixture::kHidden);
+        for (size_t t = 0; t < slots.size(); ++t)
+            for (int i = 0; i < FfnFixture::kHidden; ++i)
+                bx[t * FfnFixture::kHidden + i] = __float2bfloat16(fx.x[i]);
+        REQUIRE(cudaMemcpy(d_x.d, bx.data(),
+                           bx.size() * sizeof(__nv_bfloat16),
+                           cudaMemcpyHostToDevice) == cudaSuccess);
+    }
+
+    // The FFN entry owns its scratch: gate/up are [tokens, I], the weighted
+    // accumulator is fp32 [H].
+    lsxcommon::moe::MoEInt8FfnScratch scratch;
+    std::string scratch_error;
+    REQUIRE(lsxcommon::moe::AllocMoEInt8FfnScratch(
+        scratch, static_cast<int>(slots.size()), FfnFixture::kInter,
+        FfnFixture::kHidden, scratch_error));
+    DevBuf d_acc(FfnFixture::kHidden * sizeof(float));
+    REQUIRE(cudaMemset(d_acc.d, 0, FfnFixture::kHidden * sizeof(float)) ==
+            cudaSuccess);
+    REQUIRE(lsxcommon::moe::RunMoEInt8RoutedFFN(
+                nullptr, static_cast<const gemv::Int8WeightPtrRow *>(b_gate.d),
+                static_cast<const gemv::Int8WeightPtrRow *>(b_up.d),
+                static_cast<const gemv::Int8WeightPtrRow *>(b_down.d),
+                slots.data(),
+                static_cast<const __nv_bfloat16 *>(d_x.d),
+                static_cast<int>(slots.size()), FfnFixture::kHidden,
+                FfnFixture::kInter, static_cast<float *>(d_acc.d),
+                scratch) == cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+
+    std::vector<float> got(FfnFixture::kHidden);
+    REQUIRE(cudaMemcpy(got.data(), d_acc.d, got.size() * sizeof(float),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    const std::vector<float> want = fx.Reference(ids, coeff);
+    for (int n = 0; n < FfnFixture::kHidden; ++n) {
+        INFO("n=" << n << " got=" << got[(size_t)n] << " want=" << want[(size_t)n]);
+        INFO("n=" << n << " got=" << got[(size_t)n] << " want=" << want[(size_t)n]);
+        REQUIRE(std::fabs(got[n] - want[n]) <= 2e-3f * (1.0f + std::fabs(want[n])));
+    }
+}
+
+TEST_CASE("neutral int8 routed FFN rejects an incomplete expert table")
+{
+    lsxcommon::moe::MoEInt8FfnScratch scratch;
+    const auto call = [&](const gemv::Int8WeightPtrRow *gate,
+                          const gemv::Int8WeightPtrRow *up,
+                          const gemv::Int8WeightPtrRow *down,
+                          const moe::MoERoutedSlot *slots,
+                          const __nv_bfloat16 *x, int tokens, int hidden,
+                          int inter, float *acc) {
+        return lsxcommon::moe::RunMoEInt8RoutedFFN(
+            nullptr, gate, up, down, slots, x, tokens, hidden, inter, acc,
+            scratch);
+    };
+    CHECK(call(nullptr, nullptr, nullptr, nullptr, nullptr, 1, 8, 4, nullptr) ==
           cudaErrorInvalidValue);
 }

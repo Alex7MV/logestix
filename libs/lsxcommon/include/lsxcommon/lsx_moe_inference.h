@@ -427,4 +427,54 @@ bool EnsureMoEExpertCacheHeadroom(moe::MoEExpertStore &store,
                                   std::size_t deficit_bytes,
                                   std::string &error);
 
+// ── The int8-w8a16 counterpart of the routed FFN above ────────────────────
+//
+// GA10x has no mixed s8 x f16 tensor-core instruction, so the nvfp4 arm's fused
+// TC chain has no int8 analogue: this entry composes the three projections from
+// the neutral expert GEMV (gemv::RunLxGemmVecInt8Experts) and keeps the SAME
+// rounding points — gate/up in f16, one f16 store of the SwiGLU product, an f32
+// accumulator for the weighted sum. The two profiles therefore differ only by
+// weight quantization, never by accumulation structure, which is what makes a
+// cross-profile gate comparison meaningful.
+//
+// `rows` are device-resident tables of Int8WeightPtrRow (one per expert, the
+// caller owns them), so expert ids stay on the device: a slot's `eid` indexes
+// the pointer table inside the kernel and no host round-trip or per-token
+// synchronisation is needed.
+//
+// Scratch is caller-owned and reused across steps; Alloc/Free are separate so a
+// decode loop allocates once. All three tables must be present or none: a
+// partially-populated expert set is refused rather than decoded with null
+// weights (that class of bug reads as a fluent-but-wrong answer).
+struct MoEInt8FfnScratch {
+    __half *d_gate = nullptr;   // [tokens, inter]
+    __half *d_up = nullptr;     // [tokens, inter]
+    __half *d_prod = nullptr;   // [tokens, inter]  (swiglu output)
+    __half *d_down = nullptr;   // [tokens, hidden] (down projection)
+    // Per-token routing, de-interleaved from the caller's slot array: the
+    // expert GEMV indexes `expert_ids` as a DENSE int32 array, while a
+    // MoERoutedSlot is 8 bytes (eid + f32 coeff), so passing `&slot->eid`
+    // strides 8 bytes and reads the next slot's coeff bits as an expert id.
+    int32_t *d_ids = nullptr;   // [tokens]
+    float *d_coeff = nullptr;   // [tokens]
+    int tokens = 0;
+    int inter = 0;
+    int hidden = 0;
+    void Free();
+};
+bool AllocMoEInt8FfnScratch(MoEInt8FfnScratch &s, int tokens, int inter,
+                            int hidden, std::string &error);
+
+// `h_slots` is a HOST array of `tokens` routed slots (the contract the nvfp4
+// arm uses); the ids and coefficients are de-interleaved into the scratch and
+// uploaded, so no kernel ever sees the 8-byte slot stride.
+// `d_acc` is fp32 [hidden] and ACCUMULATES: the caller zeroes it once per layer
+// and calls this per routed slot, exactly as RunMoERoutedFFN does.
+cudaError_t RunMoEInt8RoutedFFN(
+    cudaStream_t stream, const gemv::Int8WeightPtrRow *gate_rows,
+    const gemv::Int8WeightPtrRow *up_rows,
+    const gemv::Int8WeightPtrRow *down_rows, const MoERoutedSlot *h_slots,
+    const __nv_bfloat16 *d_x, int tokens, int hidden, int inter, float *d_acc,
+    MoEInt8FfnScratch &scratch);
+
 }  // namespace lsxcommon::moe
