@@ -102,4 +102,5 @@ only thing the row could tell you.
 | MedGemma-2-26B-A4B-IT | `2026-12-06-MedGemma-2-26B-A4B-IT.md` |
 | ZAYA1.5-8B-Diffusion | `2026-12-11-ZAYA1.5-8B-Diffusion.md` |
 | ZAYA1.5-8B-Diffusion (`int8-w8a16`, Jetson Orin NX) | `2026-12-12-ZAYA1.5-8B-Diffusion-Orin-int8-w8a16.md` |
+| Feynman-0-Flash | `2026-12-14-Feynman-0-Flash.md` |
 

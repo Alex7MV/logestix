@@ -26,7 +26,7 @@ std::regex SchemeRegex()
 {
     const std::string fam    = "(?:glm|qwen|gemma|kimi|deepseek|nemotron|gigachat|ornith|granite|mimo|phi|dory|alice|xing|mistral|minimax|hy|flint|ling|beam|step|inkling|muse|cosmos|mellum|ergo|zaya)";
     const std::string type   = "(?:moe|dense)";
-    const std::string var    = "(?:27b|12b|31b|37b|708b|8b|e4b|med2|flash|36|v41|pro|nvfp4|switch|simulmt|large4|k3|ultra|base|loop|varloop|1017|v4|omni)";
+    const std::string var    = "(?:27b|12b|31b|37b|708b|8b|e4b|med2|flash|feynman|36|v41|pro|nvfp4|switch|simulmt|large4|k3|ultra|base|loop|varloop|1017|v4|omni)";
     const std::string subsys = "(?:attn|csa|head|moe|pipeline|exp|indexer)";
     const std::string tail   =
         "(?:convert"
@@ -182,6 +182,24 @@ TEST_CASE("naming guard accepts qwen_moe_v4_* stems", "[naming][guard]")
     // does not replace `exp`.
     CHECK(m("qwen_moe_exp_convert"));
     CHECK(m("qwen_moe_exp_model"));
+}
+
+TEST_CASE("naming guard accepts glm_moe_feynman_* stems", "[naming][guard]")
+{
+    auto m = [](const std::string &s) {
+        return std::regex_match(s, SchemeRegex());
+    };
+    // feynman-0-flash: the GLM-5.3-Flash (glm5_next) tower re-trained with
+    // merged BF16 weights. Its own passport namespace because one namespace
+    // per registered model is the invariant; the two are pinned against each
+    // other in glm_moe_flash_model.h and test_glm_moe_feynman_convert.cpp.
+    CHECK(m("glm_moe_feynman_constants"));
+    CHECK(m("glm_moe_feynman_convert"));
+    CHECK(m("glm_moe_feynman_model"));
+    // The parent's stems keep matching: `feynman` widens the vocabulary.
+    CHECK(m("glm_moe_flash_constants"));
+    CHECK(m("glm_moe_flash_convert"));
+    CHECK(m("glm_moe_flash_model"));
 }
 
 TEST_CASE("naming guard accepts qwen_moe_exp_* stems", "[naming][guard]")

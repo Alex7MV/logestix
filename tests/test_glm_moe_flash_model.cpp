@@ -24,6 +24,7 @@ TEST_CASE("registry: glm-5.3-flash type resolves factory")
 {
     EnsureModelRegistry();
     ModelInitConfig cfg;
+    cfg.synthetic = true;
     cfg.model_type = "glm-5.3-flash";
     auto model = LsxModelFactory::Create(cfg);
     REQUIRE(model != nullptr);
@@ -41,6 +42,7 @@ TEST_CASE("Glm5NextFlashModel: Load lifecycle on synthetic converted fixture")
     REQUIRE(fix.Convert().ok());
 
     ModelInitConfig cfg;
+    cfg.synthetic = true;
     cfg.model_path = fix.out.string();
     cfg.model_type = "glm-5.3-flash";
     auto model = LsxModelFactory::Create(cfg);

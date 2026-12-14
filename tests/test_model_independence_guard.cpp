@@ -162,6 +162,7 @@ TEST_CASE("each passport defines its geometry in its own namespace or class",
     const absl::btree_map<std::string, std::string> owner = {
         {"../include/lsxcommon/glm_moe_load.h", "namespace glm {"},
         {"glm_moe_flash_constants.h", "namespace frozen {"},
+        {"glm_moe_feynman_constants.h", "namespace frozen {"},
         {"../include/lsxcommon/deepseek_moe_constants.h", "namespace deepseek {"},
         {"deepseek_moe_v41_constants.h", "namespace deepseek_v41 {"},
         {"deepseek_moe_pro_constants.h", "namespace deepseek_pro {"},
@@ -311,7 +312,7 @@ TEST_CASE("every consumer model asserts its own fast-math policy per Infer",
         "qwen_moe_exp_model.cpp",   // qwen3.8-flash-next + qwen4-35b-a3b
                                     // (Qwen4ModelBase carries Infer for both)
         "qwen_moe_v4_model.cpp",    // qwen4-35b-a3b (passport + wire only)
-        "glm_moe_flash_model.cpp",  // glm-5.3-flash
+        "glm_moe_flash_model.cpp",  // glm-5.3-flash + feynman-0-flash (sibling pair)
         "kimi_moe_model.cpp",       // kimi-k2.7-code (TC batch, 100 t/s round)
         "deepseek_moe_model.cpp",   // deepseek-v4-flash (family-scoped toggle)
         "deepseek_moe_pro_model.cpp",  // deepseek-v4-pro-0813

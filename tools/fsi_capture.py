@@ -269,6 +269,20 @@ OVERRIDES["gigachat3.5-432b-a28b-omni"] = {
                   "single-GPU path and the BF16 body (864 GB) exceeds host RAM",
 }
 
+# Feynman-0-Flash is BenchFlow's agentic-RL fine-tune of GLM-5.3-Flash; the
+# root BF16 shards already carry the merged rank-32 LoRA (measured 2026-12-14:
+# relL2 ~1e-5 / 99.999 % exact BF16 against bf16(base_fp8 + LoRA)). Its
+# architecture (`glm5_next`) has no model class in transformers 5.15.1, so the
+# goldens are template-derived from the checkpoint's own tokenizer + chat
+# template (the GLM-5.3-Flash precedent). `ignore_eos` keeps the answer inside
+# the 512-token replay budget on the Max-effort reasoning frame.
+OVERRIDES["feynman-0-flash"] = {
+    "ignore_eos": True,
+    "unrunnable": "glm5_next is not registered in transformers 5.15.1; the "
+                  "root BF16 weights are the merged LoRA and cannot be "
+                  "executed by the installed stack",
+}
+
 GENERIC = {"trust_remote_code": True, "max_new_tokens": 512,
            "device": None, "dtype": None, "enable_thinking": False,
            "device_map": None, "loader": None, "system": None,
@@ -703,6 +717,8 @@ def capture_from_template(tok, opts, prompts, model, model_type, out,
         case = {"id": p["id"], "kind": p["kind"], "anchor": p["anchor"],
                 "input_ids": ids, "max_new_tokens": budget,
                 "expected": got, "raw": p["expected"]}
+        if opts.get("ignore_eos"):
+            case["ignore_eos"] = True
         cases.append(_apply_answer_start(case, opts))
     golden = {
         "format": "logestix-fsi-golden", "version": 1,

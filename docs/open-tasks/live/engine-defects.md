@@ -172,20 +172,33 @@ progress on the branch.
 - `FlashKdaStateAlloc` (frees d_state when the second alloc fails),
   `FlashIndexerStateAlloc` (single block, `Free` on failure): clean.
 
-### A3.8. GLM-5.3-Flash loader/model suites red on `main` (pre-existing) — **open, not a leak**
-- `test_glm_moe_flash_loader` and `test_glm_moe_flash_model` fail on a
-  clean tree (`c4c4cd17`, audit changes stashed, full rebuild):
+### A3.8. GLM-5.3-Flash loader/model suites red on `main` (pre-existing) — **CLOSED 2026-12-14**
+- `test_glm_moe_flash_loader` and `test_glm_moe_flash_model` used to fail on
+  a clean tree (`c4c4cd17`, audit changes stashed, full rebuild):
   `LoadGlmFlashDenseWeights: strict roundtrip (synthetic)` →
   `load error: layer_003 missing router bias`. The loader test's own
-  synthetic fixture — which the converter still writes as `OK` — no longer
-  satisfies the loader's strict tensor set, so the family's loader/model
-  gates are red regardless of this branch.
-- Not touched by the audit (no glm-flash file is in the diff) and not an
+  synthetic fixture — which the converter still wrote as `OK` — no longer
+  satisfied the loader's strict tensor set, so the family's loader/model
+  gates were red regardless of any branch.
+- Not touched by the audit (no glm-flash file was in the diff) and not an
   ownership defect. Filed because a red inference label on `main` makes
   every later "the suite is green" claim false unless it is named.
-- **Next step:** diff the fixture's `LayerRecords`-equivalent tensor list
-  against `LoadGlmFlashExpertStore`'s strict set (`router bias` /
-  `e_score_correction_bias`) and add the missing tensor to the fixture.
+- **Cause (measured 2026-12-14 while ingesting Feynman-0-Flash, the GLM-5.3-
+  Flash sibling that inherits this fixture and these two targets):** the
+  fixture wrote `mlp.gate.e_score_correction_bias` with shape `{kSynthE}` (2)
+  but only 4 bytes of data (`detail::F32Scale(0.25f)` is a 1-element blob).
+  `synthtest::WriteSafetensors` drops a tensor whose byte count disagrees with
+  its shape (`1 malformed tensor description(s) dropped`), so the record never
+  reached `pinned/layer_003.arrow` and the loader's strict router-bias lookup
+  failed. The converter was right; the fixture was malformed.
+- **Fix:** `tests/test_glm_moe_flash_fixture.h` writes `kSynthE` finite F32
+  values. With the record present, `test_glm_moe_flash_loader` is 5/5 (72
+  assertions); `test_glm_moe_flash_model` then reached the load gate and was
+  found to omit `cfg.synthetic = true` (the fixture writes no `artifact.fb`, so
+  the production resolve/identity gate refused the synthetic tree) — set the
+  same flag every other synthetic model-stage test uses. Both targets are green
+  on `linux-debug` and on the Release/AOCC tree; `Feynman-0-Flash`'s converter
+  test pins the surviving record's byte count.
 
 ### A3.9. `GlmRealCtx::Free` double-`cudaFreeHost`s the pinned staging block — **open, no leak**
 - `libs/lsxcommon/src/glm_moe_inference.cu:1183` allocates one pinned block

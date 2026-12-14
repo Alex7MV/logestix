@@ -1,8 +1,10 @@
-// Glm5NextFlashModel implementation (Kimi/Qwen38 ModelBase pattern).
+// GLM-5.3-Flash / Feynman-0-Flash shared implementation (Kimi/Qwen38
+// ModelBase pattern).
 #include <lsxnetwork/json_escape.h>
 #include "lsxcommon/gpu_perf.h"
 #include "glm_moe_flash_model.h"
 
+#include "glm_moe_feynman_constants.h"
 #include "glm_moe_flash_constants.h"
 
 #include "lsxcommon/log.h"
@@ -27,6 +29,7 @@ namespace lsxcommon {
 using lsxnetwork::json::JsonEscape;
 
 const std::string Glm5NextFlashModel::kType = "glm-5.3-flash";
+const std::string Glm5NextFeynmanModel::kType = glm_moe_feynman::kType;
 
 namespace {
 // Dedup Ф4: BPE append (cap 65536) is the shared lsxcommon::tools body.
@@ -92,8 +95,9 @@ int ResolveExpertSlots(const lsxcommon::moe::MoEExpertStore &store)
 
 } // namespace
 
-Glm5NextFlashModel::Glm5NextFlashModel(ModelInitConfig cfg)
-    : ModelBase(std::move(cfg))
+Glm5NextBackboneModel::Glm5NextBackboneModel(ModelInitConfig cfg,
+                                             const std::string &type)
+    : ModelBase(std::move(cfg)), type_(type)
 {
     // Both toggles are process-wide (see Qwen35MoeModel): without them every
     // NVFP4 GEMM runs the shared-memory tile kernel even at seq==1 decode.
@@ -104,9 +108,19 @@ Glm5NextFlashModel::Glm5NextFlashModel(ModelInitConfig cfg)
     }
 }
 
-Glm5NextFlashModel::~Glm5NextFlashModel() { Unload(); }
+Glm5NextBackboneModel::~Glm5NextBackboneModel() { Unload(); }
 
-bool Glm5NextFlashModel::Load()
+Glm5NextFlashModel::Glm5NextFlashModel(ModelInitConfig cfg)
+    : Glm5NextBackboneModel(std::move(cfg), kType)
+{
+}
+
+Glm5NextFeynmanModel::Glm5NextFeynmanModel(ModelInitConfig cfg)
+    : Glm5NextBackboneModel(std::move(cfg), kType)
+{
+}
+
+bool Glm5NextBackboneModel::Load()
 {
     Unload();  // idempotent re-load support
     if (!BeginLoad(cfg_.model_path)) return false;
@@ -120,6 +134,16 @@ bool Glm5NextFlashModel::Load()
     if (!glm_moe_flash::LoadGlmFlashDenseWeights(cfg_.model_path, pw_,
                                                  stream(), error)) {
         log::error("[glm-flash-model] dense load failed: " + error);
+        return AbortLoad();
+    }
+    // The index stamps the CARD name of the tree it was converted from, which
+    // is what path auto-detection resolves to this object's kType. Sibling
+    // checkpoints share geometry and layout, so a mismatch means the tree
+    // belongs to the other checkpoint (or was hand-edited); refusing it stops
+    // one model silently answering with the other's weights.
+    if (!glm_moe_flash::FlashModelNameMatches(pw_.top.model, type_)) {
+        log::error("[glm-flash-model] converted tree is '" + pw_.top.model +
+                   "', this model is '" + type_ + "'");
         return AbortLoad();
     }
     if (!glm_moe_flash::LoadGlmFlashExpertStore(cfg_.model_path, experts_,
@@ -161,7 +185,7 @@ bool Glm5NextFlashModel::Load()
     return true;
 }
 
-gpu::InferenceResult Glm5NextFlashModel::Infer(const ModelRequest &req)
+gpu::InferenceResult Glm5NextBackboneModel::Infer(const ModelRequest &req)
 {
     gpu::InferenceResult r;
     if (!ValidateInferRequest(req, r)) return r;
@@ -220,7 +244,7 @@ gpu::InferenceResult Glm5NextFlashModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult Glm5NextFlashModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult Glm5NextBackboneModel::SelfCheck(const ModelRequest &req)
 {
     // The checkpoint's generation prompt opens inside `<think>` and the model
     // closes it with an EMPTY block before answering: measured on real weights,
@@ -234,7 +258,7 @@ gpu::InferenceResult Glm5NextFlashModel::SelfCheck(const ModelRequest &req)
     return runtime::RunParisSelfCheck(*this, req, opts);
 }
 
-void Glm5NextFlashModel::TeardownWeights()
+void Glm5NextBackboneModel::TeardownWeights()
 {
     pw_.Free();
     experts_.Free();
@@ -365,8 +389,8 @@ std::string GlmSerialize(simdjson::dom::element e)
 
 } // namespace
 
-bool Glm5NextFlashModel::RenderGlmFlashConversation(const ChatConversation &conv,
-                                                    std::string &out)
+bool Glm5NextBackboneModel::RenderGlmFlashConversation(const ChatConversation &conv,
+                                                       std::string &out)
 {
     out.clear();
     // Break control markers inside untrusted content (prompt injection).
@@ -463,7 +487,7 @@ bool Glm5NextFlashModel::RenderGlmFlashConversation(const ChatConversation &conv
     return true;
 }
 
-std::vector<ToolCall> Glm5NextFlashModel::ParseGlmFlashToolCallText(
+std::vector<ToolCall> Glm5NextBackboneModel::ParseGlmFlashToolCallText(
     std::string_view text)
 {
     std::vector<ToolCall> calls;
@@ -532,7 +556,7 @@ std::vector<ToolCall> Glm5NextFlashModel::ParseGlmFlashToolCallText(
     return calls;
 }
 
-bool Glm5NextFlashModel::BuildPromptInputIds(
+bool Glm5NextBackboneModel::BuildPromptInputIds(
     const ArrowTokenizerDb &tok, std::string_view raw_prompt,
     std::vector<int32_t> &out_ids) const
 {
@@ -554,7 +578,7 @@ bool Glm5NextFlashModel::BuildPromptInputIds(
     return prompt::EncodeRawPrompt(tok, raw_prompt, out_ids);
 }
 
-bool Glm5NextFlashModel::BuildConversationInputIds(
+bool Glm5NextBackboneModel::BuildConversationInputIds(
     const ArrowTokenizerDb &tok, const ChatConversation &conv,
     std::vector<int32_t> &out_ids) const
 {
@@ -565,7 +589,7 @@ bool Glm5NextFlashModel::BuildConversationInputIds(
     return prompt::EncodeRawPrompt(tok, text, out_ids);
 }
 
-bool Glm5NextFlashModel::ParseToolCalls(
+bool Glm5NextBackboneModel::ParseToolCalls(
     const ArrowTokenizerDb &tok, const std::vector<int32_t> &gen_tokens,
     std::vector<ToolCall> &out_calls) const
 {
