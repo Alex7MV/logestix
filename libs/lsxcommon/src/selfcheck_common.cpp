@@ -62,10 +62,32 @@ std::string CutPromptEcho(std::string_view text, std::string_view body)
 {
     if (body.empty()) return std::string(text);
     std::string s(text);
+    const std::size_t n = std::min<std::size_t>(32, body.size());
+    const std::string_view needle = std::string_view(body).substr(0, n);
+    // A prompt-echo occurrence that FOLLOWS a reasoning close is the
+    // post-answer echo, even when the model later hallucinates another
+    // reasoning close inside the echo (Feynman-0-Flash CODE-TEST-01,
+    // 2026-12-14: the correct answer sat between the real close and the echo,
+    // while a second, hallucinated close after the echo shadowed it). Cut at
+    // that echo FIRST; an occurrence with no close before it is a mention
+    // inside the reasoning and keeps the existing after-close rule below.
+    for (std::size_t pos = s.find(needle); pos != std::string::npos;
+         pos = s.find(needle, pos + 1)) {
+        bool close_before = false;
+        for (const char *marker : {"</think>", "[COT_END]"}) {
+            if (s.rfind(marker, pos) != std::string::npos) {
+                close_before = true;
+                break;
+            }
+        }
+        if (close_before) {
+            s.resize(pos);
+            break;
+        }
+    }
     const std::size_t after = AfterReasoningClose(s);
     if (after != std::string::npos) s = s.substr(after);
-    const std::size_t n = std::min<std::size_t>(32, body.size());
-    const std::size_t pos = s.find(std::string_view(body).substr(0, n));
+    const std::size_t pos = s.find(needle);
     if (pos != std::string::npos) s = s.substr(0, pos);
     return s;
 }
