@@ -104,6 +104,15 @@ inline void AppendFp8(std::vector<synthtest::FakeTensor> &t,
     t.push_back({scale, "F32", {1, 1}, F32Scale(1.5f)});
 }
 
+// A BF16 source matrix (the Feynman-0-Flash checkpoint is BF16 throughout, so
+// no FP8 scale tile follows the weight name).
+inline void AppendBf16(std::vector<synthtest::FakeTensor> &t,
+                       const std::string &weight_name, int rows, int cols)
+{
+    t.push_back({weight_name, "BF16", {rows, cols},
+                 synthtest::MakeBf16(static_cast<int64_t>(rows) * cols)});
+}
+
 // Hyper-connection sextet shared by every layer (fn [24, hc*H] BF16 ->
 // upconverted F32 by the loader; base/scale raw F32).
 inline void AppendHc(std::vector<synthtest::FakeTensor> &t, int l)
@@ -138,8 +147,10 @@ inline constexpr int kSynthD = 128;   // fp8 tile side (GPU: 128-multiples)
 // Full synthetic checkpoint: strict loader coverage for the KDA layer 0
 // (four NVFP4 projections + FP16 conv/b_proj/gating + F32 scalars + dense
 // MLP) and the DSA/MoE layer 3 (FP8->NVFP4 requant, indexer records, router,
-// shared expert, routed experts).
-inline std::vector<synthtest::FakeTensor> BuildSyntheticFlashTensors()
+// shared expert, routed experts). With @p bf16_experts the routed experts are
+// written as plain BF16 (the Feynman-0-Flash source layout: no scale tiles).
+inline std::vector<synthtest::FakeTensor> BuildSyntheticFlashTensors(
+    bool bf16_experts = false)
 {
     using synthtest::FakeTensor;
     using synthtest::MakeBf16;
@@ -226,7 +237,8 @@ inline std::vector<synthtest::FakeTensor> BuildSyntheticFlashTensors()
         t.push_back({p + "mlp.gate.weight", "BF16", {kSynthE, kSynthH},
                      MakeBf16(kSynthE * kSynthH)});
         t.push_back({p + "mlp.gate.e_score_correction_bias", "F32", {kSynthE},
-                     detail::F32Scale(0.25f)});
+                     synthtest::MakeF32Values(
+                         kSynthE, [](int64_t) { return 0.25f; })});
         // Shared expert (BF16 -> NVFP4).
         t.push_back({p + "mlp.shared_experts.gate_proj.weight", "BF16",
                      {kSynthH, kSynthH}, MakeBf16(kSynthH * kSynthH)});
@@ -234,13 +246,20 @@ inline std::vector<synthtest::FakeTensor> BuildSyntheticFlashTensors()
                      {kSynthH, kSynthH}, MakeBf16(kSynthH * kSynthH)});
         t.push_back({p + "mlp.shared_experts.down_proj.weight", "BF16",
                      {kSynthH, kSynthH}, MakeBf16(kSynthH * kSynthH)});
-        // Routed experts: FP8 -> NVFP4 requant with scale tiles.
+        // Routed experts: FP8 -> NVFP4 requant with scale tiles, or plain BF16
+        // (Feynman-0-Flash source layout, no scale tiles).
         for (int e = 0; e < kSynthE; ++e) {
             const std::string ep =
                 p + "mlp.experts." + std::to_string(e) + ".";
-            detail::AppendFp8(t, ep + "gate_proj.weight", kSynthD, kSynthD);
-            detail::AppendFp8(t, ep + "up_proj.weight", kSynthD, kSynthD);
-            detail::AppendFp8(t, ep + "down_proj.weight", kSynthD, kSynthD);
+            auto append = [&](const std::string &name) {
+                if (bf16_experts)
+                    detail::AppendBf16(t, name, kSynthD, kSynthD);
+                else
+                    detail::AppendFp8(t, name, kSynthD, kSynthD);
+            };
+            append(ep + "gate_proj.weight");
+            append(ep + "up_proj.weight");
+            append(ep + "down_proj.weight");
         }
     }
 
@@ -255,19 +274,23 @@ struct ConvertedFlashFixture
     // Builds <in> (config + safetensors) and converts it into <out> with the
     // synthetic-geometry gate held only for the conversion call (restored to
     // its prior state afterwards — the ctest ENVIRONMENT owns the load-side
-    // gate).
-    arrow::Status Convert()
+    // gate). @p card_name is written as the index `model` field (empty = the
+    // input directory leaf); @p bf16_experts selects the BF16 routed-expert
+    // source layout.
+    arrow::Status Convert(const std::string &card_name = "GLM-5.3-Flash",
+                          bool bf16_experts = false)
     {
         const bool gate_was_set =
             std::getenv("LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY") != nullptr;
         std::filesystem::create_directories(in);
         WriteConfig(in);
         WriteTokenizer(in);
-        synthtest::WriteSafetensors(in, "model.safetensors",
-                                    BuildSyntheticFlashTensors());
+        synthtest::WriteSafetensors(
+            in, "model.safetensors",
+            BuildSyntheticFlashTensors(bf16_experts));
         SetSyntheticGate();
-        auto st = lsxcommon::glm_moe_flash::ConvertGlm5NextModel(in.string(),
-                                                                 out.string());
+        auto st = lsxcommon::glm_moe_flash::ConvertGlm5NextModel(
+            in.string(), out.string(), card_name);
         if (!gate_was_set) ClearSyntheticGate();
         return st;
     }

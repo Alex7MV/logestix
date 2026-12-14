@@ -749,6 +749,15 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
     static const std::vector<ToolRow> kTooling = {
         {"glm-5.2", {}},
         {"glm-5.3-flash", {"test_glm_flash_tool_framing"}},
+        // Feynman-0-Flash: the GLM-5.3-Flash (glm5_next) tower re-trained with a
+        // merged rank-32 LoRA. Its chat_template.jinja renders byte-identical
+        // frames to the parent on the served conversation surface (measured
+        // with transformers 5.15.1: single turn, multi-turn, tool call +
+        // response, out-of-order tool responses), so the shared native codec
+        // target proves the tokenizer-backed render+parse round-trip and its
+        // own model target pins the exact frames through the Feynman class.
+        {"feynman-0-flash",
+         {"test_glm_flash_tool_framing", "test_glm_moe_feynman_model"}},
         {"deepseek-v4-flash", {"test_deepseek_tool_framing"}},
         {"deepseek-v4.1-flash", {"test_deepseek_tool_framing"}},
         // The 1017 update ships a chat_template.jinja whose chat-mode rendering

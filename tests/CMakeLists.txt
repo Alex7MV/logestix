@@ -2217,6 +2217,19 @@ target_include_directories(test_glm_moe_flash_convert PRIVATE
 lsx_copy_arrow_dlls(test_glm_moe_flash_convert ARROW_ONLY)
 
 
+# ── Feynman-0-Flash converter test (sibling of GLM-5.3-Flash; BF16 source) ──
+add_executable(test_glm_moe_feynman_convert test_glm_moe_feynman_convert.cpp)
+target_include_directories(test_glm_moe_feynman_convert PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_glm_moe_feynman_convert PRIVATE
+    LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_link_libraries(test_glm_moe_feynman_convert PRIVATE
+    lsxstorage lsxcommon simdjson::simdjson Catch2::Catch2WithMain)
+lsx_copy_arrow_dlls(test_glm_moe_feynman_convert ARROW_ONLY)
+
+
 # ── Xing4.0-29B-A4B converter test (mHC / MLA / router classification) ──
 add_executable(test_xing_moe_convert test_xing_moe_convert.cpp)
 target_include_directories(test_xing_moe_convert PRIVATE
@@ -5356,6 +5369,16 @@ target_include_directories(test_glm_moe_flash_model PRIVATE
 lsx_copy_arrow_dlls(test_glm_moe_flash_model ARROW_ONLY)
 # Synthetic-converted fixture: load-side gates open only under this env.
 
+add_executable(test_glm_moe_feynman_model test_glm_moe_feynman_model.cpp)
+target_compile_definitions(test_glm_moe_feynman_model PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_link_libraries(test_glm_moe_feynman_model PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+target_include_directories(test_glm_moe_feynman_model PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+lsx_copy_arrow_dlls(test_glm_moe_feynman_model ARROW_ONLY)
+
 
 # ── Qwen4-35B-A3B tests (qwen4_moe member of the same decode family) ──────
 # The ctest registrations come from models/Qwen/Qwen4-35B-A3B.json via the
@@ -5672,6 +5695,11 @@ lsx_add_parity_gate(NAME test_inkling_moe_varloop_mcp_selfcheck MODEL tml-d24-va
 lsx_add_parity_gate(NAME test_alice_moe_mcp_selfcheck MODEL alice-foundation-80b-a3b KIND mcp)
 lsx_add_parity_gate(NAME test_glm_moe_mcp_selfcheck MODEL glm-5.2 KIND mcp)
 lsx_add_parity_gate(NAME test_glm_moe_flash_mcp_selfcheck MODEL glm-5.3-flash KIND mcp)
+# Feynman-0-Flash: the GLM-5.3-Flash sibling (own model_type + own goldens).
+lsx_add_parity_gate(NAME test_glm_moe_feynman_fsi_selfcheck MODEL feynman-0-flash KIND fsi)
+lsx_add_parity_gate(NAME test_glm_moe_feynman_code_selfcheck MODEL feynman-0-flash KIND code)
+lsx_add_parity_gate(NAME test_glm_moe_feynman_det_selfcheck MODEL feynman-0-flash KIND det)
+lsx_add_parity_gate(NAME test_glm_moe_feynman_mcp_selfcheck MODEL feynman-0-flash KIND mcp)
 
 # ── Test category labels (fast | convert | inference | perf) ──────────────
 # fast     — host-only: runs on every default ctest invocation.
@@ -7275,6 +7303,10 @@ add_executable(test_glm_moe_flash_selfcheck test_selfcheck_driver.cpp)
 target_include_directories(test_glm_moe_flash_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_glm_moe_flash_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
 target_compile_definitions(test_glm_moe_flash_selfcheck PRIVATE "LSX_SELFCHECK_MODEL=\"glm-5.3-flash\"")
+add_executable(test_glm_moe_feynman_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_glm_moe_feynman_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_glm_moe_feynman_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_glm_moe_feynman_selfcheck PRIVATE "LSX_SELFCHECK_MODEL=\"feynman-0-flash\"")
 add_executable(test_glm_moe_selfcheck test_selfcheck_driver.cpp)
 target_include_directories(test_glm_moe_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_glm_moe_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)

@@ -134,6 +134,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | granite-switch-4.1-8b | PASS (x3, `930dd592ea5f5834`) | 3/3 | 3/3 | **2/3** (DET-02) | — |
 | granite-switch-4.1-8b **`int8-w8a16`** (Orin NX) | PASS (x3, `91791741df6796cf`) | 3/3 | 3/3 | **2/3** (DET-02) | 3/3 |
 | glm-5.3-flash | PASS | 3/3 | 3/3 | 3/3 | — |
+| **feynman-0-flash** | PASS (x3, `489da843260a38aa`, framed) | 3/3 | 3/3 | 3/3 | 3/3 (exact) |
 | **gemma-4-26b-a4b-it** | PASS | 3/3 | 3/3 | 3/3 | — |
 | **gemma-4-31b-it** | PASS | **2/3** (FSI-01) | 3/3 | 3/3 | — |
 | **gemma-4-12b-it** | PASS (x3, `31d7a1672d89ccdc`) | **2/3** (FSI-02) | 3/3 | 3/3 | 3/3 |
@@ -443,6 +444,25 @@ one in a ctest summary, which is why the debt rows are called out below.
   model produced a degenerate bracket loop
   (`docs/open-tasks/live/models/hy4-flash.md` H1).
 
+- **feynman-0-flash** (BenchFlow's agentic-RL fine-tune of GLM-5.3-Flash;
+  sibling variant, re-declared passport `lsxcommon::glm_moe_feynman::frozen`,
+  BF16 merged-LoRA source, 171 GB NVFP4 artifact, `mask=35`) was measured on
+  2026-12-14 on the RTX 5090 AOCC Release tree:
+  SelfCheck Paris ×3 bit-exact, `logits_hash 489da843260a38aa`, top-1 785;
+  native GLM tool round-trip `get_weather {"city":"Paris"}`; cooperative cancel
+  and streaming green; **FSI 3/3, CODE 3/3, DET 3/3 (`deterministic=true` over
+  three runs), MCP 3/3 byte-exact.** Its goldens are **template-derived** —
+  `glm5_next` has no model class in transformers 5.15.1, so the source cannot
+  run locally (the GLM-5.3-Flash precedent) — and their `input_ids` are
+  byte-identical to the parent's goldens because the tokenizer files are
+  md5-identical and the chat template renders the same frames on the served
+  conversation surface. CODE-TEST-01 was initially red on an **echo-cut order
+  defect** in the shared CODE harness (the model answered correctly, echoed the
+  prompt, then hallucinated a second `</think>` + mutated answer inside the
+  echo, which the "last reasoning close" rule kept); fixed test-first in
+  `selfcheck::CutPromptEcho` (`code_selfcheck.cpp` had a private stale copy that
+  was replaced by the shared implementation), all 132 committed CODE goldens
+  re-extract unchanged.
 - § **deepseek-v4.1-flash-1017** (the 1017 update of the V4.1 checkpoint;
   sibling, so it reuses the parent's converter/loader/kernels/pipeline and owns
   a re-declared passport) was measured serially on 2026-11-22 on the AOCC

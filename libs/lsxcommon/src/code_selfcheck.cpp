@@ -333,21 +333,11 @@ bool LoadCodeGoldenFile(const std::string &path, CodeGolden &out,
 
 namespace {
 
-// A fragile reasoning model can fail to emit a turn-end token and echo the
-// prompt after its answer. When the golden carries the prompt body, cut the
-// decoded text at the body's prefix (after the reasoning close) so the echo
-// does not bleed into the extracted answer.
-std::string CutPromptEcho(std::string_view text, std::string_view body)
-{
-    if (body.empty()) return std::string(text);
-    std::string s(text);
-    const std::size_t close = s.rfind("</think>");
-    if (close != std::string::npos) s = s.substr(close + 8);
-    const std::size_t n = std::min<std::size_t>(32, body.size());
-    const std::size_t pos = s.find(std::string_view(body).substr(0, n));
-    if (pos != std::string::npos) s = s.substr(0, pos);
-    return s;
-}
+// Prompt-echo cut shared with DET/MCP (selfcheck_common.cpp): an occurrence
+// of the echoed prompt that follows a reasoning close truncates the text
+// before the after-close selection, so a hallucinated second close inside
+// the echo cannot shadow the answer.
+using lsxcommon::selfcheck::CutPromptEcho;
 
 std::vector<int32_t> TailAfter(const std::vector<int32_t> &ids, int32_t marker)
 {

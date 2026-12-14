@@ -1,0 +1,168 @@
+{
+  "model_type": "feynman-0-flash",
+  "display_name": "Feynman-0-Flash",
+  "family": "glm",
+  "variant": "feynman",
+  "model_class": "Glm5NextFeynmanModel",
+  "model_header": "glm_moe_flash_model.h",
+  "passport": "libs/lsxcommon/src/glm_moe_feynman_constants.h",
+  "namespace": "lsxcommon::glm_moe_feynman::frozen",
+  "format_tag": "",
+  "forge_flag": "--glmflash",
+  "tokenizer_kind": 8,
+  "vault": {
+    "org": "benchflow",
+    "dir": "Feynman-0-Flash",
+    "env": "LSX_TEST_FEYNMAN_0_FLASH_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "built",
+      "artifact": {
+        "sha256": "12913ba896b02577ed5a89bfbd708fad042d08e900e9de4389ad772b27dd6ae4",
+        "bytes": 1647056,
+        "tree_bytes": 183074694462,
+        "planes": 12479,
+        "store": "benchflow/Feynman-0-Flash/nvfp4"
+      },
+      "codecs": [
+        "f32",
+        "bf16",
+        "nvfp4"
+      ],
+      "codec_mask": 35,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 785,
+          "logits_hash": "489da843260a38aa",
+          "text": "The user is asking a simple factual question: what is the capital of France. This is a straightforward answer: Paris.",
+          "date": "2026-12-14"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-14"
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-14"
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "runs": "3",
+          "date": "2026-12-14"
+        },
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-14"
+        }
+      },
+      "notes": "Measured 2026-12-14 on RTX 5090 (linux-release-znver4-aocc, canonical 2048-token protocol): 13.15 t/s auto / 12.64 t/s bit-exact, TTFT 1068.23/1099.91 ms, 187.85/186.43 W avg, 7758/8073 power samples; 7591196920 B pinned + ~20 GiB expert cache (1548 slots). Goldens are template-derived (glm5_next has no class in transformers 5.15.1)."
+    }
+  },
+  "lifecycle_tu": [
+    "glm_moe_flash_model.cpp",
+    "glm_moe_flash_inference.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_glm_moe_feynman_convert"
+    ],
+    "load": [
+      "test_glm_moe_flash_loader"
+    ],
+    "model": [
+      "test_glm_moe_feynman_model",
+      "test_glm_flash_tool_framing"
+    ],
+    "kernels": [
+      "test_glm_moe_flash_kernels"
+    ],
+    "selfcheck": [
+      "test_glm_moe_feynman_selfcheck"
+    ],
+    "fsi": [
+      "test_glm_moe_feynman_fsi_selfcheck"
+    ],
+    "code": [
+      "test_glm_moe_feynman_code_selfcheck"
+    ],
+    "det": [
+      "test_glm_moe_feynman_det_selfcheck"
+    ],
+    "mcp": [
+      "test_glm_moe_feynman_mcp_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_feynman_0_flash"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_feynman_0_flash",
+    "timeout": 1200
+  },
+  "target_overrides": {
+    "test_glm_moe_feynman_convert": {
+      "skip": true
+    },
+    "test_glm_moe_feynman_model": {
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_glm_moe_flash_loader": {
+      "skip": false,
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_glm_flash_tool_framing": {
+      "label": "fast",
+      "env": []
+    },
+    "test_glm_moe_flash_kernels": {
+      "resource_lock": "gpu"
+    },
+    "test_glm_moe_feynman_fsi_selfcheck": {
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_glm_moe_feynman_code_selfcheck": {
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_glm_moe_feynman_det_selfcheck": {
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_glm_moe_feynman_selfcheck": {
+      "form": "selfcheck"
+    },
+    "test_glm_moe_feynman_mcp_selfcheck": {
+      "form": "parity",
+      "kind": "mcp"
+    }
+  },
+  "tool_roundtrip": true,
+  "auto_path_determinism": false,
+  "golden_debt": {},
+  "report": "docs/model-reports/2026-12-14-Feynman-0-Flash.md",
+  "notes": "GLM-5.3-Flash sibling (glm5_next): BF16 merged LoRA of the parent, identical text-tower geometry and tokenizer, own passport/card name; 347 vision tensors + MTP layer stripped/counted.",
+  "cooperative_cancel": true,
+  "selfcheck_max_gen": 2,
+  "selfcheck_bit_exact": false,
+  "selfcheck_frame_prompt": true,
+  "source_class": {
+    "model_type": "glm5_next",
+    "architectures": "Glm5NextForConditionalGeneration"
+  }
+}

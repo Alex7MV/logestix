@@ -314,6 +314,43 @@ TEST_CASE("code: prompt echo in reasoning is stripped before the cut",
     CHECK(r.cases[0].extracted == "m=l+((h-l)/2)");
 }
 
+TEST_CASE("code: a second reasoning close inside an echoed prompt keeps the answer",
+          "[code][unit]")
+{
+    // Feynman-0-Flash CODE-TEST-01 (2026-12-14): the model answers correctly
+    // after its own reasoning close, then echoes the prompt and degenerates,
+    // emitting a hallucinated second reasoning close and a mutated answer
+    // ("fragments" for "leaf"). The echoed prompt starts AFTER the first
+    // reasoning close, so everything from the echo onward — including the
+    // hallucinated close — is echo and must be cut BEFORE the answer is
+    // selected.
+    FakeCodeModel m;
+    code::CodeGolden g;
+    code::CodeGoldenCase c;
+    c.id = "CODE-TEST-01";
+    c.kind = code::CodeKind::kJson;
+    c.anchor = "root";
+    c.input_ids = {1};
+    c.max_new_tokens = 8;
+    c.body =
+        "[CONTEXT]: CODE-Validation-Core-01 // Compiler Syntactic Strictness";
+    c.expected = R"({"root":{"nodes":{"leaf":true}}})";
+    g.cases.push_back(std::move(c));
+    const auto decode = [](const std::vector<int32_t> &) {
+        return std::string(
+            "The expected template is {\"root\":{\"nodes\":{\"leaf\":true}}}."
+            "</think>{\"root\":{\"nodes\":{\"leaf\":true}}}"
+            "[CONTEXT]: CODE-Validation-Core-01 // Compiler Syntactic "
+            "Strictness\nA garbled repeat of the prompt.</think>"
+            "{\"root\":{\"nodes\":{\"fragments\":true}}}"
+            "[CONTEXT]: CODE-Validation-Core-01 // Compiler Syntactic "
+            "Strictness repeated again");
+    };
+    const code::CodeResult r = code::RunCodeSelfCheck(m, g, decode);
+    REQUIRE(r.all_passed);
+    CHECK(r.cases[0].extracted == R"({"root":{"nodes":{"leaf":true}}})");
+}
+
 TEST_CASE("code: golden expected values are self-consistent", "[code][unit]")
 {
     const auto canon = [](code::CodeKind k, const char *anchor,

@@ -378,6 +378,24 @@ FlashTopology ParseFlashConfig(const std::string &input_dir)
     return top;
 }
 
+std::string NormalizeFlashModelName(std::string_view raw)
+{
+    std::string out(raw);
+    for (char &c : out) {
+        if (c == ' ') c = '-';
+        else if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+bool FlashModelNameMatches(const std::string &index_model,
+                           const std::string &model_type)
+{
+    if (index_model.empty() || model_type.empty()) return false;
+    return NormalizeFlashModelName(index_model) ==
+           NormalizeFlashModelName(model_type);
+}
+
 // ── Conversion pipeline (Task 3) ─────────────────────────────────────────
 
 namespace {
@@ -394,6 +412,27 @@ arrow::Status quantize_fp8_nvfp4(const std::vector<uint8_t> &fp8,
     std::vector<uint8_t> bf16;
     ARROW_RETURN_NOT_OK(
         DequantFp8TilesToBf16Gpu(fp8, shape, scale_f32, scale_shape, bf16));
+    r.name = name;
+    r.shape = shape;
+    r.dtype = "BF16";
+    if (!gpu::quantize_tensor_gpu(bf16.data(),
+                                  static_cast<int64_t>(shape[0]) * shape[1],
+                                  "BF16", nullptr, shape, {}, r.packed,
+                                  r.scales, r.global_scale))
+        return arrow::Status::IOError("GPU quantization failed for ", name);
+    return arrow::Status::OK();
+}
+
+// NVFP4-quantizes a raw BF16 matrix straight from the source bytes (KDA
+// projections and, for the BF16 Feynman-0-Flash checkpoint, every routed /
+// shared / DSA / dense projection).
+arrow::Status quantize_bf16_nvfp4(const std::vector<uint8_t> &bf16,
+                                  const std::vector<int64_t> &shape,
+                                  const std::string &name,
+                                  DenseNvfp4Record &r)
+{
+    if (shape.size() != 2)
+        return arrow::Status::Invalid("NVFP4 tensor must be 2-D: ", name);
     r.name = name;
     r.shape = shape;
     r.dtype = "BF16";
@@ -490,8 +529,22 @@ VramProfile EstimateGlmFlashVram(const SafetensorsModel &model, int64_t ctx)
 }  // namespace
 
 arrow::Status ConvertGlm5NextModel(const std::string &input_dir,
-                                   const std::string &output_root)
+                                   const std::string &output_root,
+                                   const std::string &card_name)
 {
+    // The index `model` field is the CARD name of the tree being converted:
+    // `gpu::detect_model_type` normalizes it (spaces -> '-', lower case) into
+    // the LsxModelFactory key, and sibling checkpoints of the glm5_next
+    // architecture (GLM-5.3-Flash, Feynman-0-Flash) share geometry and layout.
+    // A hardcoded parent name would make the sibling tree resolve to the
+    // parent's kType. Empty falls back to the input directory leaf.
+    std::string card = card_name;
+    if (card.empty()) {
+        card = fs::path(input_dir).filename().string();
+        if (card.empty() || card == "." || card == "..")
+            card = "GLM-5.3-Flash";
+    }
+
     // (1) Topology + frozen geometry gate.
     FlashTopology top = ParseFlashConfig(input_dir);
     if (!top.error_msg.empty())
@@ -641,6 +694,9 @@ arrow::Status ConvertGlm5NextModel(const std::string &input_dir,
             std::vector<uint8_t> w1, w2, w3, s1, s2, s3;
             std::vector<int64_t> sh1, sh2, sh3, ssh1, ssh2, ssh3;
             bool has[6] = {};
+            // Per-projection source encoding: the GLM-5.3-Flash checkpoint is
+            // FP8-with-scale-tiles, Feynman-0-Flash is plain BF16.
+            bool is_bf16[3] = {};
             bool done = false;
             bool complete() const { return has[0] && has[1] && has[2]; }
         };
@@ -657,27 +713,36 @@ arrow::Status ConvertGlm5NextModel(const std::string &input_dir,
                 auto data = ReadTensorData(input_dir, shard, t);
                 if (data.size() != static_cast<size_t>(t.byte_size()))
                     return arrow::Status::IOError("short read: ", t.name);
-                const std::string scale_name =
-                    t.name.substr(0, t.name.size() - strlen(".weight"))
-                    + ".weight_scale_inv";
-                auto scale = load_raw(scale_name);
-                if (scale.empty())
-                    return arrow::Status::Invalid("missing scale tile: ",
-                                                  scale_name);
-                auto ssh = scale_shape_of(scale_name);
+                const bool is_bf16 = (t.dtype == "BF16");
+                if (!is_bf16 && t.dtype != "F8_E4M3")
+                    return arrow::Status::Invalid(
+                        "unsupported routed-expert source dtype ", t.dtype,
+                        ": ", t.name);
+                std::vector<uint8_t> scale;
+                std::vector<int64_t> ssh;
+                if (!is_bf16) {
+                    const std::string scale_name =
+                        t.name.substr(0, t.name.size() - strlen(".weight"))
+                        + ".weight_scale_inv";
+                    scale = load_raw(scale_name);
+                    if (scale.empty())
+                        return arrow::Status::Invalid("missing scale tile: ",
+                                                      scale_name);
+                    ssh = scale_shape_of(scale_name);
+                }
                 switch (p.proj_id) {
                 case 1:
                     ep.w1 = std::move(data); ep.sh1 = t.shape;
                     ep.s1 = std::move(scale); ep.ssh1 = std::move(ssh);
-                    ep.has[0] = true; break;
+                    ep.has[0] = true; ep.is_bf16[0] = is_bf16; break;
                 case 2:
                     ep.w2 = std::move(data); ep.sh2 = t.shape;
                     ep.s2 = std::move(scale); ep.ssh2 = std::move(ssh);
-                    ep.has[1] = true; break;
+                    ep.has[1] = true; ep.is_bf16[1] = is_bf16; break;
                 case 3:
                     ep.w3 = std::move(data); ep.sh3 = t.shape;
                     ep.s3 = std::move(scale); ep.ssh3 = std::move(ssh);
-                    ep.has[2] = true; break;
+                    ep.has[2] = true; ep.is_bf16[2] = is_bf16; break;
                 default:
                     return arrow::Status::Invalid("bad expert proj id: ",
                                                   t.name);
@@ -689,20 +754,31 @@ arrow::Status ConvertGlm5NextModel(const std::string &input_dir,
                 if (!ep.complete() || ep.done) continue;
                 PackedExpert pe;
                 DenseNvfp4Record r1, r2, r3;
-                ARROW_RETURN_NOT_OK(
-                    quantize_fp8_nvfp4(ep.w1, ep.sh1, ep.s1, ep.ssh1,
-                                       absl::StrCat("layer_", layer, ".e",
-                                                    eid, ".w1"), r1));
+                const auto quant = [&ep](int pi, const std::vector<uint8_t> &w,
+                                         const std::vector<int64_t> &sh,
+                                         const std::vector<uint8_t> &sc,
+                                         const std::vector<int64_t> &ssh,
+                                         const std::string &nm,
+                                         DenseNvfp4Record &r)
+                    -> arrow::Status {
+                    if (ep.is_bf16[pi])
+                        return quantize_bf16_nvfp4(w, sh, nm, r);
+                    return quantize_fp8_nvfp4(w, sh, sc, ssh, nm, r);
+                };
+                ARROW_RETURN_NOT_OK(quant(0, ep.w1, ep.sh1, ep.s1, ep.ssh1,
+                                          absl::StrCat("layer_", layer, ".e",
+                                                       eid, ".w1"),
+                                          r1));
                 ARROW_RETURN_NOT_OK(FillPackedExpert(1, std::move(r1), pe));
-                ARROW_RETURN_NOT_OK(
-                    quantize_fp8_nvfp4(ep.w2, ep.sh2, ep.s2, ep.ssh2,
-                                       absl::StrCat("layer_", layer, ".e",
-                                                    eid, ".w2"), r2));
+                ARROW_RETURN_NOT_OK(quant(1, ep.w2, ep.sh2, ep.s2, ep.ssh2,
+                                          absl::StrCat("layer_", layer, ".e",
+                                                       eid, ".w2"),
+                                          r2));
                 ARROW_RETURN_NOT_OK(FillPackedExpert(2, std::move(r2), pe));
-                ARROW_RETURN_NOT_OK(
-                    quantize_fp8_nvfp4(ep.w3, ep.sh3, ep.s3, ep.ssh3,
-                                       absl::StrCat("layer_", layer, ".e",
-                                                    eid, ".w3"), r3));
+                ARROW_RETURN_NOT_OK(quant(2, ep.w3, ep.sh3, ep.s3, ep.ssh3,
+                                          absl::StrCat("layer_", layer, ".e",
+                                                       eid, ".w3"),
+                                          r3));
                 ARROW_RETURN_NOT_OK(FillPackedExpert(3, std::move(r3), pe));
                 ARROW_RETURN_NOT_OK(
                     WriteExpertArrow(expert_path(base, layer, eid), pe));
@@ -761,17 +837,12 @@ arrow::Status ConvertGlm5NextModel(const std::string &input_dir,
                             data, t.shape, scale, scale_shape_of(scale_name),
                             t.name, r));
                     } else {
-                        // BF16 source without scale tiles (KDA q/k/v/o):
-                        // quantize straight from BF16, same codec as the
-                        // qwen4_exp GDN projections.
-                        r.dtype = "BF16";
-                        if (!gpu::quantize_tensor_gpu(
-                                data.data(),
-                                static_cast<int64_t>(t.shape[0]) * t.shape[1],
-                                "BF16", nullptr, r.shape, {}, r.packed,
-                                r.scales, r.global_scale))
-                            return arrow::Status::IOError(
-                                "GPU quantization failed for ", t.name);
+                        // BF16 source without scale tiles (KDA q/k/v/o and,
+                        // for the BF16 Feynman-0-Flash checkpoint, the DSA /
+                        // shared-expert / dense-MLP projections) quantize
+                        // straight from BF16, same codec.
+                        ARROW_RETURN_NOT_OK(quantize_bf16_nvfp4(
+                            data, t.shape, t.name, r));
                     }
                     nvfp4_recs.push_back(std::move(r));
                     continue;
@@ -798,7 +869,7 @@ arrow::Status ConvertGlm5NextModel(const std::string &input_dir,
     }
 
     lsxcommon::log::info(absl::StrCat(
-        "GLM-5.3-Flash conversion complete: ", frozen::kLayers, " layers, ",
+        card, " conversion complete: ", frozen::kLayers, " layers, ",
         frozen::kNumExperts, " experts, ", visual_skipped,
         " visual tensors skipped"));
 
@@ -832,7 +903,7 @@ arrow::Status ConvertGlm5NextModel(const std::string &input_dir,
         }
         j << "{\n"
           << "  \"layout\": 2,\n"
-          << "  \"model\": \"GLM-5.3-Flash\",\n"
+          << "  \"model\": \"" << card << "\",\n"
           << "  \"hidden_size\": " << top.hidden
           << ",\n  \"num_layers\": " << top.layers
           << ",\n  \"mtp_layer\": " << kMtpLayer

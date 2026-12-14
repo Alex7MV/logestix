@@ -225,6 +225,16 @@ OVERRIDES["gigachat3.5-432b-a28b-omni"] = {
                   "single-GPU path and the BF16 body (864 GB) exceeds host RAM",
 }
 
+# Feynman-0-Flash: GLM-5.3-Flash sibling whose glm5_next class is not in
+# transformers 5.15.1; template-derived from the checkpoint's own tokenizer +
+# chat_template.jinja (GLM-5.3-Flash precedent).
+OVERRIDES["feynman-0-flash"] = {
+    "ignore_eos": True,
+    "unrunnable": "glm5_next is not registered in transformers 5.15.1; the "
+                  "root BF16 weights are the merged LoRA and cannot be "
+                  "executed by the installed stack",
+}
+
 GENERIC = {"trust_remote_code": True, "max_new_tokens": 512,
            "device": None, "dtype": None, "enable_thinking": False,
            "device_map": None, "loader": None, "system": None,

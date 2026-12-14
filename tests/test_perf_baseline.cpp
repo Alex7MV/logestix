@@ -99,6 +99,11 @@ const PerfModel kMedgemma26B = {
     2048};
 const PerfModel kGlmFlash = {
     "glm-5.3-flash", "The capital of France is", 2048};
+// Feynman-0-Flash: the GLM-5.3-Flash sibling (same glm5_next tower geometry,
+// BF16 merged-LoRA source → NVFP4 artifact), so the canonical 2048-token
+// essay-style protocol and the same short prompt as its parent row.
+const PerfModel kFeynman = {
+    "feynman-0-flash", "The capital of France is", 2048};
 // glm-5.2 and qwen3.5-9b are registered but not present in the local vault:
 // their targets SKIP until the model is converted, then seed the reference.
 const PerfModel kGlm52 = {
@@ -703,6 +708,11 @@ TEST_CASE("perf baseline: medgemma-2-26b-a4b-it", "[perf]")
 TEST_CASE("perf baseline: glm-5.3-flash", "[perf]")
 {
     RunPerfModel(kGlmFlash);
+}
+
+TEST_CASE("perf baseline: feynman-0-flash", "[perf]")
+{
+    RunPerfModel(kFeynman);
 }
 
 TEST_CASE("perf baseline: inkling-2-small", "[perf]")

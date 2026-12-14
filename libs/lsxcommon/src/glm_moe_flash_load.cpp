@@ -66,6 +66,32 @@ bool ReadIndexJson(const fs::path &idx_path, FlashTopology &top,
     top.indexer_head_dim = find_int("indexer_head_dim", 0);
     top.indexer_topk = find_int("indexer_topk", 0);
     top.pad_id = find_int("pad_token_id", -1);
+    // The index records the checkpoint's card name (the sibling-identity
+    // check: geometry and layout are shared between GLM-5.3-Flash and
+    // Feynman-0-Flash, the card name is what tells their trees apart).
+    {
+        const std::string pat = "\"model\"";
+        const size_t kp = json.find(pat);
+        if (kp != std::string::npos) {
+            size_t p = json.find(':', kp + pat.size());
+            if (p != std::string::npos) {
+                ++p;
+                while (p < json.size() &&
+                       (json[p] == ' ' || json[p] == '\t' ||
+                        json[p] == '\n' || json[p] == '\r'))
+                    ++p;
+                if (p < json.size() && json[p] == '"') {
+                    ++p;
+                    size_t e = p;
+                    while (e < json.size() && json[e] != '"') {
+                        if (json[e] == '\\' && e + 1 < json.size()) ++e;
+                        ++e;
+                    }
+                    if (e <= json.size()) top.model = json.substr(p, e - p);
+                }
+            }
+        }
+    }
     if (json.find("\"layout\": 2") == std::string::npos) {
         error = "unexpected format tag in " + idx_path.string();
         return false;

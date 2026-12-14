@@ -45,6 +45,9 @@ TEST_CASE("LoadGlmFlashDenseWeights: strict roundtrip (synthetic)")
                                  : error));
     REQUIRE(LoadGlmFlashDenseWeights(fix.out.string(), pw, stream, error));
     REQUIRE(error.empty());
+    // The index carries the converted checkpoint's card name (read by the
+    // loader for the model class's identity check).
+    CHECK(pw.top.model == "GLM-5.3-Flash");
     REQUIRE(pw.top.hidden == glmflash::kSynthH);
     REQUIRE(pw.top.layers == 45);
     REQUIRE(pw.layers.size() == 45);
