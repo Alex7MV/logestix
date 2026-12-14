@@ -279,7 +279,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - store `benchflow/Feynman-0-Flash` (env `LSX_TEST_FEYNMAN_0_FLASH_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|nvfp4, sha256 `12913ba896b0…`, selfcheck pass, fsi pass, code pass, det pass, mcp pass
 - lifecycle TUs: `glm_moe_flash_model.cpp`, `glm_moe_flash_inference.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes
-- perf: 12.64 t/s (r3, 2026-12-14)
+- perf: 12.65 t/s (r3, 2026-12-14)
 - report: `docs/model-reports/2026-12-14-Feynman-0-Flash.md`
 - notes: GLM-5.3-Flash sibling (glm5_next): BF16 merged LoRA of the parent, identical text-tower geometry and tokenizer, own passport/card name; 347 vision tensors + MTP layer stripped/counted.
 

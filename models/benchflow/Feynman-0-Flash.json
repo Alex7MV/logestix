@@ -66,7 +66,7 @@
           "date": "2026-12-14"
         }
       },
-      "notes": "Measured 2026-12-14 on RTX 5090 (linux-release-znver4-aocc, canonical 2048-token protocol): 13.15 t/s auto / 12.64 t/s bit-exact, TTFT 1068.23/1099.91 ms, 187.85/186.43 W avg, 7758/8073 power samples; 7591196920 B pinned + ~20 GiB expert cache (1548 slots). Goldens are template-derived (glm5_next has no class in transformers 5.15.1)."
+      "notes": "Measured 2026-12-14 on RTX 5090 (linux-release-znver4-aocc, canonical 2048-token protocol): 13.15 t/s auto / 12.65 t/s bit-exact, TTFT 1068.7/1099.81 ms, 190.2/187.79 W avg, 7758/8071 power samples; 7591196920 B pinned + ~20 GiB expert cache (1548 slots). Goldens are template-derived (glm5_next has no class in transformers 5.15.1)."
     }
   },
   "lifecycle_tu": [

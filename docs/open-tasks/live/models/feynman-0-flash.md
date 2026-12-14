@@ -33,7 +33,7 @@ never read.
 | CODE | **3/3** (after the `F2` echo-cut fix) |
 | DET | **3/3** deterministic (3 runs each) |
 | FSI | **3/3** |
-| perf | **13.15 t/s** auto / **12.64 t/s** bit-exact, TTFT 1068/1100 ms, 188 W avg — seeded through the harness |
+| perf | **13.15 t/s** auto / **12.65 t/s** bit-exact, TTFT 1068.7/1099.81 ms, 190.2/187.79 W avg — seeded through the harness |
 
 ## Open
 

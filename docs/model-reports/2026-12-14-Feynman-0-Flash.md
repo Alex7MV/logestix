@@ -89,7 +89,7 @@ authors** — one:
 | CODE parity | **3/3** |
 | DET parity (3 runs each) | **3/3**, deterministic |
 | artifact verify | **PASS** — 12 479/12 479 files, `declared_mask == actual_mask = 35` (f32/bf16/nvfp4), deep 254 MiB payload audit, 0 problems |
-| decode throughput | **13.15 t/s** auto / **12.64 t/s** bit-exact at the canonical 2048-token protocol (TTFT 1068/1100 ms, 188 W avg, 7 758/8 073 power samples) |
+| decode throughput | **13.15 t/s** auto / **12.65 t/s** bit-exact at the canonical 2048-token protocol (TTFT 1068.7/1099.81 ms, 190.2/187.79 W avg, 7 758/8 071 power samples) |
 
 Throughput matches the parent's measured 12.79 t/s (identical geometry, same
 expert-streaming bound), as expected for a fine-tune of the same tower.
@@ -181,7 +181,7 @@ time:
 | `test_glm_moe_feynman_code_selfcheck` | **3/3** after the echo-cut fix (304 s) |
 | `test_glm_moe_feynman_fsi_selfcheck` | **3/3** (305 s) |
 | `test_glm_moe_feynman_det_selfcheck` | **3/3** deterministic (526 s) |
-| `test_perf_baseline_feynman_0_flash` | **pass** — seeded `perf` 13.15 t/s and `r3` 12.64 t/s (665 s) |
+| `test_perf_baseline_feynman_0_flash` | **pass** — seeded `perf` 13.15 t/s and `r3` 12.65 t/s (665 s; the final label run re-seeded `r3` to 12.65) |
 
 Debug-scoped run: `ctest --test-dir build/linux-debug -L "^model-feynman-0-flash$" -j 1`
 → convert / load / tool framing / model / kernels pass; the five real-weight
