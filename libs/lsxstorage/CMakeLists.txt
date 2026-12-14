@@ -46,6 +46,11 @@ target_link_libraries(lsxstorage PUBLIC
     flatbuffers
     spdlog::spdlog
 )
+# Optimization flags (the znver4 -O3/LTO interface). lsxstorage carries the
+# SHA-256 write-ledger hash that every converter runs over every byte it
+# writes; without lsx_tune it compiled at -O0 in Release and capped artifact
+# writes at ~45 MB/s (measured 2026-12-14; -O3 gives ~258 MB/s).
+target_link_libraries(lsxstorage PRIVATE lsx_tune)
 
 # simdjson for ONE check: rule 5 (design §2.4.3) has to read model.index.json to
 # prove it carries no codec field. Header-only in this target, PRIVATE: the
