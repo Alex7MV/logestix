@@ -18,29 +18,8 @@
   "preferred_profile": "nvfp4",
   "profiles": {
     "nvfp4": {
-      "status": "built",
-      "artifact": {
-        "sha256": "86daae5109e507d7aad989ad0ee1b62f51fbe40e26df427727f43621dc251a09",
-        "bytes": 3099800,
-        "tree_bytes": 899169068079,
-        "planes": 23489,
-        "store": "deepseek-ai/DeepSeek-V4-Pro-0813/nvfp4"
-      },
-      "codecs": [
-        "f32",
-        "bf16",
-        "fp8",
-        "nvfp4"
-      ],
-      "codec_mask": 51,
-      "target": "nvidia:sm_120",
-      "gates": {
-        "selfcheck": {
-          "result": "debt",
-          "date": "2026-12-02",
-          "reason": "measured pass 2026-12-01 (3 bit-exact cycles); the 899 GB nvfp4 tree is no longer present on this host, so no logits_hash can be re-measured or enforced. Declared debt by operator decision 2026-12-02; re-capture the hash when the tree is restored."
-        }
-      }
+      "status": "not-built",
+      "notes": "The 899 GB nvfp4 artifact and its source checkpoint are absent on this host, so the 2026-12-01 measured pass cannot be replayed. The former built record was retired by operator decision on 2026-12-14; restore or re-convert the tree before recording artifact identity or gate evidence again."
     }
   },
   "lifecycle_tu": [

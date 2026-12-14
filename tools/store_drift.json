@@ -14,6 +14,12 @@
       "owner": "feat/ernie-5.5-flash-preview"
     },
     {
+      "kind": "source",
+      "path": "benchflow/Feynman-0-Flash",
+      "reason": "613 GiB source checkpoint retained on this host by operator decision; it is not catalogued on this branch",
+      "owner": "operator"
+    },
+    {
       "kind": "artifact_identity",
       "path": "Qwen/Qwen3.5-9B/int8-w8a16/3823ebf85de4ff4e2577b69f640cb3cd254c40ee09355949810e1bc0aec6eabc:4904",
       "reason": "pre-existing artifact drift surfaced by the new identity gate: the sm_87 tree on this host has a different artifact.fb digest than the registry records. Re-verify the int8 profile on its target, refresh artifact.{sha256,bytes}, then remove this waiver; until then the recorded gates cannot be replayed against these bytes",
