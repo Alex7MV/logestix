@@ -165,6 +165,8 @@ TEST_CASE("each passport defines its geometry in its own namespace or class",
         {"glm_moe_feynman_constants.h", "namespace frozen {"},
         {"../include/lsxcommon/deepseek_moe_constants.h", "namespace deepseek {"},
         {"deepseek_moe_v41_constants.h", "namespace deepseek_v41 {"},
+        {"deepseek_moe_v41_1214_constants.h",
+         "namespace deepseek_v41_flash1214 {"},
         {"deepseek_moe_pro_constants.h", "namespace deepseek_pro {"},
         {"../include/lsxcommon/gemma_moe_load.h", "namespace gemma {"},
         // The dense Gemma-4 family has TWO checkpoints served by one body:

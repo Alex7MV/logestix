@@ -40,12 +40,12 @@ bool ValidateGeometry(const ModelTopology &topo, std::string *error);
 
 // The fold `gpu::detect_model_type` applies to a card name before the factory
 // lookup: spaces become '-', A-Z becomes a-z (dots and digits are kept).
-// "DeepSeek-V4.1-Flash-1017" -> "deepseek-v4.1-flash-1017".
+// "DeepSeek-V4.1-Flash-1214" -> "deepseek-v4.1-flash-1214".
 std::string NormalizeCardName(std::string_view card);
 
 // True when the converted tree names @p model_type, i.e. when path
 // auto-detection would resolve THIS tree to that registry id. One architecture
-// serves two checkpoints (V4.1-Flash and its 1017 update), so the index's
+// serves three checkpoints (V4.1-Flash, 1017 and 1214), so the index's
 // `model` field is the only thing that tells the trees apart and a tree that
 // names a sibling must not load here. An index that names no model is accepted;
 // the format and frozen-geometry gates still apply.

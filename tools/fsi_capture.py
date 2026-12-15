@@ -163,6 +163,10 @@ OVERRIDES = {
         "framing": "deepseek_v41", "thinking_mode": "thinking",
         "unrunnable": "552B FP8/FP4 tilelang tensor-parallel reference (2x80 GB target) over a 500 GB checkpoint; this 32 GB card cannot execute it",
     },
+    "deepseek-v4.1-flash-1214": {
+        "framing": "deepseek_v41", "thinking_mode": "thinking",
+        "unrunnable": "552B FP8/FP4 tilelang tensor-parallel reference (2x80 GB target) over a 500 GB checkpoint; this 32 GB card cannot execute it",
+    },
 }
 
 # MiniMax-M3 (428B / 796 GB BF16, 60-layer MSA + MoE): the source model does

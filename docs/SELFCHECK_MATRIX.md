@@ -161,6 +161,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | deepseek-v4-pro-0813 | PASS | **2/3** (FSI-02) | 3/3 | 3/3 | — |
 | **deepseek-v4.1-flash** | PASS (x3, `b759bc84b820b4de`) ‡ | **1/3** | **1/3** | **2/3** (DET-03) | — |
 | **deepseek-v4.1-flash-1017** | PASS (x3, `94974df500455a90`, framed) § | 3/3 | **2/3** (CODE-03) § | 3/3 (deterministic=true) | — |
+| **deepseek-v4.1-flash-1214** | PASS (x3, `4d4390ed84858935`, framed) ¶ | **1/3** | **2/3** (CODE-01) | 3/3 (deterministic=true) | **1/3** |
 | **minimax-m3** | PASS | **2/3** (FSI-01) | 3/3 | 3/3 | **debt** (§2) |
 | **minimax-m3.1-flash** | PASS | 3/3 | 3/3 | 3/3 | — |
 | **hy-memory-30b-a3b** | PASS | 3/3 | 3/3 | 3/3 | — |
@@ -487,6 +488,28 @@ one in a ctest summary, which is why the debt rows are called out below.
   (perf and r3), TTFT 488 ms, 231 W** — the parent's shape (16.43 perf), which
   is what an identical geometry with re-trained weights should produce
   (`docs/model-reports/2026-11-22-DeepSeek-V4.1-Flash-1017.md`).
+- ¶ **deepseek-v4.1-flash-1214** (the 2026-12-14 update; sibling with a
+  re-declared passport; config/tokenizer/`inference/model.py` byte-identical to
+  1017, tensor headers identical, re-trained payload) was measured serially on
+  2026-12-15 on the AOCC Release tree, 315.3 GB NVFP4 tree (`mask=51`,
+  f32|bf16|fp8|nvfp4):
+  SelfCheck Paris ×3 bit-exact, `logits_hash 4d4390ed84858935`, top-1 11111;
+  native DSML tool round-trip `get_weather {"city":"Paris"}`; cooperative
+  cancel and streaming green; **DET 3/3 (`deterministic=true` over three
+  runs), FSI 1/3, CODE 2/3, MCP 1/3.** The three red gates are **model
+  behaviour, not conversion defects**: a source spot-check decodes layer 0 and
+  global pinned tensors byte-identical to the checkpoint, expert packed weights
+  identical, and every expert scale pair exact via the global-scale shift
+  (tools verified against `deepseek-ai/DeepSeek-V4.1-Flash-1214`); the
+  checkpoint's own reference stack targets 2×80 GB so the goldens are
+  template-derived like the parent's. FSI-01/02 never close the thinking block
+  within the 512-token budget (a 2048-token sweep also fails: the CoT loops on
+  the Expected Template's parentheses), so the extractor latches onto the
+  reasoning echo — the same class the parent's `Q` records. CODE-01 emits the
+  JSON object missing its final brace; CODE-02/03 pass. MCP-01 emits
+  `tools/all` for `tools/call` and MCP-02 emits `schema://fsi/asel/three.json`
+  for `schema://fsi/basel_three.json` (single-token template-copy slips);
+  MCP-03 is byte-exact. All reds are left recorded, no golden rewritten.
 
 ### 1a. MCP payload verdicts (measured 2026-11-28)
 

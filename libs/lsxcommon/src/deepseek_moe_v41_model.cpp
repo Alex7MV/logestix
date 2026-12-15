@@ -20,6 +20,8 @@ namespace lsxcommon {
 const std::string DeepSeekV41FlashModel::kType = "deepseek-v4.1-flash";
 const std::string DeepSeekV41Flash1017Model::kType =
     "deepseek-v4.1-flash-1017";
+const std::string DeepSeekV41Flash1214Model::kType =
+    "deepseek-v4.1-flash-1214";
 
 DeepSeekV41BackboneModel::DeepSeekV41BackboneModel(ModelInitConfig cfg,
                                                    const std::string &type)
@@ -33,6 +35,11 @@ DeepSeekV41FlashModel::DeepSeekV41FlashModel(ModelInitConfig cfg)
 }
 
 DeepSeekV41Flash1017Model::DeepSeekV41Flash1017Model(ModelInitConfig cfg)
+    : DeepSeekV41BackboneModel{std::move(cfg), kType}
+{
+}
+
+DeepSeekV41Flash1214Model::DeepSeekV41Flash1214Model(ModelInitConfig cfg)
     : DeepSeekV41BackboneModel{std::move(cfg), kType}
 {
 }

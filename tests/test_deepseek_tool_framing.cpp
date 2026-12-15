@@ -24,6 +24,8 @@ namespace fs = std::filesystem;
 using lsxcommon::ArrowTokenizerDb;
 using lsxcommon::ChatConversation;
 using lsxcommon::ChatMessage;
+using lsxcommon::DeepSeekV41Flash1017Model;
+using lsxcommon::DeepSeekV41Flash1214Model;
 using lsxcommon::DeepSeekV41FlashModel;
 using lsxcommon::DeepSeekV4FlashModel;
 using lsxcommon::DeepSeekV4ProModel;
@@ -222,6 +224,58 @@ TEST_CASE("deepseek tool framing: model overrides round-trip through the tokeniz
         CHECK(calls[0].name == "get_weather");
         CHECK(calls[0].arguments_json == R"({"city":"Paris","days":3})");
     }
+
+    f.db = ArrowTokenizerDb{};
+    fs::remove_all(f.pinned);
+}
+
+TEST_CASE("deepseek tool framing: v4.1-1214 round-trips parallel calls",
+          "[deepseek][tool_framing][1214]")
+{
+    // 1214 advertises parallel tool calling; the wire format is still one DSML
+    // ` calls` block holding multiple ` invoke` children (encoding.py). The
+    // shared codec must render and parse that shape for the 1214 model class.
+    ChatConversation conv;
+    conv.messages.push_back({"user", "Weather and time?", "", {}});
+    ChatMessage asst;
+    asst.role = "assistant";
+    asst.content = "Checking.";
+    ToolCall c1;
+    c1.name = "get_weather";
+    c1.arguments_json = R"({"city":"Paris"})";
+    ToolCall c2;
+    c2.name = "get_time";
+    c2.arguments_json = R"({"tz":"UTC"})";
+    asst.tool_calls.push_back(c1);
+    asst.tool_calls.push_back(c2);
+    conv.messages.push_back(asst);
+
+    std::string rendered;
+    REQUIRE(lsxcommon::RenderDsmlConversation(conv, kV41, rendered));
+    CHECK(Contains(rendered, "<｜DSML｜ calls>"));
+    CHECK(Contains(rendered, "invoke name=\"get_weather\""));
+    CHECK(Contains(rendered, "invoke name=\"get_time\""));
+    CHECK(Contains(rendered, "</｜DSML｜ calls>"));
+
+    DbFiles f = BuildDb("synthetic_deepseek_tok.json");
+    std::vector<int32_t> gen;
+    REQUIRE(lsxcommon::AppendDeepSeekIds(f.db, rendered, kV41, gen));
+    lsxcommon::ModelInitConfig cfg;
+    DeepSeekV41Flash1214Model model(cfg);
+    std::vector<ToolCall> calls;
+    REQUIRE(model.ParseToolCalls(f.db, gen, calls));
+    REQUIRE(calls.size() == 2);
+    CHECK(calls[0].name == "get_weather");
+    CHECK(calls[0].arguments_json == R"({"city":"Paris"})");
+    CHECK(calls[1].name == "get_time");
+    CHECK(calls[1].arguments_json == R"({"tz":"UTC"})");
+
+    std::vector<int32_t> ids;
+    REQUIRE(model.BuildConversationInputIds(f.db, conv, ids));
+    CHECK(!ids.empty());
+    const int32_t bos = lsxcommon::arrow_tokenizer_lookup(
+        f.db, "<｜begin▁of▁sentence｜>", std::strlen("<｜begin▁of▁sentence｜>"));
+    CHECK(ids.front() == bos);
 
     f.db = ArrowTokenizerDb{};
     fs::remove_all(f.pinned);
