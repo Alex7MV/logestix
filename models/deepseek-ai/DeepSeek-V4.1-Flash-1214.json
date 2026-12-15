@@ -1,0 +1,191 @@
+{
+  "model_type": "deepseek-v4.1-flash-1214",
+  "display_name": "deepseek-v4.1-flash-1214",
+  "family": "deepseek",
+  "variant": "1214",
+  "model_class": "DeepSeekV41Flash1214Model",
+  "model_header": "deepseek_moe_v41_model.h",
+  "passport": "libs/lsxcommon/src/deepseek_moe_v41_1214_constants.h",
+  "namespace": "lsxcommon::deepseek_v41_flash1214",
+  "format_tag": "",
+  "forge_flag": "--deepseek_v41",
+  "tokenizer_kind": 0,
+  "vault": {
+    "org": "deepseek-ai",
+    "dir": "DeepSeek-V4.1-Flash-1214",
+    "env": "LSX_TEST_DEEPSEEK_V4_1_FLASH_1214_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "built",
+      "artifact": {
+        "sha256": "c50ede5af1292d767c24be7162cb6be56077fe909af542889ee1fb33bbbc8745",
+        "bytes": 2032704,
+        "tree_bytes": 315346886373,
+        "planes": 15403,
+        "store": "deepseek-ai/DeepSeek-V4.1-Flash-1214/nvfp4"
+      },
+      "codecs": [
+        "f32",
+        "bf16",
+        "fp8",
+        "nvfp4"
+      ],
+      "codec_mask": 51,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 11111,
+          "text": "Paris",
+          "logits_hash": "4d4390ed84858935",
+          "date": "2026-12-15",
+          "device": "RTX 5090 32 GB (sm_120), CUDA 13.5"
+        },
+        "fsi": {
+          "result": "fail",
+          "cases": "1/3",
+          "failed": "FSI-TEST-01, FSI-TEST-02",
+          "date": "2026-12-15",
+          "cause": "same class as the parent deepseek-v4.1-flash (open-tasks Q): the thinking CoT does not finish within the 512-token budget (nor at 2048) and loops on the Expected Template's parentheses, so the extractor latches onto the reasoning echo (FSI-01 extracted 'PV=CF*(1-exp(-r*n))', FSI-02 'Balance_Alpha=('); FSI-03 passes. Artifact decode verified bit-faithful (dense byte-identical, expert packed weights identical and scales exact via global_scale shift), so this is model behaviour, not a conversion defect."
+        },
+        "code": {
+          "result": "fail",
+          "cases": "2/3",
+          "failed": "CODE-TEST-01",
+          "date": "2026-12-15",
+          "cause": "CODE-01 emits a JSON object missing its final brace (extractor empty): the CoT miscounts the braces exactly like the parent deepseek-v4.1-flash (open-tasks Q). CODE-02 and CODE-03 pass."
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "runs": "3",
+          "date": "2026-12-15"
+        },
+        "mcp": {
+          "result": "fail",
+          "cases": "1/3",
+          "failed": "MCP-TEST-01, MCP-TEST-02",
+          "date": "2026-12-15",
+          "cause": "the model's CoT misreads two tokens of the Expected Template: MCP-01 emits method 'tools/all' for 'tools/call' -> no valid tools/call payload; MCP-02 emits uri 'schema://fsi/asel/three.json' for 'schema://fsi/basel_three.json'; MCP-03 is byte-exact. Goldens are protocol-defined/tokenizer-only and left unchanged."
+        }
+      }
+    }
+  },
+  "lifecycle_tu": [
+    "deepseek_moe_v41_model.cpp",
+    "deepseek_moe_v41_inference_pipeline.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_deepseek_moe_v41_convert"
+    ],
+    "load": [
+      "test_deepseek_moe_v41_loader",
+      "test_deepseek_moe_v41_load_fast"
+    ],
+    "model": [
+      "test_deepseek_moe_v41_model",
+      "test_deepseek_tool_framing"
+    ],
+    "kernels": [
+      "test_deepseek_moe_v41_dequant",
+      "test_deepseek_moe_v41_kernels",
+      "test_deepseek_moe_v41_actquant",
+      "test_deepseek_moe_v41_pipeline"
+    ],
+    "selfcheck": [
+      "test_deepseek_moe_v41_1214_selfcheck"
+    ],
+    "fsi": [
+      "test_deepseek_moe_v41_1214_fsi_selfcheck"
+    ],
+    "code": [
+      "test_deepseek_moe_v41_1214_code_selfcheck"
+    ],
+    "det": [
+      "test_deepseek_moe_v41_1214_det_selfcheck"
+    ],
+    "mcp": [
+      "test_deepseek_moe_v41_1214_mcp_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_deepseek_v41_flash_1214"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_deepseek_v41_flash_1214",
+    "timeout": 3000
+  },
+  "target_overrides": {
+    "test_deepseek_moe_v41_convert": {
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_deepseek_moe_v41_loader": {
+      "label": "fast",
+      "skip": false,
+      "env": []
+    },
+    "test_deepseek_moe_v41_load_fast": {
+      "skip": false,
+      "env": []
+    },
+    "test_deepseek_moe_v41_model": {
+      "label": "fast",
+      "env": []
+    },
+    "test_deepseek_tool_framing": {
+      "label": "fast",
+      "env": []
+    },
+    "test_deepseek_moe_v41_dequant": {
+      "skip": false
+    },
+    "test_deepseek_moe_v41_kernels": {
+      "skip": false
+    },
+    "test_deepseek_moe_v41_actquant": {
+      "skip": false
+    },
+    "test_deepseek_moe_v41_pipeline": {
+      "skip": false
+    },
+    "test_deepseek_moe_v41_1214_selfcheck": {
+      "form": "selfcheck"
+    },
+    "test_deepseek_moe_v41_1214_fsi_selfcheck": {
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_deepseek_moe_v41_1214_code_selfcheck": {
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_deepseek_moe_v41_1214_det_selfcheck": {
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_deepseek_moe_v41_1214_mcp_selfcheck": {
+      "form": "parity",
+      "kind": "mcp"
+    }
+  },
+  "tool_roundtrip": true,
+  "auto_path_determinism": false,
+  "golden_debt": {},
+  "report": "docs/model-reports/2026-12-15-DeepSeek-V4.1-Flash-1214.md",
+  "notes": "Sibling of deepseek-v4.1-flash/1017: identical config/tokenizer/model.py, re-trained weights; SelfCheck Paris x3, DET 3/3, perf 16.72 t/s; FSI 1/3, CODE 2/3, MCP 1/3 (model behaviour)",
+  "cooperative_cancel": true,
+  "selfcheck_frame_prompt": true,
+  "selfcheck_max_gen": 2,
+  "selfcheck_bit_exact": false,
+  "source_class": {
+    "model_type": "deepseek_v41",
+    "architectures": "DeepseekV41ForCausalLM"
+  }
+}

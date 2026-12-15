@@ -211,7 +211,7 @@ VramTensorClass V41MemClass(const std::string &name)
 // The index `model` field is the CARD name of the tree being converted:
 // `gpu::detect_model_type` normalizes it (spaces -> '-', lower case) into the
 // LsxModelFactory key, and the V4.1 contour serves two checkpoints of the same
-// architecture (DeepSeek-V4.1-Flash, DeepSeek-V4.1-Flash-1017). A hardcoded
+// architecture (DeepSeek-V4.1-Flash, -1017, -1214). A hardcoded
 // parent name would make the sibling tree resolve to the parent's kType.
 // An input path whose last segment is empty or a dot entry falls back to the
 // parent card name, which is the only checkpoint whose directory is not

@@ -11,6 +11,7 @@
 #include <lsxcommon/model_factory.h>
 
 #include "deepseek_moe_v41_1017_constants.h"
+#include "deepseek_moe_v41_1214_constants.h"
 #include "deepseek_moe_v41_constants.h"
 
 using namespace lsxcommon::deepseek_v41;
@@ -182,4 +183,83 @@ TEST_CASE("deepseek-v41-1017 is a registered model of its own type",
     REQUIRE(parent != nullptr);
     CHECK(parent->Type() == "deepseek-v4.1-flash");
     CHECK(parent->Type() != sibling->Type());
+}
+
+// ── Sibling checkpoint: DeepSeek-V4.1-Flash-1214 ───────────────────────────
+//
+// Stage 0 triage (2026-12-15): the 1214 tree ships a byte-identical config.json,
+// inference/config.json, tokenizer.json, tokenizer_config.json and identical
+// tensor headers (names/shapes/dtypes) against 1017; payload bytes are
+// re-trained and inference/model.py is byte-identical. It is therefore another
+// SIBLING VARIANT: own frozen passport, shared converter/loader/kernels/pipeline.
+
+TEST_CASE("deepseek-v41-1214 passport is the parent checkpoint's geometry",
+          "[deepseek-v41][model][sibling]")
+{
+    namespace sibling = lsxcommon::deepseek_v41_flash1214;
+
+    CHECK(std::string(sibling::kType) == "deepseek-v4.1-flash-1214");
+    CHECK(NormalizeCardName(sibling::kModelName) ==
+          std::string(sibling::kType));
+
+    CHECK(sibling::kHidden == kHidden);
+    CHECK(sibling::kLayers == kLayers);
+    CHECK(sibling::kMoeIntermediate == kMoeIntermediate);
+    CHECK(sibling::kSharedIntermediate == kSharedIntermediate);
+    CHECK(sibling::kNumRouted == kNumRouted);
+    CHECK(sibling::kTopK == kTopK);
+    CHECK(sibling::kHeads == kHeads);
+    CHECK(sibling::kHeadDim == kHeadDim);
+    CHECK(sibling::kRopeHeadDim == kRopeHeadDim);
+    CHECK(sibling::kQLoraRank == kQLoraRank);
+    CHECK(sibling::kOLoraRank == kOLoraRank);
+    CHECK(sibling::kOGroups == kOGroups);
+    CHECK(sibling::kIndexNHeads == kIndexNHeads);
+    CHECK(sibling::kIndexHeadDim == kIndexHeadDim);
+    CHECK(sibling::kIndexTopk == kIndexTopk);
+    CHECK(sibling::kWindow == kWindow);
+    CHECK(sibling::kVocab == kVocab);
+    CHECK(sibling::kHcMult == kHcMult);
+    CHECK(sibling::kSinkhornIters == kSinkhornIters);
+    CHECK(sibling::kCandidateBlockSize == kCandidateBlockSize);
+    CHECK(sibling::kCandidateTopkBlocks == kCandidateTopkBlocks);
+    CHECK(sibling::kMtpLayers == kMtpLayers);
+    CHECK(sibling::kRmsEps == kRmsEps);
+    CHECK(sibling::kRouteScale == kRouteScale);
+    CHECK(sibling::kCompressRopeTheta == kCompressRopeTheta);
+    CHECK(sibling::kRopeTheta == kRopeTheta);
+    CHECK(sibling::kRopeFactor == kRopeFactor);
+    CHECK(sibling::kOriginalSeqLen == kOriginalSeqLen);
+
+    for (int l = 0; l < kLayers; ++l) {
+        CHECK(sibling::CompressRatio(l) == CompressRatio(l));
+        CHECK(sibling::IsKvSource(l) == IsKvSource(l));
+        CHECK(sibling::IsIndexSource(l) == IsIndexSource(l));
+        CHECK(sibling::IsCandidateSource(l) == IsCandidateSource(l));
+    }
+}
+
+TEST_CASE("deepseek-v41-1214 is a registered model of its own type",
+          "[deepseek-v41][model][sibling]")
+{
+    lsxcommon::ModelInitConfig sibling_cfg;
+    sibling_cfg.model_type = lsxcommon::deepseek_v41_flash1214::kType;
+    auto sibling = lsxcommon::LsxModelFactory::Create(sibling_cfg);
+    REQUIRE(sibling != nullptr);
+    CHECK(sibling->Type() == "deepseek-v4.1-flash-1214");
+
+    // All three checkpoints of the architecture resolve independently.
+    lsxcommon::ModelInitConfig parent_cfg;
+    parent_cfg.model_type = lsxcommon::deepseek_v41::kType;
+    auto parent = lsxcommon::LsxModelFactory::Create(parent_cfg);
+    REQUIRE(parent != nullptr);
+    CHECK(parent->Type() == "deepseek-v4.1-flash");
+    CHECK(parent->Type() != sibling->Type());
+
+    lsxcommon::ModelInitConfig s1017_cfg;
+    s1017_cfg.model_type = lsxcommon::deepseek_v41_flash1017::kType;
+    auto s1017 = lsxcommon::LsxModelFactory::Create(s1017_cfg);
+    REQUIRE(s1017 != nullptr);
+    CHECK(s1017->Type() == "deepseek-v4.1-flash-1017");
+    CHECK(s1017->Type() != sibling->Type());
 }

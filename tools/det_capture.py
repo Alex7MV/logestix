@@ -111,6 +111,8 @@ OVERRIDES = {
     # line the release encoder does not, so the encoder is the frame of record).
     "deepseek-v4.1-flash-1017": {"framing": "deepseek_v41",
                                  "thinking_mode": "thinking"},
+    "deepseek-v4.1-flash-1214": {"framing": "deepseek_v41",
+                                 "thinking_mode": "thinking"},
     "deepseek-v4-pro-0813": {
         "framing": "deepseek_v4", "thinking_mode": "chat",
         "unrunnable": "TP-4 FP8 reference (inference/generate.py, MP=4) over an 892.7 GB checkpoint; this 32 GB card cannot execute it",

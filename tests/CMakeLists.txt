@@ -5661,6 +5661,7 @@ lsx_add_parity_gate(NAME test_gigachat_moe_708b_mcp_selfcheck MODEL gigachat4-70
 lsx_add_parity_gate(NAME test_deepseek_moe_mcp_selfcheck MODEL deepseek-v4-flash KIND mcp)
 lsx_add_parity_gate(NAME test_deepseek_moe_pro_mcp_selfcheck MODEL deepseek-v4-pro-0813 KIND mcp)
 lsx_add_parity_gate(NAME test_deepseek_moe_v41_1017_mcp_selfcheck MODEL deepseek-v4.1-flash-1017 KIND mcp)
+lsx_add_parity_gate(NAME test_deepseek_moe_v41_1214_mcp_selfcheck MODEL deepseek-v4.1-flash-1214 KIND mcp)
 lsx_add_parity_gate(NAME test_deepseek_moe_v41_mcp_selfcheck MODEL deepseek-v4.1-flash KIND mcp)
 lsx_add_parity_gate(NAME test_gemma_moe_mcp_selfcheck MODEL gemma-4-26b-a4b-it KIND mcp)
 lsx_add_parity_gate(NAME test_gemma_dense_mcp_selfcheck MODEL gemma-4-31b-it KIND mcp)
@@ -6623,6 +6624,26 @@ target_link_libraries(test_deepseek_moe_v41_1017_det_selfcheck PRIVATE lsxcommon
 target_compile_definitions(test_deepseek_moe_v41_1017_det_selfcheck PRIVATE
     "LSX_GATE_MODEL=\"deepseek-v4.1-flash-1017\"" "LSX_GATE_KIND=\"det\""
     "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/det\"")
+# DeepSeek-V4.1-Flash-1214: the third sibling's own gates (same drivers, its own
+# golden files).
+add_executable(test_deepseek_moe_v41_1214_fsi_selfcheck test_parity_gate.cpp)
+target_include_directories(test_deepseek_moe_v41_1214_fsi_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_deepseek_moe_v41_1214_fsi_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_deepseek_moe_v41_1214_fsi_selfcheck PRIVATE
+    "LSX_GATE_MODEL=\"deepseek-v4.1-flash-1214\"" "LSX_GATE_KIND=\"fsi\""
+    "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/fsi\"")
+add_executable(test_deepseek_moe_v41_1214_code_selfcheck test_parity_gate.cpp)
+target_include_directories(test_deepseek_moe_v41_1214_code_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_deepseek_moe_v41_1214_code_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_deepseek_moe_v41_1214_code_selfcheck PRIVATE
+    "LSX_GATE_MODEL=\"deepseek-v4.1-flash-1214\"" "LSX_GATE_KIND=\"code\""
+    "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/code\"")
+add_executable(test_deepseek_moe_v41_1214_det_selfcheck test_parity_gate.cpp)
+target_include_directories(test_deepseek_moe_v41_1214_det_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_deepseek_moe_v41_1214_det_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_deepseek_moe_v41_1214_det_selfcheck PRIVATE
+    "LSX_GATE_MODEL=\"deepseek-v4.1-flash-1214\"" "LSX_GATE_KIND=\"det\""
+    "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/det\"")
 add_executable(test_flint_moe_fsi_selfcheck test_parity_gate.cpp)
 target_include_directories(test_flint_moe_fsi_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_flint_moe_fsi_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
@@ -7267,6 +7288,10 @@ add_executable(test_deepseek_moe_v41_1017_selfcheck test_selfcheck_driver.cpp)
 target_include_directories(test_deepseek_moe_v41_1017_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_deepseek_moe_v41_1017_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
 target_compile_definitions(test_deepseek_moe_v41_1017_selfcheck PRIVATE "LSX_SELFCHECK_MODEL=\"deepseek-v4.1-flash-1017\"")
+add_executable(test_deepseek_moe_v41_1214_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_deepseek_moe_v41_1214_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_deepseek_moe_v41_1214_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_deepseek_moe_v41_1214_selfcheck PRIVATE "LSX_SELFCHECK_MODEL=\"deepseek-v4.1-flash-1214\"")
 add_executable(test_flint_moe_selfcheck test_selfcheck_driver.cpp)
 target_include_directories(test_flint_moe_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_flint_moe_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)

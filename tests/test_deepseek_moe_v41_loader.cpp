@@ -81,6 +81,8 @@ TEST_CASE("deepseek-v41 card name resolves each sibling tree to its own model",
     CHECK(NormalizeCardName("DeepSeek-V4.1-Flash") == "deepseek-v4.1-flash");
     CHECK(NormalizeCardName("DeepSeek-V4.1-Flash-1017") ==
           "deepseek-v4.1-flash-1017");
+    CHECK(NormalizeCardName("DeepSeek-V4.1-Flash-1214") ==
+          "deepseek-v4.1-flash-1214");
 
     const auto dir = fs::temp_directory_path() / "lsx_v41_topo_card";
     fs::remove_all(dir);
@@ -88,11 +90,23 @@ TEST_CASE("deepseek-v41 card name resolves each sibling tree to its own model",
     const auto topo = LoadTopology(dir.string());
     CHECK(MatchesModelType(topo, "deepseek-v4.1-flash"));
     CHECK_FALSE(MatchesModelType(topo, "deepseek-v4.1-flash-1017"));
+    CHECK_FALSE(MatchesModelType(topo, "deepseek-v4.1-flash-1214"));
 
     // An index that names no model cannot be disproved here; the format and
     // frozen-geometry gates still run.
     ModelTopology anonymous = topo;
     anonymous.model.clear();
     CHECK(MatchesModelType(anonymous, "deepseek-v4.1-flash-1017"));
+
+    // Each sibling card resolves only to its own model type.
+    ModelTopology c1017 = topo;
+    c1017.model = "DeepSeek-V4.1-Flash-1017";
+    CHECK(MatchesModelType(c1017, "deepseek-v4.1-flash-1017"));
+    CHECK_FALSE(MatchesModelType(c1017, "deepseek-v4.1-flash-1214"));
+    ModelTopology c1214 = topo;
+    c1214.model = "DeepSeek-V4.1-Flash-1214";
+    CHECK(MatchesModelType(c1214, "deepseek-v4.1-flash-1214"));
+    CHECK_FALSE(MatchesModelType(c1214, "deepseek-v4.1-flash"));
+    CHECK_FALSE(MatchesModelType(c1214, "deepseek-v4.1-flash-1017"));
     fs::remove_all(dir);
 }

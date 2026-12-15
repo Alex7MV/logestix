@@ -764,6 +764,10 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         // is the parent's DSML transcript (verified in the plan's stage-0 note),
         // so the shared codec target proves render+parse for it too.
         {"deepseek-v4.1-flash-1017", {"test_deepseek_tool_framing"}},
+        // The 1214 update keeps the same DSML grammar and adds parallel tool
+        // calls; its chat-mode frame equals 1017's (encoding.py differs only in
+        // tokenize_prompt control boundaries and assistant grounding markers).
+        {"deepseek-v4.1-flash-1214", {"test_deepseek_tool_framing"}},
         {"deepseek-v4-pro-0813", {"test_deepseek_tool_framing"}},
         {"qwen3.5-9b", {"test_qwen_tool_framing"}},
         // The 27B adds a real-weight round-trip case to its selfcheck target
