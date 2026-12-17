@@ -152,7 +152,7 @@ function(lsx_add_parity_gate)
         message(FATAL_ERROR
             "lsx_add_parity_gate: NAME, MODEL and KIND are required")
     endif()
-    if(NOT P_KIND MATCHES "^(fsi|code|det|mcp)$")
+    if(NOT P_KIND MATCHES "^(fsi|code|det|mcp|dec)$")
         message(FATAL_ERROR
             "lsx_add_parity_gate: KIND must be fsi, code, det or mcp "
             "(got '${P_KIND}')")

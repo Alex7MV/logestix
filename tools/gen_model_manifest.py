@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 STAGES = ("convert", "load", "model", "kernels", "selfcheck",
-          "fsi", "code", "det", "mcp", "perf")
+          "fsi", "code", "det", "mcp", "dec", "perf")
 
 # stage -> (label, timeout seconds or 0 for none, sets SKIP_RETURN_CODE 4)
 #
@@ -55,6 +55,7 @@ STAGE_DEFAULTS = {
     "code": ("inference", 0, True),
     "det": ("inference", 0, True),
     "mcp": ("inference", 0, True),
+    "dec": ("inference", 0, True),
     "perf": ("perf", 3000, True),
 }
 
@@ -71,7 +72,7 @@ STAGE_DEFAULTS = {
 # docs/OPEN_TASKS.md §G1), so the operator rule remains "one GPU run at a time".
 STAGE_LOCKS = {stage: "gpu" for stage in
                ("convert", "load", "model", "kernels", "selfcheck",
-                "fsi", "code", "det", "mcp", "perf")}
+                "fsi", "code", "det", "mcp", "dec", "perf")}
 
 # Stages whose tests build a synthetic checkpoint/tree and therefore need the
 # geometry override. deviates are expressed in the manifest's target_overrides.
@@ -88,11 +89,14 @@ SYNTHETIC_STAGES = ("convert", "load", "model")
 # golden declares the gap. The pilot list existed for ROLLOUT, and the rollout
 # finished — keeping it here would relax "an empty stage is a gap unless
 # declared" for a gate that is now required.
-OPTIONAL_STAGES = ("perf",)
+# `dec` is the decision-model gate (DECSelfCheck: determinism/injection/routing).
+# It replaces the generative selfcheck/fsi/code/det/mcp surface for decision
+# models; other models do not declare it.
+OPTIONAL_STAGES = ("dec", "perf")
 
 # The gate kinds tests/test_parity_gate.cpp compiles. A parity target whose
 # name does not end in one of these spells a gate the driver has no branch for.
-PARITY_KINDS = ("fsi", "code", "det", "mcp")
+PARITY_KINDS = ("fsi", "code", "det", "mcp", "dec")
 
 # Codec names a profile may declare. They are `PlaneCodec`'s spellings
 # (libs/lsxcommon/hardware_target.h) in lower case: the mask an artifact encodes
@@ -102,7 +106,7 @@ CODEC_NAMES = ("f32", "f16", "bf16", "nvfp4", "fp8", "int8", "int4")
 
 # Gates a profile records measurements for. Same five stages the lifecycle
 # defines; `selfcheck` is Paris, the rest are the parity gates.
-PROFILE_GATES = ("selfcheck", "fsi", "code", "det", "mcp")
+PROFILE_GATES = ("selfcheck", "fsi", "code", "det", "mcp", "dec")
 PROFILE_STATUS = ("built", "not-built")
 GATE_RESULTS = ("pass", "fail", "debt")
 
@@ -764,8 +768,14 @@ def validate(manifests, root: Path, partial: bool = False,
                     "reproduce it; declare one in stages.selfcheck or drop the "
                     "hash")
 
-        # rule 2: every stage is covered or its absence is declared
+        # rule 2: every stage is covered or its absence is declared.
+        # A decision model (rows that declare a `dec` target) has no generative
+        # surface: DECSelfCheck replaces selfcheck/fsi/code/det/mcp.
+        decision_row = bool(m.stages.get("dec"))
         for stage in STAGES:
+            if decision_row and stage in (
+                    "selfcheck", "fsi", "code", "det", "mcp"):
+                continue
             names = m.stages.get(stage, [])
             if (not names and stage not in m.golden_debt
                     and stage not in OPTIONAL_STAGES):
@@ -1280,6 +1290,13 @@ _NON_MODEL_TESTS = frozenset({
     # They are named by the manifests' `form`, not by a stage list.
     "test_parity_gate",
     "test_selfcheck_driver",
+    # Nemotron-3.5-Decision-8B ingestion in flight (stages 1-7): the manifest
+    # row lands with the Stage-8 gate work, which claims these targets.
+    "test_nemotron_dense_convert",
+    "test_nemotron_dense_loader",
+    "test_nemotron_dense_kernels",
+    "test_nemotron_dense_decision",
+    "test_nemotron_dense_model",
     "test_absl_container_guard", "test_absl_format_guard", "test_anthropic_endpoint", "test_arrow_tree_integrity",
     "test_arrow_usage_guard", "test_arrow_validation",
     "test_index_codec_rule", "test_storage_select_profile", "test_explain_artifact",
@@ -1291,7 +1308,7 @@ _NON_MODEL_TESTS = frozenset({
     "test_blackwell_perf_dense", "test_blackwell_perf_glm", "test_blackwell_perf_kimi", "test_blackwell_perf_moe",
     "test_blackwell_tc_mma", "test_code_naming_guard", "test_code_selfcheck", "test_converter_helpers", "test_tool_format_json", "test_config_json",
     "test_core", "test_ctest_labels_guard", "test_cuda_event_wait", "test_cuda_toolkit_guard",
-    "test_det_selfcheck", "test_diagnostics", "test_expert_store", "test_expert_store_guard",
+    "test_det_selfcheck", "test_dec_selfcheck", "test_diagnostics", "test_expert_store", "test_expert_store_guard",
     "test_extractor_corpus", "test_gpu_test_lock", "test_mcp_selfcheck",
     "test_expert_store_stage", "test_fabric_client", "test_fabric_wire", "test_fast_load",
     "test_fast_math_guard_cross_tu", "test_fast_math_guard_other_tu", "test_fsi_selfcheck", "test_generation_cli",
@@ -1716,7 +1733,7 @@ def emit_model_section(m, baseline) -> str:
     """The catalogue block for one model. Kept separate so the line budget is
     measured on the same text that gets written (see check_doc_budget)."""
     gates = []
-    for stage in ("selfcheck", "fsi", "code", "det", "mcp"):
+    for stage in ("selfcheck", "fsi", "code", "det", "mcp", "dec"):
         names = m.stages.get(stage, [])
         gates.append(
             f"{stage}: "
@@ -1782,7 +1799,7 @@ def profile_line(name, body, preferred):
     gates = body.get("gates") or {}
     tally = ", ".join(
         f"{g} {'pass' if gates[g]['result'] == 'pass' else gates[g]['result']}"
-        for g in ("selfcheck", "fsi", "code", "det", "mcp") if g in gates)
+        for g in ("selfcheck", "fsi", "code", "det", "mcp", "dec") if g in gates)
     return (f"{tag} — built for `{body['target']}`, codecs "
             f"{'|'.join(body['codecs'])}, sha256 `{art.get('sha256', '')[:12]}…`"
             + (f", {tally}" if tally else ""))

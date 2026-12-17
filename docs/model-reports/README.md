@@ -105,4 +105,5 @@ only thing the row could tell you.
 | Feynman-0-Flash | `2026-12-14-Feynman-0-Flash.md` |
 | DeepSeek-V4.1-Flash-1214 | `2026-12-15-DeepSeek-V4.1-Flash-1214.md` |
 | DeepSeek-V4.1-Flash family, three releases (comparison) | `2026-12-16-DeepSeek-V4.1-Flash-Family-Comparison.md` |
+| NVIDIA-Nemotron-3.5-Decision-8B-BF16 | `2026-12-17-NVIDIA-Nemotron-3.5-Decision-8B-BF16.md` |
 

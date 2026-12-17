@@ -1,0 +1,70 @@
+#pragma once
+
+// Nemotron-3.5-Decision-8B pinned-weight loader (Model Ingestion Protocol
+// stage 3). Uploads the FP16 edges (embed_tokens, untied lm_head), the final
+// norm, the per-layer RMSNorm gains and the seven NVFP4 projections per layer
+// from the converted artifact tree.
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include "lsxcommon/lsx_inference_nvfp4.h"
+#include "lsxcommon/nemotron_dense_constants.h"
+
+namespace lsxcommon {
+namespace nemotron_decision {
+
+struct NemotronDecisionLayerWeights {
+    bool loaded = false;
+
+    // RMSNorm gain vectors (raw BF16 -> FP16).
+    __half *d_input_norm = nullptr;
+    __half *d_post_norm = nullptr;
+    int norm_size = 0;
+    void *d_arena = nullptr;
+    size_t arena_bytes = 0;
+
+    // NVFP4 projections.
+    lsx_nvfp4::LsxNvfp4Weight q;
+    lsx_nvfp4::LsxNvfp4Weight k;
+    lsx_nvfp4::LsxNvfp4Weight v;
+    lsx_nvfp4::LsxNvfp4Weight o;
+    lsx_nvfp4::LsxNvfp4Weight gate;
+    lsx_nvfp4::LsxNvfp4Weight up;
+    lsx_nvfp4::LsxNvfp4Weight down;
+
+    void Free();
+};
+
+struct NemotronDecisionPinnedWeights {
+    NemotronDecisionTopology top;
+
+    // FP16 edges: embed_tokens [vocab][hidden] and untied lm_head
+    // [vocab][hidden].
+    __half *d_embed_f16 = nullptr;
+    __half *d_head_f16 = nullptr;
+    int embed_rows = 0, embed_cols = 0;
+    int head_rows = 0, head_cols = 0;
+    __half *d_final_norm = nullptr;
+    int final_norm_size = 0;
+
+    std::vector<NemotronDecisionLayerWeights> layers;
+    std::uint64_t resident_bytes = 0;
+
+    void Free();
+};
+
+// Loads all weights from the artifact directory `output_root` (which holds
+// pinned/) into device memory on `stream`. Returns false on failure and fills
+// `error` when non-null.
+bool LoadNemotronDecisionPinnedWeights(
+    const std::string &output_root, NemotronDecisionPinnedWeights &pw,
+    cudaStream_t stream, std::string *error = nullptr);
+
+} // namespace nemotron_decision
+} // namespace lsxcommon

@@ -52,7 +52,7 @@ def audit_build_commands(ctest_info: dict, build_dir: Path):
 
 GPU_LABELS = {
     "convert", "load", "model", "kernels", "selfcheck", "fsi", "code",
-    "det", "mcp", "perf", "inference",
+    "det", "mcp", "dec", "perf", "inference",
 }
 # Labels that imply device work but are provably host-only. Keep this in step
 # with test_ctest_labels_guard's C++ allowlist; the check below is the

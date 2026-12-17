@@ -67,6 +67,7 @@ const char *PipelineLabel(Pipeline p)
     case Pipeline::kPhi: return "phi";
     case Pipeline::kDory: return "dory";
     case Pipeline::kCosmos: return "cosmos";
+    case Pipeline::kNemotronDecision: return "nemotron-decision";
     case Pipeline::kMimo: return "mimo";
     case Pipeline::kAlice: return "alice";
     case Pipeline::kXing: return "xing";
@@ -159,6 +160,7 @@ bool PipelineConsumesProfile(Pipeline p)
     case Pipeline::kPhi:
     case Pipeline::kDory:
     case Pipeline::kCosmos:
+    case Pipeline::kNemotronDecision:
     case Pipeline::kQwenDense:
     case Pipeline::kGraniteSwitch:
     case Pipeline::kGemma4Dense:
@@ -185,6 +187,8 @@ bool PipelineImplementsProfile(Pipeline p, CodecProfile resolved)
     // of this checkpoint is ~17 GB, larger than the 10.55 GiB allocatable pool of
     // the board that profile exists for, so writing one would publish an artifact
     // nobody can gate.
+    if (p == Pipeline::kNemotronDecision)
+        return resolved == CodecProfile::kNvFp4;
     if (p == Pipeline::kGraniteSwitch) return resolved != CodecProfile::kBf16;
     // gemma-4 dense is the same shape, for the same measured reason: it ships
     // nvfp4 (the sm_120 artifact) and learns `int8-w8a16` (the only profile

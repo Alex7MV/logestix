@@ -119,6 +119,16 @@ TEST_CASE("forge cli: every family flag maps to its own pipeline",
     }
 }
 
+TEST_CASE("forge cli: --nemotron_decision selects the memoryless decision pipeline",
+          "[lsxforge][cli]")
+{
+    Flags f = Base();
+    f.nemotron_decision = true;
+    const auto r = ResolvePipeline(f);
+    CHECK(r.error.empty());
+    CHECK(r.pipeline == Pipeline::kNemotronDecision);
+}
+
 TEST_CASE("forge cli: --cosmos selects the Cosmos3-Edge text-tower pipeline",
           "[lsxforge][cli]")
 {

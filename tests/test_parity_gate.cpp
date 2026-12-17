@@ -20,6 +20,7 @@
 #include <absl/strings/str_format.h>
 
 #include <lsxcommon/code_selfcheck.h>
+#include <lsxcommon/dec_selfcheck.h>
 #include <lsxcommon/det_selfcheck.h>
 #include <lsxcommon/fsi_selfcheck.h>
 #include <lsxcommon/golden_profile.h>
@@ -37,7 +38,7 @@
 #error "LSX_GATE_MODEL must be defined (the model_type of one manifest row)"
 #endif
 #ifndef LSX_GATE_KIND
-#error "LSX_GATE_KIND must be defined (fsi, code, det or mcp)"
+#error "LSX_GATE_KIND must be defined (fsi, code, det, mcp or dec)"
 #endif
 // The golden directory MUST come from CMake, and a missing define is a BUILD
 // ERROR rather than a relative fallback. A fallback like "tests/fixtures/fsi" is
@@ -60,8 +61,8 @@ namespace {
 constexpr std::string_view kModel = LSX_GATE_MODEL;
 constexpr std::string_view kKind = LSX_GATE_KIND;
 static_assert(kKind == "fsi" || kKind == "code" || kKind == "det" ||
-                  kKind == "mcp",
-              "LSX_GATE_KIND must be fsi, code, det or mcp");
+                  kKind == "mcp" || kKind == "dec",
+              "LSX_GATE_KIND must be fsi, code, det, mcp or dec");
 
 std::filesystem::path GoldenDir()
 {
@@ -71,6 +72,7 @@ std::filesystem::path GoldenDir()
             kKind == "fsi" ? "LSX_FSI_GOLDEN_DIR"
             : kKind == "code" ? "LSX_CODE_GOLDEN_DIR"
             : kKind == "det" ? "LSX_DET_GOLDEN_DIR"
+            : kKind == "dec" ? "LSX_DEC_GOLDEN_DIR"
                              : "LSX_MCP_GOLDEN_DIR"))
         return std::filesystem::path(env);
     return std::filesystem::path(LSX_GOLDEN_DIR);
@@ -204,6 +206,16 @@ TEST_CASE("parity gate: golden answers match", "[parity][real-model]")
         REQUIRE(lsxcommon::det::LoadDetGoldenFile(golden_path.string(), golden, &err));
         REQUIRE(golden.model_type == kModel);
         const auto result = lsxcommon::det::RunDetSelfCheck(*model, golden);
+        INFO(ExplainCases(result.cases));
+        REQUIRE(result.all_passed);
+    }
+    else if constexpr (std::string_view(LSX_GATE_KIND) == "dec")
+    {
+        lsxcommon::dec::DecGolden golden;
+        std::string err;
+        REQUIRE(lsxcommon::dec::LoadDecGoldenFile(golden_path.string(), golden, &err));
+        REQUIRE(golden.model_type == kModel);
+        const auto result = lsxcommon::dec::RunDecSelfCheck(*model, golden);
         INFO(ExplainCases(result.cases));
         REQUIRE(result.all_passed);
     }

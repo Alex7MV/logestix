@@ -1,0 +1,292 @@
+#include <catch2/catch_all.hpp>
+
+#include <lsxcommon/nemotron_dense_constants.h>
+#include <lsxcommon/nemotron_dense_convert.h>
+#include <lsxcommon/schema.h>
+
+#include "nvfp4_scale.h"
+
+#include "test_nemotron_dense_fixture.h"
+
+#include <arrow/io/file.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+
+using namespace lsxcommon::nemotron_decision;
+
+namespace {
+
+std::vector<std::string> DenseNamesIn(const std::filesystem::path &p)
+{
+    auto batch = lsxcommon::ReadRecordBatchFromFile(p);
+    if (!batch.ok()) return {};
+    auto recs = lsxcommon::DenseNvfp4Schema::UnpackBatch(*batch);
+    if (!recs.ok()) return {};
+    std::vector<std::string> names;
+    for (auto &r : *recs) names.push_back(r.name);
+    return names;
+}
+
+bool Contains(const std::vector<std::string> &v, const std::string &s)
+{
+    return std::find(v.begin(), v.end(), s) != v.end();
+}
+
+std::string ReadText(const std::filesystem::path &p)
+{
+    std::ifstream f(p);
+    return std::string((std::istreambuf_iterator<char>(f)),
+                       std::istreambuf_iterator<char>());
+}
+
+std::vector<float> DecodeRecord(const lsxcommon::DenseNvfp4Record &r)
+{
+    static const float kMag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    const int64_t n = static_cast<int64_t>(r.packed.size()) * 2;
+    std::vector<float> out(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) {
+        const uint8_t byte = r.packed[static_cast<size_t>(i >> 1)];
+        const int nib = (i & 1) ? (byte >> 4) : (byte & 0x0F);
+        const float mag = kMag[nib & 7] * ((nib & 8) ? -1.0f : 1.0f);
+        const float scale = lsxcommon::nvfp4::E4m3ToFloat(
+            r.scales[static_cast<size_t>(i >> 4)]);
+        out[static_cast<size_t>(i)] = mag * scale * r.global_scale;
+    }
+    return out;
+}
+
+float RelL2(const std::vector<float> &a, const std::vector<float> &b)
+{
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < b.size(); ++i) {
+        const double d = static_cast<double>(a[i]) - b[i];
+        num += d * d;
+        den += static_cast<double>(b[i]) * b[i];
+    }
+    return den > 0.0 ? static_cast<float>(std::sqrt(num / den)) : 0.0f;
+}
+
+std::vector<float> SourceBf16(const std::vector<ndtest::FakeTensor> &ts,
+                              const std::string &name)
+{
+    for (const auto &t : ts) {
+        if (t.name != name) continue;
+        std::vector<float> out(static_cast<size_t>(t.data.size() / 2));
+        for (size_t i = 0; i < out.size(); ++i) {
+            const uint16_t bits = static_cast<uint16_t>(
+                t.data[2 * i] | (static_cast<uint16_t>(t.data[2 * i + 1]) << 8));
+            const uint32_t f32 = static_cast<uint32_t>(bits) << 16;
+            float v;
+            std::memcpy(&v, &f32, sizeof(v));
+            out[i] = v;
+        }
+        return out;
+    }
+    return {};
+}
+
+std::filesystem::path BuildConvertedFixture(const std::string &tag)
+{
+    namespace fs = std::filesystem;
+    auto tmp = fs::temp_directory_path() / ("nemotron_decision_conv_" + tag);
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+    ndtest::WriteCheckpoint(tmp, TOKENIZER_TEST_DATA_DIR
+                                     "/synthetic_nemotron_decision_tok.json");
+    auto st = ConvertNemotronDecisionModel(tmp.string(), tmp.string());
+    INFO("convert: " << st.ToString());
+    REQUIRE(st.ok());
+    return tmp;
+}
+
+} // namespace
+
+TEST_CASE("nemotron decision tensor name classifier", "[nemotron][convert]")
+{
+    auto check = [](const std::string &name, TensorKind expected,
+                    int layer = -1) {
+        const auto p = classify_nemotron_dense_tensor(name);
+        CHECK(p.kind == expected);
+        if (layer >= 0) CHECK(p.layer == layer);
+    };
+    check("model.embed_tokens.weight", TensorKind::Embed);
+    check("lm_head.weight", TensorKind::LmHead);
+    check("model.norm.weight", TensorKind::FinalNorm);
+    check("model.layers.0.input_layernorm.weight", TensorKind::InputNorm, 0);
+    check("model.layers.33.post_attention_layernorm.weight",
+          TensorKind::PostNorm, 33);
+    check("model.layers.0.self_attn.q_proj.weight", TensorKind::AttnQ, 0);
+    check("model.layers.5.self_attn.k_proj.weight", TensorKind::AttnK, 5);
+    check("model.layers.6.self_attn.v_proj.weight", TensorKind::AttnV, 6);
+    check("model.layers.7.self_attn.o_proj.weight", TensorKind::AttnO, 7);
+    check("model.layers.8.mlp.gate_proj.weight", TensorKind::MlpGate, 8);
+    check("model.layers.9.mlp.up_proj.weight", TensorKind::MlpUp, 9);
+    check("model.layers.10.mlp.down_proj.weight", TensorKind::MlpDown, 10);
+    check("model.layers.0.self_attn.q_norm.weight", TensorKind::Unknown);
+    check("model.layers.0.mlp.gate_proj.bias", TensorKind::Unknown);
+    check("unknown_tensor", TensorKind::Unknown);
+
+    // NVFP4 covers the 7 projections per layer; edges stay FP16 and norms are
+    // never quantized.
+    CHECK(nemotron_dense_tensor_is_nvfp4(TensorKind::AttnQ));
+    CHECK(nemotron_dense_tensor_is_nvfp4(TensorKind::AttnK));
+    CHECK(nemotron_dense_tensor_is_nvfp4(TensorKind::AttnV));
+    CHECK(nemotron_dense_tensor_is_nvfp4(TensorKind::AttnO));
+    CHECK(nemotron_dense_tensor_is_nvfp4(TensorKind::MlpGate));
+    CHECK(nemotron_dense_tensor_is_nvfp4(TensorKind::MlpUp));
+    CHECK(nemotron_dense_tensor_is_nvfp4(TensorKind::MlpDown));
+    CHECK_FALSE(nemotron_dense_tensor_is_nvfp4(TensorKind::Embed));
+    CHECK_FALSE(nemotron_dense_tensor_is_nvfp4(TensorKind::LmHead));
+    CHECK_FALSE(nemotron_dense_tensor_is_nvfp4(TensorKind::FinalNorm));
+    CHECK_FALSE(nemotron_dense_tensor_is_nvfp4(TensorKind::InputNorm));
+    CHECK_FALSE(nemotron_dense_tensor_is_nvfp4(TensorKind::PostNorm));
+}
+
+TEST_CASE("nemotron decision converter builds the arrow layout and index",
+          "[nemotron][convert]")
+{
+    namespace fs = std::filesystem;
+    auto tmp = BuildConvertedFixture("layout");
+    const auto &c = ndtest::TestCfg();
+
+    // Topology parse round-trip.
+    const auto top = load_nemotron_decision_topology(
+        (tmp / "model.index.json").string());
+    INFO(top.error_msg);
+    CHECK(top.error_msg.empty());
+    CHECK(top.num_layers == c.num_layers);
+    CHECK(top.hidden_size == c.hidden_size);
+    CHECK(top.intermediate_size == c.intermediate_size);
+    CHECK(top.vocab_size == c.vocab_size);
+    CHECK(top.num_attention_heads == c.num_attention_heads);
+    CHECK(top.num_key_value_heads == c.num_key_value_heads);
+    CHECK(top.head_dim == c.head_dim);
+    CHECK(top.rms_norm_eps == Catch::Approx(c.rms_norm_eps));
+    CHECK(top.rope_theta == Catch::Approx(c.rope_theta));
+    CHECK(top.rope_factor == Catch::Approx(c.rope_factor));
+    CHECK(top.rope_original_max_position_embeddings == c.rope_original_max);
+    CHECK(top.rope_beta_fast == Catch::Approx(c.rope_beta_fast));
+    CHECK(top.rope_beta_slow == Catch::Approx(c.rope_beta_slow));
+    CHECK(top.rope_mscale == Catch::Approx(c.rope_mscale));
+    CHECK(top.rope_mscale_all_dim == Catch::Approx(c.rope_mscale_all_dim));
+    CHECK(top.llama_4_scaling_beta == Catch::Approx(c.llama_4_scaling_beta));
+    CHECK(top.attention_scale == Catch::Approx(1.0 / std::sqrt(c.head_dim)));
+    CHECK(top.bos_id == -1);   // reference tokenizer emits no BOS
+    CHECK(top.eos_id == c.eos_id);
+    CHECK(top.pad_id == -1);
+    CHECK(top.readout_token_id == c.readout_token_id);
+    CHECK(top.state_end_token_id == c.state_end_token_id);
+    CHECK(top.vram.min_bytes > 0);
+    CHECK(top.vram.context_tokens > 0);
+
+    CHECK(fs::exists(tmp / "pinned" / "tokenizer_vocab.arrow"));
+    CHECK(fs::exists(tmp / "pinned" / "tokenizer_merges.arrow"));
+    CHECK(fs::exists(tmp / "pinned" / "global.arrow"));
+    CHECK(fs::exists(tmp / "pinned" / "layer_0.arrow"));
+    CHECK(fs::exists(tmp / "pinned" / "layer_0_nvfp4.arrow"));
+    CHECK(fs::exists(tmp / "pinned" / "layer_1_nvfp4.arrow"));
+
+    // Edges + final norm stay raw BF16.
+    const auto rnames = synthtest::TensorNamesIn(tmp / "pinned" / "global.arrow");
+    CHECK(Contains(rnames, "model.embed_tokens.weight"));
+    CHECK(Contains(rnames, "lm_head.weight"));
+    CHECK(Contains(rnames, "model.norm.weight"));
+
+    // Seven projections per layer, no residual plane yet.
+    for (int l = 0; l < c.num_layers; ++l) {
+        const auto names = DenseNamesIn(
+            tmp / "pinned" / ("layer_" + std::to_string(l) + "_nvfp4.arrow"));
+        CHECK(names.size() == 7);
+        for (const char *t : {"self_attn.q_proj.weight", "self_attn.k_proj.weight",
+                              "self_attn.v_proj.weight", "self_attn.o_proj.weight",
+                              "mlp.gate_proj.weight", "mlp.up_proj.weight",
+                              "mlp.down_proj.weight"}) {
+            const std::string base =
+                "model.layers." + std::to_string(l) + "." + t;
+            CHECK(Contains(names, base));
+            CHECK_FALSE(Contains(names, base + ".res"));
+        }
+        const auto ln = synthtest::TensorNamesIn(
+            tmp / "pinned" / ("layer_" + std::to_string(l) + ".arrow"));
+        CHECK(Contains(ln, "model.layers." + std::to_string(l) +
+                               ".input_layernorm.weight"));
+        CHECK(Contains(ln, "model.layers." + std::to_string(l) +
+                               ".post_attention_layernorm.weight"));
+    }
+
+    // The index embeds the decision config and template text.
+    const std::string index = ReadText(tmp / "model.index.json");
+    CHECK(index.find("\"model\": \"Nemotron-3.5-Decision-8B\"") !=
+          std::string::npos);
+    CHECK(index.find("\"readout_token_id\": 100") != std::string::npos);
+    CHECK(index.find("\"labels\"") != std::string::npos);
+    CHECK(index.find("decision_template") != std::string::npos);
+    CHECK(index.find("SPECIAL_100") != std::string::npos);
+
+    // NVFP4 reconstruction is in the expected 4-bit range for every projection.
+    const auto tensors = ndtest::BuildSyntheticNemotronDecisionModel();
+    auto batch = lsxcommon::ReadRecordBatchFromFile(
+        tmp / "pinned" / "layer_0_nvfp4.arrow");
+    REQUIRE(batch.ok());
+    auto recs = lsxcommon::DenseNvfp4Schema::UnpackBatch(*batch);
+    REQUIRE(recs.ok());
+    for (const auto &r : *recs) {
+        const auto src = SourceBf16(tensors, r.name);
+        REQUIRE(!src.empty());
+        const auto dq = DecodeRecord(r);
+        REQUIRE(dq.size() == src.size());
+        const float err = RelL2(dq, src);
+        INFO(r.name << " relL2=" << err);
+        CHECK(err > 0.0f);
+        CHECK(err < 0.30f);
+    }
+
+    fs::remove_all(tmp);
+}
+
+TEST_CASE("nemotron decision converter rejects an unclassified tensor",
+          "[nemotron][convert]")
+{
+    namespace fs = std::filesystem;
+    auto tmp = fs::temp_directory_path() / "nemotron_decision_conv_bad";
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+    auto tensors = ndtest::BuildSyntheticNemotronDecisionModel();
+    tensors.push_back({"model.layers.0.self_attn.rotary_emb.inv_freq", "BF16",
+                       {8}, ndtest::MakeBf16(8)});
+    ndtest::WriteSafetensors(tmp, "model.safetensors", tensors);
+    ndtest::WriteConfig(tmp);
+    {
+        std::ofstream d(tmp / "decision.json");
+        d << ndtest::DecisionJsonText(true);
+    }
+    {
+        std::ofstream t(tmp / "decision_template.jinja");
+        t << ndtest::kDecisionTemplateText;
+    }
+    fs::copy_file(TOKENIZER_TEST_DATA_DIR "/synthetic_nemotron_decision_tok.json",
+                  tmp / "tokenizer.json");
+    auto st = ConvertNemotronDecisionModel(tmp.string(), tmp.string());
+    CHECK_FALSE(st.ok());
+    CHECK(st.ToString().find("unclassified") != std::string::npos);
+    fs::remove_all(tmp);
+}
+
+TEST_CASE("nemotron decision converter refuses non-nvfp4 profiles",
+          "[nemotron][convert]")
+{
+    namespace fs = std::filesystem;
+    auto tmp = fs::temp_directory_path() / "nemotron_decision_conv_profile";
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+    ndtest::WriteCheckpoint(tmp, TOKENIZER_TEST_DATA_DIR
+                                     "/synthetic_nemotron_decision_tok.json");
+    auto st = ConvertNemotronDecisionModel(tmp.string(), tmp.string(),
+                                           lsxcommon::CodecProfile::kBf16);
+    CHECK_FALSE(st.ok());
+    fs::remove_all(tmp);
+}

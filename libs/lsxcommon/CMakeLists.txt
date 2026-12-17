@@ -54,6 +54,11 @@ add_library(lsxcommon STATIC
     src/cosmos_dense_convert.cpp
     src/cosmos_dense_load.cpp
     src/cosmos_dense_model.cpp
+    src/nemotron_dense_convert.cpp
+    src/dec_selfcheck.cpp
+    src/nemotron_dense_decision.cpp
+    src/nemotron_dense_load.cpp
+    src/nemotron_dense_model.cpp
     src/dory_dense_convert.cpp
     src/dory_dense_load.cpp
     src/dory_dense_model.cpp
@@ -1004,6 +1009,31 @@ target_link_libraries(lsxcommon_dory_cu
     lsx_dep_includes
 )
 
+# Nemotron-3.5-Decision-8B runtime (dense, bidirectional decision scorer).
+# Family-local RMSNorm (reference rounding), YaRN RoPE + llama_4 scale,
+# bidirectional masked GQA attention and SwiGLU; neutral NVFP4 GEMV/GEMM.
+add_library(lsxcommon_nemotron_decision_cu OBJECT
+    src/nemotron_dense_inference.cu
+)
+set_target_properties(lsxcommon_nemotron_decision_cu PROPERTIES
+    CUDA_ARCHITECTURES OFF
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON
+)
+target_compile_options(lsxcommon_nemotron_decision_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:${LSX_CUDA_GENCODE_FLAGS}>)
+target_compile_options(lsxcommon_nemotron_decision_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<PLATFORM_ID:Windows>>:-Xcompiler=/utf-8>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${LSX_NVCC_RES_USAGE}>>:-res-usage>
+)
+target_include_directories(lsxcommon_nemotron_decision_cu PRIVATE ${LSXCOMMON_CU_INCLUDES})
+target_compile_definitions(lsxcommon_nemotron_decision_cu PRIVATE ${LSXCOMMON_CU_DEFS})
+target_link_libraries(lsxcommon_nemotron_decision_cu
+    "${CUDA_CUDART_LIBRARY}"
+    lsx_dep_includes
+)
+
 # phi-4 dense runtime: family-local RoPE + causal GQA attention,
 # shared lsx_kernels_*.cuh primitives, neutral NVFP4 GEMM. No -fmad=false is
 # required (all shared arithmetic uses explicit *_rn intrinsics).
@@ -1106,6 +1136,7 @@ target_link_libraries(lsxcommon PUBLIC lsxcommon_cu lsxcommon_glm_cu
     lsxcommon_dense_cu
     lsxcommon_granite_cu
     lsxcommon_phi_cu
+    lsxcommon_nemotron_decision_cu
     lsxcommon_dory_cu
     lsxcommon_alice_cu
     lsxcommon_kimi_k3_cu

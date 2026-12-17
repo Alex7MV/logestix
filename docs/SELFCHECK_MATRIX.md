@@ -628,6 +628,19 @@ from the source,
 never from the engine. Verification record:
 `docs/open-tasks/2026-10-26-kimi-audit-verification.md`.
 
+## Decision models — DECSelfCheck
+
+A decision model (`dec` stage in its manifest) scores options in one
+bidirectional read and returns no generated tokens, so the generative
+SelfCheck/FSI/CODE/DET/MCP surface does not apply. Its gate is **DECSelfCheck**:
+three bit-identical runs per case (`logits_hash`), expected verdict, confidence
+threshold, forbidden-option bound, option-order swap, question-order rotation
+and shared-layout invariance — all at `FastMathMode::kOff`.
+
+| model (passport) | DECSelfCheck | evidence |
+|---|---|---|
+| nemotron-3.5-decision-8b | **PASS 3/3** (x3 bit-identical each) | DEC-TEST-01 `true` p=0.9969 hash `86a2879a6da84153`; DEC-TEST-02 level 1 (P(2)=0.00037) hash `a3af975863f8ef88`; DEC-TEST-03 `native_edge_c20_engine` conf=0.9959 hash `910104efee3c1537`, option-swap/rotation/own-vs-shared layouts all pass; NVFP4 6 343 418 525 B, 71 planes, mask 34, `--verify` clean |
+
 ## Reproduce
 
 ```bash

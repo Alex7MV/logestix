@@ -1352,7 +1352,7 @@ TEST_CASE("ctest labels guard: GPU targets declare RESOURCE_LOCK",
 
     static const std::set<std::string> kGpuLabels = {
         "convert", "load", "model", "kernels",
-        "selfcheck", "fsi", "code", "det", "perf"};
+        "selfcheck", "fsi", "code", "det", "mcp", "dec", "perf"};
     // Every label a model target can carry in the generated fragment is covered
     // by kGpuLabels except `fast`; the hand-written file also uses `inference`
     // and `perf` directly.
