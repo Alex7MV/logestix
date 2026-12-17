@@ -261,7 +261,7 @@ gpu::InferenceResult GemmaBaseModel::Infer(const ModelRequest &req)
 // GemmaBaseModel::Unload — canonical ModelBase template method
 // (TeardownWeights override above); no per-model override.
 
-gpu::InferenceResult GemmaBaseModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult GemmaBaseModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // Gemma semantics expressed through the unified harness options:
     // chat framing + leading <bos>, forced >= 8 generated tokens, and a

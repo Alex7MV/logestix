@@ -110,7 +110,7 @@ gpu::InferenceResult HyMemoryModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult HyMemoryModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult HyMemoryModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // Chat model with a no-think generation prefix: frame the raw control
     // prompt with the checkpoint's own template and accept "Paris" within a

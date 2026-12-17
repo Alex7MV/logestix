@@ -171,7 +171,7 @@ gpu::InferenceResult Granite42_30BModel::Infer(const ModelRequest &req)
     });
 }
 
-gpu::InferenceResult Granite42_30BModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult Granite42_30BModel::SelfCheckGenerative(const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);
 }

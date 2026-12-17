@@ -120,7 +120,7 @@ gpu::InferenceResult ErgoModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult ErgoModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult ErgoModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // Chat model: the raw control prompt is framed by the checkpoint's own
     // template, and Ergo always reasons, so "Paris" shows up a few tokens into

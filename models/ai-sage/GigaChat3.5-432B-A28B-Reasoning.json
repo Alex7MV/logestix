@@ -4,6 +4,7 @@
   "family": "gigachat",
   "variant": null,
   "model_class": "GigaChat35Model",
+  "verification_class": "generative_llm",
   "model_header": "../include/lsxcommon/gigachat_moe_model.h",
   "passport": "libs/lsxcommon/src/gigachat_moe_constants.h",
   "namespace": "lsxcommon::gigachat::frozen",

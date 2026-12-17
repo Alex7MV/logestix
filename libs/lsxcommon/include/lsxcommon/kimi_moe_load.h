@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 #include "lsxcommon/schema.h"
 #include "lsxcommon/expert_store.h"
@@ -294,3 +295,10 @@ cudaError_t RunKimiMlaAttention(cudaStream_t stream, int turn, int layer,
 
 } // namespace kimi
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::kimi {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::kimi

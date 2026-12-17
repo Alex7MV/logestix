@@ -124,7 +124,7 @@ gpu::InferenceResult FlintMoeModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult FlintMoeModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult FlintMoeModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // Chat model that decides on its own whether to reason: frame the raw
     // control prompt with the checkpoint's template and accept "Paris" within a

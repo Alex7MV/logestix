@@ -174,7 +174,7 @@ public:
                                         : sequence[idx];
         return r;
     }
-    lsxcommon::gpu::InferenceResult SelfCheck(
+    lsxcommon::gpu::InferenceResult SelfCheckGenerative(
         const lsxcommon::ModelRequest &) override
     {
         throw std::runtime_error("DET must not call SelfCheck");

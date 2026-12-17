@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen Feynman-0-Flash geometry (compile-time passport).
 //
@@ -112,3 +113,10 @@ inline constexpr bool IsMoeLayer(int l)
 } // namespace frozen
 } // namespace glm_moe_feynman
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::glm_moe_feynman::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::glm_moe_feynman::frozen

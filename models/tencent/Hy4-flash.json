@@ -4,6 +4,7 @@
   "family": "hy",
   "variant": "flash",
   "model_class": "Hy4FlashModel",
+  "verification_class": "generative_llm",
   "model_header": "hy_moe_flash_model.h",
   "passport": "libs/lsxcommon/src/hy_moe_flash_constants.h",
   "namespace": "lsxcommon::hy4",

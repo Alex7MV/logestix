@@ -170,7 +170,7 @@ gpu::InferenceResult KimiK31ProModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult KimiK31ProModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult KimiK31ProModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // Chat model: the control prompt is XTML-framed (the family's wire), and
     // the answer sits inside the thinking channel, so the window covers the

@@ -161,7 +161,7 @@ TEST_CASE("MiniMax SelfCheck runs the framed Paris probe", "[minimax][model]")
     REQUIRE(model->Load());
     lsxcommon::ModelRequest req;
     req.max_gen_tokens = 16;
-    const auto r = model->SelfCheck(req);
+    const auto r = model->SelfCheckGenerative(req);
     // Random synthetic weights cannot answer "Paris"; what this pins is that
     // the probe is framed, runs and publishes a verdict.
     INFO(r.error_msg);

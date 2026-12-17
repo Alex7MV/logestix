@@ -95,7 +95,7 @@ struct CountingModel : lsxcommon::IModel {
     {
         return {};
     }
-    lsxcommon::gpu::InferenceResult SelfCheck(
+    lsxcommon::gpu::InferenceResult SelfCheckGenerative(
         const lsxcommon::ModelRequest &) override
     {
         return {};

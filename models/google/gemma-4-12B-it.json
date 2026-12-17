@@ -4,6 +4,7 @@
   "family": "gemma",
   "variant": "12b",
   "model_class": "Gemma4_12BDenseModel",
+  "verification_class": "generative_llm",
   "model_header": "gemma_dense_12b_model.h",
   "passport": "libs/lsxcommon/include/lsxcommon/gemma_dense_12b_constants.h",
   "namespace": "lsxcommon::gemma_dense_12b::frozen",

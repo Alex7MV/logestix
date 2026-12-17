@@ -22,7 +22,7 @@ public:
 
     bool Load() override;
     gpu::InferenceResult Infer(const ModelRequest &req) override;
-    gpu::InferenceResult SelfCheck(const ModelRequest &req) override;
+    gpu::InferenceResult SelfCheckGenerative(const ModelRequest &req) override;
 
     const std::string &Type() const override { return type_; }
     void SetType(std::string t) { type_ = std::move(t); }

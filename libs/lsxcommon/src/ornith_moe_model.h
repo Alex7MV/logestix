@@ -29,7 +29,7 @@ public:
     }
 
     bool Load() override;
-    gpu::InferenceResult SelfCheck(const ModelRequest &req) override;
+    gpu::InferenceResult SelfCheckGenerative(const ModelRequest &req) override;
 
     // Tool/function-calling bridge (step 4b): Ornith is a Qwen3.5-MoE fine-tune
     // and uses the shared Qwen ChatML/XML codec (qwen_tool_format.h).
@@ -74,7 +74,7 @@ public:
     // its own ChatML template and a prefilled empty think block so the answer
     // is produced directly (Model Ingestion Protocol step 8; recorded as a
     // per-model framing deviation).
-    gpu::InferenceResult SelfCheck(const ModelRequest &req) override;
+    gpu::InferenceResult SelfCheckGenerative(const ModelRequest &req) override;
 
     // Own chat framing: ChatML single turn + prefilled `<think>...</think>`
     // (enable_thinking=false semantics of the checkpoint's chat template).

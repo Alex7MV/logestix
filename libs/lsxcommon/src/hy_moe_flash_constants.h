@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 #include <cstdint>
 
@@ -196,3 +197,10 @@ static_assert(MoeLayerCount() == 41, "41 MoE layers");
 
 } // namespace hy4
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::hy4 {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::hy4

@@ -181,7 +181,7 @@ gpu::InferenceResult GraniteSwitchDenseModel::Infer(const ModelRequest &req)
     });
 }
 
-gpu::InferenceResult GraniteSwitchDenseModel::SelfCheck(
+gpu::InferenceResult GraniteSwitchDenseModel::SelfCheckGenerative(
     const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);

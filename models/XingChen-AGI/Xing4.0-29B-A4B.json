@@ -4,6 +4,7 @@
   "family": "xing",
   "variant": null,
   "model_class": "XingMoeModel",
+  "verification_class": "generative_llm",
   "model_header": "xing_moe_model.h",
   "passport": "libs/lsxcommon/src/xing_moe_constants.h",
   "namespace": "lsxcommon::xing::frozen",

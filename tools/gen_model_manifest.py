@@ -104,9 +104,38 @@ PARITY_KINDS = ("fsi", "code", "det", "mcp", "dec")
 # compares two languages.
 CODEC_NAMES = ("f32", "f16", "bf16", "nvfp4", "fp8", "int8", "int4")
 
+# Verification classes (Model Ingestion Protocol). The manifest field
+# `verification_class` is required and must agree with the declared gates:
+#   generative_llm   -> selfcheck, fsi, code, det, mcp (no dec)
+#   decision_scorer  -> dec (no generative gates)
+# multimodal_vlm and embedding_reranker are reserved enum values: accepted by the
+# schema so future families can land without a schema migration, with no model
+# stubs in code. They have no required gate set yet.
+VERIFICATION_CLASSES = ("generative_llm", "decision_scorer", "multimodal_vlm",
+                        "embedding_reranker")
+GENERATIVE_GATES = ("selfcheck", "fsi", "code", "det", "mcp")
+VERIFICATION_REQUIRED_STAGES = {
+    "generative_llm": GENERATIVE_GATES,
+    "decision_scorer": ("dec",),
+    "multimodal_vlm": (),
+    "embedding_reranker": (),
+}
+VERIFICATION_FORBIDDEN_STAGES = {
+    "generative_llm": ("dec",),
+    "decision_scorer": GENERATIVE_GATES,
+    "multimodal_vlm": (),
+    "embedding_reranker": (),
+}
+
 # Gates a profile records measurements for. Same five stages the lifecycle
 # defines; `selfcheck` is Paris, the rest are the parity gates.
 PROFILE_GATES = ("selfcheck", "fsi", "code", "det", "mcp", "dec")
+VERIFICATION_PROFILE_GATES = {
+    "generative_llm": set(GENERATIVE_GATES),
+    "decision_scorer": {"dec"},
+    "multimodal_vlm": set(PROFILE_GATES),
+    "embedding_reranker": set(PROFILE_GATES),
+}
 PROFILE_STATUS = ("built", "not-built")
 GATE_RESULTS = ("pass", "fail", "debt")
 
@@ -127,6 +156,7 @@ PERF_BINARY = "test_perf_baseline"
 # `false`, which is precisely the silent-rebaseline class that docs/OPEN_TASKS.md
 # G5 records. This tuple was declared but never consulted until 2026-11-07.
 MODEL_FIELDS = ("model_type", "display_name", "family", "variant", "model_class",
+                "verification_class",
                 "model_header", "passport", "namespace", "format_tag",
                 "forge_flag", "tokenizer_kind", "vault", "lifecycle_tu",
                 "stages", "golden_debt", "target_overrides", "perf", "aliases",
@@ -160,7 +190,8 @@ MODEL_FIELDS = ("model_type", "display_name", "family", "variant", "model_class"
 # (the manifest key is the user-facing name, the attribute predates the manifest).
 # test_manifest_sync is what catches a field added to the C++ RowKey and not here,
 # or the reverse.
-ROW_FIELDS = ("model_type", "family", "variant", "model_class", "model_header",
+ROW_FIELDS = ("model_type", "family", "variant", "model_class",
+              "verification_class", "model_header",
               "passport", "namespace", "format_tag",
               # Where the model LIVES, in the store's own spelling. The store is
               # org-nested (`<root>/<org>/<model>/<profile>`), so a row that
@@ -214,6 +245,7 @@ class Manifest:
     family: str
     variant: str
     model_class: str
+    verification_class: str
     model_header: str
     passport: str
     ns: str
@@ -376,6 +408,7 @@ def row_values(m) -> dict:
         "family": m.family,
         "variant": m.variant,
         "model_class": m.model_class,
+        "verification_class": m.verification_class,
         "model_header": m.model_header,
         "passport": m.passport,
         "namespace": m.ns,
@@ -439,6 +472,12 @@ def load_one(path: Path) -> Manifest:
 
     vault = _req(doc, "vault", path.name, dict)
     model_type = _req(doc, "model_type", path.name, str)
+    verification_class = _req(doc, "verification_class", path.name, str)
+    if verification_class not in VERIFICATION_CLASSES:
+        raise ManifestError(
+            path.name, "verification_class",
+            f"unknown verification_class {verification_class!r}; known: "
+            f"{list(VERIFICATION_CLASSES)}")
 
     expected_env = "LSX_TEST_" + re.sub(r"[.\-]", "_", model_type).upper() + "_ROOT"
     profiles, preferred_profile = parse_profiles(doc, path.name)
@@ -463,6 +502,7 @@ def load_one(path: Path) -> Manifest:
         family=_req(doc, "family", path.name, str),
         variant=doc.get("variant"),
         model_class=_req(doc, "model_class", path.name, str),
+        verification_class=verification_class,
         model_header=_req(doc, "model_header", path.name, str),
         passport=_req(doc, "passport", path.name, str),
         ns=_req(doc, "namespace", path.name, str),
@@ -756,7 +796,21 @@ def validate(manifests, root: Path, partial: bool = False,
             add(m, "vault", path_err)
 
         # rule 1b: a host-placement hash needs a target that can check it
+        vclass = m.verification_class
+        allowed_profile_gates = VERIFICATION_PROFILE_GATES.get(
+            vclass, set(PROFILE_GATES))
         for pname, body in (m.profiles or {}).items():
+            for gate in (body.get("gates") or {}):
+                if gate not in allowed_profile_gates:
+                    add(m, f"profiles.{pname}.gates.{gate}",
+                        f"gate '{gate}' is not declared by verification_class "
+                        f"{vclass} (allowed: "
+                        f"{', '.join(sorted(allowed_profile_gates))})")
+            if (vclass == "decision_scorer" and body.get("status") == "built"
+                    and "dec" not in (body.get("gates") or {})):
+                add(m, f"profiles.{pname}.gates",
+                    "verification_class decision_scorer requires a 'dec' gate "
+                    "measurement in every built profile")
             sc = ((body.get("gates") or {}).get("selfcheck")) or {}
             if not sc.get("logits_hash_hybrid"):
                 continue
@@ -768,13 +822,25 @@ def validate(manifests, root: Path, partial: bool = False,
                     "reproduce it; declare one in stages.selfcheck or drop the "
                     "hash")
 
-        # rule 2: every stage is covered or its absence is declared.
-        # A decision model (rows that declare a `dec` target) has no generative
-        # surface: DECSelfCheck replaces selfcheck/fsi/code/det/mcp.
-        decision_row = bool(m.stages.get("dec"))
+        # rule 2: the verification class owns its gate set. No model-name
+        # heuristic: generative_llm requires selfcheck/fsi/code/det/mcp and
+        # forbids dec; decision_scorer requires dec and forbids the generative
+        # gates. Every other lifecycle stage is covered or its absence is debt.
+        required = VERIFICATION_REQUIRED_STAGES.get(vclass, ())
+        forbidden = VERIFICATION_FORBIDDEN_STAGES.get(vclass, ())
+        for stage in required:
+            if not m.stages.get(stage):
+                add(m, f"stages.{stage}",
+                    f"verification_class {vclass} requires gate stage "
+                    f"'{stage}'")
+        for stage in forbidden:
+            if m.stages.get(stage):
+                add(m, f"stages.{stage}",
+                    f"stage '{stage}' is not valid for verification_class "
+                    f"{vclass} (required: {', '.join(required) or 'none'})")
+        class_owned = set(required) | set(forbidden)
         for stage in STAGES:
-            if decision_row and stage in (
-                    "selfcheck", "fsi", "code", "det", "mcp"):
+            if stage in class_owned:
                 continue
             names = m.stages.get(stage, [])
             if (not names and stage not in m.golden_debt
@@ -783,7 +849,8 @@ def validate(manifests, root: Path, partial: bool = False,
                     f"gap without debt: stage '{stage}' is empty and no "
                     f"golden_debt.{stage} reason is declared")
 
-        # rule 4: the passport exists and declares the owning namespace
+        # rule 4: the passport exists, declares the owning namespace and
+        # carries the same verification class as the manifest.
         passport = root / m.passport
         if not passport.is_file():
             add(m, "passport", f"passport not found: {m.passport}")
@@ -800,6 +867,25 @@ def validate(manifests, root: Path, partial: bool = False,
                 add(m, "namespace",
                     f"passport {m.passport} declares neither 'namespace {last}' "
                     f"nor 'class {last}'")
+            enum_name = {
+                "generative_llm": "kGenerativeLlm",
+                "decision_scorer": "kDecisionScorer",
+                "multimodal_vlm": "kMultimodalVlm",
+                "embedding_reranker": "kEmbeddingReranker",
+            }.get(m.verification_class)
+            if enum_name is not None:
+                if "kVerificationKind" not in text:
+                    add(m, "verification_class",
+                        f"passport {m.passport} does not declare "
+                        f"kVerificationKind (manifest verification_class "
+                        f"{m.verification_class})")
+                elif not re.search(
+                        r"kVerificationKind\s*=\s*[\w:]*::" +
+                        re.escape(enum_name) + r"\b", text):
+                    add(m, "verification_class",
+                        f"passport {m.passport} declares a kVerificationKind "
+                        f"that differs from verification_class "
+                        f"{m.verification_class} ({enum_name})")
 
         # rule 5: the model class exists and its kType resolves to this
         # model_type. Two legitimate spellings: a literal, or an assignment from
@@ -1326,6 +1412,7 @@ _NON_MODEL_TESTS = frozenset({
     "test_lsxcudaq_backend",
     "test_model_factory", "test_model_independence_guard", "test_model_integrity", "test_model_runtime",
     "test_model_suite_guard", "test_mosaic_frontend_route", "test_mosaic_network", "test_nvfp4_pack",
+    "test_unified_selfcheck",
     "test_nvfp4_scale", "test_parity_selfcheck_naming_guard", "test_path_registry", "test_perf_baseline",
     "test_perf_baseline_logic", "test_perf_knobs_apply", "test_pread_pool", "test_cpu_thread_pool", "test_cpu_moe_hybrid_threads", "test_cpu_moe_gemv", "test_cpu_moe_expert", "test_cpu_moe_hybrid_split", "test_cpu_moe_hybrid_seam", "test_host_moe_parity",
     "test_cpu_moe_gigachat_adapter", "test_prompt_bridge",
@@ -1400,9 +1487,10 @@ def emit_header(manifests) -> str:
     rows = []
     for m in models:
         rows.append(
-            "    {%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s, %s, %d, %s, %s, %s, %s, %s},"
+            "    {%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s, %s, %d, %s, %s, %s, %s, %s},"
             % (cstr(m.model_type), cstr(m.family), cstr(m.variant),
-               cstr(m.model_class), cstr(m.model_header), cstr(m.passport),
+               cstr(m.model_class), cstr(m.verification_class),
+               cstr(m.model_header), cstr(m.passport),
                cstr(m.ns), cstr(m.format_tag), cstr(m.vault_org),
                cstr(m.vault_dir), cstr(m.vault_profile),
                cstr(m.vault_env), m.tokenizer_kind,
@@ -1443,7 +1531,11 @@ def emit_header(manifests) -> str:
 namespace lsxmanifest {{
 struct ModelRow {{
     const char *model_type; const char *family; const char *variant;
-    const char *model_class; const char *model_header; const char *passport;
+    const char *model_class;
+    // Verification class (manifest `verification_class`): generative_llm,
+    // decision_scorer, or one of the reserved future classes.
+    const char *verification_class;
+    const char *model_header; const char *passport;
     const char *ns; const char *format_tag;
     // The store's own spelling: the checkpoint is
     // <source root>/<vault_org>/<vault_dir> and the artifact is
@@ -1748,7 +1840,8 @@ def emit_model_section(m, baseline) -> str:
         # The passport IS the geometry source (constexpr under static_assert),
         # so the line says so rather than leaving a reader to wonder whether the
         # numbers were omitted by accident.
-        f"- class `{m.model_class}`, namespace `{m.ns}`",
+        f"- class `{m.model_class}`/`{m.verification_class}`, "
+        f"namespace `{m.ns}`",
         f"- geometry: `{m.passport}` (frozen constants, static_assert-checked)",
     ]
     if m.format_tag or m.forge_flag:
@@ -1859,6 +1952,114 @@ def check_matrix(manifests, root):
     return [f"docs/SELFCHECK_MATRIX.md: row {name!r} has no manifest row"
             for name in rows
             if name not in known and name not in ("model (passport)",)]
+
+
+SELFCHECK_MATRIX_BEGIN = "<!-- BEGIN GENERATED verification-summary -->"
+SELFCHECK_MATRIX_END = "<!-- END GENERATED verification-summary -->"
+
+
+def _profile_gate_result(m, gate):
+    """The measured result for `gate`, preferred profile first."""
+    pref = (m.profiles or {}).get(m.vault_profile) or {}
+    g = (pref.get("gates") or {}).get(gate)
+    if isinstance(g, dict):
+        return g.get("result", "")
+    for name in sorted(m.profiles or {}):
+        body = m.profiles[name] or {}
+        g = (body.get("gates") or {}).get(gate)
+        if isinstance(g, dict):
+            return g.get("result", "")
+    return ""
+
+
+def _gate_cell(m, gate):
+    if gate in m.stages and m.stages.get(gate):
+        if gate in m.golden_debt:
+            return "debt"
+        return _profile_gate_result(m, gate) or "declared"
+    if gate in m.golden_debt:
+        return "debt"
+    return "—"
+
+
+def render_selfcheck_summary(manifests):
+    """The generated verification-class column + one-row-per-model summary."""
+    ordered = sorted(manifests, key=lambda m: m.model_type)
+    counts = {c: 0 for c in VERIFICATION_CLASSES}
+    for m in ordered:
+        counts[m.verification_class] = counts.get(m.verification_class, 0) + 1
+    gates = ("selfcheck", "fsi", "code", "det", "mcp", "dec")
+    lines = [
+        "## Verification classes — generated summary",
+        "",
+        "<!-- generated by tools/gen_model_manifest.py from models/<org>/<model>.json;",
+        "     do not edit. `--check --strict` fails on drift; regenerate with",
+        "     `python3 tools/gen_model_manifest.py --matrix docs/SELFCHECK_MATRIX.md --root .`. -->",
+        "",
+        f"{len(ordered)} models: " + ", ".join(
+            f"{counts.get(c, 0)} {c}" for c in VERIFICATION_CLASSES
+            if counts.get(c, 0)) + ".",
+        "",
+        "| verification_class | required gates | models |",
+        "|---|---|---|",
+    ]
+    for c in VERIFICATION_CLASSES:
+        if not counts.get(c, 0):
+            continue
+        req = VERIFICATION_REQUIRED_STAGES.get(c, ())
+        lines.append(f"| {c} | {', '.join(req) if req else '—'} | {counts[c]} |")
+    lines += [
+        "",
+        "| model | verification_class | SelfCheck | FSI | CODE | DET | MCP | DEC | preferred profile gates |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for m in ordered:
+        cells = [m.model_type, m.verification_class] + [
+            _gate_cell(m, g) for g in gates]
+        prof = (m.profiles or {}).get(m.vault_profile) or {}
+        pg = prof.get("gates") or {}
+        pg_text = ", ".join(
+            f"{g}={pg[g].get('result', '')}" for g in gates if g in pg) or "—"
+        lines.append("| " + " | ".join(cells + [pg_text]) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def render_selfcheck_matrix(existing, manifests):
+    """Replace (or insert) the generated verification-summary block.""" 
+    block = (SELFCHECK_MATRIX_BEGIN + "\n" +
+             render_selfcheck_summary(manifests) + SELFCHECK_MATRIX_END + "\n")
+    if SELFCHECK_MATRIX_BEGIN in existing and SELFCHECK_MATRIX_END in existing:
+        before, rest = existing.split(SELFCHECK_MATRIX_BEGIN, 1)
+        _, after = rest.split(SELFCHECK_MATRIX_END, 1)
+        return before + block + after
+    marker = "## What the five gates mean"
+    if marker in existing:
+        head, tail = existing.split(marker, 1)
+        return head + block + "\n" + marker + tail
+    if existing and not existing.endswith("\n"):
+        existing += "\n"
+    return existing + ("\n" if existing else "") + block
+
+
+def check_selfcheck_matrix(root, manifests):
+    """The committed matrix must carry the current generated summary block."""
+    path = root / "docs" / "SELFCHECK_MATRIX.md"
+    if not path.is_file():
+        return ["docs/SELFCHECK_MATRIX.md: file missing"]
+    text = path.read_text()
+    if SELFCHECK_MATRIX_BEGIN not in text or SELFCHECK_MATRIX_END not in text:
+        return [
+            "docs/SELFCHECK_MATRIX.md: generated verification summary block "
+            "missing - regenerate with --matrix docs/SELFCHECK_MATRIX.md"]
+    want = (SELFCHECK_MATRIX_BEGIN + "\n" +
+            render_selfcheck_summary(manifests) + SELFCHECK_MATRIX_END)
+    start = text.index(SELFCHECK_MATRIX_BEGIN)
+    end = text.index(SELFCHECK_MATRIX_END, start) + len(SELFCHECK_MATRIX_END)
+    if text[start:end] != want:
+        return [
+            "docs/SELFCHECK_MATRIX.md: generated verification summary is "
+            "stale - regenerate with --matrix docs/SELFCHECK_MATRIX.md"]
+    return []
 
 
 def load_manifests(root: Path, partial=False):
@@ -1980,14 +2181,65 @@ def self_test(root: Path):
 
     add("ktype_mismatch", ktype_mismatch, "model_class not found in src")
 
+    # ── verification_class: required field, class enum, gate agreement ───
+    def missing_verification_class(d):
+        d.pop("verification_class", None)
+
+    add("missing_verification_class", missing_verification_class,
+        "required field missing")
+
+    def unknown_verification_class(d):
+        d["verification_class"] = "not_a_class"
+
+    add("unknown_verification_class", unknown_verification_class,
+        "unknown verification_class")
+
+    def generative_missing_gate(d):
+        d["stages"]["fsi"] = []
+        d.get("golden_debt", {}).pop("fsi", None)
+
+    add("generative_missing_gate", generative_missing_gate,
+        "requires gate stage 'fsi'")
+
+    def generative_declares_dec(d):
+        d["stages"]["dec"] = ["test_flint_moe_det_selfcheck"]
+
+    add("generative_declares_dec", generative_declares_dec,
+        "not valid for verification_class generative_llm")
+
+    def decision_missing_dec(d):
+        d["stages"].pop("dec", None)
+
+    add("decision_missing_dec", decision_missing_dec,
+        "requires gate stage 'dec'", base="decision")
+
+    def decision_declares_generative(d):
+        d["stages"]["selfcheck"] = ["test_nemotron_dense_dec_selfcheck"]
+
+    add("decision_declares_generative", decision_declares_generative,
+        "not valid for verification_class decision_scorer", base="decision")
+
+    def generative_dec_profile_gate(d):
+        d["profiles"]["nvfp4"]["gates"]["dec"] = {
+            "result": "pass", "date": "2026-12-17"}
+
+    add("generative_dec_profile_gate", generative_dec_profile_gate,
+        "not declared by verification_class generative_llm", base="phi4")
+
+    def verification_class_passport_mismatch(d):
+        d["verification_class"] = "decision_scorer"
+
+    add("verification_class_passport_mismatch",
+        verification_class_passport_mismatch,
+        "declares a kVerificationKind that differs", base="flint")
+
     def orphan_target(d):
         d["stages"]["model"].append("test_does_not_exist")
 
     add("orphan_target", orphan_target, "no source for target")
 
     def undeclared_gap(d):
-        d["stages"]["fsi"] = []
-        d.get("golden_debt", {}).pop("fsi", None)
+        d["stages"]["model"] = []
 
     add("undeclared_gap", undeclared_gap, "gap without debt")
 
@@ -2183,10 +2435,25 @@ def self_test(root: Path):
         print("error: self-test needs models/microsoft/phi-4.json (a BUILT "
               "profile) to prove the artifact rules", file=sys.stderr)
         return 2
-    bases = {"flint": base, "phi4": json.loads(phi4_path.read_text())}
+    decision_path = root / "models" / "nvidia" / \
+        "NVIDIA-Nemotron-3.5-Decision-8B-BF16.json"
+    if not decision_path.is_file():
+        print("error: self-test needs the decision manifest to prove the "
+              "decision_scorer rules", file=sys.stderr)
+        return 2
+    decision_base = json.loads(decision_path.read_text())
+    bases = {"flint": base, "phi4": json.loads(phi4_path.read_text()),
+             "decision": decision_base}
     errs, _warn = validate([load_one(phi4_path)], root, partial=True)
     if errs:
         print("error: the built-profile base does not validate:",
+              file=sys.stderr)
+        for e in errs:
+            print("  " + e, file=sys.stderr)
+        return 1
+    errs, _warn = validate([load_one(decision_path)], root, partial=True)
+    if errs:
+        print("error: the decision base does not validate:",
               file=sys.stderr)
         for e in errs:
             print("  " + e, file=sys.stderr)
@@ -3120,6 +3387,9 @@ def main(argv=None):
     ap.add_argument("--cmake")
     ap.add_argument("--registry")
     ap.add_argument("--docs")
+    ap.add_argument("--matrix", metavar="PATH",
+                    help="update the generated verification-class summary block "
+                         "in docs/SELFCHECK_MATRIX.md (or another path)")
     ap.add_argument("--check", action="store_true",
                     help="regenerate the committed docs and fail on drift")
     ap.add_argument("--strict", action="store_true",
@@ -3303,6 +3573,10 @@ def main(argv=None):
         write(args.registry, emit_registry(manifests))
     if args.docs:
         write(args.docs, emit_docs(manifests, perf_baseline(root)))
+    if args.matrix:
+        mpath = Path(args.matrix)
+        existing = mpath.read_text() if mpath.is_file() else "# SelfCheck matrix\n"
+        write(mpath, render_selfcheck_matrix(existing, manifests))
 
     if args.check:
         rc = 0
@@ -3325,6 +3599,11 @@ def main(argv=None):
                     got.splitlines(), want.splitlines(),
                     "committed", "generated", lineterm=""))[:40]:
                 print(line, file=sys.stderr)
+            rc = 1
+        matrix_errors = check_selfcheck_matrix(root, manifests)
+        for err in matrix_errors:
+            print("error: " + err, file=sys.stderr)
+        if matrix_errors:
             rc = 1
         return rc
 

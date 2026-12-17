@@ -4,6 +4,7 @@
   "family": "nemotron",
   "variant": null,
   "model_class": "NemotronNvfp4Model",
+  "verification_class": "generative_llm",
   "model_header": "nemotron_moe_nvfp4_model.h",
   "passport": "libs/lsxcommon/src/nemotron_moe_nvfp4_constants.h",
   "namespace": "lsxcommon::nemotron_nvfp4::frozen",

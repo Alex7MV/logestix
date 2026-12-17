@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -326,3 +327,10 @@ void free_glm_expert_index(GlmExpertDb &db);
 
 } // namespace glm
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::glm {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::glm

@@ -4,6 +4,7 @@
   "family": "mellum",
   "variant": null,
   "model_class": "MellumMoeModel",
+  "verification_class": "generative_llm",
   "model_header": "mellum_moe_model.h",
   "passport": "libs/lsxcommon/include/lsxcommon/mellum_moe_constants.h",
   "namespace": "lsxcommon::mellum::frozen",

@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // JetBrains/Mellum2-12B-A2.5B-Thinking frozen passport.
 //
@@ -176,3 +177,10 @@ static_assert(FullAttnTableMatchesPattern(),
 } // namespace frozen
 } // namespace mellum
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::mellum::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::mellum::frozen

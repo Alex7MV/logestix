@@ -4,6 +4,7 @@
   "family": "glm",
   "variant": null,
   "model_class": "GlmV5Model",
+  "verification_class": "generative_llm",
   "model_header": "glm_moe_model.h",
   "passport": "libs/lsxcommon/include/lsxcommon/glm_moe_load.h",
   "namespace": "lsxcommon::glm",

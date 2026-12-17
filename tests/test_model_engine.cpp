@@ -48,7 +48,7 @@ public:
         }
         return r;
     }
-    lsxcommon::gpu::InferenceResult SelfCheck(const lsxcommon::ModelRequest &req) override
+    lsxcommon::gpu::InferenceResult SelfCheckGenerative(const lsxcommon::ModelRequest &req) override
     {
         return Infer(req);
     }

@@ -197,7 +197,7 @@ gpu::InferenceResult MuseGlimmer30BModel::Infer(const ModelRequest &req)
     });
 }
 
-gpu::InferenceResult MuseGlimmer30BModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult MuseGlimmer30BModel::SelfCheckGenerative(const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);
 }

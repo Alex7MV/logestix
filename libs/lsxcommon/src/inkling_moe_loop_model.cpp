@@ -191,7 +191,7 @@ gpu::InferenceResult InklingMoeLoopModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult InklingMoeLoopModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult InklingMoeLoopModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // Measured from the source (see the selfcheck TU header): the framed prompt
     // emits the assistant/thinking markers first and reaches " Paris" at token

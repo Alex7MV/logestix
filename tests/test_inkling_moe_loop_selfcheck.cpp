@@ -223,7 +223,7 @@ TEST_CASE("inkling loop SelfCheck driver reaches Paris", "[inkling][selfcheck]")
     lsxcommon::ModelRequest req;
     req.max_gen_tokens = 32;
     req.ignore_eos = false;
-    const auto r = model->SelfCheck(req);
+    const auto r = model->SelfCheckGenerative(req);
     INFO("error: " << r.error_msg);
     INFO("text: " << r.output_text);
     REQUIRE(r.ok);

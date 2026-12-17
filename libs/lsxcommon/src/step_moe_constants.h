@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Step-5-Preview (checkpoint "stepfun-ai/Step-5-Preview") frozen passport.
 //
@@ -226,3 +227,10 @@ static_assert(IsMoeLayer(3) && !IsMoeLayer(2), "first MoE layer is 3");
 } // namespace frozen
 } // namespace step
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::step::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::step::frozen

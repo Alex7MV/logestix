@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen Ornith-1.5-35B-A3B geometry (compile-time passport). Independent
 // family: values coincide with Qwen3.5/3.6-MoE (same qwen3_5_moe architecture)
@@ -38,3 +39,10 @@ static_assert(kMoeIntermediate > 0 && kSharedIntermediate > 0,
 
 } // namespace frozen
 } // namespace lsxcommon::ornith
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::ornith::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::ornith::frozen

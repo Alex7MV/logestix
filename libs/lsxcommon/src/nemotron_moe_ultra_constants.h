@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen NVIDIA-Nemotron-3-Ultra-550B-A55B geometry (compile-time passport).
 // Source of truth: /mnt/fast_storage/lsx_model/nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16
@@ -94,3 +95,10 @@ static_assert(kSharedIntermediate > 0 && kMoeIntermediate > 0, "bad expert width
 
 } // namespace frozen
 } // namespace lsxcommon::nemotron_ultra
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::nemotron_ultra::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::nemotron_ultra::frozen

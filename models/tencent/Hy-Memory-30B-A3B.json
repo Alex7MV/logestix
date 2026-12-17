@@ -4,6 +4,7 @@
   "family": "hy",
   "variant": null,
   "model_class": "HyMemoryModel",
+  "verification_class": "generative_llm",
   "model_header": "hy_moe_model.h",
   "passport": "libs/lsxcommon/src/hy_moe_constants.h",
   "namespace": "lsxcommon::hy::frozen",

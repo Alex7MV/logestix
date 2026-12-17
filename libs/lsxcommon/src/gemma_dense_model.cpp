@@ -195,7 +195,7 @@ gpu::InferenceResult GemmaDenseModel::Infer(const ModelRequest &req)
     });
 }
 
-gpu::InferenceResult GemmaDenseModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult GemmaDenseModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // Gemma semantics: chat framing + leading <bos>, forced >= 8 generated
     // tokens, and a 12-token window in which "Paris" must appear.

@@ -4,6 +4,7 @@
   "family": "qwen",
   "variant": null,
   "model_class": "Qwen3_8_27BModel",
+  "verification_class": "generative_llm",
   "model_header": "qwen_dense_27b_model.h",
   "passport": "libs/lsxcommon/src/qwen_dense_27b_model.h",
   "namespace": "Qwen3_8_27BModel",

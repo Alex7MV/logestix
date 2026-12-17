@@ -180,7 +180,7 @@ bool KimiK27CodeModel::ParseToolCalls(
 // KimiK27CodeModel::Unload — canonical ModelBase template method
 // (TeardownWeights override above); no per-model override.
 
-gpu::InferenceResult KimiK27CodeModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult KimiK27CodeModel::SelfCheckGenerative(const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);
 }

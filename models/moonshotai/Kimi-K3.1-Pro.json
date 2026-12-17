@@ -4,6 +4,7 @@
   "family": "kimi",
   "variant": null,
   "model_class": "KimiK31ProModel",
+  "verification_class": "generative_llm",
   "model_header": "kimi_moe_pro_model.h",
   "passport": "libs/lsxcommon/src/kimi_moe_pro_constants.h",
   "namespace": "lsxcommon::kimi_pro::frozen",

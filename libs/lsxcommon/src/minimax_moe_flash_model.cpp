@@ -153,7 +153,7 @@ gpu::InferenceResult MiniMaxM31FlashModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult MiniMaxM31FlashModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult MiniMaxM31FlashModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // Fixed-adaptive template: the generation prompt carries no think-END
     // prefix, so the model may open a `</mm:think>` reasoning block before the

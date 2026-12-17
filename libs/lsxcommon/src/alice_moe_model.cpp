@@ -127,7 +127,7 @@ gpu::InferenceResult AliceFoundation80BModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult AliceFoundation80BModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult AliceFoundation80BModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // Base model: it answers the control prompt with a short MCQ-style prefix,
     // so accept "Paris" anywhere in a 32-token window (substring contract).

@@ -4,6 +4,7 @@
   "family": "granite",
   "variant": null,
   "model_class": "Granite42_30BModel",
+  "verification_class": "generative_llm",
   "model_header": "granite_dense_model.h",
   "passport": "libs/lsxcommon/include/lsxcommon/granite_dense_constants.h",
   "namespace": "lsxcommon::granite::frozen",

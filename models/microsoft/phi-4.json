@@ -4,6 +4,7 @@
   "family": "phi",
   "variant": null,
   "model_class": "Phi4Model",
+  "verification_class": "generative_llm",
   "model_header": "phi_dense_model.h",
   "passport": "libs/lsxcommon/include/lsxcommon/phi_dense_constants.h",
   "namespace": "lsxcommon::phi::frozen",

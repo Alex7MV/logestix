@@ -186,7 +186,7 @@ gpu::InferenceResult HySimulMTModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult HySimulMTModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult HySimulMTModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // Hy-SimulMT is a direction-bound zh<->en simultaneous translator: its
     // text decoder TRANSLATES the source it is given (with the checkpoint's

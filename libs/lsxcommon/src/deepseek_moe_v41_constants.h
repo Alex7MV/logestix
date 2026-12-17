@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 #include <cstdint>
 
@@ -125,3 +126,10 @@ static_assert(KvSourceIsIndexSource(), "kv sources must run an indexer");
 
 } // namespace deepseek_v41
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::deepseek_v41 {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::deepseek_v41

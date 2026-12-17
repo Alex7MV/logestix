@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen GigaChat3.5-432B-A28B-Reasoning geometry (compile-time passport).
 // Source of truth: <source root>/ai-sage/GigaChat3.5-432B-A28B-Reasoning/
@@ -90,3 +91,10 @@ static_assert(kHidden % 128 == 0, "hidden must tile by 128");
 
 } // namespace frozen
 } // namespace lsxcommon::gigachat
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::gigachat::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::gigachat::frozen

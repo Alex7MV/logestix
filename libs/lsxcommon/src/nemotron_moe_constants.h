@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen Nemotron-3.5-Lightning-30B-A3B geometry (compile-time passport).
 // Source of truth: <source root>/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/config.json
@@ -72,3 +73,10 @@ static_assert(kHeadDim * kHeads == 4096 && kHeadDim * kKVHeads == 256, "attentio
 
 } // namespace frozen
 } // namespace lsxcommon::nemotron_moe
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::nemotron_moe::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::nemotron_moe::frozen

@@ -244,7 +244,7 @@ gpu::InferenceResult Glm5NextBackboneModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult Glm5NextBackboneModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult Glm5NextBackboneModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // The checkpoint's generation prompt opens inside `<think>` and the model
     // closes it with an EMPTY block before answering: measured on real weights,

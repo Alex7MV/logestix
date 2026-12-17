@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen Qwen3.8-Flash-Next geometry (compile-time passport).
 // Source of truth: <source root>/Qwen/Qwen3.8-Flash-Next/config.json
@@ -91,3 +92,10 @@ static_assert(kPleHeadDim == 160, "PLE head dim fixed by checkpoint shards");
 
 } // namespace frozen
 } // namespace lsxcommon::qwen_moe_exp
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::qwen_moe_exp::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::qwen_moe_exp::frozen

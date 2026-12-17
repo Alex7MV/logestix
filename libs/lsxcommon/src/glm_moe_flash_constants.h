@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen GLM-5.3-Flash geometry (compile-time passport).
 // Source of truth: <source root>/zai-org/GLM-5.3-Flash/config.json
@@ -154,3 +155,10 @@ ParsedFlashTensor classify_flash_tensor(const std::string &name);
 bool flash_tensor_is_nvfp4(FlashTensorKind kind);
 
 } // namespace lsxcommon::glm_moe_flash
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::glm_moe_flash::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::glm_moe_flash::frozen

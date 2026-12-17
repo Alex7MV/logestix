@@ -4,6 +4,7 @@
   "family": "gigachat",
   "variant": "708b",
   "model_class": "GigaChat4Moe708BModel",
+  "verification_class": "generative_llm",
   "model_header": "../include/lsxcommon/gigachat_moe_708b_model.h",
   "passport": "libs/lsxcommon/src/gigachat_moe_708b_constants.h",
   "namespace": "lsxcommon::gigachat4_708b::frozen",

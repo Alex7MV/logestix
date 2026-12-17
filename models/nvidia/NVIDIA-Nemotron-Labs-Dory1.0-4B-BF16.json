@@ -4,6 +4,7 @@
   "family": "dory",
   "variant": null,
   "model_class": "DoryDenseModel",
+  "verification_class": "generative_llm",
   "model_header": "dory_dense_model.h",
   "passport": "libs/lsxcommon/include/lsxcommon/dory_dense_constants.h",
   "namespace": "lsxcommon::dory::frozen",

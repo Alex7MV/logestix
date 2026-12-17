@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // MiniMax-M3.1-Flash (checkpoint "MiniMaxAI/MiniMax-M3.1-Flash") frozen
 // passport — a SIBLING of MiniMax-M3, not a new architecture.
@@ -142,3 +143,10 @@ constexpr bool IsSparseLayer(int layer)
 } // namespace frozen
 } // namespace minimax_flash
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::minimax_flash::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::minimax_flash::frozen

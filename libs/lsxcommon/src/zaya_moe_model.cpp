@@ -182,7 +182,7 @@ bool ZayaMoeModel::ParseToolCalls(const ArrowTokenizerDb &tok,
     return zaya::ParseZayaToolCalls(tok, gen_tokens, out_calls);
 }
 
-gpu::InferenceResult ZayaMoeModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult ZayaMoeModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // Chat model whose template opens a thinking block by default: frame the
     // raw control prompt and search a wide window, because the answer arrives

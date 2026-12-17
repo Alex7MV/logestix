@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // DeepSeek-V4-Pro-0813 (checkpoint "DeepSeek-V4-Pro-0813") frozen passport.
 //
@@ -224,3 +225,10 @@ static_assert(IsHashLayer(0) && IsHashLayer(2) && !IsHashLayer(3),
 
 } // namespace deepseek_pro
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::deepseek_pro {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::deepseek_pro

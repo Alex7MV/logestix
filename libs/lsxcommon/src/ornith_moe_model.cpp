@@ -350,7 +350,7 @@ gpu::InferenceResult OrnithMoeModel::Infer(const ModelRequest &req)
     return RunInferShared(req);
 }
 
-gpu::InferenceResult OrnithMoeModelBase::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult OrnithMoeModelBase::SelfCheckGenerative(const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);
 }
@@ -404,7 +404,7 @@ bool OrnithMoeModel::BuildPromptInputIds(const ArrowTokenizerDb &tok,
     return prompt::EncodeRawPrompt(tok, frame, out_ids);
 }
 
-gpu::InferenceResult OrnithMoeModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult OrnithMoeModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // Ornith is a reasoning fine-tune: the raw control prompt does not answer
     // directly. Frame with the checkpoint's own ChatML template (prefilled

@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen AliceAI-Foundation-80B-A3B-Base geometry (compile-time passport).
 // Source of truth: <source root>/yandex/AliceAI-Foundation-80B-A3B-Base
@@ -54,3 +55,10 @@ static_assert(kTopK > 0 && kTopK <= kNumExperts, "bad top-k");
 
 } // namespace frozen
 } // namespace lsxcommon::alice
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::alice::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::alice::frozen

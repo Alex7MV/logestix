@@ -309,7 +309,7 @@ gpu::InferenceResult NemotronModelBase::RunInferShared(const ModelRequest &req)
     });
 }
 
-gpu::InferenceResult NemotronModelBase::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult NemotronModelBase::SelfCheckGenerative(const ModelRequest &req)
 {
     // Unified Paris harness: the strict 1->2-token "Paris" contract plus the
     // cross-model `logits_hash` evidence and the LSX_SELFCHECK_EXPECT_HASH gate

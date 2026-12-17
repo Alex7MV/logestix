@@ -198,21 +198,23 @@ TEST_CASE("selfcheck answers Paris with bit-exact cycles", "[selfcheck][inferenc
     // exactly that strict first-token comparison, and for the framed ones it is
     // the declared answer-window variant. `selfcheck_passed` is the assertion.
     const int cycles = Cycles(*row);
-    const auto sc0 = model->SelfCheck(req);
-    INFO("selfcheck error: '" << sc0.error_msg << "'");
-    REQUIRE(sc0.ok);
-    REQUIRE(sc0.selfcheck_passed);
-    const std::vector<float> &ref_logits = sc0.final_logits;
-    for (int c = 1; c < cycles; ++c)
-    {
-        const auto sc = model->SelfCheck(req);
-        REQUIRE(sc.ok);
-        REQUIRE(sc.selfcheck_passed);
-        REQUIRE(sc.final_logits.size() == ref_logits.size());
-        REQUIRE(std::memcmp(sc.final_logits.data(), ref_logits.data(),
-                            ref_logits.size() * sizeof(float)) == 0);
-        REQUIRE(sc.first_gen_tok_id == sc0.first_gen_tok_id);
-    }
+    CHECK(model->VerificationClass() ==
+          lsxcommon::VerificationKind::kGenerativeLlm);
+    lsxcommon::SelfCheckOptions opts;
+    opts.cycles = cycles;
+    const lsxcommon::SelfCheckReport report = model->SelfCheck(req, opts);
+    INFO("selfcheck kind=" << lsxcommon::VerificationKindName(report.kind)
+                           << " status="
+                           << lsxcommon::SelfCheckStatusName(report.status)
+                           << " error='" << report.error << "'"
+                           << " hash=" << report.hash);
+    REQUIRE(report.kind == lsxcommon::VerificationKind::kGenerativeLlm);
+    REQUIRE(report.status == lsxcommon::SelfCheckStatus::kPass);
+    REQUIRE(report.runs >= cycles);
+    REQUIRE(report.bit_exact);
+    REQUIRE(report.answer_ok);
+    REQUIRE(report.top_1 >= 0);
+    REQUIRE(report.hash.size() == 16);
     model->Unload();
 }
 

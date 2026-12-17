@@ -43,7 +43,7 @@ public:
 
     bool Load() override;
     gpu::InferenceResult Infer(const ModelRequest &req) override;
-    gpu::InferenceResult SelfCheck(const ModelRequest &req) override;
+    gpu::InferenceResult SelfCheckGenerative(const ModelRequest &req) override;
 
     // Gemma-4 framing — the turn frame and the <|tool_call> codec are shared
     // by the whole family (stages 4/4b); the GENERATION PROMPT is not, so it

@@ -4,6 +4,7 @@
   "family": "mimo",
   "variant": null,
   "model_class": "MiMoV26FlashModel",
+  "verification_class": "generative_llm",
   "model_header": "mimo_moe_model.h",
   "passport": "libs/lsxcommon/src/mimo_moe_constants.h",
   "namespace": "lsxcommon::mimo::frozen",

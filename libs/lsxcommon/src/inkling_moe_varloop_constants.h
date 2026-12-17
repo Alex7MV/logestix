@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen TML-d24-varloop-research passport (compile-time geometry).
 //
@@ -276,3 +277,10 @@ static_assert(sizeof(float) == 4, "FP32 assumptions");
 
 }  // namespace frozen
 }  // namespace lsxcommon::inkling::varloop
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::inkling::varloop::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::inkling::varloop::frozen

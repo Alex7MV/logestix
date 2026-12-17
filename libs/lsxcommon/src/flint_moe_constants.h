@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // RecursiveSI/flint (39.8B total, ~2.5B active) frozen passport.
 //
@@ -167,3 +168,10 @@ static_assert(FullAndNoRopeAgree(),
 } // namespace frozen
 } // namespace flint
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::flint::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::flint::frozen

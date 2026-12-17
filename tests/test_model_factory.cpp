@@ -104,7 +104,7 @@ public:
     }
     void Unload() override {}
     lsxcommon::SafetensorsModel Inspect() override { return {}; }
-    lsxcommon::gpu::InferenceResult SelfCheck(const lsxcommon::ModelRequest &)
+    lsxcommon::gpu::InferenceResult SelfCheckGenerative(const lsxcommon::ModelRequest &)
         override
     {
         return {};

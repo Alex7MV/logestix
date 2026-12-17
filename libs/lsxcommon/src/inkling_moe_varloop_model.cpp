@@ -291,7 +291,7 @@ gpu::InferenceResult InklingMoeVarloopModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult InklingMoeVarloopModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult InklingMoeVarloopModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // Same probe shape as the fixed-pass sibling because the checkpoint, the
     // template and the answer surface are the same; the pass count is whatever

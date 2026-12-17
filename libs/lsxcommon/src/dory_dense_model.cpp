@@ -195,7 +195,7 @@ gpu::InferenceResult DoryDenseModel::Infer(const ModelRequest &req)
     });
 }
 
-gpu::InferenceResult DoryDenseModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult DoryDenseModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // The canonical probe is a RAW continuation, and it is the family's
     // diagnostic in every entry point.

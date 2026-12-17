@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Muse-Glimmer-30B frozen geometry passport (Model Ingestion Protocol step 3).
 //
@@ -169,3 +170,10 @@ static_assert(kBosId >= kBaseVocabSize && kMarkerPatch < kVocabSize,
 } // namespace frozen
 } // namespace muse_dense
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::muse_dense::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::muse_dense::frozen

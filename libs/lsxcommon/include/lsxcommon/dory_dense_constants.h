@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // NVIDIA-Nemotron-Labs-Dory1.0-4B frozen geometry passport (Model Ingestion
 // Protocol stage 3).
@@ -172,3 +173,10 @@ static_assert(CountKvSlots() == kKvSlots,
 } // namespace frozen
 } // namespace dory
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::dory::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::dory::frozen

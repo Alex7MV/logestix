@@ -35,7 +35,7 @@ public:
 
     bool Load() override;
     gpu::InferenceResult Infer(const ModelRequest &req) override;
-    gpu::InferenceResult SelfCheck(const ModelRequest &req) override;
+    gpu::InferenceResult SelfCheckGenerative(const ModelRequest &req) override;
 
     // Stage 4b bridges. Both route through RenderPolicy() so a member that
     // frames differently overrides one pure predicate rather than the codec.

@@ -179,7 +179,7 @@ gpu::InferenceResult Hy4FlashModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult Hy4FlashModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult Hy4FlashModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // The checkpoint reasons before it answers when the template asks it to, but
     // the engine serves `no_think` by default, so the control answer lands in

@@ -138,7 +138,7 @@ gpu::InferenceResult BeamMoeModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult BeamMoeModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult BeamMoeModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // Harmony reasons in the analysis channel before the final answer, so the
     // probe is framed and searches a wide window for "Paris".

@@ -624,7 +624,7 @@ gpu::InferenceResult MiMoV26FlashModel::Infer(const ModelRequest &req)
     });
 }
 
-gpu::InferenceResult MiMoV26FlashModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult MiMoV26FlashModel::SelfCheckGenerative(const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req, {.frame_prompt = true});
 }

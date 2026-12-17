@@ -357,7 +357,7 @@ gpu::InferenceResult GigaChat4MoeModel::Infer(const ModelRequest &req)
     });
 }
 
-gpu::InferenceResult GigaChat4MoeModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult GigaChat4MoeModel::SelfCheckGenerative(const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);
 }

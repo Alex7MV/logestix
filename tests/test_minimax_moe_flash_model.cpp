@@ -159,7 +159,7 @@ TEST_CASE("M3.1 SelfCheck runs the framed adaptive probe", "[minimax-flash][mode
     REQUIRE(model->Load());
     lsxcommon::ModelRequest req;
     req.max_gen_tokens = 192;
-    const auto r = model->SelfCheck(req);
+    const auto r = model->SelfCheckGenerative(req);
     INFO(r.error_msg);
     CHECK(r.error_msg.empty());
     CHECK(r.num_tokens > 0);

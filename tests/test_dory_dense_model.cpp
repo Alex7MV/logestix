@@ -209,7 +209,7 @@ TEST_CASE("dory selfcheck is invariant to how the caller framed the prompt",
     // NOTE: `selfcheck_passed` cannot be asserted here — the synthetic fixture
     // carries random weights, so it never answers "Paris". The invariance is
     // what this case pins; the answer itself is the real-weight gate.
-    const auto a = model->SelfCheck(raw);
+    const auto a = model->SelfCheckGenerative(raw);
     INFO(a.error_msg);
     REQUIRE(a.ok);
 
@@ -218,7 +218,7 @@ TEST_CASE("dory selfcheck is invariant to how the caller framed the prompt",
                                        "The capital of France is",
                                        framed.input_ids));
     CHECK(framed.input_ids != raw.input_ids);   // the framed form really differs
-    const auto b = model->SelfCheck(framed);
+    const auto b = model->SelfCheckGenerative(framed);
     REQUIRE(b.ok);
     CHECK(b.first_gen_tok_id == a.first_gen_tok_id);
     CHECK(b.gen_tokens == a.gen_tokens);

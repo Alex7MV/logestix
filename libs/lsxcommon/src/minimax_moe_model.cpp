@@ -147,7 +147,7 @@ gpu::InferenceResult MinimaxM3Model::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult MinimaxM3Model::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult MinimaxM3Model::SelfCheckGenerative(const ModelRequest &req)
 {
     // Chat model with a thinking switch: frame the raw control prompt with the
     // checkpoint's own template (thinking disabled => the generation prompt

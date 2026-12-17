@@ -178,7 +178,7 @@ gpu::InferenceResult InklingMoeModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult InklingMoeModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult InklingMoeModel::SelfCheckGenerative(const ModelRequest &req)
 {
     runtime::ParisSelfCheckOptions opts;
     opts.frame_prompt = false;

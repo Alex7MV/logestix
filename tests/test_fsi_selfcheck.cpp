@@ -157,7 +157,7 @@ public:
         r.gen_tokens = gen;
         return r;
     }
-    lsxcommon::gpu::InferenceResult SelfCheck(
+    lsxcommon::gpu::InferenceResult SelfCheckGenerative(
         const lsxcommon::ModelRequest &) override
     {
         throw std::runtime_error("FSI must not call SelfCheck");

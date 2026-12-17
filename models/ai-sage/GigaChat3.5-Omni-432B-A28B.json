@@ -4,6 +4,7 @@
   "family": "gigachat",
   "variant": "omni",
   "model_class": "GigaChat35OmniModel",
+  "verification_class": "generative_llm",
   "model_header": "../include/lsxcommon/gigachat_moe_omni_model.h",
   "passport": "libs/lsxcommon/src/gigachat_moe_omni_constants.h",
   "namespace": "lsxcommon::gigachat_omni::frozen",

@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen Ling-3.1-flash geometry (compile-time passport).
 // Source of truth: <source root>/inclusionAI/Ling-3.1-flash/config.json
@@ -164,3 +165,10 @@ bool ling_tensor_is_nvfp4(LingTensorKind kind);
 bool ling_tensor_is_routed_expert(LingTensorKind kind);
 
 } // namespace lsxcommon::ling
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::ling::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::ling::frozen

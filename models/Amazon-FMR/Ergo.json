@@ -4,6 +4,7 @@
   "family": "ergo",
   "variant": null,
   "model_class": "ErgoModel",
+  "verification_class": "generative_llm",
   "model_header": "ergo_moe_model.h",
   "passport": "libs/lsxcommon/src/ergo_moe_constants.h",
   "namespace": "lsxcommon::ergo::frozen",

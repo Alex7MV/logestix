@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Hy-SimulMT-30B-A3B (checkpoint "tencent/Hy-SimulMT-30B-A3B") frozen
 // passport — a SIBLING of Hy-Memory-30B-A3B, not a new family.
@@ -113,3 +114,10 @@ constexpr bool IsMoeLayer(int layer)
 } // namespace frozen
 } // namespace hy_simulmt
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::hy_simulmt::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::hy_simulmt::frozen

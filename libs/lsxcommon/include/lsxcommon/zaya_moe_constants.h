@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Zyphra/ZAYA1.5-8B-Diffusion frozen geometry passport.
 //
@@ -83,3 +84,10 @@ constexpr bool IsEos(int32_t id)
 } // namespace frozen
 } // namespace zaya
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::zaya::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::zaya::frozen

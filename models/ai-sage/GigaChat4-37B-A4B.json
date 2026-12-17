@@ -4,6 +4,7 @@
   "family": "gigachat",
   "variant": "37b",
   "model_class": "GigaChat4MoeModel",
+  "verification_class": "generative_llm",
   "model_header": "../include/lsxcommon/gigachat_moe_37b_model.h",
   "passport": "libs/lsxcommon/src/gigachat_moe_37b_constants.h",
   "namespace": "lsxcommon::gigachat4::frozen",

@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen DeepSeek-V4.1-Flash-1214 geometry (compile-time passport).
 //
@@ -156,3 +157,10 @@ static_assert(KvSourceIsIndexSource(), "kv sources must run an indexer");
 
 } // namespace deepseek_v41_flash1214
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::deepseek_v41_flash1214 {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::deepseek_v41_flash1214

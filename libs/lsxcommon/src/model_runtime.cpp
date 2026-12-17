@@ -315,22 +315,27 @@ int RunCliSelfCheck(const GenerationCliArgs &args)
     lsxcommon::ModelRequest req;
     req.input_ids = std::move(input_ids);
     req.max_gen_tokens = args.max_gen_tokens;
-    gpu::InferenceResult result = m.model->SelfCheck(req);
+    const SelfCheckReport report = RunUnifiedSelfCheck(*m.model, req);
     m.model->Unload();
-    if (!result.ok) {
-            lsxcommon::log::error(
-            absl::StrFormat("SelfCheck failed: %s", result.error_msg));
+    if (report.status != SelfCheckStatus::kPass) {
+        lsxcommon::log::error(
+            absl::StrFormat("SelfCheck failed: %s", report.error));
         return 1;
     }
     lsxcommon::log::info("=== --selfcheck Results ===");
+    lsxcommon::log::info(absl::StrFormat("kind        : %s",
+                                         VerificationKindName(report.kind)));
     lsxcommon::log::info(absl::StrFormat("first token : %d '%s'",
-                                         result.first_gen_tok_id,
-                                         result.first_gen_text));
-    lsxcommon::log::info(
-        absl::StrFormat("maxv        : %.4f", result.first_gen_maxv));
+                                         static_cast<int>(report.top_1),
+                                         report.top_1_text.c_str()));
+    lsxcommon::log::info(absl::StrFormat("hash        : %s (%d runs, "
+                                         "bit_exact=%s)",
+                                         report.hash.c_str(), report.runs,
+                                         report.bit_exact ? "yes" : "no"));
     lsxcommon::log::info(absl::StrFormat(
-        "passed      : %s", result.selfcheck_passed ? "yes" : "no"));
-    return result.selfcheck_passed ? 0 : 1;
+        "passed      : %s", report.status == SelfCheckStatus::kPass ? "yes"
+                                                                   : "no"));
+    return report.status == SelfCheckStatus::kPass ? 0 : 1;
 }
 
 int RunCliFsiSelfCheck(const GenerationCliArgs &args)

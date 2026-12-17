@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen GigaChat4-37B-A4B geometry (compile-time passport).
 //
@@ -133,3 +134,10 @@ static_assert(kQLoraRank == 1536 && kKvLoraRank == 512, "MLA lora ranks");
 
 } // namespace frozen
 } // namespace lsxcommon::gigachat4
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::gigachat4::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::gigachat4::frozen

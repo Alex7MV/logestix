@@ -166,7 +166,7 @@ gpu::InferenceResult QwenBaseModel::Infer(const ModelRequest &req)
 // QwenBaseModel::Unload — canonical ModelBase template method
 // (TeardownWeights override above); no per-model override.
 
-gpu::InferenceResult QwenBaseModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult QwenBaseModel::SelfCheckGenerative(const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);
 }

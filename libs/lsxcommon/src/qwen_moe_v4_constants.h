@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen Qwen4-35B-A3B geometry (compile-time passport).
 // Source of truth: /mnt/fast_storage/lsx_model/Qwen/Qwen4-35B-A3B/config.json
@@ -131,3 +132,10 @@ static_assert(kPleEmbedDim == kHidden, "PLE row width equals the hidden size");
 
 } // namespace frozen
 } // namespace lsxcommon::qwen_moe_v4
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::qwen_moe_v4::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::qwen_moe_v4::frozen

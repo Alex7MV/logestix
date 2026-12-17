@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // medgemma-2-26B-A4B-it frozen geometry passport (Model Ingestion Protocol
 // step 3).
@@ -141,3 +142,10 @@ static_assert(kMoeIntermediateSize % 32 == 0,
 } // namespace frozen
 } // namespace gemma_med2
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::gemma_med2::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::gemma_med2::frozen

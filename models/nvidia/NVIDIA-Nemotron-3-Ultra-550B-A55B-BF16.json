@@ -4,6 +4,7 @@
   "family": "nemotron",
   "variant": null,
   "model_class": "NemotronUltra550BModel",
+  "verification_class": "generative_llm",
   "model_header": "nemotron_moe_ultra_model.h",
   "passport": "libs/lsxcommon/src/nemotron_moe_ultra_constants.h",
   "namespace": "lsxcommon::nemotron_ultra::frozen",

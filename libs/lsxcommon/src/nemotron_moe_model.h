@@ -45,7 +45,7 @@ public:
     }
 
     bool Load() override;
-    gpu::InferenceResult SelfCheck(const ModelRequest &req) override;
+    gpu::InferenceResult SelfCheckGenerative(const ModelRequest &req) override;
 
     bool BuildPromptInputIds(const ArrowTokenizerDb &tok,
                              std::string_view raw_prompt,

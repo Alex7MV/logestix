@@ -195,18 +195,9 @@ gpu::InferenceResult NemotronDenseDecisionModel::Infer(const ModelRequest &req)
     });
 }
 
-gpu::InferenceResult NemotronDenseDecisionModel::SelfCheck(
-    const ModelRequest &req)
+VerificationKind NemotronDenseDecisionModel::VerificationClass() const
 {
-    // PAUSED at the selfcheck stage: a decision model has no Paris token probe;
-    // the dedicated DECSelfCheck (decision determinism) is designed separately.
-    gpu::InferenceResult r;
-    r.ok = false;
-    r.error_msg =
-        "nemotron decision model: token SelfCheck is not applicable; the "
-        "dedicated DECSelfCheck gate is not implemented yet";
-    (void)req;
-    return r;
+    return nemotron_decision::frozen::kVerificationKind;
 }
 
 bool NemotronDenseDecisionModel::RunDecision(const std::string &request_json,

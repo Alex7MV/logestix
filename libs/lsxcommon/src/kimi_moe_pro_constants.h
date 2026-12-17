@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen Kimi-K3.1-Pro geometry (compile-time passport).
 // Source of truth: /mnt/fast_storage/lsx_model/moonshotai/Kimi-K3.1-Pro (config.json +
@@ -187,3 +188,10 @@ static_assert(sizeof(float) == 4, "FP32 assumptions");
 
 }  // namespace frozen
 }  // namespace lsxcommon::kimi_pro
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::kimi_pro::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::kimi_pro::frozen

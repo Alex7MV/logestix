@@ -4,6 +4,7 @@
   "family": "qwen",
   "variant": null,
   "model_class": "Qwen38FlashNextModel",
+  "verification_class": "generative_llm",
   "model_header": "qwen_moe_exp_model.h",
   "passport": "libs/lsxcommon/src/qwen_moe_exp_constants.h",
   "namespace": "lsxcommon::qwen_moe_exp::frozen",

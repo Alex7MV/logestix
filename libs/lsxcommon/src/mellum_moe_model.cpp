@@ -140,7 +140,7 @@ gpu::InferenceResult MellumMoeModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult MellumMoeModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult MellumMoeModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // A thinking chat model: frame the control prompt with the checkpoint's own
     // template and accept "Paris" inside the reasoning budget. MEASURED on this

@@ -5,6 +5,11 @@ find_package(Git REQUIRED)
 
 lsx_warning_policy()
 
+# Every model passport includes lsxcommon/verification_kind.h, and host-only
+# tests compile against libs/lsxcommon/src headers without linking lsxcommon.
+# One directory-level public include keeps those passports self-contained.
+include_directories("${PROJECT_SOURCE_DIR}/libs/lsxcommon/include")
+
 # GPU-keyed kernel budgets: tests read tests/perf/kernel_budgets.json, and
 # LSX_KERNEL_BUDGET_WRITE=1 turns a sweep into a recalibration. Defined before
 # any target that consumes it (CMake set() is order-dependent).
@@ -1449,6 +1454,9 @@ lsx_copy_arrow_dlls(test_phi_dense_convert)
 
 # ── DECSelfCheck (decision-model determinism/injection/routing gate) ──────
 lsx_add_test(NAME test_dec_selfcheck LINK lsxcommon LABEL fast)
+
+# ── Unified SelfCheck contract (verification class dispatch, both classes) ──
+lsx_add_test(NAME test_unified_selfcheck LINK lsxcommon LABEL fast TIMEOUT 120)
 
 # ── Nemotron-3.5-Decision-8B tests (in-flight ingestion, stages 1-7) ──
 add_executable(test_nemotron_dense_loader test_nemotron_dense_loader.cpp)
@@ -7527,6 +7535,16 @@ add_test(NAME test_manifest_generator_selftest
                  --self-test --root "${PROJECT_SOURCE_DIR}")
 set_tests_properties(test_manifest_generator_selftest PROPERTIES LABELS fast)
 set_tests_properties(test_manifest_generator_selftest PROPERTIES TIMEOUT 120)
+
+# Verification-class schema, gate consistency and matrix rendering (mutation
+# proof against live manifests; a validator that stops rejecting fails here).
+add_test(NAME test_manifest_verification_class_selftest
+         COMMAND "${LSX_PYTHON3}"
+                 "${PROJECT_SOURCE_DIR}/tools/test_manifest_verification_class.py")
+set_tests_properties(test_manifest_verification_class_selftest PROPERTIES LABELS fast)
+set_tests_properties(test_manifest_verification_class_selftest PROPERTIES TIMEOUT 120)
+set_tests_properties(test_manifest_verification_class_selftest PROPERTIES
+                     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/tools")
 
 # ── The artifact store's reverse check (host-only, label fast) ────────────
 # docs/OPEN_TASKS.md §W recorded the drift where a checkpoint on disk had no

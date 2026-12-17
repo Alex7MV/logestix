@@ -4,6 +4,7 @@
   "family": "kimi",
   "variant": null,
   "model_class": "KimiK27CodeModel",
+  "verification_class": "generative_llm",
   "model_header": "kimi_moe_model.h",
   "passport": "libs/lsxcommon/include/lsxcommon/kimi_moe_load.h",
   "namespace": "lsxcommon::kimi",

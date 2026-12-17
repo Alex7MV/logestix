@@ -32,7 +32,10 @@ public:
 
     bool Load() override;
     gpu::InferenceResult Infer(const ModelRequest &req) override;
-    gpu::InferenceResult SelfCheck(const ModelRequest &req) override;
+    // Structured SelfCheck is inherited from IModel and dispatches on
+    // VerificationClass(); this model has no generative Paris probe and no
+    // error-stub SelfCheck override.
+    VerificationKind VerificationClass() const override;
     const std::string &Type() const override { return kType; }
     // No KV cache: the model is stateless per read.
     KvCacheLayout KvLayout() const override { return KvCacheLayout::kPosMajor; }

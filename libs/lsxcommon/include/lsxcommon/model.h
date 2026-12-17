@@ -11,6 +11,7 @@
 #include "lsxcommon/inference_gpu.h"   // gpu::InferenceResult
 #include "lsxcommon/safetensors.h"     // SafetensorsModel
 #include "lsxcommon/tokenizer.h"       // ArrowTokenizerDb
+#include "lsxcommon/selfcheck.h"        // SelfCheckReport / VerificationKind
 #include "lsxcommon/vram_estimate.h"   // VramProfile
 #include "lsxcommon/prompt_framing.h"  // prompt framing utilities
 #include "lsxcommon/fast_math_mode.h"  // FastMathMode
@@ -119,7 +120,27 @@ public:
     virtual gpu::InferenceResult Infer(const ModelRequest &req) = 0;
     virtual void Unload() = 0;
     virtual SafetensorsModel Inspect() = 0;
-    virtual gpu::InferenceResult SelfCheck(const ModelRequest &req) = 0;
+
+    // Verification class of this model (manifest `verification_class`).
+    // Generative LLMs are the default because the historical probe is the
+    // Paris SelfCheck; non-generative classes override this and need no error
+    // stub in SelfCheck().
+    virtual VerificationKind VerificationClass() const
+    {
+        return VerificationKind::kGenerativeLlm;
+    }
+
+    // Structured verification entry point (unified SelfCheck contract). The
+    // default dispatches by VerificationClass() through RunUnifiedSelfCheck;
+    // callers that need non-default options (cycles, a DEC golden) pass them
+    // here or call RunUnifiedSelfCheck directly.
+    virtual SelfCheckReport SelfCheck(const ModelRequest &req,
+                                      const SelfCheckOptions &opts = {});
+
+    // Per-family generative probe (the Paris check). Only generative_llm
+    // models implement this; the unified driver calls it `cycles` times and
+    // assembles the structured SelfCheckReport.
+    virtual gpu::InferenceResult SelfCheckGenerative(const ModelRequest &req);
 
     // Peak resident weight set (pinned + arena + staged experts), in bytes.
     // Default 0 keeps the interface additive for test fakes.

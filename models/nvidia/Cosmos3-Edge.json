@@ -4,6 +4,7 @@
   "family": "cosmos",
   "variant": null,
   "model_class": "CosmosDenseModel",
+  "verification_class": "generative_llm",
   "model_header": "cosmos_dense_model.h",
   "passport": "libs/lsxcommon/include/lsxcommon/cosmos_dense_constants.h",
   "namespace": "lsxcommon::cosmos::frozen",

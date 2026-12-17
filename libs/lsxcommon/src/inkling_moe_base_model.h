@@ -27,7 +27,7 @@ public:
 
     bool Load() override;
     gpu::InferenceResult Infer(const ModelRequest &req) override;
-    gpu::InferenceResult SelfCheck(const ModelRequest &req) override;
+    gpu::InferenceResult SelfCheckGenerative(const ModelRequest &req) override;
 
     // A chat checkpoint must never see an unframed prompt: the single-prompt
     // path renders the same native user turn the conversation bridge does.

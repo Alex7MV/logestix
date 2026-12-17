@@ -38,7 +38,7 @@ public:
 
     bool Load() override;
     gpu::InferenceResult Infer(const ModelRequest &req) override;
-    gpu::InferenceResult SelfCheck(const ModelRequest &req) override;
+    gpu::InferenceResult SelfCheckGenerative(const ModelRequest &req) override;
     bool BuildConversationInputIds(const ArrowTokenizerDb &tok,
                                    const ChatConversation &conv,
                                    std::vector<int32_t> &out_ids) const override;

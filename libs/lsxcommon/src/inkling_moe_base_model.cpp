@@ -151,7 +151,7 @@ gpu::InferenceResult InklingMoeBaseModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult InklingMoeBaseModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult InklingMoeBaseModel::SelfCheckGenerative(const ModelRequest &req)
 {
     runtime::ParisSelfCheckOptions opts;
     // The checkpoint is a chat model: the probe goes through its own template

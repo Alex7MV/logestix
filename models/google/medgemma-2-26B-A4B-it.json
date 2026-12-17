@@ -4,6 +4,7 @@
   "family": "gemma",
   "variant": "med2",
   "model_class": "Gemma4_Med2_26BA4BModel",
+  "verification_class": "generative_llm",
   "model_header": "gemma_moe_med2_model.h",
   "passport": "libs/lsxcommon/include/lsxcommon/gemma_moe_med2_constants.h",
   "namespace": "lsxcommon::gemma_med2::frozen",

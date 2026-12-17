@@ -139,7 +139,7 @@ gpu::InferenceResult KimiK3Model::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult KimiK3Model::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult KimiK3Model::SelfCheckGenerative(const ModelRequest &req)
 {
     // Chat model: the control prompt is framed, and the answer is the first
     // decoded token(s).

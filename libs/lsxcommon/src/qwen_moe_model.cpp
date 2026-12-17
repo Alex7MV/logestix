@@ -349,7 +349,7 @@ gpu::InferenceResult Qwen35MoeModel::Infer(const ModelRequest &req)
     return RunInferShared(req);
 }
 
-gpu::InferenceResult QwenMoeModelBase::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult QwenMoeModelBase::SelfCheckGenerative(const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);
 }

@@ -17,6 +17,7 @@
 // expert on every layer (first_k_dense_replace = 0) + YaRN (factor 128) with
 // Llama-4 logit temperature tuning. Plain RMSNorm everywhere (no gating).
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 #include <array>
 #include <cstdint>
@@ -113,3 +114,10 @@ static_assert(kHidden % 128 == 0, "hidden must tile by 128");
 } // namespace frozen
 } // namespace mistral_moe
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::mistral_moe::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::mistral_moe::frozen

@@ -4,6 +4,7 @@
   "family": "inkling",
   "variant": "varloop",
   "model_class": "InklingMoeVarloopModel",
+  "verification_class": "generative_llm",
   "model_header": "inkling_moe_varloop_model.h",
   "passport": "libs/lsxcommon/src/inkling_moe_varloop_constants.h",
   "namespace": "lsxcommon::inkling::varloop::frozen",

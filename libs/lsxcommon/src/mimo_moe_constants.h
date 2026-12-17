@@ -4,6 +4,7 @@
 // against this block (a mismatch must fail Load). Tests relax it only through
 // the runtime gate SyntheticGeometryAllowed() (LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY).
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 #include <array>
 #include <cstdint>
@@ -92,3 +93,10 @@ static_assert(kFullAttnLayers.size() == 9, "9 full-attention layers");
 } // namespace frozen
 } // namespace mimo
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::mimo::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::mimo::frozen

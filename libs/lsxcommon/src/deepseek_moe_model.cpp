@@ -129,7 +129,7 @@ gpu::InferenceResult DeepSeekV4FlashModel::Infer(const ModelRequest &req)
 // DeepSeekV4FlashModel::Unload — canonical ModelBase template method
 // (TeardownWeights override above); no per-model override.
 
-gpu::InferenceResult DeepSeekV4FlashModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult DeepSeekV4FlashModel::SelfCheckGenerative(const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);
 }

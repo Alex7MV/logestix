@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen Qwen3.6-35B-A3B geometry (compile-time passport). Model-independent
 // from Qwen3.5-35B-A3B by directive: values coincide (same qwen3_5_moe
@@ -38,3 +39,10 @@ static_assert(kMoeIntermediate > 0 && kSharedIntermediate > 0,
 
 } // namespace frozen
 } // namespace lsxcommon::qwen_moe_36
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::qwen_moe_36::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::qwen_moe_36::frozen

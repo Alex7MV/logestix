@@ -4,6 +4,7 @@
   "family": "flint",
   "variant": null,
   "model_class": "FlintMoeModel",
+  "verification_class": "generative_llm",
   "model_header": "flint_moe_model.h",
   "passport": "libs/lsxcommon/src/flint_moe_constants.h",
   "namespace": "lsxcommon::flint::frozen",

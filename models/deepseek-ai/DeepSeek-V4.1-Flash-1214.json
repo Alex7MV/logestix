@@ -4,6 +4,7 @@
   "family": "deepseek",
   "variant": "1214",
   "model_class": "DeepSeekV41Flash1214Model",
+  "verification_class": "generative_llm",
   "model_header": "deepseek_moe_v41_model.h",
   "passport": "libs/lsxcommon/src/deepseek_moe_v41_1214_constants.h",
   "namespace": "lsxcommon::deepseek_v41_flash1214",

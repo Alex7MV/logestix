@@ -4,6 +4,7 @@
   "family": "mistral",
   "variant": null,
   "model_class": "MistralLarge4MoeModel",
+  "verification_class": "generative_llm",
   "model_header": "mistral_moe_large4_model.h",
   "passport": "libs/lsxcommon/src/mistral_moe_large4_constants.h",
   "namespace": "lsxcommon::mistral_large4::frozen",

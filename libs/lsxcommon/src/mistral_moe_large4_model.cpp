@@ -346,7 +346,7 @@ gpu::InferenceResult MistralLarge4MoeModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult MistralLarge4MoeModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult MistralLarge4MoeModel::SelfCheckGenerative(const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);
 }

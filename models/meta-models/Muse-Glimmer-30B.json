@@ -4,6 +4,7 @@
   "family": "muse",
   "variant": null,
   "model_class": "MuseGlimmer30BModel",
+  "verification_class": "generative_llm",
   "model_header": "muse_dense_model.h",
   "passport": "libs/lsxcommon/include/lsxcommon/muse_dense_constants.h",
   "namespace": "lsxcommon::muse_dense::frozen",

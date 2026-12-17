@@ -125,7 +125,7 @@ gpu::InferenceResult Step5PreviewModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult Step5PreviewModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult Step5PreviewModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // Chat model whose template opens the assistant turn with <think>: frame
     // the raw control prompt with the checkpoint's own template and accept

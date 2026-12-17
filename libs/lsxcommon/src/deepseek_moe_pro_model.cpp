@@ -120,7 +120,7 @@ gpu::InferenceResult DeepSeekV4ProModel::Infer(const ModelRequest &req)
     });
 }
 
-gpu::InferenceResult DeepSeekV4ProModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult DeepSeekV4ProModel::SelfCheckGenerative(const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);
 }

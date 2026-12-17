@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 #include "lsxcommon/qwen_base_model.h"
 
@@ -6,6 +7,10 @@ namespace lsxcommon {
 
 class Qwen3_5_9BModel final : public QwenBaseModel {
 public:
+    // Verification class (Model Ingestion Protocol): mirrors the manifest
+    // `verification_class`; the unified SelfCheck driver dispatches on it.
+    static constexpr VerificationKind kVerificationKind =
+        VerificationKind::kGenerativeLlm;
     static constexpr int kHiddenSize = 4096;
     static constexpr int kNumLayers = 32;
     static constexpr int kNumHeads = 16;

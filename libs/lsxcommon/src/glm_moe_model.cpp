@@ -196,7 +196,7 @@ gpu::InferenceResult GlmV5Model::Infer(const ModelRequest &req)
 // GlmV5Model::Unload — canonical ModelBase template method (TeardownWeights
 // override above); no per-model override.
 
-gpu::InferenceResult GlmV5Model::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult GlmV5Model::SelfCheckGenerative(const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);
 }

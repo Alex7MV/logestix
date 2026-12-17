@@ -131,7 +131,7 @@ gpu::InferenceResult DeepSeekV41BackboneModel::Infer(const ModelRequest &req)
     });
 }
 
-gpu::InferenceResult DeepSeekV41BackboneModel::SelfCheck(
+gpu::InferenceResult DeepSeekV41BackboneModel::SelfCheckGenerative(
     const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);

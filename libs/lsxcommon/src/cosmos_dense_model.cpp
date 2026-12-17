@@ -166,7 +166,7 @@ gpu::InferenceResult CosmosDenseModel::Infer(const ModelRequest &req)
     });
 }
 
-gpu::InferenceResult CosmosDenseModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult CosmosDenseModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // The probe is DATA, measured on the source shards with tools/cosmos_oracle.py
     // (log in the model report), not inherited from a sibling:

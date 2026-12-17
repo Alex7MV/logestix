@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // phi-4 (Microsoft) frozen geometry passport (Model Ingestion Protocol
 // step 3). Phi3ForCausalLM is a dense decoder-only transformer: RMSNorm, GQA
@@ -74,3 +75,10 @@ static_assert(kNumLayers > 0 && kIntermediateSize > 0 && kVocabSize > 0,
 } // namespace frozen
 } // namespace phi
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::phi::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::phi::frozen

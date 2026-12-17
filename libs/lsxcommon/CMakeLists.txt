@@ -122,6 +122,7 @@ add_library(lsxcommon STATIC
     src/incremental_detokenizer.cpp
     src/tool_format.cpp
     src/selfcheck_common.cpp
+    src/selfcheck.cpp
     src/qwen_tool_format.cpp
     src/deepseek_moe_tool_format.cpp
     src/gemma_tool_format.cpp

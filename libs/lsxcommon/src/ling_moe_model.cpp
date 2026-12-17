@@ -142,7 +142,7 @@ gpu::InferenceResult LingMoeModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult LingMoeModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult LingMoeModel::SelfCheckGenerative(const ModelRequest &req)
 {
     const runtime::ParisSelfCheckOptions opts{
         .frame_prompt = true,

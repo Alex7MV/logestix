@@ -41,7 +41,7 @@ public:
     }
 
     bool Load() override;
-    gpu::InferenceResult SelfCheck(const ModelRequest &req) override;
+    gpu::InferenceResult SelfCheckGenerative(const ModelRequest &req) override;
 
     // Tool/function-calling bridge (step 4b): Qwen3.5/3.6 ChatML XML, via the
     // codec shared with the dense QwenBaseModel (qwen_tool_format.h).

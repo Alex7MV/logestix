@@ -458,7 +458,7 @@ gpu::InferenceResult XingMoeModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult XingMoeModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult XingMoeModel::SelfCheckGenerative(const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);
 }

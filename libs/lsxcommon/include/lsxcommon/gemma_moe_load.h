@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 #include <cuda_bf16.h>
 
@@ -196,3 +197,10 @@ void free_gemma_expert_index(GemmaExpertDb &db);
 } // namespace gemma
 } // namespace lsxcommon
 
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::gemma {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::gemma

@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen GigaChat3.5-Omni-432B-A28B (text tower) geometry — compile-time
 // passport.
@@ -114,3 +115,10 @@ static_assert(kYarnFactor == 4.0, "the omni tower trained at 4x yarn");
 
 } // namespace frozen
 } // namespace lsxcommon::gigachat_omni
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::gigachat_omni::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::gigachat_omni::frozen

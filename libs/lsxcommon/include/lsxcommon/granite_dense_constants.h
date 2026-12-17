@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Granite-4.2-30B frozen geometry passport (Model Ingestion Protocol step 3).
 //
@@ -80,3 +81,10 @@ static_assert(kNumLayers > 0 && kIntermediateSize > 0 && kVocabSize > 0,
 } // namespace frozen
 } // namespace granite
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::granite::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::granite::frozen

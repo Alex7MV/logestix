@@ -14,7 +14,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## alice-foundation-80b-a3b
 
 - family `alice`
-- class `AliceFoundation80BModel`, namespace `lsxcommon::alice::frozen`
+- class `AliceFoundation80BModel`/`generative_llm`, namespace `lsxcommon::alice::frozen`
 - geometry: `libs/lsxcommon/src/alice_moe_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--alice`
 - store `yandex/AliceAI-Foundation-80B-A3B-Base` (env `LSX_TEST_ALICE_FOUNDATION_80B_A3B_ROOT`); `nvfp4` (preferred) — not built
@@ -27,7 +27,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## beam
 
 - family `beam`
-- class `BeamMoeModel`, namespace `lsxcommon::beam::frozen`
+- class `BeamMoeModel`/`generative_llm`, namespace `lsxcommon::beam::frozen`
 - geometry: `libs/lsxcommon/src/beam_moe_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-beam-nvfp4`, forge `--beam`
 - tokenizer kind 6
@@ -41,7 +41,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## cosmos-edge
 
 - family `cosmos`
-- class `CosmosDenseModel`, namespace `lsxcommon::cosmos::frozen`
+- class `CosmosDenseModel`/`generative_llm`, namespace `lsxcommon::cosmos::frozen`
 - geometry: `libs/lsxcommon/include/lsxcommon/cosmos_dense_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--cosmos`
 - tokenizer kind 9
@@ -56,7 +56,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## deepseek-v4-flash
 
 - family `deepseek`
-- class `DeepSeekV4FlashModel`, namespace `lsxcommon::deepseek`
+- class `DeepSeekV4FlashModel`/`generative_llm`, namespace `lsxcommon::deepseek`
 - geometry: `libs/lsxcommon/include/lsxcommon/deepseek_moe_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--deepseek_nvfp4`
 - store `deepseek-ai/DeepSeek-V4-Flash` (env `LSX_TEST_DEEPSEEK_V4_FLASH_ROOT`); `nvfp4` (preferred) — not built
@@ -70,7 +70,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## deepseek-v4-pro-0813
 
 - family `deepseek`
-- class `DeepSeekV4ProModel`, namespace `lsxcommon::deepseek_pro`
+- class `DeepSeekV4ProModel`/`generative_llm`, namespace `lsxcommon::deepseek_pro`
 - geometry: `libs/lsxcommon/src/deepseek_moe_pro_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--deepseek_pro`
 - store `deepseek-ai/DeepSeek-V4-Pro-0813` (env `LSX_TEST_DEEPSEEK_V4_PRO_0813_ROOT`); `nvfp4` (preferred) — not built
@@ -82,7 +82,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## deepseek-v4.1-flash
 
 - family `deepseek`
-- class `DeepSeekV41FlashModel`, namespace `lsxcommon::deepseek_v41`
+- class `DeepSeekV41FlashModel`/`generative_llm`, namespace `lsxcommon::deepseek_v41`
 - geometry: `libs/lsxcommon/src/deepseek_moe_v41_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--deepseek_v41`
 - store `deepseek-ai/DeepSeek-V4.1-Flash` (env `LSX_TEST_DEEPSEEK_V4_1_FLASH_ROOT`); `nvfp4` (preferred) — not built
@@ -94,7 +94,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## deepseek-v4.1-flash-1017
 
 - family `deepseek`, variant `1017`
-- class `DeepSeekV41Flash1017Model`, namespace `lsxcommon::deepseek_v41_flash1017`
+- class `DeepSeekV41Flash1017Model`/`generative_llm`, namespace `lsxcommon::deepseek_v41_flash1017`
 - geometry: `libs/lsxcommon/src/deepseek_moe_v41_1017_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--deepseek_v41`
 - store `deepseek-ai/DeepSeek-V4.1-Flash-1017` (env `LSX_TEST_DEEPSEEK_V4_1_FLASH_1017_ROOT`); `nvfp4` (preferred) — not built
@@ -107,7 +107,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## deepseek-v4.1-flash-1214
 
 - family `deepseek`, variant `1214`
-- class `DeepSeekV41Flash1214Model`, namespace `lsxcommon::deepseek_v41_flash1214`
+- class `DeepSeekV41Flash1214Model`/`generative_llm`, namespace `lsxcommon::deepseek_v41_flash1214`
 - geometry: `libs/lsxcommon/src/deepseek_moe_v41_1214_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--deepseek_v41`
 - store `deepseek-ai/DeepSeek-V4.1-Flash-1214` (env `LSX_TEST_DEEPSEEK_V4_1_FLASH_1214_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|fp8|nvfp4, sha256 `c50ede5af129…`, selfcheck pass, fsi fail, code fail, det pass, mcp fail
@@ -120,7 +120,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## dory-1.0-4b
 
 - family `dory`
-- class `DoryDenseModel`, namespace `lsxcommon::dory::frozen`
+- class `DoryDenseModel`/`generative_llm`, namespace `lsxcommon::dory::frozen`
 - geometry: `libs/lsxcommon/include/lsxcommon/dory_dense_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-dory-nvfp4`, forge `--dory`
 - tokenizer kind 9
@@ -134,7 +134,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## ergo-1.0
 
 - family `ergo`
-- class `ErgoModel`, namespace `lsxcommon::ergo::frozen`
+- class `ErgoModel`/`generative_llm`, namespace `lsxcommon::ergo::frozen`
 - geometry: `libs/lsxcommon/src/ergo_moe_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--ergo`
 - tokenizer kind 11
@@ -148,7 +148,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## flint
 
 - family `flint`
-- class `FlintMoeModel`, namespace `lsxcommon::flint::frozen`
+- class `FlintMoeModel`/`generative_llm`, namespace `lsxcommon::flint::frozen`
 - geometry: `libs/lsxcommon/src/flint_moe_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-flint-nvfp4`, forge `--flint`
 - tokenizer kind 4
@@ -162,7 +162,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## gemma-4-12b-it
 
 - family `gemma`, variant `12b`
-- class `Gemma4_12BDenseModel`, namespace `lsxcommon::gemma_dense_12b::frozen`
+- class `Gemma4_12BDenseModel`/`generative_llm`, namespace `lsxcommon::gemma_dense_12b::frozen`
 - geometry: `libs/lsxcommon/include/lsxcommon/gemma_dense_12b_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--gemma4dense`
 - tokenizer kind 11
@@ -176,7 +176,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## gemma-4-26b-a4b-it
 
 - family `gemma`
-- class `Gemma4_26BA4BModel`, namespace `lsxcommon::gemma`
+- class `Gemma4_26BA4BModel`/`generative_llm`, namespace `lsxcommon::gemma`
 - geometry: `libs/lsxcommon/include/lsxcommon/gemma_moe_load.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--gemma4`
 - tokenizer kind 11
@@ -189,7 +189,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## gemma-4-31b-it
 
 - family `gemma`
-- class `Gemma4_31BDenseModel`, namespace `lsxcommon::gemma_dense::frozen`
+- class `Gemma4_31BDenseModel`/`generative_llm`, namespace `lsxcommon::gemma_dense::frozen`
 - geometry: `libs/lsxcommon/include/lsxcommon/gemma_dense_31b_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--gemma4dense`
 - tokenizer kind 11
@@ -202,7 +202,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## medgemma-2-26b-a4b-it
 
 - family `gemma`, variant `med2`
-- class `Gemma4_Med2_26BA4BModel`, namespace `lsxcommon::gemma_med2::frozen`
+- class `Gemma4_Med2_26BA4BModel`/`generative_llm`, namespace `lsxcommon::gemma_med2::frozen`
 - geometry: `libs/lsxcommon/include/lsxcommon/gemma_moe_med2_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--gemma4`
 - tokenizer kind 11
@@ -216,7 +216,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## medgemma-2-e4b-it
 
 - family `gemma`, variant `e4b`
-- class `Gemma4_E4BDenseModel`, namespace `lsxcommon::gemma_dense_e4b::frozen`
+- class `Gemma4_E4BDenseModel`/`generative_llm`, namespace `lsxcommon::gemma_dense_e4b::frozen`
 - geometry: `libs/lsxcommon/include/lsxcommon/gemma_dense_e4b_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--gemma4dense`
 - tokenizer kind 11
@@ -230,7 +230,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## gigachat3.5-432b-a28b-omni
 
 - family `gigachat`, variant `omni`
-- class `GigaChat35OmniModel`, namespace `lsxcommon::gigachat_omni::frozen`
+- class `GigaChat35OmniModel`/`generative_llm`, namespace `lsxcommon::gigachat_omni::frozen`
 - geometry: `libs/lsxcommon/src/gigachat_moe_omni_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--gigachat_omni`
 - tokenizer kind 3
@@ -244,7 +244,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## gigachat3.5-432b-a28b-reasoning
 
 - family `gigachat`
-- class `GigaChat35Model`, namespace `lsxcommon::gigachat::frozen`
+- class `GigaChat35Model`/`generative_llm`, namespace `lsxcommon::gigachat::frozen`
 - geometry: `libs/lsxcommon/src/gigachat_moe_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--gigachat`
 - tokenizer kind 3
@@ -257,7 +257,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## gigachat4-37b-a4b
 
 - family `gigachat`, variant `37b`
-- class `GigaChat4MoeModel`, namespace `lsxcommon::gigachat4::frozen`
+- class `GigaChat4MoeModel`/`generative_llm`, namespace `lsxcommon::gigachat4::frozen`
 - geometry: `libs/lsxcommon/src/gigachat_moe_37b_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-gigachat4-nvfp4`, forge `--gigachat4`
 - tokenizer kind 3
@@ -271,7 +271,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## gigachat4-708b-a41b
 
 - family `gigachat`, variant `708b`
-- class `GigaChat4Moe708BModel`, namespace `lsxcommon::gigachat4_708b::frozen`
+- class `GigaChat4Moe708BModel`/`generative_llm`, namespace `lsxcommon::gigachat4_708b::frozen`
 - geometry: `libs/lsxcommon/src/gigachat_moe_708b_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-gigachat4-708b-nvfp4`, forge `--gigachat4_708b`
 - tokenizer kind 3
@@ -285,7 +285,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## feynman-0-flash
 
 - family `glm`, variant `feynman`
-- class `Glm5NextFeynmanModel`, namespace `lsxcommon::glm_moe_feynman::frozen`
+- class `Glm5NextFeynmanModel`/`generative_llm`, namespace `lsxcommon::glm_moe_feynman::frozen`
 - geometry: `libs/lsxcommon/src/glm_moe_feynman_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--glmflash`
 - tokenizer kind 8
@@ -299,7 +299,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## glm-5.2
 
 - family `glm`
-- class `GlmV5Model`, namespace `lsxcommon::glm`
+- class `GlmV5Model`/`generative_llm`, namespace `lsxcommon::glm`
 - geometry: `libs/lsxcommon/include/lsxcommon/glm_moe_load.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--glm`
 - tokenizer kind 8
@@ -313,7 +313,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## glm-5.3-flash
 
 - family `glm`
-- class `Glm5NextFlashModel`, namespace `lsxcommon::glm_moe_flash::frozen`
+- class `Glm5NextFlashModel`/`generative_llm`, namespace `lsxcommon::glm_moe_flash::frozen`
 - geometry: `libs/lsxcommon/src/glm_moe_flash_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--glmflash`
 - tokenizer kind 8
@@ -326,7 +326,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## granite-4.2-30b
 
 - family `granite`
-- class `Granite42_30BModel`, namespace `lsxcommon::granite::frozen`
+- class `Granite42_30BModel`/`generative_llm`, namespace `lsxcommon::granite::frozen`
 - geometry: `libs/lsxcommon/include/lsxcommon/granite_dense_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--granite`
 - tokenizer kind 10
@@ -339,7 +339,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## granite-switch-4.1-30b
 
 - family `granite`
-- class `GraniteSwitch41_30BModel`, namespace `lsxcommon::granite_switch::frozen`
+- class `GraniteSwitch41_30BModel`/`generative_llm`, namespace `lsxcommon::granite_switch::frozen`
 - geometry: `libs/lsxcommon/include/lsxcommon/granite_dense_switch_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-granite-switch`, forge `--granite_switch`
 - store `ibm-granite/granite-switch-4.1-30b` (env `LSX_TEST_GRANITE_SWITCH_4_1_30B_ROOT`); `nvfp4` (preferred) — not built
@@ -351,7 +351,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## granite-switch-4.1-8b
 
 - family `granite`
-- class `GraniteSwitch41_8BModel`, namespace `lsxcommon::granite_switch_8b::frozen`
+- class `GraniteSwitch41_8BModel`/`generative_llm`, namespace `lsxcommon::granite_switch_8b::frozen`
 - geometry: `libs/lsxcommon/include/lsxcommon/granite_dense_switch_8b_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-granite-switch`, forge `--granite_switch`
 - store `ibm-granite/granite-switch-4.1-8b` (env `LSX_TEST_GRANITE_SWITCH_4_1_8B_ROOT`); `nvfp4` — not built; `int8-w8a16` (preferred) — built for `nvidia:sm_87`, codecs f32|bf16|int8, sha256 `d0a007143e94…`, selfcheck pass, fsi pass, code pass, det fail, mcp pass
@@ -364,7 +364,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## hy-memory-30b-a3b
 
 - family `hy`
-- class `HyMemoryModel`, namespace `lsxcommon::hy::frozen`
+- class `HyMemoryModel`/`generative_llm`, namespace `lsxcommon::hy::frozen`
 - geometry: `libs/lsxcommon/src/hy_moe_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-hy-nvfp4`, forge `--hy`
 - store `tencent/Hy-Memory-30B-A3B` (env `LSX_TEST_HY_MEMORY_30B_A3B_ROOT`); `nvfp4` (preferred) — not built
@@ -376,7 +376,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## hy-simulmt-30b-a3b
 
 - family `hy`
-- class `HySimulMTModel`, namespace `lsxcommon::hy_simulmt::frozen`
+- class `HySimulMTModel`/`generative_llm`, namespace `lsxcommon::hy_simulmt::frozen`
 - geometry: `libs/lsxcommon/src/hy_moe_simulmt_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--hy_simulmt`
 - store `tencent/Hy-SimulMT-30B-A3B` (env `LSX_TEST_HY_SIMULMT_30B_A3B_ROOT`); `nvfp4` (preferred) — not built
@@ -389,7 +389,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## hy4-flash
 
 - family `hy`, variant `flash`
-- class `Hy4FlashModel`, namespace `lsxcommon::hy4`
+- class `Hy4FlashModel`/`generative_llm`, namespace `lsxcommon::hy4`
 - geometry: `libs/lsxcommon/src/hy_moe_flash_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-hy4-nvfp4`, forge `--hy4_flash`
 - tokenizer kind 13
@@ -403,7 +403,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## inkling
 
 - family `inkling`, variant `base`
-- class `InklingMoeBaseModel`, namespace `lsxcommon::inkling::base::frozen`
+- class `InklingMoeBaseModel`/`generative_llm`, namespace `lsxcommon::inkling::base::frozen`
 - geometry: `libs/lsxcommon/src/inkling_moe_base_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-inkling-nvfp4`, forge `--inkling_base`
 - tokenizer kind 2
@@ -417,7 +417,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## inkling-2-mini
 
 - family `inkling`, variant `mini`
-- class `InklingMoeLoopModel`, namespace `lsxcommon::inkling::loop::frozen`
+- class `InklingMoeLoopModel`/`generative_llm`, namespace `lsxcommon::inkling::loop::frozen`
 - geometry: `libs/lsxcommon/src/inkling_moe_loop_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-inkling-2-mini`, forge `--inkling_loop`
 - tokenizer kind 2
@@ -431,7 +431,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## inkling-2-small
 
 - family `inkling`
-- class `InklingMoeModel`, namespace `lsxcommon::inkling::frozen`
+- class `InklingMoeModel`/`generative_llm`, namespace `lsxcommon::inkling::frozen`
 - geometry: `libs/lsxcommon/src/inkling_moe_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-inkling-2-small`, forge `--inkling`
 - tokenizer kind 2
@@ -445,7 +445,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## tml-d24-varloop-research
 
 - family `inkling`, variant `varloop`
-- class `InklingMoeVarloopModel`, namespace `lsxcommon::inkling::varloop::frozen`
+- class `InklingMoeVarloopModel`/`generative_llm`, namespace `lsxcommon::inkling::varloop::frozen`
 - geometry: `libs/lsxcommon/src/inkling_moe_varloop_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-inkling-2-varloop`, forge `--inkling_varloop`
 - tokenizer kind 2
@@ -459,7 +459,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## kimi-k2.7-code
 
 - family `kimi`
-- class `KimiK27CodeModel`, namespace `lsxcommon::kimi`
+- class `KimiK27CodeModel`/`generative_llm`, namespace `lsxcommon::kimi`
 - geometry: `libs/lsxcommon/include/lsxcommon/kimi_moe_load.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--kimi`
 - store `moonshotai/Kimi-K2.7-Code` (env `LSX_TEST_KIMI_K2_7_CODE_ROOT`); `nvfp4` (preferred) — not built
@@ -472,7 +472,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## kimi-k3
 
 - family `kimi`
-- class `KimiK3Model`, namespace `lsxcommon::kimi_k3::frozen`
+- class `KimiK3Model`/`generative_llm`, namespace `lsxcommon::kimi_k3::frozen`
 - geometry: `libs/lsxcommon/src/kimi_moe_k3_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--kimi_k3`
 - tokenizer kind 2
@@ -487,7 +487,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## kimi-k3.1-pro
 
 - family `kimi`
-- class `KimiK31ProModel`, namespace `lsxcommon::kimi_pro::frozen`
+- class `KimiK31ProModel`/`generative_llm`, namespace `lsxcommon::kimi_pro::frozen`
 - geometry: `libs/lsxcommon/src/kimi_moe_pro_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--kimi_k31_pro`
 - tokenizer kind 2
@@ -501,7 +501,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## ling
 
 - family `ling`
-- class `LingMoeModel`, namespace `lsxcommon::ling::frozen`
+- class `LingMoeModel`/`generative_llm`, namespace `lsxcommon::ling::frozen`
 - geometry: `libs/lsxcommon/src/ling_moe_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-ling-nvfp4`, forge `--ling`
 - tokenizer kind 5
@@ -515,7 +515,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## mellum2-12b-a2.5b-thinking
 
 - family `mellum`
-- class `MellumMoeModel`, namespace `lsxcommon::mellum::frozen`
+- class `MellumMoeModel`/`generative_llm`, namespace `lsxcommon::mellum::frozen`
 - geometry: `libs/lsxcommon/include/lsxcommon/mellum_moe_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-mellum-nvfp4`, forge `--mellum`
 - tokenizer kind 14
@@ -529,7 +529,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## mimo-v2.6-flash-rl
 
 - family `mimo`
-- class `MiMoV26FlashModel`, namespace `lsxcommon::mimo::frozen`
+- class `MiMoV26FlashModel`/`generative_llm`, namespace `lsxcommon::mimo::frozen`
 - geometry: `libs/lsxcommon/src/mimo_moe_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--mimo`
 - store `XiaomiMiMo/MiMo-V2.6-Flash-RL` (env `LSX_TEST_MIMO_V2_6_FLASH_RL_ROOT`); `nvfp4` (preferred) — not built
@@ -543,7 +543,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## minimax-m3
 
 - family `minimax`
-- class `MinimaxM3Model`, namespace `lsxcommon::minimax::frozen`
+- class `MinimaxM3Model`/`generative_llm`, namespace `lsxcommon::minimax::frozen`
 - geometry: `libs/lsxcommon/src/minimax_moe_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-minimax-nvfp4`, forge `--minimax`
 - tokenizer kind 3
@@ -557,7 +557,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## minimax-m3.1-flash
 
 - family `minimax`
-- class `MiniMaxM31FlashModel`, namespace `lsxcommon::minimax_flash::frozen`
+- class `MiniMaxM31FlashModel`/`generative_llm`, namespace `lsxcommon::minimax_flash::frozen`
 - geometry: `libs/lsxcommon/src/minimax_moe_flash_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--minimax_flash`
 - store `MiniMaxAI/MiniMax-M3.1-Flash` (env `LSX_TEST_MINIMAX_M3_1_FLASH_ROOT`); `nvfp4` (preferred) — not built
@@ -569,7 +569,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## mistral-large-4-1t
 
 - family `mistral`
-- class `MistralLarge4MoeModel`, namespace `lsxcommon::mistral_large4::frozen`
+- class `MistralLarge4MoeModel`/`generative_llm`, namespace `lsxcommon::mistral_large4::frozen`
 - geometry: `libs/lsxcommon/src/mistral_moe_large4_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--mistral_large4`
 - store `mistralai/Mistral-Large-4-1T-A52B` (env `LSX_TEST_MISTRAL_LARGE_4_1T_ROOT`); `nvfp4` (preferred) — not built
@@ -582,7 +582,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## mistral-small-4-119b
 
 - family `mistral`
-- class `MistralSmall4MoeModel`, namespace `lsxcommon::mistral_moe::frozen`
+- class `MistralSmall4MoeModel`/`generative_llm`, namespace `lsxcommon::mistral_moe::frozen`
 - geometry: `libs/lsxcommon/src/mistral_moe_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--mistral`
 - tokenizer kind 9
@@ -596,7 +596,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## muse-glimmer-30b
 
 - family `muse`
-- class `MuseGlimmer30BModel`, namespace `lsxcommon::muse_dense::frozen`
+- class `MuseGlimmer30BModel`/`generative_llm`, namespace `lsxcommon::muse_dense::frozen`
 - geometry: `libs/lsxcommon/include/lsxcommon/muse_dense_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-muse-nvfp4`, forge `--muse`
 - tokenizer kind 3
@@ -610,7 +610,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## nemotron-3.5-decision-8b
 
 - family `nemotron`
-- class `NemotronDenseDecisionModel`, namespace `lsxcommon::nemotron_decision::frozen`
+- class `NemotronDenseDecisionModel`/`decision_scorer`, namespace `lsxcommon::nemotron_decision::frozen`
 - geometry: `libs/lsxcommon/include/lsxcommon/nemotron_dense_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--nemotron_decision`
 - tokenizer kind 9
@@ -624,7 +624,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## nemotron-3.5-lightning-30b-a3b
 
 - family `nemotron`
-- class `NemotronHModel`, namespace `lsxcommon::nemotron_moe::frozen`
+- class `NemotronHModel`/`generative_llm`, namespace `lsxcommon::nemotron_moe::frozen`
 - geometry: `libs/lsxcommon/src/nemotron_moe_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-nemotron-nvfp4`, forge `--nemotron`
 - tokenizer kind 9
@@ -638,7 +638,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## nemotron-3.5-lightning-30b-a3b-nvfp4
 
 - family `nemotron`
-- class `NemotronNvfp4Model`, namespace `lsxcommon::nemotron_nvfp4::frozen`
+- class `NemotronNvfp4Model`/`generative_llm`, namespace `lsxcommon::nemotron_nvfp4::frozen`
 - geometry: `libs/lsxcommon/src/nemotron_moe_nvfp4_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--nemotron_nvfp4`
 - store `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4` (env `LSX_TEST_NEMOTRON_3_5_LIGHTNING_30B_A3B_NVFP4_ROOT`); `nvfp4` (preferred) — not built
@@ -651,7 +651,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## nemotron-ultra-550b-a55b
 
 - family `nemotron`
-- class `NemotronUltra550BModel`, namespace `lsxcommon::nemotron_ultra::frozen`
+- class `NemotronUltra550BModel`/`generative_llm`, namespace `lsxcommon::nemotron_ultra::frozen`
 - geometry: `libs/lsxcommon/src/nemotron_moe_ultra_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-nemotron-ultra-nvfp4`, forge `--nemotron_ultra`
 - tokenizer kind 9
@@ -665,7 +665,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## ornith-1.5-35b-a3b
 
 - family `ornith`
-- class `OrnithMoeModel`, namespace `lsxcommon::ornith::frozen`
+- class `OrnithMoeModel`/`generative_llm`, namespace `lsxcommon::ornith::frozen`
 - geometry: `libs/lsxcommon/src/ornith_moe_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--ornith`
 - tokenizer kind 7
@@ -678,7 +678,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## phi-4
 
 - family `phi`
-- class `Phi4Model`, namespace `lsxcommon::phi::frozen`
+- class `Phi4Model`/`generative_llm`, namespace `lsxcommon::phi::frozen`
 - geometry: `libs/lsxcommon/include/lsxcommon/phi_dense_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--phi`
 - tokenizer kind 8
@@ -691,7 +691,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## qwen3.5-35b-a3b
 
 - family `qwen`
-- class `Qwen35MoeModel`, namespace `lsxcommon::qwen_moe::frozen`
+- class `Qwen35MoeModel`/`generative_llm`, namespace `lsxcommon::qwen_moe::frozen`
 - geometry: `libs/lsxcommon/src/qwen_moe_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-qwen35moe`, forge `--qwen35moe`
 - tokenizer kind 7
@@ -704,7 +704,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## qwen3.5-9b
 
 - family `qwen`
-- class `Qwen3_5_9BModel`, namespace `Qwen3_5_9BModel`
+- class `Qwen3_5_9BModel`/`generative_llm`, namespace `Qwen3_5_9BModel`
 - geometry: `libs/lsxcommon/src/qwen_dense_model.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--qwen`
 - store `Qwen/Qwen3.5-9B` (env `LSX_TEST_QWEN3_5_9B_ROOT`); `nvfp4` — built for `nvidia:sm_120`, codecs f32|bf16|nvfp4, sha256 `da928c0e8dde…`, selfcheck pass, fsi pass, code pass, det pass, mcp pass; `bf16` — built for `nvidia:sm_120`, codecs f32|bf16, sha256 `8c9ea3064aa4…`, selfcheck pass; `int8-w8a16` (preferred) — built for `nvidia:sm_87`, codecs f32|bf16|int8, sha256 `9c4da0b55162…`, selfcheck pass, fsi pass, code pass, det fail, mcp pass
@@ -717,7 +717,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## qwen3.6-35b-a3b
 
 - family `qwen`
-- class `Qwen36MoeModel`, namespace `lsxcommon::qwen_moe_36::frozen`
+- class `Qwen36MoeModel`/`generative_llm`, namespace `lsxcommon::qwen_moe_36::frozen`
 - geometry: `libs/lsxcommon/src/qwen_moe_36_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-qwen36moe`, forge `--qwen36moe`
 - store `Qwen/Qwen3.6-35B-A3B` (env `LSX_TEST_QWEN3_6_35B_A3B_ROOT`); `nvfp4` (preferred) — not built
@@ -729,7 +729,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## qwen3.8-27b
 
 - family `qwen`
-- class `Qwen3_8_27BModel`, namespace `Qwen3_8_27BModel`
+- class `Qwen3_8_27BModel`/`generative_llm`, namespace `Qwen3_8_27BModel`
 - geometry: `libs/lsxcommon/src/qwen_dense_27b_model.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--qwen`
 - store `Qwen/Qwen3.8-27B` (env `LSX_TEST_QWEN3_8_27B_ROOT`); `nvfp4` (preferred) — not built
@@ -741,7 +741,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## qwen3.8-flash-next
 
 - family `qwen`
-- class `Qwen38FlashNextModel`, namespace `lsxcommon::qwen_moe_exp::frozen`
+- class `Qwen38FlashNextModel`/`generative_llm`, namespace `lsxcommon::qwen_moe_exp::frozen`
 - geometry: `libs/lsxcommon/src/qwen_moe_exp_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--qwen38flashnext`
 - tokenizer kind 7
@@ -754,7 +754,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## qwen4-35b-a3b
 
 - family `qwen`
-- class `QwenV4MoeModel`, namespace `lsxcommon::qwen_moe_v4::frozen`
+- class `QwenV4MoeModel`/`generative_llm`, namespace `lsxcommon::qwen_moe_v4::frozen`
 - geometry: `libs/lsxcommon/src/qwen_moe_v4_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-qwen4moe`, forge `--qwen4moe`
 - tokenizer kind 7
@@ -768,7 +768,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## step-5-preview
 
 - family `step`
-- class `Step5PreviewModel`, namespace `lsxcommon::step::frozen`
+- class `Step5PreviewModel`/`generative_llm`, namespace `lsxcommon::step::frozen`
 - geometry: `libs/lsxcommon/src/step_moe_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-step5-nvfp4`, forge `--step`
 - store `stepfun-ai/Step-5-Preview` (env `LSX_TEST_STEP_5_PREVIEW_ROOT`); `nvfp4` (preferred) — not built
@@ -781,7 +781,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## xing4.0-29b-a4b
 
 - family `xing`
-- class `XingMoeModel`, namespace `lsxcommon::xing::frozen`
+- class `XingMoeModel`/`generative_llm`, namespace `lsxcommon::xing::frozen`
 - geometry: `libs/lsxcommon/src/xing_moe_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--xing`
 - store `XingChen-AGI/Xing4.0-29B-A4B` (env `LSX_TEST_XING4_0_29B_A4B_ROOT`); `nvfp4` (preferred) — not built
@@ -794,7 +794,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 ## zaya1.5-8b-diffusion
 
 - family `zaya`
-- class `ZayaMoeModel`, namespace `lsxcommon::zaya::frozen`
+- class `ZayaMoeModel`/`generative_llm`, namespace `lsxcommon::zaya::frozen`
 - geometry: `libs/lsxcommon/include/lsxcommon/zaya_moe_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-zaya-nvfp4`, forge `--zaya`
 - tokenizer kind 11

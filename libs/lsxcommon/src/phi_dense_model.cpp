@@ -166,7 +166,7 @@ gpu::InferenceResult Phi4Model::Infer(const ModelRequest &req)
     });
 }
 
-gpu::InferenceResult Phi4Model::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult Phi4Model::SelfCheckGenerative(const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);
 }

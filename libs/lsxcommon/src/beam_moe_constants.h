@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Beam-1.0-501B-A23B (Reflection) frozen passport.
 //
@@ -141,3 +142,10 @@ static_assert(kPadId < kVocab && kEosId < kVocab, "specials inside the vocab");
 } // namespace frozen
 } // namespace beam
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::beam::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::beam::frozen

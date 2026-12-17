@@ -4,6 +4,7 @@
   "family": "zaya",
   "variant": null,
   "model_class": "ZayaMoeModel",
+  "verification_class": "generative_llm",
   "model_header": "zaya_moe_model.h",
   "passport": "libs/lsxcommon/include/lsxcommon/zaya_moe_constants.h",
   "namespace": "lsxcommon::zaya::frozen",

@@ -55,7 +55,7 @@ public:
     {
         throw std::runtime_error("DEC must not call Infer");
     }
-    lsxcommon::gpu::InferenceResult SelfCheck(
+    lsxcommon::gpu::InferenceResult SelfCheckGenerative(
         const lsxcommon::ModelRequest &) override
     {
         throw std::runtime_error("DEC must not call SelfCheck");

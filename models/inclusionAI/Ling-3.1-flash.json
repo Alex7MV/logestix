@@ -4,6 +4,7 @@
   "family": "ling",
   "variant": null,
   "model_class": "LingMoeModel",
+  "verification_class": "generative_llm",
   "model_header": "ling_moe_model.h",
   "passport": "libs/lsxcommon/src/ling_moe_constants.h",
   "namespace": "lsxcommon::ling::frozen",

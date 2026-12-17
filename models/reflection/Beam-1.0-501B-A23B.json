@@ -4,6 +4,7 @@
   "family": "beam",
   "variant": null,
   "model_class": "BeamMoeModel",
+  "verification_class": "generative_llm",
   "model_header": "beam_moe_model.h",
   "passport": "libs/lsxcommon/src/beam_moe_constants.h",
   "namespace": "lsxcommon::beam::frozen",

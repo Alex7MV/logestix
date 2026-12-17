@@ -88,6 +88,7 @@ std::string RowKey(const lsxmanifest::ModelRow &r)
 {
     return absl::StrCat(r.model_type, "\t", r.family, "\t",
                         r.variant ? r.variant : "", "\t", r.model_class, "\t",
+                        r.verification_class, "\t",
                         r.model_header, "\t", r.passport, "\t", r.ns, "\t",
                         r.format_tag, "\t", r.vault_org, "\t", r.vault_dir,
                         "\t", r.vault_profile, "\t", r.vault_env,

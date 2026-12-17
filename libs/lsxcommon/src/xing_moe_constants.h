@@ -16,6 +16,7 @@
 // FOUR-WIDE, so each layer starts by collapsing the 4 streams with a learned
 // per-stream gate before it can feed the norms.
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 #include <array>
 #include <cstdint>
@@ -129,3 +130,10 @@ static_assert(kMoeIntermediate * kSharedExperts == kSharedIntermediate,
 } // namespace frozen
 } // namespace xing
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::xing::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::xing::frozen

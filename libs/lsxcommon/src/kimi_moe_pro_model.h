@@ -30,7 +30,7 @@ public:
 
     bool Load() override;
     gpu::InferenceResult Infer(const ModelRequest &req) override;
-    gpu::InferenceResult SelfCheck(const ModelRequest &req) override;
+    gpu::InferenceResult SelfCheckGenerative(const ModelRequest &req) override;
 
     // Same wire as the rest of the family: the variant changes what the layers
     // attend to, never how a turn is framed, so the XTML codec is shared.

@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Amazon-FMR/Ergo (`ergo`) frozen passport.
 //
@@ -134,3 +135,10 @@ constexpr bool IsFullAttentionLayer(int l)
 }  // namespace frozen
 }  // namespace ergo
 }  // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::ergo::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::ergo::frozen

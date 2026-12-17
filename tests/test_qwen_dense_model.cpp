@@ -67,7 +67,7 @@ TEST_CASE("Qwen V5 model factory registration and generation")
         REQUIRE(result.output_text == std::string(buf.data(), cap));
     }
 
-    auto sc = model->SelfCheck(req);
+    auto sc = model->SelfCheckGenerative(req);
     CHECK(sc.ok);
     CHECK(sc.error_msg.empty());
 

@@ -4,6 +4,7 @@
   "family": "gemma",
   "variant": null,
   "model_class": "Gemma4_26BA4BModel",
+  "verification_class": "generative_llm",
   "model_header": "gemma_moe_model.h",
   "passport": "libs/lsxcommon/include/lsxcommon/gemma_moe_load.h",
   "namespace": "lsxcommon::gemma",

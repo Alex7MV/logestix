@@ -4,6 +4,7 @@
   "family": "inkling",
   "variant": "base",
   "model_class": "InklingMoeBaseModel",
+  "verification_class": "generative_llm",
   "model_header": "inkling_moe_base_model.h",
   "passport": "libs/lsxcommon/src/inkling_moe_base_constants.h",
   "namespace": "lsxcommon::inkling::base::frozen",

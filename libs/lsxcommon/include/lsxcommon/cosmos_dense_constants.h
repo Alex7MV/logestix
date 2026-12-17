@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // NVIDIA Cosmos3-Edge text-tower frozen geometry passport (Model Ingestion
 // Protocol stage 3).
@@ -121,3 +122,10 @@ struct CosmosTopology {
 
 } // namespace cosmos
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::cosmos::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::cosmos::frozen

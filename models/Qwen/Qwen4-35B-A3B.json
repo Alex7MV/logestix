@@ -4,6 +4,7 @@
   "family": "qwen",
   "variant": null,
   "model_class": "QwenV4MoeModel",
+  "verification_class": "generative_llm",
   "model_header": "qwen_moe_v4_model.h",
   "passport": "libs/lsxcommon/src/qwen_moe_v4_constants.h",
   "namespace": "lsxcommon::qwen_moe_v4::frozen",

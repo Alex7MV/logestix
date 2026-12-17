@@ -4,6 +4,7 @@
   "family": "glm",
   "variant": null,
   "model_class": "Glm5NextFlashModel",
+  "verification_class": "generative_llm",
   "model_header": "glm_moe_flash_model.h",
   "passport": "libs/lsxcommon/src/glm_moe_flash_constants.h",
   "namespace": "lsxcommon::glm_moe_flash::frozen",

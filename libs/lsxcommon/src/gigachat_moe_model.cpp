@@ -337,7 +337,7 @@ gpu::InferenceResult GigaChat35Model::Infer(const ModelRequest &req)
     });
 }
 
-gpu::InferenceResult GigaChat35Model::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult GigaChat35Model::SelfCheckGenerative(const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);
 }

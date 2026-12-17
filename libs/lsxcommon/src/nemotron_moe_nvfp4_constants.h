@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 geometry (compile-time
 // passport).
@@ -139,3 +140,10 @@ static_assert(kEosTokenIds[0] == 2 && kEosTokenIds[1] == 11,
 } // namespace frozen
 } // namespace nemotron_nvfp4
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::nemotron_nvfp4::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::nemotron_nvfp4::frozen

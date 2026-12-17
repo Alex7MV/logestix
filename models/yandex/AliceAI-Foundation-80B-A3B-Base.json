@@ -4,6 +4,7 @@
   "family": "alice",
   "variant": null,
   "model_class": "AliceFoundation80BModel",
+  "verification_class": "generative_llm",
   "model_header": "alice_moe_model.h",
   "passport": "libs/lsxcommon/src/alice_moe_constants.h",
   "namespace": "lsxcommon::alice::frozen",

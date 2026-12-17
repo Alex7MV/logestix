@@ -45,7 +45,7 @@ protected:
     void TeardownWeights() override;
     bool Load() override;
     gpu::InferenceResult Infer(const ModelRequest &req) override;
-    gpu::InferenceResult SelfCheck(const ModelRequest &req) override;
+    gpu::InferenceResult SelfCheckGenerative(const ModelRequest &req) override;
 
 private:
     bool ValidateGeometry(const mistral_moe::MistralTopology &top) const;

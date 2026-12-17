@@ -20,6 +20,7 @@
 // reuse layer 35), 128 routed experts top-4 + one gated shared expert, a dense
 // layer 0, and final logit softcapping at 30.
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 #include <array>
 #include <cstdint>
@@ -162,3 +163,10 @@ static_assert(kMoeLayer.size() == static_cast<size_t>(kLayers));
 } // namespace frozen
 } // namespace mistral_large4
 } // namespace lsxcommon
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::mistral_large4::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::mistral_large4::frozen

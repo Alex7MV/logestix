@@ -305,7 +305,7 @@ gpu::InferenceResult NemotronUltra550BModel::Infer(const ModelRequest &req)
     });
 }
 
-gpu::InferenceResult NemotronUltra550BModel::SelfCheck(const ModelRequest &req)
+gpu::InferenceResult NemotronUltra550BModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // Unified Paris harness: the strict 1->2-token "Paris" contract plus the
     // cross-model logits_hash evidence (numeric-contract §1). frame_prompt stays

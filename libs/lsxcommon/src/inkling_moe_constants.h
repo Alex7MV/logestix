@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen Inkling-2-Small geometry (compile-time passport).
 // Source of truth: /mnt/fast_storage/lsx_model/thinkingmachines/Inkling-2-Small (config.json +
@@ -168,3 +169,10 @@ static_assert(sizeof(float) == 4, "FP32 assumptions");
 
 }  // namespace frozen
 }  // namespace lsxcommon::inkling
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::inkling::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::inkling::frozen

@@ -208,7 +208,7 @@ TEST_CASE("varloop SelfCheck driver reaches Paris", "[inkling][varloop][selfchec
     lsxcommon::ModelRequest req;
     req.max_gen_tokens = 32;
     req.ignore_eos = false;
-    const auto r = model->SelfCheck(req);
+    const auto r = model->SelfCheckGenerative(req);
     INFO("error: " << r.error_msg);
     INFO("text: " << r.output_text);
     REQUIRE(r.ok);

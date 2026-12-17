@@ -60,7 +60,7 @@ TEST_CASE("GLM factory autodetects and creates glm-5.2 model", "[glm][model]")
     CHECK(!r0.ok);
     CHECK(r0.error_msg == "model not loaded");
 
-    auto sc0 = m->SelfCheck(zero);
+    auto sc0 = m->SelfCheckGenerative(zero);
     CHECK(!sc0.ok);
     CHECK(!sc0.error_msg.empty());
 

@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // Frozen Inkling (base) geometry (compile-time passport).
 // Source of truth: /mnt/fast_storage/lsx_model/thinkingmachines/Inkling (config.json,
@@ -143,3 +144,10 @@ inline constexpr int kMarkerInvokeJson = 200049;   // <|content_invoke_tool_json
 
 }  // namespace frozen
 }  // namespace lsxcommon::inkling::base
+
+// Verification class (Model Ingestion Protocol): mirrors the manifest
+// `verification_class`; the unified SelfCheck driver dispatches on it.
+namespace lsxcommon::inkling::base::frozen {
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kGenerativeLlm;
+} // namespace lsxcommon::inkling::base::frozen

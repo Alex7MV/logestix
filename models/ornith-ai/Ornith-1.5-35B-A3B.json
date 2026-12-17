@@ -4,6 +4,7 @@
   "family": "ornith",
   "variant": null,
   "model_class": "OrnithMoeModel",
+  "verification_class": "generative_llm",
   "model_header": "ornith_moe_model.h",
   "passport": "libs/lsxcommon/src/ornith_moe_constants.h",
   "namespace": "lsxcommon::ornith::frozen",

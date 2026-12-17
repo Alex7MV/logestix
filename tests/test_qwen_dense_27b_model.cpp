@@ -72,7 +72,7 @@ TEST_CASE("Qwen3.8-27B model factory registration and generation")
     CHECK(result.num_tokens > 0);
     CHECK(result.first_gen_tok_id >= 0);
 
-    auto sc = model->SelfCheck(req);
+    auto sc = model->SelfCheckGenerative(req);
     CHECK(sc.ok);
     CHECK(sc.error_msg.empty());
 

@@ -23,7 +23,7 @@ public:
 
     bool Load() override;
     gpu::InferenceResult Infer(const ModelRequest &req) override;
-    gpu::InferenceResult SelfCheck(const ModelRequest &req) override;
+    gpu::InferenceResult SelfCheckGenerative(const ModelRequest &req) override;
 
     // Model Ingestion Protocol step 4b: native AliceAI conversation/tool codec.
     bool BuildConversationInputIds(const ArrowTokenizerDb &tok,

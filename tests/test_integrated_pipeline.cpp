@@ -81,7 +81,7 @@ public:
         return r;
     }
 
-    InferenceResult SelfCheck(const ModelRequest&) override {
+    InferenceResult SelfCheckGenerative(const ModelRequest&) override {
         InferenceResult r;
         r.ok = true;
         return r;

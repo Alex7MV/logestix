@@ -1,4 +1,5 @@
 #pragma once
+#include "lsxcommon/verification_kind.h"
 
 // NVIDIA-Nemotron-3.5-Decision-8B frozen geometry passport (Model Ingestion
 // Protocol stage 3).
@@ -80,6 +81,12 @@ namespace frozen {
 
 // ── Frozen compile-time geometry (config.json, 2026-12-16) ────────────────
 inline constexpr const char *kType = "nemotron-3.5-decision-8b";
+
+// Verification class (Model Ingestion Protocol): one-pass bidirectional
+// decision scorer, gated by DECSelfCheck rather than the generative Paris /
+// FSI / CODE / DET / MCP surface.
+inline constexpr VerificationKind kVerificationKind =
+    VerificationKind::kDecisionScorer;
 
 inline constexpr int kHiddenSize = 4096;
 inline constexpr int kNumLayers = 34;

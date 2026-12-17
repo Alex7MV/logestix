@@ -69,8 +69,8 @@ TEST_CASE("Mistral MLA decode step is finite and bit-exact deterministic",
     req.input_ids = {5, 7};
     req.max_gen_tokens = 2;
 
-    const auto a = model->SelfCheck(req);
-    const auto b = model->SelfCheck(req);
+    const auto a = model->SelfCheckGenerative(req);
+    const auto b = model->SelfCheckGenerative(req);
     REQUIRE(a.ok);
     REQUIRE(b.ok);
     bool any_nonzero = false;
