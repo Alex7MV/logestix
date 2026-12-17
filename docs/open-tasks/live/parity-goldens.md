@@ -86,3 +86,17 @@ measurement already existed: its gate ran on this driver's probe (raw BPE,
 `selfcheck_max_gen=2`) and reproduced `4c91393c68d0b3e8`, the value the row already
 carried. That is the evidence standard the remaining 18 rows need — an annotation
 may not be corrected without it.
+
+**Closed 2026-12-17 — the 37B contradiction.** The contradiction bullet above is
+history: `gigachat4-37b-a4b`'s artifact had been reclaimed, so the checkpoint was
+re-converted to a scratch tree (`/mnt/fast_storage/tmp/gigachat4-37b-a4b-nvfp4`,
+23.2 GiB, nvfp4 mask 34, 6019 planes, `lsxforge --verify` 0 problems) and the
+manifest's own probe was run on it: raw BPE (`selfcheck_frame_prompt: false`),
+`selfcheck_max_gen=2`, `kAuto` (`selfcheck_bit_exact: false`), `LSX_CPU_MOE=off`.
+Three cycles reproduced `logits_hash 20148869d4404e55`, top-1 19904 `Paris`, and
+the tool round-trip returned `get_weather {"city":"Paris"}`. The probe the
+manifest declares reproduces the recorded hash — the same evidence standard the
+708B met — so the matrix annotation was corrected from `framed` to `raw BPE`;
+the manifest field was already right. `tools/check_selfcheck_matrix.py --root .`
+now reports 0 contradictions (the 19 unannotated rows remain the live part of
+§K2).

@@ -67,3 +67,13 @@ serves for single-answer prompts.
   and the 2 048-token perf run, not by a long-document eval.
 - MTP (layer 32) and the shipped `dflash_draft` drafter are stored and counted,
   never applied.
+
+**Probe provenance (closed 2026-12-17).** The matrix row said `framed` while
+the manifest declared `selfcheck_frame_prompt: false`. The artifact had been
+reclaimed, so the checkpoint was re-converted to a scratch nvfp4 tree
+(`/mnt/fast_storage/tmp/gigachat4-37b-a4b-nvfp4`, 23.2 GiB, mask 34, 6019
+planes, `lsxforge --verify` 0 problems) and the manifest's raw-BPE probe
+re-ran: SelfCheck reproduced `logits_hash 20148869d4404e55` ×3, top-1 `Paris`,
+tool round-trip `get_weather {"city":"Paris"}`. The matrix annotation was
+corrected to `raw BPE` (see §K2 in `docs/open-tasks/live/parity-goldens.md`);
+the manifest was already right.
