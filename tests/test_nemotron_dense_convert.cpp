@@ -2,6 +2,7 @@
 
 #include <lsxcommon/nemotron_dense_constants.h>
 #include <lsxcommon/nemotron_dense_convert.h>
+#include <lsxcommon/int8_quant.h>
 #include <lsxcommon/schema.h>
 
 #include "nvfp4_scale.h"
@@ -276,11 +277,138 @@ TEST_CASE("nemotron decision converter rejects an unclassified tensor",
     fs::remove_all(tmp);
 }
 
-TEST_CASE("nemotron decision converter refuses non-nvfp4 profiles",
+TEST_CASE("nemotron decision converter builds an int8-w8a16 tree",
           "[nemotron][convert]")
 {
     namespace fs = std::filesystem;
-    auto tmp = fs::temp_directory_path() / "nemotron_decision_conv_profile";
+    auto tmp = fs::temp_directory_path() / "nemotron_decision_conv_int8";
+    auto src = tmp / "src";
+    auto out = tmp / "out";
+    fs::remove_all(tmp);
+    fs::create_directories(src);
+    fs::create_directories(out);
+    ndtest::WriteCheckpoint(src, TOKENIZER_TEST_DATA_DIR
+                                     "/synthetic_nemotron_decision_tok.json");
+    auto st = ConvertNemotronDecisionModel(
+        src.string(), out.string(), lsxcommon::CodecProfile::kInt8W8A16);
+    INFO("convert: " << st.ToString());
+    REQUIRE(st.ok());
+
+    const auto &c = ndtest::TestCfg();
+    const auto top = load_nemotron_decision_topology(
+        (out / "model.index.json").string());
+    INFO(top.error_msg);
+    CHECK(top.error_msg.empty());
+    CHECK(top.codec_profile == "int8-w8a16");
+    const std::string index = ReadText(out / "model.index.json");
+    CHECK(index.find("\"codec_profile\": \"int8-w8a16\"") !=
+          std::string::npos);
+
+    // No NVFP4 plane anywhere: the int8 tree must not carry nibbles.
+    for (const auto &e : fs::recursive_directory_iterator(out)) {
+        if (!e.is_regular_file()) continue;
+        INFO("file: " << e.path().string());
+        CHECK(e.path().filename().string().find("nvfp4") ==
+              std::string::npos);
+    }
+
+    // Globals stay raw BF16 (edges + final norm).
+    const auto rnames = synthtest::TensorNamesIn(out / "pinned" / "global.arrow");
+    CHECK(Contains(rnames, "model.embed_tokens.weight"));
+    CHECK(Contains(rnames, "lm_head.weight"));
+    CHECK(Contains(rnames, "model.norm.weight"));
+
+    const auto source = ndtest::BuildSyntheticNemotronDecisionModel();
+    const struct {
+        const char *suffix;
+        int rows;
+        int cols;
+    } want[] = {
+        {"self_attn.q_proj.weight", ndtest::QSize(), c.hidden_size},
+        {"self_attn.k_proj.weight", ndtest::KvSize(), c.hidden_size},
+        {"self_attn.v_proj.weight", ndtest::KvSize(), c.hidden_size},
+        {"self_attn.o_proj.weight", c.hidden_size, ndtest::QSize()},
+        {"mlp.gate_proj.weight", c.intermediate_size, c.hidden_size},
+        {"mlp.up_proj.weight", c.intermediate_size, c.hidden_size},
+        {"mlp.down_proj.weight", c.hidden_size, c.intermediate_size},
+    };
+    for (int l = 0; l < c.num_layers; ++l) {
+        const std::string raw_file =
+            "pinned/layer_" + std::to_string(l) + ".arrow";
+        auto batch = lsxcommon::ReadRecordBatchFromFile(out / raw_file);
+        REQUIRE(batch.ok());
+        auto recs = lsxcommon::PinnedSchema::UnpackBatch(*batch);
+        REQUIRE(recs.ok());
+        for (const auto &w : want) {
+            const std::string base =
+                "model.layers." + std::to_string(l) + "." + w.suffix;
+            const lsxcommon::TensorRecord *q = nullptr;
+            const lsxcommon::TensorRecord *s = nullptr;
+            for (const auto &r : *recs) {
+                if (r.name == base) q = &r;
+                if (r.name == base + ".scale") s = &r;
+            }
+            INFO(base);
+            REQUIRE(q != nullptr);
+            REQUIRE(s != nullptr);
+            CHECK(q->dtype == "I8");
+            REQUIRE(q->shape.size() == 2);
+            CHECK(q->shape[0] == w.rows);
+            CHECK(q->shape[1] == w.cols);
+            CHECK(static_cast<int64_t>(q->data.size()) ==
+                  static_cast<int64_t>(w.rows) * w.cols);
+            CHECK(s->dtype == "F32");
+            REQUIRE(s->shape.size() == 1);
+            CHECK(s->shape[0] == w.rows);
+            CHECK(static_cast<int64_t>(s->data.size()) ==
+                  static_cast<int64_t>(w.rows) * 4);
+
+            // Symmetric codes never emit -128, and every dequantised value
+            // stays inside the quantizer's documented bound.
+            for (uint8_t b : q->data)
+                REQUIRE(static_cast<int8_t>(b) != -128);
+            const auto srcv = SourceBf16(source, base);
+            REQUIRE(srcv.size() == q->data.size());
+            const auto *scales =
+                reinterpret_cast<const float *>(s->data.data());
+            const int64_t rows = w.rows, cols = w.cols;
+            for (int64_t r = 0; r < rows; ++r) {
+                float max_abs = 0.0f;
+                for (int64_t k = 0; k < cols; ++k)
+                    max_abs = std::max(
+                        max_abs,
+                        std::fabs(srcv[static_cast<size_t>(r * cols + k)]));
+                const float bound =
+                    lsxcommon::int8q::Int8MaxAbsErrorBound(max_abs);
+                for (int64_t k = 0; k < cols; ++k) {
+                    const int64_t i = r * cols + k;
+                    const double deq =
+                        static_cast<double>(
+                            static_cast<int8_t>(q->data[static_cast<size_t>(i)])) *
+                        static_cast<double>(scales[r]);
+                    CHECK(std::fabs(deq - srcv[static_cast<size_t>(i)]) <=
+                          static_cast<double>(bound) + 1e-6);
+                }
+            }
+        }
+        // Norms stay BF16 and live beside the int8 projections in the raw plane;
+        // there is no residual plane.
+        CHECK(Contains(synthtest::TensorNamesIn(out / raw_file),
+                       "model.layers." + std::to_string(l) +
+                           ".input_layernorm.weight"));
+        for (const auto &r : *recs)
+            CHECK(r.name.find(".res") == std::string::npos);
+        CHECK_FALSE(fs::exists(out / "pinned" /
+                               ("layer_" + std::to_string(l) + "_nvfp4.arrow")));
+    }
+    fs::remove_all(tmp);
+}
+
+TEST_CASE("nemotron decision converter refuses bf16 profile",
+          "[nemotron][convert]")
+{
+    namespace fs = std::filesystem;
+    auto tmp = fs::temp_directory_path() / "nemotron_decision_conv_bf16";
     fs::remove_all(tmp);
     fs::create_directories(tmp);
     ndtest::WriteCheckpoint(tmp, TOKENIZER_TEST_DATA_DIR

@@ -21,7 +21,9 @@ namespace {
 
 namespace fs = std::filesystem;
 
-fs::path BuildConvertedFixture(const std::string &tag)
+fs::path BuildConvertedFixture(
+    const std::string &tag,
+    lsxcommon::CodecProfile profile = lsxcommon::CodecProfile::kNvFp4)
 {
     auto tmp = fs::temp_directory_path() / ("nemotron_decision_model_" + tag);
     fs::remove_all(tmp);
@@ -32,7 +34,8 @@ fs::path BuildConvertedFixture(const std::string &tag)
     ndtest::WriteCheckpoint(src, TOKENIZER_TEST_DATA_DIR
                                      "/synthetic_nemotron_decision_tok.json");
     auto st = nemotron_decision::ConvertNemotronDecisionModel(src.string(),
-                                                              out.string());
+                                                              out.string(),
+                                                              profile);
     INFO("convert: " << st.ToString());
     REQUIRE(st.ok());
     return out;
@@ -160,6 +163,73 @@ TEST_CASE("nemotron decision model Infer is a single bidirectional read",
     REQUIRE(ar.ok);
     CHECK(ar.gen_tokens.empty());
     CHECK(chunks == 0);
+
+    model.Unload();
+    fs::remove_all(tree);
+}
+
+TEST_CASE("nemotron decision model runs an int8-w8a16 tree end to end",
+          "[nemotron][model]")
+{
+    auto tree = BuildConvertedFixture("int8",
+                                      lsxcommon::CodecProfile::kInt8W8A16);
+    NemotronDenseDecisionModel model(FixtureConfig(tree));
+    std::string err;
+    INFO(err);
+    REQUIRE(model.Load());
+    CHECK(model.Type() == "nemotron-3.5-decision-8b");
+    CHECK(model.ResidentWeightBytes() > 0);
+    CHECK(model.DecisionCfg().choice_labels.size() == 4);
+
+    std::string a1, e1, a2, e2;
+    REQUIRE(model.DecideJson(kRequestJson, a1, e1));
+    REQUIRE(model.DecideJson(kRequestJson, a2, e2));
+    INFO(a1);
+    CHECK(a1 == a2);
+    CHECK(a1.rfind("{", 0) == 0);
+    CHECK(a1.find(R"("team": {"type": "choice")") != std::string::npos);
+    CHECK(a1.find(R"("urgent": {"type": "noul", "noul": )") !=
+          std::string::npos);
+
+    // The neutral Infer surface reads the int8 projections through the same
+    // dispatcher and stays deterministic and cancellable.
+    ArrowTokenizerDb tok;
+    REQUIRE(LoadTokenizerArrows(tree.string(), tok));
+    nemotron_decision::DecisionRequest req;
+    REQUIRE(nemotron_decision::ParseDecisionRequestJson(
+        kRequestJson, model.DecisionCfg(), req, err));
+    std::vector<nemotron_decision::DecisionPreparedRead> reads;
+    REQUIRE(nemotron_decision::PrepareDecisionReads(
+        tok, model.DecisionCfg(), req, "", reads, err));
+    REQUIRE(!reads.empty());
+
+    ModelRequest mreq;
+    mreq.input_ids = reads[0].input_ids;
+    mreq.max_gen_tokens = 1;
+    auto r1 = model.Infer(mreq);
+    INFO(r1.error_msg);
+    REQUIRE(r1.ok);
+    auto r2 = model.Infer(mreq);
+    REQUIRE(r2.ok);
+    CHECK(r1.gen_tokens == r2.gen_tokens);
+    REQUIRE(r1.final_logits.size() == r2.final_logits.size());
+    for (size_t i = 0; i < r1.final_logits.size(); ++i)
+        REQUIRE(r1.final_logits[i] == r2.final_logits[i]);
+    ExpectStreamMatchesTokens(model, mreq);
+
+    // A single-token read exercises the seq == 1 decode GEMV path.
+    ModelRequest one;
+    one.input_ids = {10};
+    one.max_gen_tokens = 1;
+    auto s1 = model.Infer(one);
+    INFO(s1.error_msg);
+    REQUIRE(s1.ok);
+    auto s2 = model.Infer(one);
+    REQUIRE(s2.ok);
+    CHECK(s1.gen_tokens == s2.gen_tokens);
+    REQUIRE(s1.final_logits.size() == s2.final_logits.size());
+    for (size_t i = 0; i < s1.final_logits.size(); ++i)
+        REQUIRE(s1.final_logits[i] == s2.final_logits[i]);
 
     model.Unload();
     fs::remove_all(tree);

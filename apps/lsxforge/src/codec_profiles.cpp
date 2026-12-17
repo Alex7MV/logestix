@@ -187,8 +187,15 @@ bool PipelineImplementsProfile(Pipeline p, CodecProfile resolved)
     // of this checkpoint is ~17 GB, larger than the 10.55 GiB allocatable pool of
     // the board that profile exists for, so writing one would publish an artifact
     // nobody can gate.
+    // The Nemotron decision model ships an nvfp4 tree and learns `int8-w8a16`
+    // (I8 weights with one F32 scale per row) as its second storage profile.
+    // `bf16` is refused here: a bf16 tree of this checkpoint is not a product
+    // this converter measures, and refusing before any work starts keeps the
+    // emitter from writing a mislabelled tree.
     if (p == Pipeline::kNemotronDecision)
-        return resolved == CodecProfile::kNvFp4;
+        return resolved == CodecProfile::kDefault ||
+               resolved == CodecProfile::kNvFp4 ||
+               resolved == CodecProfile::kInt8W8A16;
     if (p == Pipeline::kGraniteSwitch) return resolved != CodecProfile::kBf16;
     // gemma-4 dense is the same shape, for the same measured reason: it ships
     // nvfp4 (the sm_120 artifact) and learns `int8-w8a16` (the only profile

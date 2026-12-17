@@ -573,7 +573,6 @@ cudaError_t RunNemotronDecisionForward(
         if (e != cudaSuccess) return free_on_error(e, "embed gather");
     }
 
-    const gemv::DenseWeight empty_dense{};
     const float eps = static_cast<float>(top.rms_norm_eps);
     for (int l = 0; l < top.num_layers; ++l) {
         const auto &lw = pw.layers[static_cast<size_t>(l)];
@@ -584,13 +583,13 @@ cudaError_t RunNemotronDecisionForward(
                                        S, H, eps);
         if (e != cudaSuccess) return free_on_error(e, "input norm");
 
-        e = RunWeightGemm(stream, ws.norm, lw.q, empty_dense, ws.q,
+        e = RunWeightGemm(stream, ws.norm, lw.q, lw.q_dense, ws.q,
                           {S, H, NH * HD});
         if (e != cudaSuccess) return free_on_error(e, "q proj");
-        e = RunWeightGemm(stream, ws.norm, lw.k, empty_dense, ws.k,
+        e = RunWeightGemm(stream, ws.norm, lw.k, lw.k_dense, ws.k,
                           {S, H, NKV * HD});
         if (e != cudaSuccess) return free_on_error(e, "k proj");
-        e = RunWeightGemm(stream, ws.norm, lw.v, empty_dense, ws.v,
+        e = RunWeightGemm(stream, ws.norm, lw.v, lw.v_dense, ws.v,
                           {S, H, NKV * HD});
         if (e != cudaSuccess) return free_on_error(e, "v proj");
 
@@ -606,7 +605,7 @@ cudaError_t RunNemotronDecisionForward(
             ws.marks, M, read.layout_mode);
         if (e != cudaSuccess) return free_on_error(e, "attention");
 
-        e = RunWeightGemm(stream, ws.attn, lw.o, empty_dense, ws.proj,
+        e = RunWeightGemm(stream, ws.attn, lw.o, lw.o_dense, ws.proj,
                           {S, NH * HD, H});
         if (e != cudaSuccess) return free_on_error(e, "o proj");
         {
@@ -623,10 +622,10 @@ cudaError_t RunNemotronDecisionForward(
                                        S, H, eps);
         if (e != cudaSuccess) return free_on_error(e, "post norm");
 
-        e = RunWeightGemm(stream, ws.norm, lw.gate, empty_dense, ws.gate,
+        e = RunWeightGemm(stream, ws.norm, lw.gate, lw.gate_dense, ws.gate,
                           {S, H, I});
         if (e != cudaSuccess) return free_on_error(e, "gate proj");
-        e = RunWeightGemm(stream, ws.norm, lw.up, empty_dense, ws.up,
+        e = RunWeightGemm(stream, ws.norm, lw.up, lw.up_dense, ws.up,
                           {S, H, I});
         if (e != cudaSuccess) return free_on_error(e, "up proj");
 
@@ -634,7 +633,7 @@ cudaError_t RunNemotronDecisionForward(
                                       static_cast<int64_t>(S) * I);
         if (e != cudaSuccess) return free_on_error(e, "swiglu");
 
-        e = RunWeightGemm(stream, ws.act, lw.down, empty_dense, ws.down,
+        e = RunWeightGemm(stream, ws.act, lw.down, lw.down_dense, ws.down,
                           {S, I, H});
         if (e != cudaSuccess) return free_on_error(e, "down proj");
         {

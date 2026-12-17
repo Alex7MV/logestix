@@ -65,6 +65,10 @@ struct NemotronDecisionTopology {
     int state_end_token_id = 101;
     int total_pinned_tensors = 0;
     VramProfile vram{};   // conversion-time VRAM requirements (mandatory)
+    // Storage profile of this tree: "nvfp4" (the historical layout, also the
+    // default when an older index omits the field) or "int8-w8a16" (per-channel
+    // symmetric INT8 codes + one F32 scale per output row).
+    std::string codec_profile = "nvfp4";
     // Embedded by the converter into model.index.json: the checkpoint's
     // decision.json object text and its decision_template.jinja text.
     std::string decision_json;

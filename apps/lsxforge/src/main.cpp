@@ -531,8 +531,8 @@ int main(int argc, char* argv[]) {
 
     // ── Codec profile ──────────────────────────────────────────────────────
     // Resolved and validated BEFORE any conversion work: an unknown profile, or
-    // one this build cannot yet produce (int8-w8a16 has no quantizer), must
-    // fail before gigabytes are read, not after.
+    // one this pipeline cannot produce, must fail before gigabytes are read, not
+    // after.
     lsxforge::CodecProfile codec_profile = lsxforge::CodecProfile::kDefault;
     lsxforge::ModelIdentity codec_identity;
     std::string codec_profile_name;
@@ -1267,9 +1267,10 @@ int main(int argc, char* argv[]) {
     }
 
     case lsxforge::Pipeline::kNemotronDecision: {
-        lsxcommon::log::info(
+        lsxcommon::log::info(absl::StrFormat(
             "NVIDIA-Nemotron-3.5-Decision-8B pipeline (dense decision "
-            "scorer, nvfp4)");
+            "scorer, %s)",
+            lsxforge::CodecProfileName(codec_profile)));
         auto st = lsxcommon::nemotron_decision::ConvertNemotronDecisionModel(
             input_path, output_path, codec_profile);
         if (!st.ok()) {

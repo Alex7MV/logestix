@@ -63,10 +63,13 @@ arrow::Status WriteNemotronDecisionModelIndex(
     const std::string &decision_json, const std::string &decision_template);
 
 // Converts a Nemotron Decision checkpoint into the logestix arrow layout under
-// <output_root>: pinned/global.arrow (FP16 edges + final norm),
-// pinned/layer_N.arrow (norms), pinned/layer_N_nvfp4.arrow (7 projections per
-// layer), tokenizer arrows + model.index.json. Only the nvfp4 profile is
-// implemented.
+// <output_root>:
+//   * nvfp4 profile: pinned/global.arrow (FP16 edges + final norm),
+//     pinned/layer_N.arrow (norms), pinned/layer_N_nvfp4.arrow (7 projections);
+//   * int8-w8a16 profile: pinned/global.arrow (FP16 edges + final norm),
+//     pinned/layer_N.arrow (norms + 7 I8 projection planes each with its F32
+//     `<name>.scale` row-scale companion), no `*_nvfp4.arrow` files.
+// Both write tokenizer arrows + model.index.json. bf16 is not implemented.
 arrow::Status ConvertNemotronDecisionModel(
     const std::string &input_path, const std::string &output_root,
     lsxcommon::CodecProfile profile = lsxcommon::CodecProfile::kNvFp4);

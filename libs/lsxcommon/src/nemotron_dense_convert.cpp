@@ -1,6 +1,7 @@
 #include "lsxcommon/nemotron_dense_convert.h"
 
 #include "lsxcommon/converter.h"
+#include "lsxcommon/int8_quant.h"
 #include "lsxcommon/log.h"
 #include "lsxcommon/model_integrity.h"
 #include "lsxcommon/safetensors.h"
@@ -341,7 +342,8 @@ std::string ReadFileText(const std::filesystem::path &p)
 
 VramProfile EstimateDecisionVram(const SafetensorsModel &model,
                                  const NemotronDecisionTopology &top,
-                                 const std::filesystem::path &cfg_path)
+                                 const std::filesystem::path &cfg_path,
+                                 bool int8_weights)
 {
     VramGeometry vg;
     vg.hidden_dim = top.hidden_size;
@@ -359,10 +361,16 @@ VramProfile EstimateDecisionVram(const SafetensorsModel &model,
                 {t.name, t.numel(), t.byte_size(),
                  t.shape.empty() ? 0 : t.shape[0]});
     VramTensorPolicy policy;
-    policy.is_nvfp4 = +[](const std::string &n) {
+    auto is_linear = +[](const std::string &n) {
         return nemotron_dense_tensor_is_nvfp4(
             classify_nemotron_dense_tensor(n).kind);
     };
+    // One encoding per tensor: the profile decides which cost model applies,
+    // exactly as the converter writes it.
+    if (int8_weights)
+        policy.is_int8 = is_linear;
+    else
+        policy.is_nvfp4 = is_linear;
     return EstimateVram(inventory, policy, vg);
 }
 
@@ -435,6 +443,11 @@ NemotronDecisionTopology load_nemotron_decision_topology(
     top.readout_token_id = GetInt(root, "readout_token_id", -1);
     top.state_end_token_id = GetInt(root, "state_end_token_id", -1);
     top.total_pinned_tensors = GetInt(root, "total_pinned_tensors", 0);
+    {
+        std::string_view cp;
+        if (root["codec_profile"].get_string().get(cp) == simdjson::SUCCESS)
+            top.codec_profile.assign(cp);
+    }
 
     simdjson::ondemand::object rp;
     if (root["rope_parameters"].get_object().get(rp) == simdjson::SUCCESS) {
@@ -492,6 +505,7 @@ arrow::Status WriteNemotronDecisionModelIndex(
     j << "{\n"
       << "  \"layout\": 2,\n"
       << "  \"model\": \"Nemotron-3.5-Decision-8B\",\n"
+      << "  \"codec_profile\": \"" << top.codec_profile << "\",\n"
       << "  \"edges\": \"fp16\",\n"
       << "  \"num_layers\": " << top.num_layers
       << ",\n  \"hidden_size\": " << top.hidden_size
@@ -539,11 +553,17 @@ arrow::Status ConvertNemotronDecisionModel(
 {
     namespace fs = std::filesystem;
 
-    if (profile != lsxcommon::CodecProfile::kNvFp4 &&
-        profile != lsxcommon::CodecProfile::kDefault)
+    const bool int8_weights = profile == lsxcommon::CodecProfile::kInt8W8A16;
+    const bool nvfp4_weights = lsxcommon::ProfileUsesNvfp4Weights(profile);
+    if (!int8_weights && !nvfp4_weights)
         return arrow::Status::Invalid(
-            "nemotron decision conversion implements the nvfp4 profile only "
-            "(got ", lsxcommon::CodecProfileName(profile), ")");
+            "nemotron decision conversion implements the nvfp4 and "
+            "int8-w8a16 profiles only (got ",
+            lsxcommon::CodecProfileName(profile), ")");
+    log::info(absl::StrFormat(
+        "nemotron decision conversion: codec profile '%s' (%s weights)",
+        lsxcommon::CodecProfileName(profile),
+        nvfp4_weights ? "NVFP4-packed" : "INT8 per-channel"));
 
     auto model = lsxcommon::scan_directory(input_path);
     if (model.shards.empty())
@@ -663,16 +683,39 @@ arrow::Status ConvertNemotronDecisionModel(
             }
 
             if (nemotron_dense_tensor_is_nvfp4(p.kind)) {
-                DenseNvfp4Record r;
-                r.name = t.name;
-                r.shape = t.shape;
-                r.dtype = t.dtype;
-                if (!gpu::quantize_tensor_gpu(data.data(), t.numel(), t.dtype,
-                                              nullptr, t.shape, {}, r.packed,
-                                              r.scales, r.global_scale))
-                    return arrow::Status::IOError(
-                        "NVFP4 quantization failed for ", t.name);
-                nvfp4_by_layer[p.layer].push_back(std::move(r));
+                if (int8_weights) {
+                    // `int8-w8a16`: I8 codes + one F32 scale per output row, in
+                    // the raw layer plane (see lsxcommon/int8_quant.h). No
+                    // `*_nvfp4.arrow` file is written for this profile.
+                    TensorRecord r;
+                    r.name = t.name;
+                    r.dtype = "I8";
+                    r.shape = t.shape;
+                    std::vector<uint8_t> scale_bytes;
+                    if (!int8q::QuantizeWeightToPlane(
+                            data.data(), t.numel(), t.dtype, t.shape, r.data,
+                            scale_bytes))
+                        return arrow::Status::IOError(
+                            "int8 quantisation failed for ", t.name);
+                    TensorRecord srec;
+                    srec.name = t.name + ".scale";
+                    srec.dtype = "F32";
+                    srec.shape = {t.shape[0]};
+                    srec.data = std::move(scale_bytes);
+                    raw_by_layer[p.layer].push_back(std::move(r));
+                    raw_by_layer[p.layer].push_back(std::move(srec));
+                } else {
+                    DenseNvfp4Record r;
+                    r.name = t.name;
+                    r.shape = t.shape;
+                    r.dtype = t.dtype;
+                    if (!gpu::quantize_tensor_gpu(
+                            data.data(), t.numel(), t.dtype, nullptr, t.shape,
+                            {}, r.packed, r.scales, r.global_scale))
+                        return arrow::Status::IOError(
+                            "NVFP4 quantization failed for ", t.name);
+                    nvfp4_by_layer[p.layer].push_back(std::move(r));
+                }
             } else {
                 // Layer norms are never quantized.
                 TensorRecord r;
@@ -707,7 +750,8 @@ arrow::Status ConvertNemotronDecisionModel(
     }
 
     top.total_pinned_tensors = static_cast<int>(total_pinned);
-    top.vram = EstimateDecisionVram(model, top, cfg_path);
+    top.vram = EstimateDecisionVram(model, top, cfg_path, int8_weights);
+    top.codec_profile = lsxcommon::CodecProfileName(profile);
 
     const std::string decision_json =
         ReadFileText(fs::path(input_path) / "decision.json");
@@ -749,7 +793,17 @@ arrow::Status RecomputeNemotronDecisionVram(const std::string &input_path,
     if (!ReadCheckpointConfig(cfg_path, top, err))
         return arrow::Status::Invalid(err);
 
-    const VramProfile profile = EstimateDecisionVram(model, top, cfg_path);
+    // The tree already on disk names its encoding; the estimate must describe
+    // that profile, not the historical one.
+    const NemotronDecisionTopology existing =
+        load_nemotron_decision_topology(idx.string());
+    const bool int8_weights =
+        !existing.error_msg.empty()
+            ? false
+            : (existing.codec_profile == "int8-w8a16");
+
+    const VramProfile profile =
+        EstimateDecisionVram(model, top, cfg_path, int8_weights);
     std::ofstream out(idx, std::ios::trunc);
     if (!out) return arrow::Status::IOError("cannot write ", idx.string());
     out << ReplaceVramBlock(json, profile);

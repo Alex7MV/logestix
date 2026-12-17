@@ -614,12 +614,12 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - geometry: `libs/lsxcommon/include/lsxcommon/nemotron_dense_constants.h` (frozen constants, static_assert-checked)
 - format not declared, forge `--nemotron_decision`
 - tokenizer kind 9
-- store `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` (env `LSX_TEST_NEMOTRON_3_5_DECISION_8B_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs bf16|nvfp4, sha256 `18a2616ee25b…`, dec pass
+- store `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` (env `LSX_TEST_NEMOTRON_3_5_DECISION_8B_ROOT`); `nvfp4` — built for `nvidia:sm_120`, codecs bf16|nvfp4, sha256 `18a2616ee25b…`, dec pass; `int8-w8a16` (preferred) — built for `nvidia:sm_120`, codecs bf16|int8, sha256 `380bcda14ffe…`, dec pass
 - lifecycle TUs: `nemotron_dense_model.cpp`, `nemotron_dense_inference.cu`
 - gates: selfcheck: no; fsi: no; code: no; det: no; mcp: no; dec: yes
 - perf: not seeded
-- report: `docs/model-reports/2026-12-17-NVIDIA-Nemotron-3.5-Decision-8B-BF16.md`
-- notes: dense decision scorer (bidirectional one-pass forward; DECSelfCheck gate); not a generative LM
+- report: `docs/model-reports/2026-12-17-NVIDIA-Nemotron-3.5-Decision-8B-BF16-int8-w8a16.md`
+- notes: dense decision scorer (bidirectional one-pass forward; DECSelfCheck gate); not a generative LM. Profiles: nvfp4 and int8-w8a16 (per-channel I8 + F32 row scales, RTX 5090).
 
 ## nemotron-3.5-lightning-30b-a3b
 

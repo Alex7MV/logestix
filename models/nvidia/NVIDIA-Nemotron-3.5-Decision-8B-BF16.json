@@ -15,7 +15,7 @@
     "dir": "NVIDIA-Nemotron-3.5-Decision-8B-BF16",
     "env": "LSX_TEST_NEMOTRON_3_5_DECISION_8B_ROOT"
   },
-  "preferred_profile": "nvfp4",
+  "preferred_profile": "int8-w8a16",
   "profiles": {
     "nvfp4": {
       "status": "built",
@@ -46,6 +46,37 @@
         }
       },
       "notes": "6.0 GiB NVFP4 artifact; DECSelfCheck 3/3, 3 bit-identical runs per case"
+    },
+    "int8-w8a16": {
+      "status": "built",
+      "artifact": {
+        "sha256": "380bcda14ffe5d2f05417273cff560011e8b58b024337f786eda717a9df4763b",
+        "bytes": 5256,
+        "tree_bytes": 9593519898,
+        "planes": 37,
+        "store": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16/int8-w8a16",
+        "target": "nvidia:sm_120"
+      },
+      "codecs": [
+        "bf16",
+        "int8"
+      ],
+      "codec_mask": 10,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "dec": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "hashes": {
+            "DEC-TEST-01": "f2a5de2244942263",
+            "DEC-TEST-02": "3073ad58f0fd2ba8",
+            "DEC-TEST-03": "3e0e0919b25bb362"
+          },
+          "date": "2026-12-17"
+        }
+      },
+      "notes": "9.0 GiB int8-w8a16 artifact on RTX 5090 (sm_120): symmetric per-channel I8 projections with one F32 scale per output row, FP16 edges; DECSelfCheck 3/3, 3 bit-identical runs per case"
     }
   },
   "lifecycle_tu": [
@@ -90,8 +121,8 @@
   "aliases": [
     "nvidia-nemotron-3.5-decision-8b-bf16"
   ],
-  "notes": "dense decision scorer (bidirectional one-pass forward; DECSelfCheck gate); not a generative LM",
-  "report": "docs/model-reports/2026-12-17-NVIDIA-Nemotron-3.5-Decision-8B-BF16.md",
+  "notes": "dense decision scorer (bidirectional one-pass forward; DECSelfCheck gate); not a generative LM. Profiles: nvfp4 and int8-w8a16 (per-channel I8 + F32 row scales, RTX 5090).",
+  "report": "docs/model-reports/2026-12-17-NVIDIA-Nemotron-3.5-Decision-8B-BF16-int8-w8a16.md",
   "source_class": {
     "model_type": "ministral3",
     "architectures": "NemotronForDecision"

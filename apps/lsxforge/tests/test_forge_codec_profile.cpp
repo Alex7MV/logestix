@@ -318,6 +318,33 @@ TEST_CASE("forge codec profile: every pipeline has a distinct CLI label",
                     .empty());
 }
 
+TEST_CASE("forge codec profile: nemotron-decision accepts nvfp4 and int8-w8a16 only",
+          "[forge][codec]")
+{
+    // The decision model ships an nvfp4 tree and learns `int8-w8a16` as the
+    // second storage profile; bf16 is not a product this family measures.
+    CHECK(PipelineConsumesProfile(Pipeline::kNemotronDecision));
+    CHECK(PipelineImplementsProfile(Pipeline::kNemotronDecision,
+                                    CodecProfile::kDefault));
+    CHECK(PipelineImplementsProfile(Pipeline::kNemotronDecision,
+                                    CodecProfile::kNvFp4));
+    CHECK(PipelineImplementsProfile(Pipeline::kNemotronDecision,
+                                    CodecProfile::kInt8W8A16));
+    CHECK_FALSE(PipelineImplementsProfile(Pipeline::kNemotronDecision,
+                                          CodecProfile::kBf16));
+    CHECK(ProfileRefusal(Pipeline::kNemotronDecision,
+                         CodecProfile::kDefault).empty());
+    CHECK(ProfileRefusal(Pipeline::kNemotronDecision,
+                         CodecProfile::kNvFp4).empty());
+    CHECK(ProfileRefusal(Pipeline::kNemotronDecision,
+                         CodecProfile::kInt8W8A16).empty());
+    const std::string why =
+        ProfileRefusal(Pipeline::kNemotronDecision, CodecProfile::kBf16);
+    CHECK_FALSE(why.empty());
+    CHECK(why.find("nemotron-decision") != std::string::npos);
+    CHECK(why.find("int8-w8a16") != std::string::npos);
+}
+
 TEST_CASE("forge codec profile: qwen4moe accepts nvfp4 and int8-w8a16 only",
           "[forge][codec]")
 {

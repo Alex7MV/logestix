@@ -49,6 +49,20 @@ void NemotronDecisionLayerWeights::Free()
     gate.Free();
     up.Free();
     down.Free();
+    // Stored (int8-w8a16) projections are slices of one arena; clear the
+    // handles first, then release the arena that owns their memory.
+    q_dense = gemv::DenseWeight{};
+    k_dense = gemv::DenseWeight{};
+    v_dense = gemv::DenseWeight{};
+    o_dense = gemv::DenseWeight{};
+    gate_dense = gemv::DenseWeight{};
+    up_dense = gemv::DenseWeight{};
+    down_dense = gemv::DenseWeight{};
+    if (d_arena_dense != nullptr) {
+        cudaFree(d_arena_dense);
+        d_arena_dense = nullptr;
+        arena_bytes_dense = 0;
+    }
     loaded = false;
 }
 
@@ -74,7 +88,7 @@ cudaError_t LoadLayer(const TensorBatchViews &raw,
                       const NemotronDecisionTopology &,
                       NemotronDecisionLayerWeights &lw,
                       cudaStream_t stream, fastload::PinnedStagingRing &ring,
-                      std::uint64_t &bytes_acc, std::string *error)
+                      std::uint64_t &bytes_acc, int layer, std::string *error)
 {
     auto *in_norm = fastload::FindTensorSuffix(raw, "input_layernorm.weight");
     auto *post_norm =
@@ -97,38 +111,89 @@ cudaError_t LoadLayer(const TensorBatchViews &raw,
                                             bytes_acc, error);
     if (e != cudaSuccess) return e;
 
-    auto upload = [&](const char *suffix,
-                      lsx_nvfp4::LsxNvfp4Weight &w) -> cudaError_t {
-        const auto *view = fastload::FindNvfp4Suffix(nv, suffix);
-        if (view == nullptr) {
-            if (error)
-                *error = std::string("NVFP4 plane missing: ") + suffix;
-            return cudaErrorInvalidValue;
+    const bool has_nvfp4 = !nv.records.empty();
+    if (!has_nvfp4) {
+        // Stored encoding (`int8-w8a16`): the projections live in the raw plane
+        // as I8 codes + `<name>.scale` F32 row scales. Upload all seven pairs
+        // through the shared appender so codes and scales land in one arena and
+        // a handle can never carry codes without scales.
+        struct StoredJob {
+            const char *suffix;
+            gemv::DenseWeight *out;
+        };
+        const StoredJob stored_jobs[] = {
+            {"self_attn.q_proj.weight", &lw.q_dense},
+            {"self_attn.k_proj.weight", &lw.k_dense},
+            {"self_attn.v_proj.weight", &lw.v_dense},
+            {"self_attn.o_proj.weight", &lw.o_dense},
+            {"mlp.gate_proj.weight", &lw.gate_dense},
+            {"mlp.up_proj.weight", &lw.up_dense},
+            {"mlp.down_proj.weight", &lw.down_dense},
+        };
+        std::vector<fastload::UploadJob> djobs;
+        for (const auto &sj : stored_jobs) {
+            if (!fastload::AppendStoredPlaneJobs(raw, sj.suffix, sj.out,
+                                                 djobs)) {
+                if (error)
+                    *error = absl::StrCat("layer ", layer,
+                                          ": stored plane '", sj.suffix,
+                                          "' missing or invalid (I8 codes + "
+                                          "F32 row scales)");
+                return cudaErrorInvalidValue;
+            }
         }
-        return fastload::UploadNvfp4Weight(view, w, stream, ring, bytes_acc,
-                                           error);
-    };
-    if ((e = upload("self_attn.q_proj.weight", lw.q)) != cudaSuccess)
-        return e;
-    if ((e = upload("self_attn.k_proj.weight", lw.k)) != cudaSuccess)
-        return e;
-    if ((e = upload("self_attn.v_proj.weight", lw.v)) != cudaSuccess)
-        return e;
-    if ((e = upload("self_attn.o_proj.weight", lw.o)) != cudaSuccess)
-        return e;
-    if ((e = upload("mlp.gate_proj.weight", lw.gate)) != cudaSuccess)
-        return e;
-    if ((e = upload("mlp.up_proj.weight", lw.up)) != cudaSuccess) return e;
-    if ((e = upload("mlp.down_proj.weight", lw.down)) != cudaSuccess)
-        return e;
+        e = fastload::RunUploadJobs(std::move(djobs), &lw.d_arena_dense,
+                                    &lw.arena_bytes_dense, stream, ring,
+                                    bytes_acc, error);
+        if (e != cudaSuccess) return e;
+    } else {
+        auto upload = [&](const char *suffix,
+                          lsx_nvfp4::LsxNvfp4Weight &w) -> cudaError_t {
+            const auto *view = fastload::FindNvfp4Suffix(nv, suffix);
+            if (view == nullptr) {
+                if (error)
+                    *error = absl::StrCat("layer ", layer,
+                                          ": NVFP4 plane missing: ", suffix);
+                return cudaErrorInvalidValue;
+            }
+            return fastload::UploadNvfp4Weight(view, w, stream, ring,
+                                               bytes_acc, error);
+        };
+        if ((e = upload("self_attn.q_proj.weight", lw.q)) != cudaSuccess)
+            return e;
+        if ((e = upload("self_attn.k_proj.weight", lw.k)) != cudaSuccess)
+            return e;
+        if ((e = upload("self_attn.v_proj.weight", lw.v)) != cudaSuccess)
+            return e;
+        if ((e = upload("self_attn.o_proj.weight", lw.o)) != cudaSuccess)
+            return e;
+        if ((e = upload("mlp.gate_proj.weight", lw.gate)) != cudaSuccess)
+            return e;
+        if ((e = upload("mlp.up_proj.weight", lw.up)) != cudaSuccess) return e;
+        if ((e = upload("mlp.down_proj.weight", lw.down)) != cudaSuccess)
+            return e;
+    }
 
-    lw.loaded = lw.d_input_norm != nullptr && lw.d_post_norm != nullptr &&
-                lw.q.d_packed != nullptr && lw.k.d_packed != nullptr &&
-                lw.v.d_packed != nullptr && lw.o.d_packed != nullptr &&
-                lw.gate.d_packed != nullptr && lw.up.d_packed != nullptr &&
-                lw.down.d_packed != nullptr;
+    // "Loaded" is encoding-agnostic: one of the two projection sets must be
+    // resident. Testing only the NVFP4 handles left an int8 tree marked
+    // incomplete while its weights were there (the A3.13 defect class).
+    const bool nvfp4_attn = lw.q.d_packed != nullptr &&
+                            lw.k.d_packed != nullptr &&
+                            lw.v.d_packed != nullptr &&
+                            lw.o.d_packed != nullptr;
+    const bool nvfp4_mlp = lw.gate.d_packed != nullptr &&
+                           lw.up.d_packed != nullptr &&
+                           lw.down.d_packed != nullptr;
+    const bool dense_attn = lw.q_dense.valid() && lw.k_dense.valid() &&
+                            lw.v_dense.valid() && lw.o_dense.valid();
+    const bool dense_mlp = lw.gate_dense.valid() && lw.up_dense.valid() &&
+                           lw.down_dense.valid();
+    lw.loaded = (nvfp4_attn && nvfp4_mlp) || (dense_attn && dense_mlp);
+    lw.loaded = lw.loaded && lw.d_input_norm != nullptr &&
+                lw.d_post_norm != nullptr;
     if (!lw.loaded && error && error->empty())
-        *error = "layer weights incomplete after upload";
+        *error = absl::StrCat("layer ", layer,
+                              ": weights incomplete after upload");
     return lw.loaded ? cudaSuccess : cudaErrorInvalidValue;
 }
 
@@ -159,6 +224,20 @@ bool LoadNemotronDecisionPinnedWeights(const std::string &output_root,
     } else {
         if (error) *error = "model.index.json missing under " + output_root;
         return false;
+    }
+
+    if (pw.top.error_msg.empty()) {
+        if (pw.top.codec_profile != "nvfp4" &&
+            pw.top.codec_profile != "int8-w8a16") {
+            if (error)
+                *error = "unsupported codec_profile '" + pw.top.codec_profile +
+                         "' in " + idx.string();
+            log::error("[nemotron_decision_load] unsupported codec_profile '" +
+                       pw.top.codec_profile + "' in " + idx.string());
+            return false;
+        }
+        log::info("[nemotron_decision_load] codec_profile=" +
+                  pw.top.codec_profile);
     }
 
     fastload::StreamDrain drain{stream};
@@ -257,16 +336,29 @@ bool LoadNemotronDecisionPinnedWeights(const std::string &output_root,
         pw.Free();
         return false;
     }
+    const bool int8_tree = pw.top.codec_profile == "int8-w8a16";
     pw.layers.resize(static_cast<size_t>(num_layers));
     for (int l = 0; l < num_layers; ++l) {
         const std::string raw_name =
             absl::StrCat("layer_", l, ".arrow");
         const std::string nv_name =
             absl::StrCat("layer_", l, "_nvfp4.arrow");
-        if (!fs::exists(pinned_dir / raw_name) ||
-            !fs::exists(pinned_dir / nv_name)) {
+        if (!fs::exists(pinned_dir / raw_name)) {
             if (error)
-                *error = absl::StrCat("layer ", l, " planes missing");
+                *error = absl::StrCat("layer ", l, " raw plane missing");
+            pw.Free();
+            return false;
+        }
+        if (int8_tree && fs::exists(pinned_dir / nv_name)) {
+            if (error)
+                *error = absl::StrCat("layer ", l,
+                                      ": int8-w8a16 tree holds an NVFP4 plane");
+            pw.Free();
+            return false;
+        }
+        if (!int8_tree && !fs::exists(pinned_dir / nv_name)) {
+            if (error)
+                *error = absl::StrCat("layer ", l, " NVFP4 plane missing");
             pw.Free();
             return false;
         }
@@ -277,16 +369,21 @@ bool LoadNemotronDecisionPinnedWeights(const std::string &output_root,
             pw.Free();
             return false;
         }
-        auto nv = LoadDenseNvfp4BatchViews(pinned_dir / nv_name);
-        if (!nv.ok()) {
-            if (error)
-                *error = nv_name + " read failed: " + nv.status().ToString();
-            pw.Free();
-            return false;
+        DenseNvfp4BatchViews nv;
+        if (!int8_tree) {
+            auto nv_res = LoadDenseNvfp4BatchViews(pinned_dir / nv_name);
+            if (!nv_res.ok()) {
+                if (error)
+                    *error =
+                        nv_name + " read failed: " + nv_res.status().ToString();
+                pw.Free();
+                return false;
+            }
+            nv = std::move(*nv_res);
         }
-        cudaError_t e = LoadLayer(*raw, *nv, pw.top,
+        cudaError_t e = LoadLayer(*raw, nv, pw.top,
                                   pw.layers[static_cast<size_t>(l)], stream,
-                                  ring, bytes_acc, error);
+                                  ring, bytes_acc, l, error);
         if (e != cudaSuccess) {
             pw.Free();
             return false;

@@ -13,6 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "lsxcommon/lsx_gemv.h"
 #include "lsxcommon/lsx_inference_nvfp4.h"
 #include "lsxcommon/nemotron_dense_constants.h"
 
@@ -29,7 +30,7 @@ struct NemotronDecisionLayerWeights {
     void *d_arena = nullptr;
     size_t arena_bytes = 0;
 
-    // NVFP4 projections.
+    // NVFP4 projections (`nvfp4` profile).
     lsx_nvfp4::LsxNvfp4Weight q;
     lsx_nvfp4::LsxNvfp4Weight k;
     lsx_nvfp4::LsxNvfp4Weight v;
@@ -37,6 +38,19 @@ struct NemotronDecisionLayerWeights {
     lsx_nvfp4::LsxNvfp4Weight gate;
     lsx_nvfp4::LsxNvfp4Weight up;
     lsx_nvfp4::LsxNvfp4Weight down;
+
+    // Stored projections (`int8-w8a16` profile): I8 codes plus one F32 row
+    // scale per output row, uploaded together into `d_arena_dense`. Absent on
+    // an NVFP4 tree (valid() == false).
+    gemv::DenseWeight q_dense;
+    gemv::DenseWeight k_dense;
+    gemv::DenseWeight v_dense;
+    gemv::DenseWeight o_dense;
+    gemv::DenseWeight gate_dense;
+    gemv::DenseWeight up_dense;
+    gemv::DenseWeight down_dense;
+    void *d_arena_dense = nullptr;
+    size_t arena_bytes_dense = 0;
 
     void Free();
 };
