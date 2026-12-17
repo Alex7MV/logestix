@@ -66,6 +66,7 @@
 #include "lsxcommon/phi_dense_convert.h"
 #include "lsxcommon/dory_dense_convert.h"
 #include "lsxcommon/cosmos_dense_convert.h"
+#include "lsxcommon/nemotron_dense_convert.h"
 #include "lsxcommon/deepseek_moe_repack.h"
 #include "lsxcommon/deepseek_moe_v41_convert.h"
 #include "lsxcommon/deepseek_moe_pro_convert.h"
@@ -158,6 +159,9 @@ ABSL_FLAG(bool, phi, false, "phi-4 (dense) conversion pipeline");
 ABSL_FLAG(bool, dory, false,
           "NVIDIA-Nemotron-Labs-Dory1.0-4B (looped nGPT) conversion "
           "pipeline");
+ABSL_FLAG(bool, nemotron_decision, false,
+          "NVIDIA-Nemotron-3.5-Decision-8B (dense one-pass decision scorer) "
+          "conversion pipeline");
 ABSL_FLAG(bool, cosmos, false,
           "nvidia/Cosmos3-Edge text (Reasoner) tower conversion pipeline: "
           "reads <ckpt>/transformer/, strips and counts the generation "
@@ -314,6 +318,7 @@ int main(int argc, char* argv[]) {
     bool phi = absl::GetFlag(FLAGS_phi);
     bool dory = absl::GetFlag(FLAGS_dory);
     bool cosmos_flag = absl::GetFlag(FLAGS_cosmos);
+    bool nemotron_decision = absl::GetFlag(FLAGS_nemotron_decision);
     bool mimo = absl::GetFlag(FLAGS_mimo);
     bool kimi_k3 = absl::GetFlag(FLAGS_kimi_k3);
     bool kimi_k31_pro = absl::GetFlag(FLAGS_kimi_k31_pro);
@@ -446,6 +451,7 @@ int main(int argc, char* argv[]) {
     flags.phi = phi;
     flags.dory = dory;
     flags.cosmos = cosmos_flag;
+    flags.nemotron_decision = nemotron_decision;
     flags.mimo = mimo;
     flags.kimi_k3 = kimi_k3;
     flags.kimi_k31_pro = kimi_k31_pro;
@@ -896,6 +902,10 @@ int main(int argc, char* argv[]) {
         // pins to "Cosmos3-Edge".
         else if (json.find("\"model\": \"Cosmos3-Edge\"") != std::string::npos)
             st = lsxcommon::cosmos::RecomputeCosmosVram(input_path, output_path);
+        else if (json.find("\"model\": \"Nemotron-3.5-Decision-8B\"") !=
+                 std::string::npos)
+            st = lsxcommon::nemotron_decision::RecomputeNemotronDecisionVram(
+                input_path, output_path);
         else
             st = lsxcommon::RecomputeVramBlock(input_path, output_path);
         if (!st.ok()) {
@@ -1074,6 +1084,12 @@ int main(int argc, char* argv[]) {
             // standalone contraction. tokenizer_kind 8.
             tok_policy.pretokenizer = 6;
         }
+        if (flags.nemotron_decision) {
+            // Nemotron Decision: byte-level BPE with the MistralWordStream
+            // pre-tokenizer (kind 9) and no auto-BOS.
+            tok_policy.pretokenizer = 7;
+            tok_policy.bos_id = -1;
+        }
         if (flags.mistral || flags.nemotron || flags.nemotron_nvfp4 ||
             flags.dory) {
             // Mistral-Small-4 / Nemotron: o200k case runs WITHOUT a
@@ -1250,8 +1266,22 @@ int main(int argc, char* argv[]) {
         return finish(0);
     }
 
-    case lsxforge::Pipeline::kInkling: {
+    case lsxforge::Pipeline::kNemotronDecision: {
         lsxcommon::log::info(
+            "NVIDIA-Nemotron-3.5-Decision-8B pipeline (dense decision "
+            "scorer, nvfp4)");
+        auto st = lsxcommon::nemotron_decision::ConvertNemotronDecisionModel(
+            input_path, output_path, codec_profile);
+        if (!st.ok()) {
+            lsxcommon::log::error(absl::StrFormat(
+                "nemotron decision conversion failed: %s", st.ToString()));
+            return finish(1);
+        }
+        lsxcommon::log::info("nemotron decision conversion complete");
+        return finish(0);
+    }
+
+    case lsxforge::Pipeline::kInkling: {        lsxcommon::log::info(
             "Inkling-2-Small pipeline (logestix-inkling-2-small-nvfp4 layout)");
         auto st = lsxcommon::inkling::ConvertInklingModel(input_path,
                                                          output_path);

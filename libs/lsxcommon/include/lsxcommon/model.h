@@ -22,6 +22,24 @@
 
 namespace lsxcommon {
 
+// One question's raw option logits, returned by the decision-model surface
+// (Models that score options in a single bidirectional read rather than
+// generating tokens; DECSelfCheck hashes these logits for determinism).
+struct DecisionQuestionLogits {
+    std::string name;                 // question name from the request
+    std::string type;                 // "noul" | "choice" | "score"
+    std::vector<std::string> options; // option keys in prompt order
+    std::vector<std::string> labels;  // label codes in prompt order
+    std::vector<float> logits;        // candidate logits, aligned with options
+};
+
+struct DecisionRunOutput {
+    bool ok = false;
+    std::string error_msg;
+    std::string answers_json;  // answer object text keyed by question name
+    std::vector<DecisionQuestionLogits> questions;
+};
+
 struct ModelInitConfig {
     std::string model_path;   // required
     std::string model_type;   // empty = autodetect from logestix/model.index.json
@@ -186,6 +204,22 @@ public:
             }
             break;
         }
+        return false;
+    }
+
+    // Decision-model surface (Model Ingestion Protocol stage 8, DECSelfCheck):
+    // run one decision request JSON (state + questions) and return the answers
+    // JSON plus per-question candidate logits. Default: the model is not a
+    // decision model and refuses. Implementations must be deterministic under
+    // the caller's FastMathMode scope.
+    virtual bool RunDecision(const std::string &request_json,
+                             const std::string &layout_override,
+                             DecisionRunOutput &out)
+    {
+        (void)request_json;
+        (void)layout_override;
+        out = DecisionRunOutput{};
+        out.error_msg = "model does not implement the decision interface";
         return false;
     }
 

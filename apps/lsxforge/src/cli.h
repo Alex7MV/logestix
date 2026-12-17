@@ -49,6 +49,7 @@ enum class Pipeline {
     kPhi,
     kDory,
     kCosmos,
+    kNemotronDecision,
     kMimo,
     kAlice,
     kXing,
@@ -113,6 +114,7 @@ struct Flags {
     bool phi = false;
     bool dory = false;
     bool cosmos = false;
+    bool nemotron_decision = false;
     bool mimo = false;
     bool alice = false;
     bool xing = false;

@@ -202,6 +202,8 @@ TEST_CASE("each passport defines its geometry in its own namespace or class",
          "namespace frozen {"},
         {"mimo_moe_constants.h", "namespace frozen {"},
         {"../include/lsxcommon/phi_dense_constants.h", "namespace frozen {"},
+        {"../include/lsxcommon/nemotron_dense_constants.h",
+         "namespace frozen {"},
         {"alice_moe_constants.h", "namespace frozen {"},
         {"ling_moe_constants.h", "namespace frozen {"},
         {"beam_moe_constants.h", "namespace frozen {"},
@@ -353,6 +355,7 @@ TEST_CASE("every consumer model asserts its own fast-math policy per Infer",
         // sibling's, which is where the loop actually runs.
         "inkling_moe_varloop_model.cpp",
         "muse_dense_model.cpp",        // muse-glimmer-30b (gated GQA + NoPE dense)
+        "nemotron_dense_model.cpp",    // nemotron-3.5-decision-8b (bidirectional decision)
     };
     for (const char *f : consumers) {
         const std::string text = ReadFile(kSrcDir / f);

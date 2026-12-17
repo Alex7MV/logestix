@@ -92,7 +92,7 @@ struct StageSpec
 constexpr const char *kStageOrder[] = {"convert", "load",    "model",
                                        "kernels", "selfcheck", "fsi",
                                        "code",    "det",     "mcp",
-                                       "perf"};
+                                       "dec",     "perf"};
 
 struct SuiteSpec
 {
@@ -242,7 +242,8 @@ std::vector<std::string> CheckSelfcheckSkip(const std::string &cmake_text)
         {
             const std::string stage = st.stage;
             if (stage != "selfcheck" && stage != "fsi" &&
-                stage != "code" && stage != "det" && stage != "mcp") continue;
+                stage != "code" && stage != "det" && stage != "mcp" &&
+                stage != "dec") continue;
             for (const auto *t : st.targets)
                 if (!HasSkipReturnCode4(cmake_text, t))
                     v.push_back(std::string("selfcheck target without "
@@ -950,11 +951,18 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
     std::vector<std::string> problems;
     for (const auto &s : Suites())
     {
+        // A decision model (declares the `dec` stage) has no chat/tool surface:
+        // its prompt contract is the decision template, covered by the DEC gate
+        // and the decision bridge test. It is exempt from the tool verdict.
+        const bool decision_model = std::any_of(
+            s.stages.begin(), s.stages.end(),
+            [](const StageSpec &st) { return std::string(st.stage) == "dec"; });
         const auto it = std::find_if(kTooling.begin(), kTooling.end(),
                                      [&](const ToolRow &r) {
                                          return std::string(r.model) == s.model;
                                      });
         if (it == kTooling.end()) {
+            if (decision_model) continue;
             problems.push_back(std::string(s.model) +
                                ": no tool-calling verdict declared");
             continue;
@@ -1004,12 +1012,19 @@ TEST_CASE("suite guard: every suite row declares the full stage set",
     // pre-converted logestix layout), so "convert" is exempt for that row only.
     static const std::set<std::string> kConvertExempt = {"deepseek-v4-flash"};
 
+    // Decision models (a suite declaring the `dec` stage) have no generative
+    // surface: DECSelfCheck replaces selfcheck/fsi/code/det/mcp, and the perf
+    // baseline protocol is a token-throughput one.
+    static const std::vector<const char *> kDecisionRequired = {
+        "convert", "load", "model", "kernels", "dec"};
     std::vector<std::string> missing;
     for (const auto &s : Suites())
     {
         std::set<std::string> have;
         for (const auto &st : s.stages) have.insert(st.stage);
-        for (const auto *r : kRequired)
+        const bool decision_model = have.count("dec") != 0;
+        const auto &required = decision_model ? kDecisionRequired : kRequired;
+        for (const auto *r : required)
         {
             if (std::string(r) == "convert" && kConvertExempt.count(s.model))
                 continue;
@@ -1048,7 +1063,7 @@ TEST_CASE("suite guard: every parity golden is present or declared as debt",
           "[guard]")
 {
     static const std::vector<const char *> kGoldenStages = {"fsi", "code", "det",
-                                                            "mcp"};
+                                                            "mcp", "dec"};
     // Declared debt, as "<model>:<stage>". Every entry is a real gap; keeping the
     // list here rather than inferring it means the test output names what is
     // missing instead of merely counting what is present.
@@ -1145,7 +1160,7 @@ TEST_CASE("suite guard: a golden with no captured raw declares a template source
     const fs::path root(LSX_SOURCE_DIR);
     std::vector<std::string> mislabelled;
 
-    for (const char *stage : {"fsi", "code", "det", "mcp"})
+    for (const char *stage : {"fsi", "code", "det", "mcp", "dec"})
     {
         const fs::path dir = root / "tests" / "fixtures" / stage;
         if (!fs::exists(dir)) continue;

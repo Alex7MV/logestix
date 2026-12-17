@@ -25,6 +25,8 @@ Resolution ResolvePipeline(const Flags &flags)
             {"--phi", {Pipeline::kPhi, flags.phi}},
             {"--dory", {Pipeline::kDory, flags.dory}},
             {"--cosmos", {Pipeline::kCosmos, flags.cosmos}},
+            {"--nemotron_decision",
+             {Pipeline::kNemotronDecision, flags.nemotron_decision}},
             {"--alice", {Pipeline::kAlice, flags.alice}},
             {"--xing", {Pipeline::kXing, flags.xing}},
             {"--mistral", {Pipeline::kMistral, flags.mistral}},

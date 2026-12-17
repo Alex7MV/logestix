@@ -43,6 +43,7 @@ std::regex SchemeRegex()
         "|norm_kernels"
         "|fp8"
         "|index"
+        "|decision"
         "|constants)";
     // Two optional variant slots, not one: granite-switch needs an architecture
     // marker (`switch`) AND a size marker (`8b`) to distinguish it from the
@@ -489,4 +490,19 @@ TEST_CASE("naming guard accepts zaya_moe_* stems", "[naming][guard]")
     CHECK(m("zaya_moe_kernels"));
     CHECK_FALSE(m("zaya_moe_tool_format"));
     CHECK(AllowedCommon("zaya_moe_tool_format"));
+}
+
+TEST_CASE("naming guard accepts nemotron_dense_* decision stems", "[naming][guard]")
+{
+    auto m = [](const std::string &s) {
+        return std::regex_match(s, SchemeRegex());
+    };
+    CHECK(m("nemotron_dense_constants"));
+    CHECK(m("nemotron_dense_convert"));
+    CHECK(m("nemotron_dense_load"));
+    CHECK(m("nemotron_dense_model"));
+    CHECK(m("nemotron_dense_inference"));
+    CHECK(m("nemotron_dense_kernels"));
+    // The decision host bridge is a role of its own (no chat/tool surface).
+    CHECK(m("nemotron_dense_decision"));
 }
