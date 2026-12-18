@@ -595,7 +595,7 @@ TEST_CASE("flash sparse MQA decode latency budget at 2048-token context",
     kernel_budget::Require("mistral_flash.sparse_mqa.decode", best_us,
                            kernel_budget::Kind::kMax,
                            "32 heads x 256 dims, n_sel=2048 at 2048-token context "
-                           "(8 launches per token)");
+                           "(12 launches per token)");
     cudaEventDestroy(a);
     cudaEventDestroy(b);
     cudaStreamDestroy(stream);

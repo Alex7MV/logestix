@@ -270,7 +270,7 @@ and `LSX_SOURCE_ROOT` exported, `LSX_CPU_MOE=off`:
 | `test_mistral_moe_flash_tokenizer` | pass — synthetic + real `tekken.json` parity (Debug) |
 | `test_mistral_moe_flash_model` | pass (1.32 s, Debug; 18 assertions) |
 | `test_mistral_moe_flash_tool_framing` | pass (0.08 s, Debug; 41 assertions) |
-| `test_mistral_moe_flash_kernels` | pass (514 assertions in Debug, 5 budget cases skip in Debug) |
+| `test_mistral_moe_flash_kernels` | pass — Release: 12 cases, 2 960 assertions including the 5 calibrated latency budgets; Debug: 514 assertions, budget cases skip without NDEBUG |
 | `test_mistral_moe_flash_selfcheck` | **pass** — Paris ×3 bit-exact `500927802e8c4401`, top-1 34, framed (77.1 s incl. 39 s host pinning); tool round-trip green (39.6 s, `get_weather {"city": "Paris"}`) |
 | `test_mistral_moe_flash_fsi_selfcheck` | **3/3** (1:16.95) |
 | `test_mistral_moe_flash_code_selfcheck` | **3/3** (1:01.28) |
@@ -302,6 +302,20 @@ md5); `expected` is the prompt set's canonical answer
 (`source: "prompt-template (source not runnable locally: 258 GB MXFP4 consolidated
 source …)"`). Every case carries `answer_start_token_id = 35` (`[/THINK]`).
 `mcp` is protocol-defined and tokenizer-only.
+
+### Kernel latency budgets (RTX 5090, Release/AOCC)
+
+Recorded by `LSX_KERNEL_BUDGET_WRITE=1` through the test harness into
+`tests/perf/kernel_budgets.json` (3 write samples per budget, then a passing
+verify run of all 12 kernel cases — 2 960 assertions):
+
+| budget | observed (min / max) us | budget us | note |
+|---|---|---|---|
+| `mistral_flash.wide_read_norm.decode` | 3.33 / 3.38 | 4.56 | H=5632, 3 streams F32 → BF16, L2-hot (132 launches/token) |
+| `mistral_flash.router.decode` | 8.17 / 8.27 | 11.16 | E=512, top_k=10, hidden 5632, logit-space bias (36 launches/token) |
+| `mistral_flash.sparse_mqa.decode` | 39.63 / 40.07 | 54.10 | 32 heads × 256 dims, n_sel=2048 (12 launches/token) |
+| `mistral_flash.bf16_gemv.gdp_shape` | 210.97 / 211.12 | 285.01 | N=30880 K=5632 BF16→BF16, one GEMV per GDP layer (40 launches/token) |
+| `mistral_flash.gdp_recurrence.decode` | 12.35 / 12.36 | 16.69 | 40 heads × k128 v64 U=3, lower bound −20.0 (40 launches/token) |
 
 ### Perf
 
