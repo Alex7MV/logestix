@@ -114,6 +114,18 @@ void write_min_tokenizer(const fs::path &dir)
         << R"({"model":{"type":"BPE","vocab":{},"merges":[]}})";
 }
 
+void write_min_tekken(const fs::path &dir)
+{
+    std::ofstream(dir / "tekken.json")
+        << R"({"config":{"version":"v15"},"vocab":[{"rank":0,"token_bytes":"YQ==","token_str":""}],"special_tokens":[]})";
+}
+
+void write_min_params(const fs::path &dir)
+{
+    std::ofstream(dir / "params.json")
+        << R"({"dim":64,"n_layers":2,"vocab_size":128})";
+}
+
 void write_min_config(const fs::path &dir, const std::string &model_type,
                       const std::string &arch)
 {
@@ -380,6 +392,30 @@ TEST_CASE("preflight: a checkpoint with no manifest row needs "
 
     req.allow_unregistered = true;
     CHECK(RunPreflight(req).verdict == PreflightVerdict::kOk);
+}
+
+TEST_CASE("preflight: a Mistral consolidated checkpoint is admitted",
+          "[lsxforge][preflight]")
+{
+    // Mistral's consolidated layout ships params.json + tekken.json instead of
+    // config.json + tokenizer.json. The preflight must accept that shape for the
+    // Mistral 5 Nano pipeline rather than refusing it as config-missing.
+    Tree t("mistral_consolidated");
+    fs::create_directories(t.src());
+    write_min_params(t.src());
+    write_min_tekken(t.src());
+    write_min_shard(t.src() / "consolidated-00001-of-00001.safetensors",
+                    "layers.0.attention_norm.weight");
+
+    PreflightRequest req;
+    req.input = t.src().string();
+    req.output = t.out().string();
+    req.pipeline = lsxforge::Pipeline::kMistralNano;
+    req.allow_unregistered = true;
+    const auto plan = RunPreflight(req);
+    CHECK_FALSE(HasCode(plan, "config-missing"));
+    CHECK_FALSE(HasCode(plan, "tokenizer-missing"));
+    CHECK(plan.verdict == PreflightVerdict::kOk);
 }
 
 TEST_CASE("preflight: an undeclared source class is a warning, not a pass",

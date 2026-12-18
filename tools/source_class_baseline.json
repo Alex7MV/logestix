@@ -37,6 +37,11 @@
       "owner": "minimax-m3"
     },
     {
+      "model_type": "mistral-5-nano-95b",
+      "reason": "consolidated Mistral layout (params.json + consolidated safetensors, no config.json), so there is no model_type/architectures to declare or verify",
+      "owner": "mistral-5-nano-95b"
+    },
+    {
       "model_type": "mistral-large-4-1t",
       "reason": "checkpoint absent from the source slice; declare config.json model_type/architectures when it is mounted",
       "owner": "mistral-large-4-1t"

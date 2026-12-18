@@ -79,6 +79,7 @@ TEST_CASE("forge cli: every family flag maps to its own pipeline",
         {"mimo", Pipeline::kMimo},
         {"alice", Pipeline::kAlice},
         {"mistral", Pipeline::kMistral},
+        {"mistral_nano", Pipeline::kMistralNano},
         {"minimax", Pipeline::kMinimax},
         {"minimax_flash", Pipeline::kMinimaxFlash},
         {"hy", Pipeline::kHy},
@@ -109,6 +110,7 @@ TEST_CASE("forge cli: every family flag maps to its own pipeline",
         else if (std::string(name) == "mimo") f.mimo = true;
         else if (std::string(name) == "alice") f.alice = true;
         else if (std::string(name) == "mistral") f.mistral = true;
+        else if (std::string(name) == "mistral_nano") f.mistral_nano = true;
         else if (std::string(name) == "minimax") f.minimax = true;
         else if (std::string(name) == "minimax_flash") f.minimax_flash = true;
         else if (std::string(name) == "hy") f.hy = true;
@@ -208,6 +210,7 @@ TEST_CASE("forge cli: every family flag is an action flag",
         {"--xing",        [](Flags &f) { f.xing = true; }},
         {"--mistral",     [](Flags &f) { f.mistral = true; }},
         {"--mistral_large4", [](Flags &f) { f.mistral_large4 = true; }},
+        {"--mistral_nano", [](Flags &f) { f.mistral_nano = true; }},
         {"--nemotron_ultra", [](Flags &f) { f.nemotron_ultra = true; }},
         {"--hy4_flash",   [](Flags &f) { f.hy4_flash = true; }},
         {"--granite_switch", [](Flags &f) { f.granite_switch = true; }},

@@ -35,6 +35,7 @@
 #include "lsxcommon/xing_moe_convert.h"
 #include "lsxcommon/mistral_moe_convert.h"
 #include "lsxcommon/mistral_moe_large4_convert.h"
+#include "lsxcommon/mistral_moe_nano_convert.h"
 #include "lsxcommon/ergo_moe_convert.h"
 #include "lsxcommon/hy_moe_convert.h"
 #include "lsxcommon/hy_moe_flash_convert.h"
@@ -234,6 +235,10 @@ ABSL_FLAG(bool, mistral, false,
 ABSL_FLAG(bool, mistral_large4, false,
           "Mistral-Large-4-1T-A52B (MLA + DSA indexer + KV sharing + "
           "128-expert MoE) conversion pipeline");
+ABSL_FLAG(bool, mistral_nano, false,
+          "NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano: GDP linear "
+          "attention + DSA sparse MQA + 512-expert latent MoE, nvfp4) "
+          "conversion pipeline");
 // The historical generic safetensors converter. No manifest row declares it, so
 // it is opt-in: a flagless run is a usage error rather than a silent fallback
 // to a code path the operator never asked for.
@@ -331,6 +336,7 @@ int main(int argc, char* argv[]) {
     bool xing = absl::GetFlag(FLAGS_xing);
     bool mistral = absl::GetFlag(FLAGS_mistral);
     bool mistral_large4 = absl::GetFlag(FLAGS_mistral_large4);
+    bool mistral_nano = absl::GetFlag(FLAGS_mistral_nano);
     bool minimax = absl::GetFlag(FLAGS_minimax);
     bool minimax_flash = absl::GetFlag(FLAGS_minimax_flash);
     bool hy = absl::GetFlag(FLAGS_hy);
@@ -464,6 +470,7 @@ int main(int argc, char* argv[]) {
     flags.xing = xing;
     flags.mistral = mistral;
     flags.mistral_large4 = mistral_large4;
+    flags.mistral_nano = mistral_nano;
     flags.minimax = minimax;
     flags.minimax_flash = minimax_flash;
     flags.hy = hy;
@@ -1525,6 +1532,21 @@ int main(int argc, char* argv[]) {
             return finish(1);
         }
         lsxcommon::log::info("Mistral-Large-4 conversion complete");
+        return finish(0);
+    }
+
+    case lsxforge::Pipeline::kMistralNano: {
+        lsxcommon::log::info(
+            "NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano) pipeline "
+            "(logestix-mistral5-nano-nvfp4 layout)");
+        auto st = lsxcommon::mistral_nano::ConvertMistralNanoModel(
+            input_path, output_path);
+        if (!st.ok()) {
+            lsxcommon::log::error(absl::StrFormat(
+                "Mistral 5 Nano conversion failed: %s", st.ToString()));
+            return finish(1);
+        }
+        lsxcommon::log::info("Mistral 5 Nano conversion complete");
         return finish(0);
     }
 

@@ -73,6 +73,7 @@ const char *PipelineLabel(Pipeline p)
     case Pipeline::kXing: return "xing";
     case Pipeline::kMistral: return "mistral";
     case Pipeline::kMistralLarge4: return "mistral-large4";
+    case Pipeline::kMistralNano: return "mistral-nano";
     case Pipeline::kMinimax: return "minimax";
     case Pipeline::kMinimaxFlash: return "minimax-flash";
     case Pipeline::kHy: return "hy";
@@ -129,6 +130,7 @@ PipelineKind PipelineKindOf(Pipeline p)
     case Pipeline::kXing:
     case Pipeline::kMistral:
     case Pipeline::kMistralLarge4:
+    case Pipeline::kMistralNano:
     case Pipeline::kMinimax:
     case Pipeline::kMinimaxFlash:
     case Pipeline::kHy:

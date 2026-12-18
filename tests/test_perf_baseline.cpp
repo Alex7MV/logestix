@@ -244,6 +244,11 @@ const PerfModel kMistral = {
 const PerfModel kMistralLarge4 = {
     "mistral-large-4-1t",
     "The capital of France is", 2048};
+// NemoChonk-Nano-95B (Mistral 5 Nano): 95B total / ~7B active (512-expert
+// latent shortcut MoE top-10 + 3-stream wide residual + GDP linear attention).
+const PerfModel kMistralNano = {
+    "mistral-5-nano-95b",
+    "The capital of France is", 2048};
 const PerfModel kKimiK3 = {
     "kimi-k3", "The capital of France is", 2048};
 const PerfModel kKimiPro = {
@@ -969,6 +974,11 @@ TEST_CASE("perf baseline: mistral-small-4-119b", "[perf]")
 TEST_CASE("perf baseline: mistral-large-4-1t", "[perf]")
 {
     RunPerfModel(kMistralLarge4);
+}
+
+TEST_CASE("perf baseline: mistral-5-nano-95b", "[perf]")
+{
+    RunPerfModel(kMistralNano);
 }
 
 TEST_CASE("perf baseline: kimi-k3", "[perf]")
