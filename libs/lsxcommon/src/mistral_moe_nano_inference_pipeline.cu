@@ -89,12 +89,14 @@ void NanoSession::Free()
     drop(&d_idx_weights);
     drop(&d_idx_wscaled);
     drop(&d_idx_scores);
+    drop(&d_mqa_logits);
     drop(&d_topk_indices);
     drop(&d_k_cache);
     drop(&d_v_cache);
     drop(&d_index_k_cache);
     drop(&d_router_ids);
     drop(&d_router_coeff);
+    drop(&d_router_scratch);
     drop(&d_latent_in_f32);
     drop(&d_latent_f16);
     drop(&d_exp_up_f32);
@@ -194,6 +196,11 @@ cudaError_t AllocateNanoSession(const NanoPinnedWeights &pw, int capacity,
     e = alloc(&s.d_idx_weights, static_cast<size_t>(t.index_heads));
     e = alloc(&s.d_idx_wscaled, static_cast<size_t>(t.index_heads));
     e = alloc(&s.d_idx_scores, static_cast<size_t>(capacity));
+    e = alloc(&s.d_mqa_logits,
+              static_cast<size_t>(t.heads) *
+                  (static_cast<size_t>(std::max(t.index_topk, 1)) +
+                   static_cast<size_t>(4) *
+                       static_cast<size_t>(t.head_dim)));
     e = alloc(&s.d_topk_indices,
               static_cast<size_t>(std::max(t.index_topk, 1)));
     e = alloc(&s.d_k_cache,
@@ -204,6 +211,7 @@ cudaError_t AllocateNanoSession(const NanoPinnedWeights &pw, int capacity,
                                       t.index_head_dim);
     e = alloc(&s.d_router_ids, static_cast<size_t>(t.top_k));
     e = alloc(&s.d_router_coeff, static_cast<size_t>(t.top_k));
+    e = alloc(&s.d_router_scratch, static_cast<size_t>(2) * t.num_experts);
     e = alloc(&s.d_latent_in_f32, static_cast<size_t>(t.routed_latent));
     e = alloc(&s.d_latent_f16, static_cast<size_t>(t.routed_latent));
     e = alloc(&s.d_exp_up_f32, static_cast<size_t>(t.moe_inter));
@@ -314,12 +322,16 @@ cudaError_t MistralNanoDecodeStep(NanoPinnedWeights &pw, NanoSession &s,
             NANO_TRY(LaunchNanoCastF32ToBf16(s.d_shortcut, H,
                                              s.d_shortcut_bf16, stream),
                      "shortcut cast");
-            NANO_TRY(LaunchNanoRouter(lw.router_gate.data, s.d_shortcut_bf16,
-                                      lw.router_biases, E, K, H,
-                                      static_cast<float>(t.routed_scale),
-                                      s.d_router_ids, s.d_router_coeff,
-                                      stream),
-                     "router");
+            NANO_TRY(gemv::RunLxGemmVec(
+                         stream, lw.router_gate.data, s.d_shortcut_bf16, 1, E,
+                         H, LxDtype::kBF16, LxDtype::kBF16, 1.0f,
+                         s.d_router_scratch, LxDtype::kF32, 0.0f),
+                     "router gate gemv");
+            NANO_TRY(LaunchNanoRouterSelect(
+                         s.d_router_scratch, lw.router_biases, E, K,
+                         static_cast<float>(t.routed_scale), s.d_router_ids,
+                         s.d_router_coeff, stream),
+                     "router select");
             NANO_TRY(gemv::RunLxGemmVec(
                          stream, lw.routed_down.data, s.d_shortcut_bf16, 1,
                          t.routed_latent, H, LxDtype::kBF16, LxDtype::kBF16,
@@ -509,7 +521,7 @@ cudaError_t MistralNanoDecodeStep(NanoPinnedWeights &pw, NanoSession &s,
             NANO_TRY(LaunchNanoSparseMqa(
                          s.d_f16, k_cache_layer, v_cache_layer,
                          s.d_topk_indices, n_sel, t.heads, t.head_dim,
-                         full_scale, s.d_attn_out, stream),
+                         full_scale, s.d_mqa_logits, s.d_attn_out, stream),
                      "sparse mqa");
             NANO_TRY(LaunchNanoCastF32ToF16(s.d_attn_out, full_q, s.d_f16,
                                             stream),

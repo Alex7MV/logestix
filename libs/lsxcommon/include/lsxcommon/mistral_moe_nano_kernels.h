@@ -39,13 +39,15 @@ cudaError_t LaunchNanoCastF32ToF16(const float *src, int n, __half *dst,
 cudaError_t LaunchNanoCastF32ToBf16(const float *src, int n,
                                     __nv_bfloat16 *dst, cudaStream_t stream);
 
-// Sigmoid-score top-k router with a score-space load-balancing bias. Ties
-// prefer the lower expert id. coeffs are the raw sigmoid scores of the selected
-// experts, renormalized and multiplied by routed_scale.
-cudaError_t LaunchNanoRouter(const __nv_bfloat16 *gate, const __nv_bfloat16 *x,
-                             const float *bias, int E, int K, int H,
-                             float routed_scale, int32_t *out_ids,
-                             float *out_coeff, cudaStream_t stream);
+// Sigmoid-score top-k router selection with a score-space load-balancing bias,
+// from the E F32 logits the neutral BF16 GEMV produced (gate . x). Ties prefer
+// the lower expert id; a -FLT_MAX sentinel key is never chosen. coeffs are the
+// raw sigmoid scores of the selected experts, renormalized and multiplied by
+// routed_scale.
+cudaError_t LaunchNanoRouterSelect(const float *logits, const float *bias,
+                                   int E, int K, float routed_scale,
+                                   int32_t *out_ids, float *out_coeff,
+                                   cudaStream_t stream);
 
 // relu(clamp * tanh(x / clamp))^2 in FP16, in place.
 cudaError_t LaunchNanoClampedRelu2Half(__half *x, int64_t n, float clamp_scale,
@@ -123,11 +125,14 @@ cudaError_t LaunchNanoKvWrite(const __half *k, const __half *v, int head_dim,
                               int pos, cudaStream_t stream);
 
 // Sparse MQA decode over the selected indices (-1 padded): 16 Q heads attend
-// one K/V head of head_dim 256, output F32 [heads*head_dim].
+// one K/V head of head_dim 256, output F32 [heads*head_dim]. `logits_scratch`
+// is F32 device scratch of heads*n_sel + 4*heads*head_dim floats (per-head
+// scores/normalised weights, then the key-split V partials).
 cudaError_t LaunchNanoSparseMqa(const __half *q, const float *k_cache,
                                 const float *v_cache, const int32_t *indices,
                                 int n_sel, int heads, int head_dim, float scale,
-                                float *out, cudaStream_t stream);
+                                float *logits_scratch, float *out,
+                                cudaStream_t stream);
 
 // indices[0..n-1] = 0..n-1, indices[n..topk-1] = -1.
 cudaError_t LaunchNanoFillIndices(int32_t *indices, int n, int topk,

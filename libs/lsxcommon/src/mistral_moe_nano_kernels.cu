@@ -193,64 +193,87 @@ __global__ void CastF32ToBf16Kernel(const float *__restrict__ src, int n,
 
 // ── router ──────────────────────────────────────────────────────────────────
 
-__global__ void RouterKernel(const __nv_bfloat16 *__restrict__ gate,
-                             const __nv_bfloat16 *__restrict__ x,
-                             const float *__restrict__ bias, int E, int K,
-                             int H, float routed_scale,
-                             int32_t *__restrict__ out_ids,
-                             float *__restrict__ out_coeff)
+// Router stage 2: top-k selection over the E keys, one block. Selection rule
+// is exactly the serial one of the old kernel: highest key wins, ties prefer
+// the lower expert id, a key equal to the -FLT_MAX sentinel is never chosen
+// (strict > in the ascending scan). The block reduction combines candidates
+// under the same total order, so the result is identical.
+__global__ void RouterSelectKernel(const float *__restrict__ logits,
+                                   const float *__restrict__ bias, int E, int K,
+                                   float routed_scale,
+                                   int32_t *__restrict__ out_ids,
+                                   float *__restrict__ out_coeff)
 {
-    extern __shared__ float sm[];
-    float *score = sm;       // [E]
-    float *key = sm + E;     // [E]
-    int32_t *sel = reinterpret_cast<int32_t *>(sm + 2 * E);  // [16]
-    const int tid = threadIdx.x;
-    for (int e = tid; e < E; e += blockDim.x)
+    extern __shared__ float smf[];
+    float *sk = smf;                       // [E] keys (mutable: taken = -inf)
+    float *ss = sk + E;                    // [E] sigmoid scores
+    float *rk = ss + E;                    // [blockDim] reduction keys
+    int *ri = reinterpret_cast<int *>(rk + blockDim.x);  // [blockDim]
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nt = static_cast<int>(blockDim.x);
+    for (int e = tid; e < E; e += nt)
     {
-        const __nv_bfloat16 *wr = gate + static_cast<int64_t>(e) * H;
-        float acc = 0.0f;
-        for (int k = 0; k < H; ++k)
-            acc += __bfloat162float(wr[k]) * __bfloat162float(x[k]);
-        const float sc = SigmoidF32(acc);
-        score[e] = sc;
-        key[e] = sc + bias[e];
+        const float sc = SigmoidF32(logits[e]);
+        ss[e] = sc;
+        sk[e] = sc + bias[e];
     }
     __syncthreads();
-    if (tid == 0)
+
+    float chosen_sc[16];
+    for (int k = 0; k < K; ++k)
     {
-        if (K > 16) K = 16;
-        float chosen_sum = 0.0f;
-        float chosen_sc[16];
-        for (int k = 0; k < K; ++k)
+        float bk = -FLT_MAX;
+        int bi = E;
+        for (int e = tid; e < E; e += nt)
         {
-            int best = -1;
-            float bestv = -FLT_MAX;
-            for (int e = 0; e < E; ++e)
+            const float v = sk[e];
+            if (v > bk)
             {
-                bool taken = false;
-                for (int j = 0; j < k; ++j)
-                    if (sel[j] == e)
-                    {
-                        taken = true;
-                        break;
-                    }
-                if (taken) continue;
-                if (key[e] > bestv)
+                bk = v;
+                bi = e;
+            }
+        }
+        rk[tid] = bk;
+        ri[tid] = bi;
+        __syncthreads();
+        for (int s = nt / 2; s > 0; s >>= 1)
+        {
+            if (tid < s)
+            {
+                const float k1 = rk[tid], k2 = rk[tid + s];
+                const int i1 = ri[tid], i2 = ri[tid + s];
+                if (k2 > k1 || (k2 == k1 && i2 < i1))
                 {
-                    bestv = key[e];
-                    best = e;
+                    rk[tid] = k2;
+                    ri[tid] = i2;
                 }
             }
-            sel[k] = best;
-            chosen_sc[k] = best >= 0 ? score[best] : 0.0f;
-            chosen_sum += chosen_sc[k];
+            __syncthreads();
         }
+        if (tid == 0)
+        {
+            const int best = ri[0];
+            if (best >= 0 && best < E)
+            {
+                out_ids[k] = best;
+                chosen_sc[k] = ss[best];
+                sk[best] = -FLT_MAX;  // mark taken: sentinel, never chosen again
+            }
+            else
+            {
+                out_ids[k] = -1;
+                chosen_sc[k] = 0.0f;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0)
+    {
+        float chosen_sum = 0.0f;
+        for (int k = 0; k < K; ++k) chosen_sum += chosen_sc[k];
         const float inv = chosen_sum > 0.0f ? 1.0f / chosen_sum : 0.0f;
         for (int k = 0; k < K; ++k)
-        {
-            out_ids[k] = sel[k];
             out_coeff[k] = chosen_sc[k] * inv * routed_scale;
-        }
     }
 }
 
@@ -651,67 +674,171 @@ __global__ void KvWriteKernel(const __half *__restrict__ k,
     }
 }
 
-__global__ void SparseMqaKernel(const __half *__restrict__ q,
-                                const float *__restrict__ k_cache,
-                                const float *__restrict__ v_cache,
-                                const int32_t *__restrict__ indices,
-                                int n_sel, int heads, int head_dim, float scale,
-                                float *__restrict__ out)
+// Sparse MQA decode over the selected indices: 16 Q heads over one K/V head
+// (NoPE, head_dim 256). Two kernels: (A) one warp per (head, key) computes the
+// scaling dot and writes the per-head score, fully parallel across keys and
+// heads; (B) one block per head computes the softmax normalisers and the
+// weighted V sum, each thread owning one output dim and walking the keys in
+// ascending order. Deterministic: fixed reduction trees, fixed key order.
+//
+// Why two kernels: the first flash-style rewrite packed everything into one
+// block per head with 8 warps (16 blocks total on a 170-SM card) where each
+// warp walked its keys serially; the per-key dependency chain (loads ->
+// shuffle reduce -> expf -> acc) dominated and measured 245 us even after the
+// register spill was fixed (STACK 64 -> 0). The former serial kernel cost
+// 1.22 ms per launch at a 2048-token context (20.2 s of a 57.5 s trace) and
+// grew linearly with context.
+constexpr int kNanoMqaDimsPerLane = 8;   // head_dim <= 256
+constexpr int kNanoMqaKeysPerBlock = 8;  // warps per block, one key each
+
+__global__ void SparseMqaLogitsKernel(const __half *__restrict__ q,
+                                      const float *__restrict__ k_cache,
+                                      const int32_t *__restrict__ indices,
+                                      int n_sel, int heads, int head_dim,
+                                      int blocks_per_head, float scale,
+                                      float *__restrict__ logits)
 {
-    extern __shared__ float sm[];
-    float *logits = sm;
-    float *red = sm + n_sel;
-    const int head = blockIdx.x;
-    const int tid = threadIdx.x;
+    const int head = static_cast<int>(blockIdx.x) / blocks_per_head;
+    const int chunk = static_cast<int>(blockIdx.x) % blocks_per_head;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int j = chunk * kNanoMqaKeysPerBlock + warp;
+    if (j >= n_sel) return;
+    const int idx = indices[j];
+    float *dst = logits + static_cast<int64_t>(head) * n_sel + j;
+    if (idx < 0)
+    {
+        if (lane == 0) *dst = -FLT_MAX;
+        return;
+    }
     const __half *qh = q + static_cast<int64_t>(head) * head_dim;
-    for (int j = 0; j < n_sel; ++j)
+    const float *kt = k_cache + static_cast<int64_t>(idx) * head_dim;
+    float dot = 0.0f;
+#pragma unroll
+    for (int r = 0; r < kNanoMqaDimsPerLane; ++r)
+    {
+        const int d = r * 32 + lane;
+        if (d < head_dim) dot += __half2float(qh[d]) * kt[d];
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+    if (lane == 0) *dst = dot * scale;
+}
+
+// Pass B: one block per head computes the softmax normaliser and rewrites the
+// scores in place as normalised weights.
+__global__ void SparseMqaProbsKernel(float *__restrict__ logits, int n_sel)
+{
+    __shared__ float red[256];
+    const int head = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    float *lg = logits + static_cast<int64_t>(head) * n_sel;
+    float lmax = -FLT_MAX;
+    for (int j = tid; j < n_sel; j += 256)
+    {
+        const float v = lg[j];
+        if (v > lmax) lmax = v;
+    }
+    red[tid] = lmax;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1)
+    {
+        if (tid < s) red[tid] = fmaxf(red[tid], red[tid + s]);
+        __syncthreads();
+    }
+    const float mx = red[0];
+    float lsum = 0.0f;
+    if (mx != -FLT_MAX)
+    {
+        for (int j = tid; j < n_sel; j += 256)
+        {
+            const float v = lg[j];
+            const float p = (v == -FLT_MAX) ? 0.0f : __expf(v - mx);
+            lsum += p;
+            lg[j] = p;
+        }
+    }
+    red[tid] = lsum;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1)
+    {
+        if (tid < s) red[tid] += red[tid + s];
+        __syncthreads();
+    }
+    const float inv = red[0] > 0.0f ? 1.0f / red[0] : 0.0f;
+    if (mx != -FLT_MAX)
+        for (int j = tid; j < n_sel; j += 256) lg[j] *= inv;
+}
+
+// Pass C: weighted V sum over one key split of one head. Splitting the keys
+// across 4 blocks multiplies the block count (16 -> 64) so the latency of the
+// per-key value loads hides behind other warps; keys are walked in ascending
+// order inside a split and the splits are summed in ascending order, so the
+// result is deterministic. Unrolled by 8 so the broadcast weight/index loads
+// and the per-dim value loads overlap. Invalid keys carry weight 0 and read
+// row 0, so the multiply contributes zero.
+constexpr int kNanoMqaKeySplits = 4;
+
+__global__ void SparseMqaValueKernel(const float *__restrict__ probs,
+                                     const float *__restrict__ v_cache,
+                                     const int32_t *__restrict__ indices,
+                                     int n_sel, int head_dim,
+                                     float *__restrict__ partials)
+{
+    const int split = static_cast<int>(blockIdx.x);
+    const int head = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid >= head_dim) return;
+    const float *pr = probs + static_cast<int64_t>(head) * n_sel;
+    const int chunk = (n_sel + kNanoMqaKeySplits - 1) / kNanoMqaKeySplits;
+    const int j0 = split * chunk;
+    const int j1 = (j0 + chunk) < n_sel ? (j0 + chunk) : n_sel;
+    float acc = 0.0f;
+    int j = j0;
+    for (; j + 8 <= j1; j += 8)
+    {
+        float p[8];
+        int ix[8];
+        float vv[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u)
+        {
+            p[u] = pr[j + u];
+            const int idx = indices[j + u];
+            ix[u] = idx < 0 ? 0 : idx;
+        }
+#pragma unroll
+        for (int u = 0; u < 8; ++u)
+            vv[u] = v_cache[static_cast<int64_t>(ix[u]) * head_dim + tid];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) acc += p[u] * vv[u];
+    }
+    for (; j < j1; ++j)
     {
         const int idx = indices[j];
-        float dot = 0.0f;
-        if (idx >= 0)
-        {
-            const float *kt = k_cache + static_cast<int64_t>(idx) * head_dim;
-            for (int d = tid; d < head_dim; d += blockDim.x)
-                dot += __half2float(qh[d]) * kt[d];
-        }
-        red[tid] = dot;
-        __syncthreads();
-        for (int off = blockDim.x / 2; off > 0; off >>= 1)
-        {
-            if (tid < off) red[tid] += red[tid + off];
-            __syncthreads();
-        }
-        if (tid == 0) logits[j] = idx >= 0 ? red[0] * scale : -FLT_MAX;
-        __syncthreads();
+        const int safe = idx < 0 ? 0 : idx;
+        acc += pr[j] *
+               v_cache[static_cast<int64_t>(safe) * head_dim + tid];
     }
-    if (tid == 0)
-    {
-        float mx = -FLT_MAX;
-        for (int j = 0; j < n_sel; ++j) mx = fmaxf(mx, logits[j]);
-        float sum = 0.0f;
-        for (int j = 0; j < n_sel; ++j)
-        {
-            const float p = expf(logits[j] - mx);
-            logits[j] = p;
-            sum += p;
-        }
-        const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
-        for (int j = 0; j < n_sel; ++j) logits[j] *= inv;
-    }
-    __syncthreads();
-    float *oh = out + static_cast<int64_t>(head) * head_dim;
-    for (int d = tid; d < head_dim; d += blockDim.x)
-    {
-        float acc = 0.0f;
-        for (int j = 0; j < n_sel; ++j)
-        {
-            const int idx = indices[j];
-            if (idx < 0 || logits[j] == 0.0f) continue;
-            acc += logits[j] *
-                   v_cache[static_cast<int64_t>(idx) * head_dim + d];
-        }
-        oh[d] = acc;
-    }
+    partials[(static_cast<int64_t>(split) * gridDim.y + head) * head_dim +
+             tid] = acc;
+}
+
+// Pass D: sum the key-split partials in ascending split order.
+__global__ void SparseMqaReduceKernel(const float *__restrict__ partials,
+                                      int heads, int head_dim,
+                                      float *__restrict__ out)
+{
+    const int head = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid >= head_dim) return;
+    float acc = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kNanoMqaKeySplits; ++s)
+        acc += partials[(static_cast<int64_t>(s) * heads + head) * head_dim +
+                        tid];
+    out[static_cast<int64_t>(head) * head_dim + tid] = acc;
 }
 
 __global__ void FillIndicesKernel(int32_t *__restrict__ indices, int n, int topk)
@@ -785,17 +912,19 @@ cudaError_t LaunchNanoCastF32ToBf16(const float *src, int n,
     return cudaGetLastError();
 }
 
-cudaError_t LaunchNanoRouter(const __nv_bfloat16 *gate, const __nv_bfloat16 *x,
-                             const float *bias, int E, int K, int H,
-                             float routed_scale, int32_t *out_ids,
-                             float *out_coeff, cudaStream_t stream)
+cudaError_t LaunchNanoRouterSelect(const float *logits, const float *bias,
+                                   int E, int K, float routed_scale,
+                                   int32_t *out_ids, float *out_coeff,
+                                   cudaStream_t stream)
 {
-    if (!gate || !x || !bias || !out_ids || !out_coeff || E <= 0 || K <= 0 ||
-        K > 16 || H <= 0)
+    if (!logits || !bias || !out_ids || !out_coeff || E <= 0 || E > 4096 ||
+        K <= 0 || K > 16)
         return cudaErrorInvalidValue;
-    const size_t smem = (2 * static_cast<size_t>(E) + K) * sizeof(float);
-    RouterKernel<<<1, kBlock, smem, stream>>>(gate, x, bias, E, K, H,
-                                              routed_scale, out_ids, out_coeff);
+    constexpr int kSelThreads = 128;
+    const size_t smem = (static_cast<size_t>(2) * E + 2 * kSelThreads) *
+                        sizeof(float);
+    RouterSelectKernel<<<1, kSelThreads, smem, stream>>>(
+        logits, bias, E, K, routed_scale, out_ids, out_coeff);
     return cudaGetLastError();
 }
 
@@ -952,14 +1081,32 @@ cudaError_t LaunchNanoKvWrite(const __half *k, const __half *v, int head_dim,
 cudaError_t LaunchNanoSparseMqa(const __half *q, const float *k_cache,
                                 const float *v_cache, const int32_t *indices,
                                 int n_sel, int heads, int head_dim, float scale,
-                                float *out, cudaStream_t stream)
+                                float *logits_scratch, float *out,
+                                cudaStream_t stream)
 {
-    if (!q || !k_cache || !v_cache || !indices || !out || n_sel <= 0 ||
-        heads <= 0 || head_dim <= 0 || head_dim > 256)
+    if (!q || !k_cache || !v_cache || !indices || !logits_scratch || !out ||
+        n_sel <= 0 || heads <= 0 || head_dim <= 0 || head_dim > 256)
         return cudaErrorInvalidValue;
-    const size_t smem = (static_cast<size_t>(n_sel) + kBlock) * sizeof(float);
-    SparseMqaKernel<<<heads, kBlock, smem, stream>>>(
-        q, k_cache, v_cache, indices, n_sel, heads, head_dim, scale, out);
+    float *logits = logits_scratch;
+    float *partials = logits_scratch +
+                      static_cast<size_t>(heads) * static_cast<size_t>(n_sel);
+    const int blocks_per_head =
+        (n_sel + kNanoMqaKeysPerBlock - 1) / kNanoMqaKeysPerBlock;
+    SparseMqaLogitsKernel<<<heads * blocks_per_head, 256, 0, stream>>>(
+        q, k_cache, indices, n_sel, heads, head_dim, blocks_per_head, scale,
+        logits);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return e;
+    SparseMqaProbsKernel<<<heads, 256, 0, stream>>>(logits, n_sel);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) return e;
+    const dim3 value_grid(kNanoMqaKeySplits, heads);
+    SparseMqaValueKernel<<<value_grid, 256, 0, stream>>>(
+        logits, v_cache, indices, n_sel, head_dim, partials);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) return e;
+    SparseMqaReduceKernel<<<heads, 256, 0, stream>>>(partials, heads,
+                                                     head_dim, out);
     return cudaGetLastError();
 }
 

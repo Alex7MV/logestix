@@ -70,6 +70,7 @@ struct NanoSession {
     float *d_idx_weights = nullptr; // [index_heads]
     float *d_idx_wscaled = nullptr; // [index_heads]
     float *d_idx_scores = nullptr;  // [capacity]
+    float *d_mqa_logits = nullptr;  // [heads * index_topk + 4 * heads * head_dim]
     int32_t *d_topk_indices = nullptr; // [index_topk]
     float *d_k_cache = nullptr;     // [full_layers][capacity * full_head_dim]
     float *d_v_cache = nullptr;
@@ -78,6 +79,7 @@ struct NanoSession {
     // MoE scratch.
     int32_t *d_router_ids = nullptr;  // [top_k]
     float *d_router_coeff = nullptr;  // [top_k]
+    float *d_router_scratch = nullptr; // [2 * num_experts]: scores, keys
     float *d_latent_in_f32 = nullptr; // [latent]
     __half *d_latent_f16 = nullptr;   // [latent]
     float *d_exp_up_f32 = nullptr;    // [moe_inter]

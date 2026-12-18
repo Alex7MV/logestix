@@ -1218,9 +1218,17 @@ struct ExpertStore {
             int64_t cur = 0;
             uint32_t chunk_idx = 0;
             for (auto &en : entries) {
-                if (!en.host_w1 || !en.host_w2 || !en.host_w3
-                    || !en.host_w1_scales || !en.host_w2_scales
-                    || !en.host_w3_scales)
+                // An empty plane is legal (non-gated experts: w1 has 0 bytes),
+                // so a null pointer is only an error when the plane has bytes.
+                auto missing = [](const uint8_t *p, int64_t bytes) {
+                    return bytes > 0 && p == nullptr;
+                };
+                if (missing(en.host_w1, en.w1_bytes) ||
+                    missing(en.host_w2, en.w2_bytes) ||
+                    missing(en.host_w3, en.w3_bytes) ||
+                    missing(en.host_w1_scales, en.w1_scales_bytes) ||
+                    missing(en.host_w2_scales, en.w2_scales_bytes) ||
+                    missing(en.host_w3_scales, en.w3_scales_bytes))
                     continue;
                 int64_t block;
                 if constexpr (kLayout == PinLayout::kSplitFence) {
@@ -1236,6 +1244,7 @@ struct ExpertStore {
                           + aln(en.w2_bytes) + aln(en.w1_scales_bytes)
                           + aln(en.w3_scales_bytes) + aln(en.w2_scales_bytes);
                 }
+                if (block == 0) continue;  // dense hole / empty slot
                 if (cur != 0 && cur + block > chunk_bytes) {
                     ++chunk_idx;
                     cur = 0;
@@ -1332,8 +1341,9 @@ struct ExpertStore {
                                              en.w3_scales_bytes,
                                              en.w2_scales_bytes};
                     for (int s = 0; s < 6; ++s)
-                        std::memcpy(base + ps.off[s], src[s][i],
-                                    static_cast<std::size_t>(lens[s]));
+                        if (lens[s] > 0)
+                            std::memcpy(base + ps.off[s], src[s][i],
+                                        static_cast<std::size_t>(lens[s]));
                 }
             };
             const int nt = std::clamp<unsigned>(

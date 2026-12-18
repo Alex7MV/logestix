@@ -39,8 +39,8 @@
           "result": "pass",
           "cycles": 3,
           "top1_token": 34,
-          "text": "I need respond to user \"The capital of France is\". Should complete Paris.",
-          "logits_hash": "6e6db8fda3af19e9",
+          "text": "I need respond to user \"The capital of France is\". Should complete: Paris.",
+          "logits_hash": "6508d59f7b3bf2cd",
           "date": "2026-12-17"
         },
         "fsi": {

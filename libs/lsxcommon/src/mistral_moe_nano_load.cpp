@@ -328,6 +328,7 @@ void FreeMistralNanoWeights(NanoPinnedWeights &pw)
     delete[] pw.cache.h_free;
     pw.cache = gpu::ExpertDeviceCache{};
     pw.experts.Free();
+    pw.experts_pinned = false;
     pw.expert_slots = 0;
     pw.expert_meta = NanoExpertRecord{};
     pw.expert_w3_gs.clear();
@@ -661,6 +662,34 @@ cudaError_t LoadMistralNanoWeights(const std::string &model_path,
         error = absl::StrCat("expert store load failed: ", pw.experts.error_msg);
         return cudaErrorInvalidValue;
     }
+    // Pin the whole routed-expert host store (the Nano set is ~48 GB and the
+    // host has 768 GB RAM): a pageable cudaMemcpyAsync blocks the host until
+    // the stream drains, which was 10.7 s of a 19.4 s token trace. With the
+    // store pinned every staging copy is an asynchronous DMA. Set
+    // LSX_MISTRAL_NANO_PIN_EXPERTS=0 to fall back to the mmap LRU store.
+    const bool pin_experts = [] {
+        const char *v = std::getenv("LSX_MISTRAL_NANO_PIN_EXPERTS");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (pin_experts)
+    {
+        for (int l = 0; l < top.layers; ++l)
+            if (top.ffn_layer_types[static_cast<size_t>(l)] != "moe")
+                for (int e = 0; e < E; ++e)
+                    pw.experts.paths[static_cast<size_t>(l) * E + e].clear();
+        pw.experts.pin_chunk_bytes = int64_t{4} << 30;
+        pw.experts.LoadParallelParse(32);
+        if (pw.experts.PinChunked<moe::MoEExpertDb::PinLayout::kStream>(32))
+            pw.experts_pinned = true;
+        else
+        {
+            pw.experts.lru.clear();
+            lsxcommon::log::warn(
+                "[mistral-nano-expert] host pinning unavailable; falling back "
+                "to the mmap LRU store (set LSX_MISTRAL_NANO_PIN_EXPERTS=0 to "
+                "skip the attempt)");
+        }
+    }
 
     const int total_experts = top.layers * E;
     pw.expert_w3_gs.assign(static_cast<size_t>(total_experts), 0.0f);
@@ -706,7 +735,7 @@ int EnsureMistralNanoExpertResident(NanoPinnedWeights &pw, int layer, int eid,
     int slot = c.Lookup(flat);
     if (slot >= 0) return slot;
 
-    pw.experts.EnsureResident(layer, eid, stream);
+    if (!pw.experts_pinned) pw.experts.EnsureResident(layer, eid, stream);
     const size_t idx = static_cast<size_t>(flat);
     if (idx >= pw.experts.entries.size() ||
         pw.experts.entries[idx].host_w3 == nullptr ||
