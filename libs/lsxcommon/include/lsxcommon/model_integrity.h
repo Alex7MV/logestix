@@ -32,6 +32,14 @@ arrow::Status BuildAndVerifyTokenizer(
     const TokenizerSpecialIds &required_specials,
     const TokenizerSpecialPolicy &policy = {});
 
+// Tekken v15 variant (Mistral 5): builds from tekken.json then runs the same
+// artifact/special-id/round-trip verification.
+arrow::Status BuildAndVerifyTokenizerTekken(
+    const std::string &tekken_json_path,
+    const std::filesystem::path &pinned_dir,
+    const TokenizerSpecialIds &required_specials,
+    const TokenizerSpecialPolicy &policy = {});
+
 // SentencePiece-BPE variant: builds from tokenizer.model then runs the same
 // artifact/special-id/round-trip verification as BuildAndVerifyTokenizer.
 arrow::Status BuildAndVerifyTokenizerSentencePiece(

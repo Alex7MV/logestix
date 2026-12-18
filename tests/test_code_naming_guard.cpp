@@ -26,7 +26,7 @@ std::regex SchemeRegex()
 {
     const std::string fam    = "(?:glm|qwen|gemma|kimi|deepseek|nemotron|gigachat|ornith|granite|mimo|phi|dory|alice|xing|mistral|minimax|hy|flint|ling|beam|step|inkling|muse|cosmos|mellum|ergo|zaya)";
     const std::string type   = "(?:moe|dense)";
-    const std::string var    = "(?:27b|12b|31b|37b|708b|8b|e4b|med2|flash|feynman|36|v41|pro|nvfp4|switch|simulmt|large4|k3|ultra|base|loop|varloop|1017|1214|v4|omni)";
+    const std::string var    = "(?:27b|12b|31b|37b|708b|8b|e4b|med2|flash|feynman|36|v41|pro|nvfp4|switch|simulmt|large4|nano|k3|ultra|base|loop|varloop|1017|1214|v4|omni)";
     const std::string subsys = "(?:attn|csa|head|moe|pipeline|exp|indexer)";
     const std::string tail   =
         "(?:convert"

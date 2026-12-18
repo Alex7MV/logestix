@@ -157,6 +157,12 @@ arrow::Status load_tokenizer_metadata(
                     db.literal_ids.push_back(id);
         }
 
+        // kind 15 (tekken v15): the reference Tekkenizer.encode never scans
+        // for special markers in free text, so only the byte-level BPE table
+        // (driven by the explicit merges file) participates here.
+        if (db.tokenizer_kind == 15) {
+            // no rank_by_bytes / literal_ids
+        } else
         // tiktoken: the vocabulary IS the merge table (adjacent pair bytes ->
         // id), and ids >= base_vocab_size are added tokens matched literally.
         if (db.tokenizer_kind == 2 || db.tokenizer_kind == 3 ||
@@ -189,7 +195,7 @@ arrow::Status load_tokenizer_metadata(
         // split exists). Without this a prompt containing "<|im_start|>" or
         // "[INST]" is BPE'd as raw bytes, unlike the source tokenizer.
         // SentencePiece (kind 1) keeps its own control-symbol policy.
-        if (db.tokenizer_kind != 1) {
+        if (db.tokenizer_kind != 1 && db.tokenizer_kind != 15) {
             for (int32_t id = 0; id < db.vocab_size; ++id)
                 if (db.is_special[id] &&
                     db.token_offsets[id + 1] > db.token_offsets[id])
@@ -1134,6 +1140,9 @@ int32_t arrow_tokenizer_encode(const ArrowTokenizerDb &db, const char *text,
         return bpe_encode_gpt2_original(db, text, text_len, out_tokens,
                                         max_out_len);
     if (db.tokenizer_kind == 12)
+        return bpe_encode_mistral_grouped(db, text, text_len, out_tokens,
+                                          max_out_len);
+    if (db.tokenizer_kind == 15)
         return bpe_encode_mistral_grouped(db, text, text_len, out_tokens,
                                           max_out_len);
     if (db.tokenizer_kind == 13)

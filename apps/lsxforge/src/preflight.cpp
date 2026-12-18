@@ -87,9 +87,16 @@ struct ConfigFacts {
 ConfigFacts ReadConfig(const fs::path &dir)
 {
     ConfigFacts facts;
-    const fs::path path = dir / "config.json";
     std::error_code ec;
-    if (!fs::is_regular_file(path, ec)) return facts;
+    fs::path path = dir / "config.json";
+    if (!fs::is_regular_file(path, ec)) {
+        // Mistral's consolidated checkpoints ship params.json (no config.json);
+        // it is the config document for that layout and carries no model_type /
+        // architectures, so the source-class check stays a declared-vs-undeclared
+        // comparison.
+        path = dir / "params.json";
+        if (!fs::is_regular_file(path, ec)) return facts;
+    }
     facts.present = true;
 
     std::ifstream in(path, std::ios::binary);
@@ -135,7 +142,7 @@ ConfigFacts ReadConfig(const fs::path &dir)
 // kimi-k2.7-code declares tokenizer_kind 0 and ships only tiktoken.model; alice
 // and xing ship only tokenizer.model). So the check is "one of the three is
 // present AND is not obvious garbage", in the same order the builders resolve.
-enum class TokenizerShape { kJson, kSentencePiece, kTikToken };
+enum class TokenizerShape { kJson, kSentencePiece, kTikToken, kTekken };
 
 const char *ShapeName(TokenizerShape s)
 {
@@ -143,6 +150,7 @@ const char *ShapeName(TokenizerShape s)
     case TokenizerShape::kJson: return "tokenizer.json";
     case TokenizerShape::kSentencePiece: return "tokenizer.model";
     case TokenizerShape::kTikToken: return "tiktoken.model";
+    case TokenizerShape::kTekken: return "tekken.json";
     }
     return "tokenizer";
 }
@@ -162,7 +170,8 @@ std::optional<TokenizerShape> FindTokenizer(const fs::path &dir, fs::path *out)
              std::vector<std::pair<const char *, TokenizerShape>>{
                  {"tokenizer.json", TokenizerShape::kJson},
                  {"tiktoken.model", TokenizerShape::kTikToken},
-                 {"tokenizer.model", TokenizerShape::kSentencePiece}}) {
+                 {"tokenizer.model", TokenizerShape::kSentencePiece},
+                 {"tekken.json", TokenizerShape::kTekken}}) {
             const fs::path p = base / name;
             if (fs::is_regular_file(p, ec)) {
                 *out = p;
@@ -216,6 +225,25 @@ bool LooksLikeTikToken(const fs::path &path)
         return true;
     }
     return false;  // no lines at all
+}
+
+bool LooksLikeTekken(const fs::path &path)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    std::string json((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+    if (json.empty()) return false;
+    simdjson::dom::parser parser;
+    simdjson::dom::element root;
+    if (parser.parse(simdjson::padded_string(json)).get(root) !=
+        simdjson::SUCCESS)
+        return false;
+    simdjson::dom::object obj;
+    if (root.get_object().get(obj) != simdjson::SUCCESS) return false;
+    simdjson::dom::array vocab;
+    if (obj["vocab"].get_array().get(vocab) != simdjson::SUCCESS) return false;
+    return vocab.size() > 0;
 }
 
 bool LooksLikeTokenizerJson(const fs::path &path)
@@ -481,8 +509,8 @@ PreflightPlan RunPreflight(const PreflightRequest &req,
     const auto tokenizer_shape = FindTokenizer(src, &tokenizer_path);
     if (!tokenizer_shape.has_value()) {
         Refuse(plan, "tokenizer-missing",
-               absl::StrCat("no tokenizer.json, tiktoken.model or "
-                            "tokenizer.model in '",
+               absl::StrCat("no tokenizer.json, tiktoken.model, "
+                            "tokenizer.model or tekken.json in '",
                             src.string(),
                             "': a conversion that reaches this point would "
                             "write weights it cannot then tokenize"));
@@ -494,6 +522,8 @@ PreflightPlan RunPreflight(const PreflightRequest &req,
                             ? LooksLikeTokenizerJson(tokenizer_path)
                         : *tokenizer_shape == TokenizerShape::kTikToken
                             ? LooksLikeTikToken(tokenizer_path)
+                        : *tokenizer_shape == TokenizerShape::kTekken
+                            ? LooksLikeTekken(tokenizer_path)
                             : LooksLikeSentencePiece(tokenizer_path);
         if (!ok) {
             Refuse(plan, "tokenizer-unparseable",

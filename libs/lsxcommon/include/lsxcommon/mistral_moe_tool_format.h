@@ -37,8 +37,13 @@ namespace tool_format {
 // but differ in the `[MODEL_SETTINGS]` block:
 //   small4: emitted only when tools are present, always "none";
 //   large4: always emitted before the first user turn, reasoning_effort
-//           defaults to "high" (chat_template.jinja) and may be low/medium/high.
-enum class MistralFormat { kSmall4 = 0, kLarge4 = 1 };
+//           defaults to "high" (chat_template.jinja) and may be low/medium/high;
+//   mistral5: tekken v15 (Mistral 5 Nano): the Large-4 block is always emitted
+//           with the mistral-common model-settings builder defaults
+//           (reasoning_effort high, values low/high/max), and the tools block
+//           is Python json.dumps-formatted ("separators ', ' and ': '") as
+//           mistral-common emits it.
+enum class MistralFormat { kSmall4 = 0, kLarge4 = 1, kMistral5 = 2 };
 
 struct RenderOptions {
     MistralFormat format = MistralFormat::kSmall4;

@@ -10,11 +10,15 @@
 #include "lsxcommon/tool_format.h"
 
 #include <absl/strings/str_cat.h>
+#include <simdjson.h>
 #include <absl/strings/str_format.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
+#include <string_view>
 
 namespace lsxcommon {
 namespace mistral_moe {
@@ -89,21 +93,168 @@ bool AppendEncoded(const ArrowTokenizerDb &tok, std::string_view text,
     return false;
 }
 
-std::string ToolsJson(const std::vector<ToolSpec> &tools)
+std::string JsonEscape(std::string_view in)
+{
+    std::string out;
+    out.reserve(in.size() + 8);
+    for (unsigned char c : in)
+    {
+        switch (c)
+        {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20)
+                out += absl::StrFormat("\\u%04x", static_cast<int>(c));
+            else
+                out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+bool ReformatJsonPythonStyle(std::string_view json, std::string &out)
+{
+    out.clear();
+    if (json.empty())
+    {
+        out = "{}";
+        return true;
+    }
+    simdjson::dom::parser parser;
+    simdjson::dom::element el;
+    if (parser.parse(simdjson::padded_string(json)).get(el) != simdjson::SUCCESS)
+        return false;
+    std::function<bool(simdjson::dom::element)> emit = [&](simdjson::dom::element e) {
+        switch (e.type())
+        {
+        case simdjson::dom::element_type::OBJECT: {
+            simdjson::dom::object o;
+            if (e.get_object().get(o) != simdjson::SUCCESS) return false;
+            out.push_back('{');
+            bool first = true;
+            for (auto [key, val] : o)
+            {
+                if (!first) out += ", ";
+                first = false;
+                out.push_back('"');
+                out += JsonEscape(key);
+                out += "\": ";
+                if (!emit(val)) return false;
+            }
+            out.push_back('}');
+            return true;
+        }
+        case simdjson::dom::element_type::ARRAY: {
+            simdjson::dom::array a;
+            if (e.get_array().get(a) != simdjson::SUCCESS) return false;
+            out.push_back('[');
+            bool first = true;
+            for (auto v : a)
+            {
+                if (!first) out += ", ";
+                first = false;
+                if (!emit(v)) return false;
+            }
+            out.push_back(']');
+            return true;
+        }
+        case simdjson::dom::element_type::STRING: {
+            std::string_view s;
+            if (e.get_string().get(s) != simdjson::SUCCESS) return false;
+            out.push_back('"');
+            out += JsonEscape(s);
+            out.push_back('"');
+            return true;
+        }
+        case simdjson::dom::element_type::INT64: {
+            int64_t v = 0;
+            if (e.get_int64().get(v) != simdjson::SUCCESS) return false;
+            out += std::to_string(v);
+            return true;
+        }
+        case simdjson::dom::element_type::UINT64: {
+            uint64_t v = 0;
+            if (e.get_uint64().get(v) != simdjson::SUCCESS) return false;
+            out += std::to_string(v);
+            return true;
+        }
+        case simdjson::dom::element_type::DOUBLE: {
+            double d = 0.0;
+            if (e.get_double().get(d) != simdjson::SUCCESS) return false;
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.17g", d);
+            out += buf;
+            return true;
+        }
+        case simdjson::dom::element_type::BOOL: {
+            bool b = false;
+            if (e.get_bool().get(b) != simdjson::SUCCESS) return false;
+            out += b ? "true" : "false";
+            return true;
+        }
+        case simdjson::dom::element_type::NULL_VALUE:
+            out += "null";
+            return true;
+        default:
+            return false;
+        }
+    };
+    return emit(el);
+}
+
+std::string ToolsJson(const std::vector<ToolSpec> &tools, bool python_style)
 {
     if (tools.empty()) return "";
-    // One JSON array of OpenAI tool objects (chat_template's `tools|tojson`).
     std::string one = "[";
     for (size_t i = 0; i < tools.size(); ++i)
     {
         const auto &t = tools[i];
-        if (i) one += ",";
-        one += absl::StrCat("{\"type\":\"function\",\"function\":{\"name\":\"",
-                            t.name, "\",\"description\":\"", t.description,
-                            "\",\"parameters\":", t.parameters_json, "}}");
+        if (i) one += python_style ? ", " : ",";
+        if (python_style)
+        {
+            std::string params;
+            if (!ReformatJsonPythonStyle(t.parameters_json, params))
+                params = t.parameters_json.empty() ? "{}" : t.parameters_json;
+            one += absl::StrCat(
+                "{\"type\": \"function\", \"function\": {\"name\": \"",
+                JsonEscape(t.name), "\", \"description\": \"",
+                JsonEscape(t.description), "\", \"parameters\": ", params,
+                "}}");
+        }
+        else
+        {
+            one += absl::StrCat("{\"type\":\"function\",\"function\":{\"name\":\"",
+                                t.name, "\",\"description\":\"", t.description,
+                                "\",\"parameters\":", t.parameters_json, "}}");
+        }
     }
     one += "]";
     return one;
+}
+
+bool IsV15Format(MistralFormat f) { return f == MistralFormat::kMistral5; }
+
+bool ValidMistral5Effort(const char *effort)
+{
+    if (!effort) return true;
+    return std::strcmp(effort, "low") == 0 ||
+           std::strcmp(effort, "high") == 0 ||
+           std::strcmp(effort, "max") == 0;
+}
+
+std::string ToolArgsForRender(const ToolCall &tc, MistralFormat fmt)
+{
+    if (tc.arguments_json.empty()) return "{}";
+    if (!IsV15Format(fmt)) return tc.arguments_json;
+    std::string out;
+    if (ReformatJsonPythonStyle(tc.arguments_json, out)) return out;
+    return tc.arguments_json;
 }
 
 } // namespace
@@ -115,9 +266,11 @@ bool RenderText(const ChatConversation &conv, std::string &out,
     out.clear();
     out += kBos.text;
     bool emitted = false;
+    const bool v15 = IsV15Format(opts.format);
+    if (v15 && !ValidMistral5Effort(opts.reasoning_effort)) return false;
     const std::string settings_json =
         absl::StrCat("{\"reasoning_effort\": \"",
-                     opts.format == MistralFormat::kLarge4
+                     opts.format == MistralFormat::kLarge4 || v15
                          ? (opts.reasoning_effort ? opts.reasoning_effort
                                                   : "high")
                          : "none",
@@ -139,11 +292,11 @@ bool RenderText(const ChatConversation &conv, std::string &out,
                 if (!conv.tools.empty())
                 {
                     out += kAvail.text;
-                    out += ToolsJson(conv.tools);
+                    out += ToolsJson(conv.tools, v15);
                     out += kAvailEnd.text;
                 }
-                if (!conv.tools.empty() ||
-                    opts.format == MistralFormat::kLarge4)
+                if (!conv.tools.empty() || opts.format == MistralFormat::kLarge4 ||
+                    v15)
                 {
                     out += kSettings.text;
                     out += settings_json;
@@ -163,7 +316,7 @@ bool RenderText(const ChatConversation &conv, std::string &out,
                 out += kToolCalls.text;
                 out += tc.name;
                 out += kArgs.text;
-                out += tc.arguments_json.empty() ? "{}" : tc.arguments_json;
+                out += ToolArgsForRender(tc, opts.format);
             }
             out += kEos.text;
         }
@@ -182,11 +335,13 @@ bool Render(const ArrowTokenizerDb &tok, const ChatConversation &conv,
             const RenderOptions &opts)
 {
     if (!MarkersPresentIn(tok)) return false;
+    const bool v15 = IsV15Format(opts.format);
+    if (v15 && !ValidMistral5Effort(opts.reasoning_effort)) return false;
     out_ids.clear();
     out_ids.push_back(frozen::kBosId);
     const std::string settings_json =
         absl::StrCat("{\"reasoning_effort\": \"",
-                     opts.format == MistralFormat::kLarge4
+                     opts.format == MistralFormat::kLarge4 || v15
                          ? (opts.reasoning_effort ? opts.reasoning_effort
                                                   : "high")
                          : "none",
@@ -207,12 +362,12 @@ bool Render(const ArrowTokenizerDb &tok, const ChatConversation &conv,
                 if (!conv.tools.empty())
                 {
                     out_ids.push_back(frozen::kAvailableToolsId);
-                    if (!AppendEncoded(tok, ToolsJson(conv.tools), out_ids))
+                    if (!AppendEncoded(tok, ToolsJson(conv.tools, v15), out_ids))
                         return false;
                     out_ids.push_back(frozen::kAvailableToolsEndId);
                 }
-                if (!conv.tools.empty() ||
-                    opts.format == MistralFormat::kLarge4)
+                if (!conv.tools.empty() || opts.format == MistralFormat::kLarge4 ||
+                    v15)
                 {
                     out_ids.push_back(frozen::kModelSettingsId);
                     if (!AppendEncoded(tok, settings_json, out_ids))
@@ -234,9 +389,7 @@ bool Render(const ArrowTokenizerDb &tok, const ChatConversation &conv,
                 out_ids.push_back(frozen::kToolCallsId);
                 if (!AppendEncoded(tok, tc.name, out_ids)) return false;
                 out_ids.push_back(frozen::kArgsId);
-                if (!AppendEncoded(tok,
-                                   tc.arguments_json.empty() ? "{}"
-                                                             : tc.arguments_json,
+                if (!AppendEncoded(tok, ToolArgsForRender(tc, opts.format),
                                    out_ids))
                     return false;
             }

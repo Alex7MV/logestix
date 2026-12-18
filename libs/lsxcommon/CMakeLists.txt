@@ -155,6 +155,9 @@ add_library(lsxcommon STATIC
     src/xing_moe_tool_format.cpp
     src/mistral_moe_convert.cpp
     src/mistral_moe_large4_convert.cpp
+    src/mistral_moe_nano_convert.cpp
+    src/mistral_moe_nano_load.cpp
+    src/mistral_moe_nano_model.cpp
     src/minimax_moe_convert.cpp
     src/minimax_moe_flash_convert.cpp
     src/minimax_moe_flash_model.cpp
@@ -758,6 +761,8 @@ add_library(lsxcommon_mistral_cu OBJECT
     src/mistral_moe_large4_kernels.cu
     src/mistral_moe_large4_inference_attn.cu
     src/mistral_moe_large4_inference_pipeline.cu
+    src/mistral_moe_nano_kernels.cu
+    src/mistral_moe_nano_inference_pipeline.cu
 )
 set_target_properties(lsxcommon_mistral_cu PROPERTIES
     CUDA_ARCHITECTURES OFF

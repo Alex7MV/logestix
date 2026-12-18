@@ -1,0 +1,168 @@
+{
+  "model_type": "mistral-5-nano-95b",
+  "display_name": "NemoChonk-Nano-95B-A7B-Preview",
+  "family": "mistral",
+  "variant": "nano",
+  "model_class": "Mistral5NanoMoeModel",
+  "verification_class": "generative_llm",
+  "model_header": "mistral_moe_nano_model.h",
+  "passport": "libs/lsxcommon/src/mistral_moe_nano_constants.h",
+  "namespace": "lsxcommon::mistral_nano::frozen",
+  "format_tag": "",
+  "forge_flag": "--mistral_nano",
+  "tokenizer_kind": 15,
+  "vault": {
+    "org": "mistralai",
+    "dir": "NemoChonk-Nano-95B-A7B-Preview",
+    "env": "LSX_TEST_MISTRAL_5_NANO_95B_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "built",
+      "artifact": {
+        "sha256": "43ef82f1e0a1df0400b570655bc9583709bcba019fea85ee68db6413abbb161d",
+        "bytes": 1901736,
+        "tree_bytes": 59007598083,
+        "planes": 14411,
+        "store": "mistralai/NemoChonk-Nano-95B-A7B-Preview/nvfp4"
+      },
+      "codecs": [
+        "f32",
+        "bf16",
+        "nvfp4"
+      ],
+      "codec_mask": 35,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 34,
+          "text": "I need respond to user \"The capital of France is\". Should complete Paris.",
+          "logits_hash": "6e6db8fda3af19e9",
+          "date": "2026-12-17"
+        },
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-17"
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-17"
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-17"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-17"
+        }
+      },
+      "notes": "Converted 2026-12-17 on RTX 5090 (sm_120): 40 blocks (8 full DSA, 28 latent MoE), 14336 routed experts, 1056 pinned tensors, 276 vision + 2081 MTP tensors stripped; 59.0 GB tree from the 63.3 GB source. SelfCheck Paris x3 bit-exact; FSI/CODE/DET/MCP are 3/3 on template-derived goldens (the 63 GB MXFP4 consolidated source has no local runner); tool round-trip get_weather {\"city\":\"Paris\"}; 14.81 t/s (r3 14.80) at the canonical 2048-token protocol."
+    }
+  },
+  "lifecycle_tu": [
+    "mistral_moe_nano_model.cpp",
+    "mistral_moe_nano_inference_pipeline.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_mistral_moe_nano_convert"
+    ],
+    "load": [
+      "test_mistral_moe_nano_loader",
+      "test_mistral_moe_nano_tokenizer"
+    ],
+    "model": [
+      "test_mistral_moe_nano_model",
+      "test_mistral_moe_nano_tool_framing"
+    ],
+    "kernels": [
+      "test_mistral_moe_nano_kernels"
+    ],
+    "selfcheck": [
+      "test_mistral_moe_nano_selfcheck"
+    ],
+    "fsi": [
+      "test_mistral_moe_nano_fsi_selfcheck"
+    ],
+    "code": [
+      "test_mistral_moe_nano_code_selfcheck"
+    ],
+    "det": [
+      "test_mistral_moe_nano_det_selfcheck"
+    ],
+    "mcp": [
+      "test_mistral_moe_nano_mcp_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_mistral_nano"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_mistral_nano",
+    "timeout": 9600
+  },
+  "target_overrides": {
+    "test_mistral_moe_nano_convert": {
+      "timeout": 300
+    },
+    "test_mistral_moe_nano_loader": {
+      "timeout": 300
+    },
+    "test_mistral_moe_nano_tokenizer": {
+      "label": "fast",
+      "timeout": 300,
+      "env": []
+    },
+    "test_mistral_moe_nano_model": {
+      "timeout": 600
+    },
+    "test_mistral_moe_nano_tool_framing": {
+      "label": "fast",
+      "env": []
+    },
+    "test_mistral_moe_nano_kernels": {
+      "timeout": 300
+    },
+    "test_mistral_moe_nano_selfcheck": {
+      "timeout": 3600,
+      "form": "selfcheck"
+    },
+    "test_mistral_moe_nano_fsi_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_mistral_moe_nano_code_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_mistral_moe_nano_det_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_mistral_moe_nano_mcp_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "mcp"
+    }
+  },
+  "tool_roundtrip": true,
+  "auto_path_determinism": false,
+  "report": "docs/model-reports/2026-12-17-NemoChonk-Nano-95B-A7B-Preview.md",
+  "notes": "95B-A7B Mistral 5 Nano: GDP linear attention + DSA sparse MQA, 3-stream wide residual, 512-expert latent MoE top-10",
+  "selfcheck_max_gen": 128,
+  "selfcheck_bit_exact": true,
+  "selfcheck_frame_prompt": true
+}

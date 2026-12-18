@@ -55,6 +55,7 @@ enum class Pipeline {
     kXing,
     kMistral,
     kMistralLarge4,
+    kMistralNano,
     kMinimax,
     kMinimaxFlash,
     kHy,
@@ -120,6 +121,7 @@ struct Flags {
     bool xing = false;
     bool mistral = false;
     bool mistral_large4 = false;
+    bool mistral_nano = false;
     bool minimax = false;
     bool minimax_flash = false;
     bool hy = false;
