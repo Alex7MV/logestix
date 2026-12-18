@@ -66,6 +66,13 @@ cudaError_t LaunchFlashRouterSelect(const float *logits, const float *bias,
 cudaError_t LaunchFlashClampedRelu2Half(__half *x, int64_t n, float clamp_scale,
                                        cudaStream_t stream);
 
+// The same arithmetic from `in` to a separate `out` buffer: the hybrid seam's
+// UngatedActFn contract hands the activation kernel distinct buffers. Bit
+// identical to the in-place form.
+cudaError_t LaunchFlashClampedRelu2HalfOut(const __half *in, __half *out,
+                                           int64_t n, float clamp_scale,
+                                           cudaStream_t stream);
+
 cudaError_t LaunchFlashAccumScaledF32(float *dst, const float *src, float coeff,
                                      int n, cudaStream_t stream);
 

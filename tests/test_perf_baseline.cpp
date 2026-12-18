@@ -991,6 +991,28 @@ TEST_CASE("perf baseline: mistral-5-flash-422b", "[perf]")
     RunPerfModel(kMistralFlash);
 }
 
+// The host-expert placement of the same model (the GigaChat4-708B / Omni pair
+// has the same shape): automatic placement, which on a 32 GB card holding a
+// 228 GB routed-expert host store computes every routed expert on the host.
+// Its case title carries the mode because a Catch2 binary cannot hold two cases
+// of one name, and the canonical title is already the device row.
+TEST_CASE("perf baseline: mistral-5-flash-422b-cpu-moe", "[perf]")
+{
+    if (!lsxcommon::exec::ActiveExecPlan().cpu_avx512_expert_gemv)
+        SKIP("no AVX-512 expert path on this host");
+    // Pin the placement instead of inheriting the operator's: "cpu-moe" is the
+    // row's identity, not an experiment a shell variable may cancel.
+#ifdef _WIN32
+    _putenv_s("LSX_CPU_MOE", "");
+#else
+    setenv("LSX_CPU_MOE", "", 1);
+#endif
+    // One mode: this row IS a placement, so an "r3" twin would measure the same
+    // split twice.
+    RunPerfModel({kMistralFlash.model_type, kMistralFlash.prompt,
+                  kMistralFlash.max_gen}, {"cpu-moe"});
+}
+
 TEST_CASE("perf baseline: kimi-k3", "[perf]")
 {
     RunPerfModel(kKimiK3);

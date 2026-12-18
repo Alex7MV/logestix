@@ -136,6 +136,12 @@ using UngatedActFn =
 using WeightedSumFn = cudaError_t (*)(cudaStream_t, const __half *rows,
                                       const float *coeffs, int count, int n,
                                       float *out);
+// The same weighted sum over F32 rows, for a family whose down-projection batch
+// writes F32 (shape.down_f32_rows): pairs with the F32 expert-batch GEMV so the
+// GPU hit subset keeps the family's own numeric contract.
+using WeightedSumF32Fn = cudaError_t (*)(cudaStream_t, const float *rows,
+                                         const float *coeffs, int count, int n,
+                                         float *out);
 
 struct RoutedMoeSpec {
     MoeShape shape;
@@ -143,7 +149,23 @@ struct RoutedMoeSpec {
     int experts_per_layer = 0;
     GatedActFn gated_act = nullptr;      // required for Activation::kSiluGated
     UngatedActFn ungated_act = nullptr;  // required for Activation::kRelu2Ungated
-    WeightedSumFn weighted_sum = nullptr;  // required whenever an expert is on the GPU
+    WeightedSumFn weighted_sum = nullptr;  // required unless shape.down_f32_rows
+    // Required instead of weighted_sum when shape.down_f32_rows is set.
+    WeightedSumF32Fn weighted_sum_f32 = nullptr;
+};
+
+// Optional pre-staged handoff. When the caller has ALREADY copied this layer's
+// router ids, coefficients and f16 activation into pinned host memory (e.g. on
+// a side stream it synchronised), it passes them here and the seam skips its own
+// D2H rendezvous and stream drain. That is what lets the host fold the CPU
+// subset while the compute stream is still executing earlier kernels of the same
+// layer: the seam then does no stream sync at all when every expert landed on
+// the host (n_gpu == 0). All three pointers must stay valid until the call
+// returns.
+struct RoutedMoeHandoff {
+    const int *h_ids = nullptr;
+    const float *h_coeff = nullptr;
+    const __half *h_x = nullptr;
 };
 
 // What one Infer run moved, for the instruments. Reset by the model per run.
@@ -215,7 +237,8 @@ cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int laye
                                const float *d_coeffs, const __half *d_x,
                                float *d_routed, PlacementResolver resolve,
                                void *resolve_user,
-                               const std::atomic<bool> *abort);
+                               const std::atomic<bool> *abort,
+                               const RoutedMoeHandoff *handoff = nullptr);
 
 } // namespace moe
 } // namespace cpu

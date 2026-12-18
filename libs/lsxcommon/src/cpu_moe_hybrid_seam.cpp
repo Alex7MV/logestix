@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -72,7 +73,8 @@ struct HybridContext {
     __half *d_ff0 = nullptr;        // [topk * inter]
     __half *d_ff1 = nullptr;        // [topk * inter]
     __half *d_mid = nullptr;        // [topk * inter]
-    __half *d_row = nullptr;        // [topk * out] down-projection rows
+    __half *d_row = nullptr;        // [topk * out] down-projection rows (f16 path)
+    float *d_row_f32 = nullptr;     // [topk * out] down-projection rows (down_f32_rows)
     float *d_partial = nullptr;     // [out]
     float *d_gpu_coeff = nullptr;   // [topk] the GPU subset's coefficients
 
@@ -103,7 +105,11 @@ bool InitHybridContext(HybridContext **out, int threads, int max_topk,
         if (error != nullptr) *error = "hybrid context: ungated activation launcher missing";
         return false;
     }
-    if (spec.weighted_sum == nullptr) {
+    const WeightedSumFn wsum =
+        spec.shape.down_f32_rows ? nullptr : spec.weighted_sum;
+    const WeightedSumF32Fn wsum_f32 =
+        spec.shape.down_f32_rows ? spec.weighted_sum_f32 : nullptr;
+    if (spec.shape.down_f32_rows ? wsum_f32 == nullptr : wsum == nullptr) {
         // The GPU subset's coefficient weighting is the family's own kernel; the
         // seam must not re-derive the arithmetic that defines the pre-hybrid
         // result, or the parity gate would compare a path against itself.
@@ -139,6 +145,9 @@ bool InitHybridContext(HybridContext **out, int threads, int max_topk,
     ok = ok && cudaMalloc(reinterpret_cast<void **>(&ctx->d_ff1), xi * sizeof(__half)) == cudaSuccess;
     ok = ok && cudaMalloc(reinterpret_cast<void **>(&ctx->d_mid), xi * sizeof(__half)) == cudaSuccess;
     ok = ok && cudaMalloc(reinterpret_cast<void **>(&ctx->d_row), k * width_out * sizeof(__half)) == cudaSuccess;
+    if (spec.shape.down_f32_rows)
+        ok = ok && cudaMalloc(reinterpret_cast<void **>(&ctx->d_row_f32),
+                              k * width_out * sizeof(float)) == cudaSuccess;
     ok = ok && cudaMalloc(reinterpret_cast<void **>(&ctx->d_partial), width_out * sizeof(float)) == cudaSuccess;
     ok = ok && cudaMalloc(reinterpret_cast<void **>(&ctx->d_gpu_coeff), k * sizeof(float)) == cudaSuccess;
 
@@ -181,6 +190,7 @@ void FreeHybridContext(HybridContext *ctx)
     if (ctx->d_ff1) cudaFree(ctx->d_ff1);
     if (ctx->d_mid) cudaFree(ctx->d_mid);
     if (ctx->d_row) cudaFree(ctx->d_row);
+    if (ctx->d_row_f32) cudaFree(ctx->d_row_f32);
     if (ctx->d_partial) cudaFree(ctx->d_partial);
     if (ctx->d_gpu_coeff) cudaFree(ctx->d_gpu_coeff);
     delete ctx->pool;
@@ -207,11 +217,16 @@ cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int laye
                                const float *d_coeffs, const __half *d_x,
                                float *d_routed, PlacementResolver resolve,
                                void *resolve_user,
-                               const std::atomic<bool> *abort)
+                               const std::atomic<bool> *abort,
+                               const RoutedMoeHandoff *handoff)
 {
-    if (ctx == nullptr || spec.topk <= 0 || d_ids == nullptr ||
-        d_coeffs == nullptr || d_x == nullptr || d_routed == nullptr ||
+    if (ctx == nullptr || spec.topk <= 0 || d_routed == nullptr ||
         resolve == nullptr)
+        return cudaErrorInvalidValue;
+    const bool prepared = handoff != nullptr && handoff->h_ids != nullptr &&
+                          handoff->h_coeff != nullptr && handoff->h_x != nullptr;
+    if (!prepared && (d_ids == nullptr || d_coeffs == nullptr ||
+                      d_x == nullptr))
         return cudaErrorInvalidValue;
 
     // An abort must not publish a partially computed layer.
@@ -224,32 +239,47 @@ cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int laye
     const std::size_t out = static_cast<std::size_t>(spec.shape.out);
     const std::size_t in = static_cast<std::size_t>(spec.shape.in);
 
-    // ── 1. the rendezvous ─────────────────────────────────────────────────
-    cudaError_t e = cudaMemcpyAsync(ctx->h_ids, d_ids, k * sizeof(int),
-                                    cudaMemcpyDeviceToHost, stream);
-    if (e != cudaSuccess) return e;
-    e = cudaMemcpyAsync(ctx->h_coeff, d_coeffs, k * sizeof(float),
-                        cudaMemcpyDeviceToHost, stream);
-    if (e != cudaSuccess) return e;
-    e = cudaMemcpyAsync(ctx->h_x, d_x, in * sizeof(__half), cudaMemcpyDeviceToHost,
-                        stream);
-    if (e != cudaSuccess) return e;
-    e = cudaStreamSynchronize(stream);
-    if (e != cudaSuccess) return e;
+    cudaError_t e = cudaSuccess;
+    const int *h_ids_src = nullptr;
+    const float *h_coeff_src = nullptr;
+    const __half *h_x_src = nullptr;
+    if (prepared) {
+        // The caller already staged the handoff on the host (and owns the
+        // ordering that makes it current): no D2H, no stream drain.
+        h_ids_src = handoff->h_ids;
+        h_coeff_src = handoff->h_coeff;
+        h_x_src = handoff->h_x;
+    } else {
+        // ── 1. the rendezvous ─────────────────────────────────────────────
+        e = cudaMemcpyAsync(ctx->h_ids, d_ids, k * sizeof(int),
+                            cudaMemcpyDeviceToHost, stream);
+        if (e != cudaSuccess) return e;
+        e = cudaMemcpyAsync(ctx->h_coeff, d_coeffs, k * sizeof(float),
+                            cudaMemcpyDeviceToHost, stream);
+        if (e != cudaSuccess) return e;
+        e = cudaMemcpyAsync(ctx->h_x, d_x, in * sizeof(__half),
+                            cudaMemcpyDeviceToHost, stream);
+        if (e != cudaSuccess) return e;
+        e = cudaStreamSynchronize(stream);
+        if (e != cudaSuccess) return e;
+        h_ids_src = ctx->h_ids;
+        h_coeff_src = ctx->h_coeff;
+        h_x_src = ctx->h_x;
+    }
     ctx->stats.handoff_ms += MsSince(t_handoff);
 
     // The device consumes f16; the host kernel works in f32. Expanding once here
     // (not per expert) is what keeps the CPU side at one decode per element
     // instead of ten.
     for (std::size_t i = 0; i < in; ++i)
-        ctx->h_x_f32[i] = __half2float(ctx->h_x[i]);
+        ctx->h_x_f32[i] = __half2float(h_x_src[i]);
 
     // ── 2. resolve + split ────────────────────────────────────────────────
     for (int i = 0; i < spec.topk; ++i) {
         Placement &pl = ctx->placements[static_cast<std::size_t>(i)];
         pl = Placement{};
-        pl.id = ctx->h_ids[i];
-        pl.coeff = ctx->h_coeff[i];
+        pl.id = h_ids_src[i];
+        pl.coeff = h_coeff_src[i];
         // A -1 / out-of-range id is a legal router output (hash layers); the
         // resolver refuses it and it is dropped rather than indexed.
         if (pl.id < 0 || (spec.experts_per_layer > 0 && pl.id >= spec.experts_per_layer)) {
@@ -349,16 +379,27 @@ cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int laye
                                  ctx->d_mid);
         }
         if (e != cudaSuccess) return e;
-        // Down projection, expert e reading its own mid slice.
+        // Down projection, expert e reading its own mid slice. The f32-row
+        // families (shape.down_f32_rows) use the F32 expert-batch GEMV so the
+        // GPU hit subset keeps their numeric contract.
         for (int c = 0; c < n_gpu; c += kGpuChunk) {
             const int cnt = std::min(kGpuChunk, n_gpu - c);
             const std::size_t mbase = static_cast<std::size_t>(c) * inter;
             const std::size_t rbase = static_cast<std::size_t>(c) * out;
-            e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatch(
-                stream, ctx->d_mid + mbase, ctx->gpu_dn_p.data() + c,
-                ctx->gpu_dn_s.data() + c, ctx->gpu_dn_g.data() + c, cnt,
-                /*x_stride=*/static_cast<int>(inter), ctx->d_row + rbase,
-                static_cast<int>(inter), static_cast<int>(out), false);
+            if (spec.shape.down_f32_rows) {
+                e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatchF32(
+                    stream, ctx->d_mid + mbase, ctx->gpu_dn_p.data() + c,
+                    ctx->gpu_dn_s.data() + c, ctx->gpu_dn_g.data() + c, cnt,
+                    /*x_stride=*/static_cast<int>(inter),
+                    ctx->d_row_f32 + rbase, static_cast<int>(inter),
+                    static_cast<int>(out), false);
+            } else {
+                e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatch(
+                    stream, ctx->d_mid + mbase, ctx->gpu_dn_p.data() + c,
+                    ctx->gpu_dn_s.data() + c, ctx->gpu_dn_g.data() + c, cnt,
+                    /*x_stride=*/static_cast<int>(inter), ctx->d_row + rbase,
+                    static_cast<int>(inter), static_cast<int>(out), false);
+            }
             if (e != cudaSuccess) return e;
         }
         // Submission only: the launches are asynchronous, so nothing has
@@ -370,15 +411,86 @@ cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int laye
     if (n_cpu > 0) {
         const auto t_cpu = std::chrono::steady_clock::now();
         std::memset(ctx->h_cpu_out, 0, out * sizeof(float));
-        for (int j = 0; j < n_cpu; ++j) {
-            if (abort != nullptr && abort->load(std::memory_order_relaxed))
+        if (spec.shape.fast_dot) {
+            // Batched tolerance-class dispatch: ONE pool Run for all top-k up
+            // rows and ONE for all output rows, instead of 2*topk per-expert
+            // dispatches whose barriers dominate at Flash geometry. Every row is
+            // still owned by one thread and the k accumulation is ascending, so
+            // the result is bit-identical to the per-expert path with the same
+            // fast dot, and identical for every pool size.
+            if (!ctx->scratch.Resize(spec.shape, n_cpu))
                 return cudaErrorInvalidValue;
-            const std::size_t pos =
-                static_cast<std::size_t>(ctx->plan.cpu_k[static_cast<std::size_t>(j)]);
-            const Placement &pl = ctx->placements[pos];
-            ExpertFfn(*ctx->pool, pl.view, spec.shape, ctx->h_x_f32, pl.coeff, j,
-                      ctx->scratch, ctx->h_cpu_out, abort);
-            ctx->stats.cpu_bytes += pl.view.bytes;
+            float *mid = ctx->scratch.mid.data();
+            const bool gated = spec.shape.act == Activation::kSiluGated;
+            const bool f32_rows = spec.shape.down_f32_rows;
+            const bool ok_a = ctx->pool->Run(
+                0, static_cast<std::int64_t>(n_cpu) * static_cast<std::int64_t>(inter),
+                abort, [&](std::int64_t idx) {
+                    const int j = static_cast<int>(idx / inter);
+                    const int row = static_cast<int>(idx % inter);
+                    const Placement &pl = ctx->placements[static_cast<std::size_t>(
+                        ctx->plan.cpu_k[static_cast<std::size_t>(j)])];
+                    float u = 0.0f;
+                    if (!RowDotFast(pl.view.up, ctx->h_x_f32, static_cast<int>(in),
+                                    row, &u))
+                        return;
+                    float acc;
+                    if (gated) {
+                        float g = 0.0f;
+                        if (!RowDotFast(pl.view.gate, ctx->h_x_f32,
+                                        static_cast<int>(in), row, &g))
+                            return;
+                        acc = SwigluLimitElement(RoundF16(g), RoundF16(u),
+                                                 spec.shape.swiglu_limit);
+                    } else if (spec.shape.relu2_clamp > 0.0f) {
+                        const float v = RoundF16(u);
+                        const float c = spec.shape.relu2_clamp *
+                                        std::tanh(v / spec.shape.relu2_clamp);
+                        const float r = c > 0.0f ? c : 0.0f;
+                        acc = r * r;
+                    } else {
+                        acc = Relu2(RoundF16(u));
+                    }
+                    mid[static_cast<std::size_t>(j) * inter +
+                        static_cast<std::size_t>(row)] = RoundF16(acc);
+                });
+            if (!ok_a) return cudaErrorInvalidValue;
+            const bool ok_b = ctx->pool->Run(
+                0, static_cast<std::int64_t>(out), abort,
+                [&](std::int64_t h64) {
+                    const int h = static_cast<int>(h64);
+                    float acc = ctx->h_cpu_out[h];
+                    for (int j = 0; j < n_cpu; ++j) {
+                        const std::size_t pos = static_cast<std::size_t>(
+                            ctx->plan.cpu_k[static_cast<std::size_t>(j)]);
+                        const Placement &pl = ctx->placements[pos];
+                        float d = 0.0f;
+                        if (!RowDotFast(
+                                pl.view.down,
+                                mid + static_cast<std::size_t>(j) * inter,
+                                static_cast<int>(inter), h, &d))
+                            return;
+                        acc += pl.coeff * (f32_rows ? d : RoundF16(d));
+                    }
+                    ctx->h_cpu_out[h] = acc;
+                });
+            if (!ok_b) return cudaErrorInvalidValue;
+            for (int j = 0; j < n_cpu; ++j)
+                ctx->stats.cpu_bytes +=
+                    ctx->placements[static_cast<std::size_t>(
+                                        ctx->plan.cpu_k[static_cast<std::size_t>(j)])]
+                        .view.bytes;
+        } else {
+            for (int j = 0; j < n_cpu; ++j) {
+                if (abort != nullptr && abort->load(std::memory_order_relaxed))
+                    return cudaErrorInvalidValue;
+                const std::size_t pos = static_cast<std::size_t>(
+                    ctx->plan.cpu_k[static_cast<std::size_t>(j)]);
+                const Placement &pl = ctx->placements[pos];
+                ExpertFfn(*ctx->pool, pl.view, spec.shape, ctx->h_x_f32,
+                          pl.coeff, j, ctx->scratch, ctx->h_cpu_out, abort);
+                ctx->stats.cpu_bytes += pl.view.bytes;
+            }
         }
         ctx->stats.cpu_ms += MsSince(t_cpu);
         ctx->stats.experts_cpu += n_cpu;
@@ -394,8 +506,12 @@ cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int laye
                             static_cast<std::size_t>(n_gpu) * sizeof(float),
                             cudaMemcpyHostToDevice, stream);
         if (e != cudaSuccess) return e;
-        e = spec.weighted_sum(stream, ctx->d_row, ctx->d_gpu_coeff, n_gpu,
-                              static_cast<int>(out), ctx->d_partial);
+        e = spec.shape.down_f32_rows
+                ? spec.weighted_sum_f32(stream, ctx->d_row_f32,
+                                        ctx->d_gpu_coeff, n_gpu,
+                                        static_cast<int>(out), ctx->d_partial)
+                : spec.weighted_sum(stream, ctx->d_row, ctx->d_gpu_coeff, n_gpu,
+                                    static_cast<int>(out), ctx->d_partial);
         if (e != cudaSuccess) return e;
         e = cudaMemcpyAsync(ctx->h_partial, ctx->d_partial,
                             out * sizeof(float), cudaMemcpyDeviceToHost,

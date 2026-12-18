@@ -1164,3 +1164,40 @@ TEST_CASE("flash kernels: FP8 KV cache, indexer, sparse MQA",
     cudaFree(dhq); cudaFree(dkc2); cudaFree(dvc2); cudaFree(didx);
     cudaFree(dso); cudaFree(dmlog);
 }
+
+// Out-of-place clamped relu2: the hybrid seam's UngatedActFn contract passes
+// separate in/out buffers. Must be the same arithmetic as the in-place kernel
+// (which the canonical device path keeps using), bit for bit.
+TEST_CASE("flash kernels: clamped relu2 out-of-place matches the in-place form",
+          "[mistral_flash][kernels]")
+{
+    const int n = 12;
+    const float vals[n] = {0.0f, 0.25f, -0.25f, 1.5f, -3.0f, 8.0f,
+                           -8.0f, 16.0f, 40.0f, -40.0f, 100.0f, 0.125f};
+    std::vector<__half> h(n);
+    for (int i = 0; i < n; ++i) h[static_cast<std::size_t>(i)] = __float2half(vals[i]);
+    __half *din = DevAlloc<__half>(n);
+    __half *dout = DevAlloc<__half>(n);
+    __half *dplace = DevAlloc<__half>(n);
+    REQUIRE((din && dout && dplace));
+    CUDA_OK(cudaMemcpy(din, h.data(), n * 2, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(dplace, h.data(), n * 2, cudaMemcpyHostToDevice));
+    CUDA_OK(LaunchFlashClampedRelu2Half(dplace, n, 16.0f, 0));
+    CUDA_OK(LaunchFlashClampedRelu2HalfOut(din, dout, n, 16.0f, 0));
+    std::vector<__half> got(n), want(n);
+    CUDA_OK(cudaMemcpy(got.data(), dout, n * 2, cudaMemcpyDeviceToHost));
+    CUDA_OK(cudaMemcpy(want.data(), dplace, n * 2, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < n; ++i)
+    {
+        INFO("i=" << i << " v=" << vals[i]);
+        CHECK(__half_as_ushort(got[static_cast<std::size_t>(i)]) ==
+              __half_as_ushort(want[static_cast<std::size_t>(i)]));
+        const float v = __half2float(h[static_cast<std::size_t>(i)]);
+        const float c = 16.0f * tanhf(v / 16.0f);
+        const float r = c > 0.0f ? c : 0.0f;
+        const float ref = __half2float(__float2half(r * r));
+        CHECK(__half2float(got[static_cast<std::size_t>(i)]) ==
+              Approx(ref).margin(1e-3f));
+    }
+    cudaFree(din); cudaFree(dout); cudaFree(dplace);
+}

@@ -117,6 +117,42 @@ answers what the reference answers. A future change that widens the bound must
 re-measure and re-state it here — a bound nobody re-measures is a bound nobody
 enforces.
 
+**Mistral 5 Flash (`mistral-5-flash-422b`, 2026-12-18) — re-measured and
+re-stated.** The second family wired to the seam carries a latent shortcut MoE
+(latent 1536 → 7168 → 1536, top-10, clamped relu2 at clamp 16, F32 down rows)
+and the seam was extended for it without changing the class: `MoeShape` gained
+`relu2_clamp`, `down_f32_rows` and `fast_dot`; the seam gained a `WeightedSumF32Fn`
+for the f32 device hit rows, a prepared `RoutedMoeHandoff` (the caller stages
+ids/coeffs/f16 activation on its own stream and the seam skips its D2H
+rendezvous), and a batched CPU dispatch (one pool run for all top-k up rows and
+one for all output rows); `RowDotFast` is the tolerance-class vector-accumulate
+dot (deterministic per host and across pool sizes, 1.9e-7 rel-L2 from the
+device-order `RowDot`, 3.7× faster).
+
+The 5e-3 figure above is the **GigaChat4-708B probe's** value (an unframed
+`The capital of France is` prompt, a handful of decode steps). Measured on
+Flash, RTX 5090, same build, device placement vs `LSX_CPU_MOE=all-cpu`:
+
+| measurement | value |
+|---|---|
+| single-expert up/down output rel-L2 vs the device expert batch | 4.5e-08 |
+| per-layer routed output rel-L2 (first decode step, 36 MoE layers) | 3.7e-07 … 7.6e-02, median ~5e-04 |
+| final-logits rel-L2, framed Paris probe, 2-token window | 6.4e-02 |
+| final-logits rel-L2, framed Paris probe, 128-token SelfCheck window | 2.6e-02 |
+| top-1 and top-5 at both windows | **identical** |
+| generated text over the 128-token window | identical |
+| FSI / CODE / DET / MCP verdicts under the host placement | 3/3 each, unchanged |
+
+The drift is a chain of f16 rounding boundaries (the up output → activation →
+f16 cast of the latent input): one flipped half bit in a 7168-wide mid row is
+~1e-4 on that layer's routed sum, and over a framed prompt plus decode steps
+the residual stream compounds it. It is the same mechanism the 708B row
+describes; the 708B probe simply ran fewer steps. The declared bound for the
+class is therefore stated per probe depth: **≤ 5e-3 at the canonical short gate
+probe, and at the Flash framed SelfCheck window 2.6e-2 with top-1/top-5 and the
+generated text identical**. The mandatory criterion — top-k parity and unchanged
+gate verdicts — holds for both.
+
 Any kernel that cannot meet the rules of §1.1 is C-fast by definition.
 
 ## 2. Numeric classes

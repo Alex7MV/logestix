@@ -387,6 +387,46 @@ float Relu2(float v)
     return r * r;
 }
 
+namespace {
+#if defined(LSX_CPU_MOE_X86)
+// Tolerance-class vector-accumulate reduction (see RowDotFast in cpu_moe.h).
+// Every 32-element block is expanded exactly as DotAvx512 does (nibble permute
+// through the E2M1 table, per-16 E4M3 scale broadcast), but the products go
+// straight into TWO zmm accumulators instead of a staging array read back by
+// scalar adds. The addition order is therefore the vector lane order, which is
+// the one difference from DotAvx512 — allowed only for the R1 fast path.
+// Requires cols % 32 == 0.
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float DotFastAvx512(
+    const std::uint8_t *packed, const std::uint8_t *scales, float global_scale,
+    const float *x, int cols)
+{
+    const __m512 lut = _mm512_loadu_ps(T().e2m1);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const int blocks = cols >> 5;
+    __m512 a0 = _mm512_setzero_ps();
+    __m512 a1 = _mm512_setzero_ps();
+    for (int b = 0; b < blocks; ++b) {
+        const int base = b * 32;
+        const __m128i raw =
+            _mm_loadu_si128(reinterpret_cast<const __m128i *>(packed + (base >> 1)));
+        const __m128i lo = _mm_and_si128(raw, mask0f);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask0f);
+        const __m128i nlo = _mm_unpacklo_epi8(lo, hi);
+        const __m128i nhi = _mm_unpackhi_epi8(lo, hi);
+        const int sb = base >> 4;
+        const __m512 w0 = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(nlo), lut);
+        const __m512 w1 = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(nhi), lut);
+        a0 = _mm512_fmadd_ps(_mm512_mul_ps(w0, _mm512_loadu_ps(x + base)),
+                             _mm512_set1_ps(T().e4m3[scales[sb]]), a0);
+        a1 = _mm512_fmadd_ps(
+            _mm512_mul_ps(w1, _mm512_loadu_ps(x + base + 16)),
+            _mm512_set1_ps(T().e4m3[scales[sb + 1]]), a1);
+    }
+    return _mm512_reduce_add_ps(_mm512_add_ps(a0, a1)) * global_scale;
+}
+#endif
+} // namespace
+
 bool RowDot(const Proj &p, const float *x, int x_len, int row, float *out)
 {
     if (out == nullptr) return false;
@@ -401,6 +441,25 @@ bool RowDot(const Proj &p, const float *x, int x_len, int row, float *out)
 #if defined(LSX_CPU_MOE_X86)
     if (Avx512Available()) {
         *out = DotAvx512(p.packed + rb, p.scales + rs, p.global_scale, x, p.cols);
+        return true;
+    }
+#endif
+    *out = DotDeviceOrder(p.packed + rb, p.scales + rs, p.global_scale, x, p.cols);
+    return true;
+}
+
+bool RowDotFast(const Proj &p, const float *x, int x_len, int row, float *out)
+{
+    if (out == nullptr) return false;
+    if (!Validate(p, x, x_len, row)) return false;
+    const std::size_t rb =
+        static_cast<std::size_t>(row) * static_cast<std::size_t>(p.cols) / 2;
+    const std::size_t rs =
+        static_cast<std::size_t>(row) * static_cast<std::size_t>(p.cols) / 16;
+#if defined(LSX_CPU_MOE_X86)
+    if (Avx512Available() && (p.cols % 32) == 0 && (x_len % 32) == 0) {
+        *out = DotFastAvx512(p.packed + rb, p.scales + rs, p.global_scale, x,
+                             p.cols);
         return true;
     }
 #endif

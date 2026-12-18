@@ -38,13 +38,31 @@ Measured on real weights (RTX 5090, Release/AOCC):
 
 **Open, explicitly.**
 
-- F2. Decode throughput at ingestion is host-store bound: the 25.4 GB dense
-  graph leaves ~2 GB of VRAM for the expert slot cache (480 slots of 26 624),
-  so each token streams 36 × 10 × 12.4 MB ≈ 4.3 GB over PCIe into the card.
-  The canonical 2048-token perf row is seeded by the harness; a throughput pass
-  (dense-graph footprint is the limiter: the 22.5 GB BF16 GDP/edge tensors are
-  the candidate — BF16 retained at ingestion per the Nano numeric contract) is
-  the follow-up.
+- F2. Decode throughput — **solved by the host-CPU routed-expert placement
+  (2026-12-18, branch `perf/mistral5-flash-decode-throughput`).** The ingestion
+  baseline (17.08 t/s auto / 16.60 t/s r3, device placement) was PCIe-bound:
+  nsys showed 47.4 ms of every 60.8 ms step in routed-expert H2D (2.68 GB/step
+  at 56.5 GB/s; only 480 device slots for 26 624 experts). The 228 GB routed set
+  already sits in 768 GB DDR5, so the Flash pipeline now wires the neutral
+  hybrid seam (`cpu::moe::RunRoutedMoeHybrid`): automatic placement runs the
+  routed-expert FFN on 80 host threads (4.46 GB/token at 275 GB/s; read roof
+  290–330 GB/s) overlapped with the GPU's attention and shared-expert kernels.
+  Perf rows (`tests/perf/perf_baselines.json`): device `perf` 17.08 / `r3`
+  16.60 (pinned `LSX_CPU_MOE=off`), new **`cpu-moe` 38.77 t/s** (TTFT 513.1 ms,
+  300.9 W avg) — **2.27×**. Remaining terms are roof-bound: host FFN 275 GB/s,
+  GPU BF16 GEMV 1.66 TB/s of 1.79, LM head 2.95 GB at 1.67 TB/s; the per-layer
+  dependency chain (routed result gates the next layer) prevents overlapping the
+  9.9 ms serial GPU with the 16.2 ms host FFN. Rejected by measurement: device/
+  host split (0.22 ms PCIe per cold expert vs 0.05 ms host compute), 160 SMT
+  threads (37.5 vs 33.7 ms), hugepages (no change), per-expert pool dispatch
+  (59 vs 16 ms/token).
+- F6. Hybrid placement numeric class (R1, `docs/numeric-contract.md` §1.2):
+  SelfCheck under `LSX_CPU_MOE=all-cpu` passes ×3 bit-exact with its own hash
+  `b03f10ac10818f28` (device `500927802e8c4401`); FSI/CODE/DET/MCP 3/3 under
+  automatic placement. Device-vs-host final-logits rel-L2 on the framed Paris
+  probe is 6.4e-2 (2-token window) / 2.6e-2 (128-token window) with top-1,
+  top-5 and the generated text identical — the 5e-3 contract figure is the
+  708B's probe-depth value; re-measured and re-stated in §1.2.
 - F3. Goldens are template-derived: the 258 GB MXFP4 consolidated source needs
   the vendor's multi-GPU runner and has no `transformers` class, so no source
   forward pass exists on this card. `input_ids` are framed with the

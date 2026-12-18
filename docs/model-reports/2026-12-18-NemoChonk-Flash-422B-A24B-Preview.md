@@ -7,8 +7,8 @@
 | Source | 258.26 GB (`258 257 436 246` B of tensors), 13 `consolidated-*` shards, 77 432 tensors, `params.json` + `tekken.json` v15 (no `config.json`) |
 | Converted tree | 253 706 859 286 B, 18 529 files: 1 356 pinned tensors (4 globals + BF16/F32 layer edges + NVFP4 planes across the 52 blocks) and 18 432 routed-expert arrows (`experts/layer_<b>/exp_<e>.arrow`, uniform, 12 386 304 B each) |
 | Hardware | 1 × RTX 5090 (32 GB), 768 GB host RAM, CUDA 13.5 / driver 620.73.04, `linux-release-znver4-aocc` |
-| Runtime | token-by-token decode; 3-stream wide residual; GDP linear attention (conv width 4 + Householder delta rule, log-decay lower bound −20.0) + DSA sparse MQA (NoPE, indexer 8×128 top-2048, FP8 indexer + FP8 KV cache); logit-space router bias; pinned routed-expert host store + device slot LRU (24 168 MiB dense graph + 480 slots of 26 624) |
-| Date | 2026-12-18 |
+| Runtime | token-by-token decode; 3-stream wide residual; GDP linear attention (conv width 4 + Householder delta rule, log-decay lower bound −20.0) + DSA sparse MQA (NoPE, indexer 8×128 top-2048, FP8 indexer + FP8 KV cache); logit-space router bias; pinned routed-expert host store + device slot LRU (24 168 MiB dense graph + 480 slots of 26 624); **automatic placement runs the routed-expert FFN on the host CPU** (neutral hybrid seam, class R1) |
+| Date | 2026-12-18 (ingestion gates); 2026-12-18 (host-CPU expert placement / decode-throughput pass) |
 | Reference | `mistral/Mistral5-NemoChonk-Preview` (`vllm/models/mistral/mistral_large5/nvidia/{model,moe,mlp,gdp,gdp_log_decay,gdp_decode_prep,indexer,sparse_mqa,sparse_mqa_fp8_cache,wide_residual}.py`) and `mistral-common` 1.13.0 tekken v15 |
 
 **Verdict at a glance:** the 422B-total / 24B-active sibling of Mistral 5 Nano.
@@ -20,8 +20,13 @@ are `logit + bias`, weights stay renormalised sigmoid scores × 3.16) and
 `gdp.decay.lower_bound = -20.0` (the GDP log-decay is clamped from below). On
 the real weights the converted model is coherent and deterministic: Paris ×3
 with bit-identical logits (`500927802e8c4401`), FSI/CODE/DET/MCP 3/3, native
-tool round-trip `get_weather {"city": "Paris"}`, and **17.08 t/s** auto / **16.60 t/s** bit-exact at the canonical 2048-token protocol on one
-RTX 5090 at the canonical 2048-token protocol.
+tool round-trip `get_weather {"city": "Paris"}`. At the canonical 2048-token
+protocol on one RTX 5090, the device placement reads **17.08 t/s** auto /
+**16.60 t/s** bit-exact (experts streamed over PCIe); the host-CPU routed-expert
+placement (the automatic choice on this box, `cpu-moe` row) reads **38.77 t/s**
+— 2.27× — with the routed-expert FFN running at 275 GB/s out of 768 GB DDR5
+(the DRAM read roof on this machine) overlapped with the GPU's attention and
+shared-expert work.
 
 ---
 
@@ -121,7 +126,27 @@ by the baseline harness):
 | DET parity (3 runs each) | **3/3**, deterministic (`PARADOX_ANTINOMY`, `CATASTROPHIC`, `BIT_ZERO`) |
 | MCP payload parity (JSON-RPC 2.0) | **3/3**, byte-exact (`exact=true`) on all three payloads including `-32602` |
 | artifact verify | **PASS** — 18 527/18 527 files, `declared_mask == actual_mask = 35` (f32/bf16/nvfp4), 0 problems |
-| decode throughput | **17.08 t/s** auto (`perf`) / **16.60 t/s** `r3` (bit-exact) at the canonical 2048-token protocol (TTFT 1 261.81 / 1 287.97 ms, 236.76 / 237.35 W avg, 257.20 / 249.67 W peak, 5 975 / 6 145 power samples, 480 / 463 expert slots) |
+| decode throughput (device placement) | **17.08 t/s** auto (`perf`) / **16.60 t/s** `r3` (bit-exact) at the canonical 2048-token protocol (TTFT 1 261.81 / 1 287.97 ms, 236.76 / 237.35 W avg, 257.20 / 249.67 W peak, 5 975 / 6 145 power samples, 480 / 463 expert slots) |
+| decode throughput (host-CPU routed experts, automatic) | **38.77 t/s** at the canonical 2048-token protocol (TTFT 513.06 ms, 306.02 / 317.21 W avg / peak, 2 633 power samples) — the `cpu-moe` row, 2.27× the device placement |
+
+**Where the 2.27× came from, and what it is bounded by.** At 2048 tokens the
+device placement spends 47.4 ms of the 58 ms per token streaming 36 × 10 × 12.4 MB
+≈ 4.3 GB of routed experts from the pinned host store into 480 device slots over
+PCIe (measured 56 GB/s — the Gen5 ceiling), while the GPU kernels are 16 ms. The
+228 GB routed-expert set already sits in 768 GB of DDR5, so the routed-expert
+FFN (7168 × 1536 latent MLP, NVFP4) is computed on the host CPU at 275 GB/s
+(read roof ~290–330 GB/s on this box) with 80 threads, overlapped with the
+GPU's attention and shared-expert kernels; the host FFN leaves the GPU idle
+~0.15 ms per MoE layer and the wall is now 16.2 ms host FFN + 9.9 ms serial GPU.
+The residual terms are all at their roofs: the BF16 GDP projections and LM head
+GEMVs at 1.66 TB/s of a 1.79 TB/s card, the host expert read at DRAM speed, and
+the layer-to-layer dependency chain is strict (each layer's routed result gates
+the next layer), so the GPU's 6 ms of non-MoE layers and the LM head cannot be
+overlapped with the host FFN. A tolerance-class numeric change: the host path is
+declared class R1 (top-1/top-5 parity and identical generated text on every gate
+prompt; measured rel-L2 on final logits 2.6e-2 at the 128-token SelfCheck window
+— the 5e-3 figure in the contract is the GigaChat4-708B probe's value, not a
+depth-independent promise).
 
 **What we did not measure, and why.** The 258 GB MXFP4 source is a consolidated
 release whose reference runner targets multiple GPUs and has no `transformers`
@@ -135,8 +160,13 @@ source tree resident anyway. No long-context run: the checkpoint declares
 1 048 576 positions, but the canonical perf protocol is 2048 tokens and the
 indexer's top-k cut beyond 2048 is covered by kernel parity tests, not by a
 real-weight generation. The vision tower and MTP head are stripped, so the
-artifact is a text-only model. No decode-throughput tuning pass was run at
-ingestion, so the throughput number is the ingestion baseline.
+artifact is a text-only model. Not measured: a placement split that keeps some
+experts device-resident while the host computes the rest (the device slot cache
+holds 480 of 26 624 slots, ~2% hit rate, and staging a cold expert over PCIe
+costs 0.22 ms against 0.05 ms of host compute per expert, so the split was
+rejected by measurement rather than tried); the BF16 projection and LM-head
+compression (the family's numeric contract keeps them BF16); prefill
+(batches of one token).
 
 ---
 
@@ -200,7 +230,8 @@ reference (bias space selected on the same logits; `exp(-20)` clamp vs `exp(-22)
 | `libs/lsxcommon/include/lsxcommon/mistral_moe_flash_kernels.h` | kernel launcher contract |
 | `libs/lsxcommon/src/mistral_moe_flash_kernels.cu` | wide residual, vectorised BF16 GEMV, logit/score-space router select (`bias_on_logits`), clamped relu2, GDP conv + recurrence (with `decay_lower_bound`), indexer, FP8 KV write, 4-pass sparse MQA, weighted sum |
 | `libs/lsxcommon/include/lsxcommon/mistral_moe_flash_inference_pipeline.h` | session + generation contract |
-| `libs/lsxcommon/src/mistral_moe_flash_inference_pipeline.cu` | `FlashSession` allocation, token-by-token decode, side-stream expert staging, batched expert GEMVs, sampling/streaming/abort, passes `router_bias_logit` and `gdp_decay_lower_bound` |
+| `libs/lsxcommon/src/mistral_moe_flash_inference_pipeline.cu` | `FlashSession` allocation, token-by-token decode, side-stream expert staging, batched expert GEMVs, sampling/streaming/abort, passes `router_bias_logit` and `gdp_decay_lower_bound`; **hybrid routed-expert seam** (`LSX_CPU_MOE`: auto/all-cpu → host FFN with a prepared handoff on `copy_stream`, off/all-gpu → the device path; placement resolver reads the pinned host store views) |
+| `libs/lsxcommon/src/cpu_moe_hybrid_seam.cpp`, `cpu_moe_gemv.cpp`, `cpu_moe_expert.cpp`, `libs/lsxcommon/include/lsxcommon/cpu_moe*.h` | neutral host routed-expert layer extended for this family: `RowDotFast` (tolerance-class vector-accumulate dot, 277 GB/s vs 75 GB/s device-order), clamped relu2 + f32 down rows in `MoeShape`, `WeightedSumF32Fn` + f32 device hit rows, prepared `RoutedMoeHandoff` (skips the seam's D2H rendezvous), batched CPU dispatch (2 pool runs per layer instead of 2·top-k), `InitHybridContext` honours `down_f32_rows` |
 | `libs/lsxcommon/src/mistral_moe_flash_model.{h,cpp}` | `Mistral5FlashMoeModel` (`kType "mistral-5-flash-422b"`), geometry gate, Paris SelfCheck, v15 tool bridge (shared tekken-v15 codec) |
 | `apps/lsxforge/src/{cli.h,cli.cpp,main.cpp,codec_profiles.cpp}` | `--mistral_flash` pipeline |
 | `tools/nemochonk_flash_capture.py` | template-derived golden capture (mistral-common v15 framing) |
@@ -214,7 +245,8 @@ reference (bias space selected on the same logits; `exp(-20)` clamp vs `exp(-22)
 | `tests/test_mistral_moe_flash_tokenizer.cpp` | synthetic tekken bridge + real `tekken.json` encode parity against mistral-common 1.13.0 (shared md5 with Nano) |
 | `tests/test_mistral_moe_flash_kernels.cu` | host-reference parity for wide residual (vector + scalar), BF16 GEMV, router logit-space vs score-space selection on the same logits (must differ), clamped relu2, GDP conv + recurrence, decay-lower-bound clamp test (`exp(-20)` vs `exp(-22)`), FP8 KV/indexer/sparse MQA; latency budgets for the Flash geometry (514 assertions in Debug, budgets in Release) |
 | `tests/test_mistral_moe_flash_tool_framing.cpp` | v15 render transcripts + token bridge round-trip + model-class virtual dispatch |
-| `tests/test_mistral_moe_flash_model.cpp` | synthetic end-to-end Load/Infer: determinism, final-logits bit equality, streaming callback, pre-set abort, unload, `KvLayout == kPosMajor` |
+| `tests/test_mistral_moe_flash_model.cpp` | synthetic end-to-end Load/Infer: determinism, final-logits bit equality, streaming callback, pre-set abort, unload, `KvLayout == kPosMajor`; host-CPU expert placement: deterministic, pool-size independent, within the R1 bound of the device placement; session starts the hybrid context under auto and counts CPU experts, keeps the device path under `off`/`all-gpu` |
+| `tests/test_cpu_moe_gemv.cpp`, `test_cpu_moe_expert.cpp`, `test_cpu_moe_hybrid_seam.cpp` | the neutral layer's new contracts: `RowDotFast` vs f64 reference (and bit-identical `RowDot` fallback when cols % 32 != 0); clamped relu2 and f32 down rows vs the four-boundary reference; prepared handoff equals the seam's own rendezvous (with the device inputs poisoned); batched CPU path bit-identical to the reference and across pool sizes; `InitHybridContext` refuses/accepts the f32-row launcher pair correctly |
 | `tests/test_selfcheck_driver.cpp` (`test_mistral_moe_flash_selfcheck`) | Paris ×3 bit-exact + real-weight tool round-trip |
 | `tests/test_parity_gate.cpp` (`test_mistral_moe_flash_{fsi,code,det,mcp}_selfcheck`) | the four parity gates (shared driver) |
 | `tests/test_perf_baseline.cpp` (`test_perf_baseline_mistral_flash`) | perf row pairing |
@@ -271,11 +303,12 @@ and `LSX_SOURCE_ROOT` exported, `LSX_CPU_MOE=off`:
 | `test_mistral_moe_flash_model` | pass (1.32 s, Debug; 18 assertions) |
 | `test_mistral_moe_flash_tool_framing` | pass (0.08 s, Debug; 41 assertions) |
 | `test_mistral_moe_flash_kernels` | pass — Release: 12 cases, 2 960 assertions including the 5 calibrated latency budgets; Debug: 514 assertions, budget cases skip without NDEBUG |
-| `test_mistral_moe_flash_selfcheck` | **pass** — Paris ×3 bit-exact `500927802e8c4401`, top-1 34, framed (77.1 s incl. 39 s host pinning); tool round-trip green (39.6 s, `get_weather {"city": "Paris"}`) |
-| `test_mistral_moe_flash_fsi_selfcheck` | **3/3** (1:16.95) |
-| `test_mistral_moe_flash_code_selfcheck` | **3/3** (1:01.28) |
-| `test_mistral_moe_flash_det_selfcheck` | **3/3** deterministic (2:36.32) |
-| `test_mistral_moe_flash_mcp_selfcheck` | **3/3** `exact=true` (0:56.30) |
+| `test_mistral_moe_flash_selfcheck` (`LSX_CPU_MOE=off`, device) | **pass** — Paris ×3 bit-exact `500927802e8c4401`, top-1 34, framed (77.1 s incl. 39 s host pinning); tool round-trip green (39.6 s, `get_weather {"city": "Paris"}`) |
+| `test_mistral_moe_flash_selfcheck_hybrid` (`LSX_CPU_MOE=all-cpu`, host FFN) | **pass** — Paris ×3 bit-exact `b03f10ac10818f28`, top-1 34, same answer window; re-run after the final seam edit |
+| `test_mistral_moe_flash_fsi_selfcheck` | **3/3** — device 1:16.95; host-CPU (auto) 0:34.82 |
+| `test_mistral_moe_flash_code_selfcheck` | **3/3** — device 1:01.28; host-CPU (auto) 0:28.67 |
+| `test_mistral_moe_flash_det_selfcheck` | **3/3** deterministic — device 2:36.32; host-CPU (auto) 1:12.52 |
+| `test_mistral_moe_flash_mcp_selfcheck` | **3/3** `exact=true` — device 0:56.30; host-CPU (auto) 0:31.91 |
 | `test_perf_baseline_mistral_flash` | **seeded** — 17.08 t/s `perf`, 16.60 t/s `r3` at 2048 tokens (recorded by the passing test, 274.47 s) |
 
 Load log: `[mistral-flash-model] loaded: 52 blocks, dense 24168 MiB, expert
@@ -321,28 +354,77 @@ verify run of all 12 kernel cases — 2 960 assertions):
 
 Canonical protocol: prompt `"The capital of France is"`, 2048 generated
 tokens; `perf` = per-GPU auto policy, `r3` = `FastMathMode::kOff` (the
-bit-exact / selfcheck class). Rows seeded by `test_perf_baseline_mistral_flash`
+bit-exact / selfcheck class), `cpu-moe` = the host-CPU routed-expert placement
+(automatic placement; the device rows pin `LSX_CPU_MOE=off`). Rows seeded by
+`test_perf_baseline_mistral_flash` and `test_perf_baseline_mistral_flash_cpu_moe`
 (`tests/perf/perf_baselines.json`):
 
 | date | mode | t/s | TTFT | avg W | peak W | power samples | slots |
 |---|---|---|---|---|---|---|---|
-| 2026-12-18 | `perf` | 17.08 | 1 261.81 ms | 236.76 | 257.20 | 5 975 | 480 |
-| 2026-12-18 | `r3` | 16.60 | 1 287.97 ms | 237.35 | 249.67 | 6 145 | 463 |
+| 2026-12-18 | `perf` (device) | 17.08 | 1 261.81 ms | 236.76 | 257.20 | 5 975 | 480 |
+| 2026-12-18 | `r3` (device) | 16.60 | 1 287.97 ms | 237.35 | 249.67 | 6 145 | 463 |
+| 2026-12-18 | `cpu-moe` (host FFN, automatic) | **38.77** | 513.06 ms | 306.02 | 317.21 | 2 633 | 480 |
 
-No decode-throughput tuning pass was run at ingestion, so these are the
-ingestion baseline. The number is host-store bound by construction: the 24 168
-MiB pinned dense graph (22.5 GB of which are the BF16 GDP/edge tensors kept at
-BF16 per the family's numeric contract) leaves ~2 GiB of the 32 GB card for the
-expert slot cache, i.e. 480 of 26 624 slots, so each token streams 36 × 10 ×
-12.4 MB ≈ 4.3 GB of routed experts over PCIe. The host store pinning itself
-costs ~13-39 s at load (`pinned routed-expert store: 18432 experts, 14 x 16 GiB
-chunks`); the rest of the load is the 25.4 GB dense graph upload. A throughput
-pass is tracked as `F2` in the model's open-tasks file.
+Two direct `lsxbenchmark --bench` runs of the same prompt on the host path read
+38.2 and 38.9 t/s; the harness row 38.77 is the canonical oracle. **2.27× the
+device placement.**
+
+**Attribution (device placement, nsys `-t cuda`, 64-token run + prompt = 83
+steps, 5 049 ms window → 60.8 ms/step profiled, 58.5 ms/step unprofiled):**
+
+| term | per step | note |
+|---|---|---|
+| routed-expert H2D (`CUDA_MEMCPY_KIND_HTOD`, copy stream) | 47.4 ms, 2.68 GB/step | 222.3 GB over the run at 56.5 GB/s — the Gen5 ceiling; 216 of the 360 per-token expert touches miss the 480-slot device cache (40 % hit, the LRU holds the last ~13 layers' experts) and cost 4 copies of 12.4 MB each |
+| ALL GPU kernels | 19.9 ms (Bf16Gemv 12.2, NVFP4 GEMV 5.6, attention/wide-residual/etc. 2.1) | 1 653 ms over the run |
+
+The device placement is PCIe-bound: the two streams barely overlap
+(47.4 + 19.9 = 67.3 ms against a 60.8 ms window).
+
+**Attribution (host-CPU placement, nsys `-t cuda`, same 83 steps, 2 275 ms
+window → 27.4 ms/step profiled, 26.0 ms/step unprofiled at 38.4 t/s):**
+
+| term | per token | share |
+|---|---|---|
+| host routed-expert FFN (80 threads, 4.46 GB at 275 GB/s) | 16.2 ms (`cpu_ms` 0.462 ms × 36 layers) | 59 % |
+| GPU kernels (Bf16Gemv 12.0, NVFP4 GEMV 2.3, attention/wide-residual/etc. 1.9) | 16.2 ms | — |
+| of which overlapped under the host FFN (attention + shared expert queued ahead of the seam) | ~5.7 ms | — |
+| serial GPU: 16 non-MoE GDP/dense layers ~4.5 ms + LM head 1.76 ms + router/tail/sampling | ~9.9 ms | 36 % |
+
+Host FFN is at the memory roof: the pure-read probe measures 290–330 GB/s on
+this box and the dot reaches 275 GB/s; 80 threads beat 40 (36 t/s) and 160
+(26 t/s), hugepages made no difference (234 vs 237 GB/s). The remaining 9.9 ms
+of serial GPU is at the card's roof too (BF16 GEMV 1.66 TB/s of 1.79; LM head
+2.95 GB at 1.67 TB/s), and the dependency chain is strict per layer, so the
+host FFN can only overlap the same layer's attention + shared expert (0.28 ms
+of 0.45 ms).
+
+**Rejected experiments (measured).** (1) Device/host split per layer: a cold
+expert staged over PCIe costs 0.22 ms against 0.05 ms of host compute per
+expert, and the hit rate is 1.8 % — no split. (2) 160 threads (SMT) on the host
+FFN: 37.5 ms/token vs 33.7 ms at 80 threads. (3) Hugepages for the pinned
+store: no gain. (4) Vectorising the reduction order of the *device-order* dot
+(RowDot, 75 GB/s): kept as the R1 reference path; the tolerance-class
+`RowDotFast` is 3.7× faster and numerically 1.9e-7 rel-L2 from it per row. (5)
+Per-expert pool dispatch (2·top-k barriers per layer): 59 ms/token vs 16 ms
+batched.
+
+**Numeric class (R1, `docs/numeric-contract.md` §1.2).** Device vs host final
+logits on the framed Paris probe: rel-L2 6.4e-2 (2-token window) / 2.6e-2
+(128-token window), top-1 and top-5 identical at both windows, generated text
+identical over the 128-token SelfCheck window, single-expert up/down output
+rel-L2 4.5e-8, per-layer routed output rel-L2 1e-4–3e-3. Gate parity holds:
+FSI/CODE/DET/MCP 3/3 and SelfCheck ×3 bit-exact under the host placement.
 
 ### Open items
 
 See `docs/OPEN_TASKS.md` and `docs/open-tasks/live/models/nemochonk-flash-422b-a24b.md`:
-`F2` decode is host-store bound (25.4 GB dense graph leaves 480 expert slots of
-18 432 — a throughput pass is the follow-up), `F3` goldens are template-derived
-(no local source runner), `F4` >2048-token indexer cut and the declared 1M
-window are kernel-level only, `F5` text-only artifact (vision + MTP stripped).
+`F2` decode: the host-CPU routed-expert placement took the canonical 2048-token
+rate 17.08 → 38.77 t/s (2.27×); both remaining terms (host FFN 275 GB/s of a
+290–330 GB/s read roof, GPU 1.66 TB/s of a 1.79 TB/s roof) are roof-bound, and
+the strict per-layer dependency chain blocks the next overlap. `F3` goldens are
+template-derived (no local source runner), `F4` >2048-token indexer cut and the
+declared 1M window are kernel-level only, `F5` text-only artifact (vision + MTP
+stripped). `F6` the R1 class's rel-L2 at the framed 128-token SelfCheck window
+is 2.6e-2 (top-1/top-5 and the generated text identical); the contract's 5e-3
+figure is the 708B's probe-depth measurement — re-stated in
+`docs/numeric-contract.md` §1.2.

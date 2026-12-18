@@ -458,6 +458,20 @@ __global__ void ClampedRelu2HalfKernel(__half *__restrict__ x, int64_t n,
     }
 }
 
+__global__ void ClampedRelu2HalfOutKernel(const __half *__restrict__ in,
+                                          __half *__restrict__ out, int64_t n,
+                                          float clamp_scale)
+{
+    for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<int64_t>(gridDim.x) * blockDim.x)
+    {
+        const float v = __half2float(in[i]);
+        const float clamped = clamp_scale * tanhf(v / clamp_scale);
+        const float r = clamped > 0.0f ? clamped : 0.0f;
+        out[i] = __float2half_rn(r * r);
+    }
+}
+
 __global__ void AccumScaledF32Kernel(float *__restrict__ dst,
                                      const float *__restrict__ src,
                                      float coeff, int n)
@@ -1181,6 +1195,17 @@ cudaError_t LaunchFlashClampedRelu2Half(__half *x, int64_t n, float clamp_scale,
     if (n <= 0) return cudaSuccess;
     if (!x || clamp_scale <= 0.0f) return cudaErrorInvalidValue;
     ClampedRelu2HalfKernel<<<Grid(n), kBlock, 0, stream>>>(x, n, clamp_scale);
+    return cudaGetLastError();
+}
+
+cudaError_t LaunchFlashClampedRelu2HalfOut(const __half *in, __half *out,
+                                           int64_t n, float clamp_scale,
+                                           cudaStream_t stream)
+{
+    if (n <= 0) return cudaSuccess;
+    if (!in || !out || clamp_scale <= 0.0f) return cudaErrorInvalidValue;
+    ClampedRelu2HalfOutKernel<<<Grid(n), kBlock, 0, stream>>>(in, out, n,
+                                                             clamp_scale);
     return cudaGetLastError();
 }
 

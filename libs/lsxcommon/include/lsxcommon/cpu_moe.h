@@ -109,6 +109,16 @@ const float *E4M3ScaleTable();  // [256], index 0..127 meaningful; 128..255 = sa
 // mismatch. `x_len` must equal p.cols.
 bool RowDot(const Proj &p, const float *x, int x_len, int row, float *out);
 
+// Tolerance-class fast row dot (numeric-contract §1.2, class R1).
+//
+// Same value as RowDot, reduced with vector accumulator lanes instead of the
+// device's 32-lane chunk order: deterministic per host and across pool sizes
+// (a row is still owned by one thread), NOT bit-identical to RowDot. Measured
+// ~2x the device-order AVX-512 path on this host; callers opt in through
+// MoeShape::fast_dot. A shape the vector walk cannot take (cols % 32 != 0) or
+// a host without AVX-512 defers to RowDot, bit-for-bit.
+bool RowDotFast(const Proj &p, const float *x, int x_len, int row, float *out);
+
 // The scalar implementation, exposed only so a test can check the fallback path
 // independently of the vector one.
 //
@@ -158,6 +168,17 @@ struct MoeShape {
     int out = 0;
     float swiglu_limit = 0.0f;   // > 0 clamps gate/up; 0 = no clamp
     Activation act = Activation::kSiluGated;
+    // Clamped relu2 (Mistral 5): clamp*tanh(v/clamp), then relu, squared and
+    // f16-rounded exactly where the device's clamped-relu2 kernel does. 0 keeps
+    // the plain Relu2 boundary.
+    float relu2_clamp = 0.0f;
+    // Keep the down projection's output in f32 (the device's F32 expert-batch
+    // output) instead of rounding it to f16 before the coefficient weighting.
+    bool down_f32_rows = false;
+    // Tolerance-class vector dot (RowDotFast) instead of the device-order dot.
+    // Selected by the hybrid R1 class; also unlocks the batched CPU dispatch in
+    // the seam (one pool Run for all top-k up rows, one for all output rows).
+    bool fast_dot = false;
 };
 
 // Per-expert workspace, owned by the caller and reused across tokens: the

@@ -2124,6 +2124,23 @@
       "peak_power_w": 249.67,
       "power_samples": 6145,
       "expert_cache_slots": 463
+    },
+    {
+      "model_type": "mistral-5-flash-422b",
+      "gpu_key": "rtx 5090",
+      "os": "linux",
+      "mode": "cpu-moe",
+      "tokens_per_sec": 38.77,
+      "max_gen": 2048,
+      "prompt": "The capital of France is",
+      "date": "2026-12-18",
+      "commit": "-",
+      "gen_tokens": 2048,
+      "ttft_ms": 513.06,
+      "avg_power_w": 306.02,
+      "peak_power_w": 317.21,
+      "power_samples": 2633,
+      "expert_cache_slots": 480
     }
   ]
 }

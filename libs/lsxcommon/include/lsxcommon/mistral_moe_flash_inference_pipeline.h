@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "lsxcommon/cpu_moe_hybrid.h"
 #include "lsxcommon/mistral_moe_flash_load.h"
 #include "lsxcommon/sampling.h"
 #include "lsxcommon/token_stream.h"
@@ -101,6 +102,15 @@ struct FlashSession {
     float *d_routed_norm_f32 = nullptr;
     __nv_bfloat16 *d_routed_norm_bf16 = nullptr;
 
+    // Host-CPU routed-expert backend (the neutral hybrid seam, class R1).
+    // Null when the feature is off, off this host, or LSX_CPU_MOE=off.
+    cpu::moe::HybridContext *hybrid = nullptr;
+    cpu::moe::RoutedMoeSpec hybrid_spec;
+    // Pinned mirror of the latent activation the seam consumes with the id/coeff
+    // handoff (the seam's prepared-handoff path skips its own stream rendezvous,
+    // so the CPU subset overlaps the queued attention/shared-expert kernels).
+    __half *h_latent_f16 = nullptr;   // [latent]
+
     // Logits + sampling.
     float *d_logits = nullptr;        // [vocab]
     int32_t *d_next_token = nullptr;
@@ -109,6 +119,14 @@ struct FlashSession {
     std::vector<int32_t> gen_tail;
 
     void Free();
+    // The session owns device buffers, pinned handoff arrays and (when the host
+    // routed-expert path is on) a hybrid context with its worker pool: releasing
+    // them on destruction is what keeps Load/Unload cycles from leaking a thread
+    // pool per load.
+    ~FlashSession() { Free(); }
+    FlashSession() = default;
+    FlashSession(const FlashSession &) = delete;
+    FlashSession &operator=(const FlashSession &) = delete;
 };
 
 cudaError_t AllocateFlashSession(const FlashPinnedWeights &pw, int capacity,

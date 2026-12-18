@@ -358,3 +358,123 @@ TEST_CASE("cpu moe: scratch grows for a wider expert and reports it")
     REQUIRE(scratch.Resize(small, 2));
     REQUIRE(scratch.mid.size() == 8u * 2048u);
 }
+
+namespace {
+// Same four-boundary reference, parameterized by the Flash knobs: clamped
+// relu2 (clamp*tanh(v/clamp), f16 rounded) and f32 down rows (no f16 round of
+// the down projection's output).
+std::vector<double> RefExpertFlash(const ExpertView &e, const MoeShape &s,
+                                   const std::vector<float> &x, double coeff)
+{
+    std::vector<float> xmid(static_cast<std::size_t>(s.inter));
+    for (int i = 0; i < s.inter; ++i) {
+        const float u = lsxcommon::cpu::moe::RoundF16(
+            static_cast<float>(RefDot(e.up, x.data(), i)));
+        float act;
+        if (s.relu2_clamp > 0.0f) {
+            const float c = s.relu2_clamp * std::tanh(u / s.relu2_clamp);
+            const float r = c > 0.0f ? c : 0.0f;
+            act = r * r;
+        } else {
+            act = lsxcommon::cpu::moe::Relu2(u);
+        }
+        xmid[static_cast<std::size_t>(i)] = lsxcommon::cpu::moe::RoundF16(act);
+    }
+    std::vector<double> y(static_cast<std::size_t>(s.out), 0.0);
+    for (int h = 0; h < s.out; ++h) {
+        const double d = RefDot(e.down, xmid.data(), h);
+        y[static_cast<std::size_t>(h)] =
+            coeff * (s.down_f32_rows ? d
+                                     : static_cast<double>(lsxcommon::cpu::moe::RoundF16(
+                                           static_cast<float>(d))));
+    }
+    return y;
+}
+} // namespace
+
+TEST_CASE("cpu moe: clamped relu2 matches the device form at clamp 16")
+{
+    Fixture f(2048, 512, 2048, Activation::kRelu2Ungated, 31u);
+    f.shape.relu2_clamp = 16.0f;
+    ThreadPool pool(8);
+    ExpertScratch scratch;
+    REQUIRE(scratch.Resize(f.shape, 1));
+    std::vector<float> y(f.shape.out, 0.0f);
+    lsxcommon::cpu::moe::ExpertFfn(pool, f.view, f.shape, f.x.data(), 0.5f, 0,
+                                  scratch, y.data());
+    const auto ref_clamped = RefExpertFlash(f.view, f.shape, f.x, 0.5);
+    INFO("relL2(clamped)=" << RelL2(y, ref_clamped));
+    REQUIRE(RelL2(y, ref_clamped) <= 5e-4);
+
+    // The clamp is load-bearing: with the unclamped formula the same weights
+    // disagree far beyond the bound.
+    MoeShape plain = f.shape;
+    plain.relu2_clamp = 0.0f;
+    const auto ref_plain = RefExpertFlash(f.view, plain, f.x, 0.5);
+    std::vector<float> y_plain(f.shape.out, 0.0f);
+    ExpertScratch scratch2;
+    REQUIRE(scratch2.Resize(plain, 1));
+    lsxcommon::cpu::moe::ExpertFfn(pool, f.view, plain, f.x.data(), 0.5f, 0,
+                                  scratch2, y_plain.data());
+    REQUIRE(RelL2(y, ref_plain) > 1e-3);
+    REQUIRE(RelL2(y_plain, ref_clamped) > 1e-3);
+}
+
+TEST_CASE("cpu moe: f32 down rows skip the down projection's f16 rounding")
+{
+    Fixture f(1024, 512, 1024, Activation::kRelu2Ungated, 41u);
+    f.shape.relu2_clamp = 16.0f;
+    ThreadPool pool(8);
+    ExpertScratch scratch;
+    REQUIRE(scratch.Resize(f.shape, 1));
+    std::vector<float> y_f32(f.shape.out, 0.0f);
+    f.shape.down_f32_rows = true;
+    lsxcommon::cpu::moe::ExpertFfn(pool, f.view, f.shape, f.x.data(), 0.75f, 0,
+                                  scratch, y_f32.data());
+    const auto ref_f32 = RefExpertFlash(f.view, f.shape, f.x, 0.75);
+    INFO("relL2(f32 rows)=" << RelL2(y_f32, ref_f32));
+    REQUIRE(RelL2(y_f32, ref_f32) <= 5e-4);
+
+    MoeShape f16 = f.shape;
+    f16.down_f32_rows = false;
+    std::vector<float> y_f16(f.shape.out, 0.0f);
+    ExpertScratch s2;
+    REQUIRE(s2.Resize(f16, 1));
+    lsxcommon::cpu::moe::ExpertFfn(pool, f.view, f16, f.x.data(), 0.75f, 0, s2,
+                                  y_f16.data());
+    const auto ref_f16 = RefExpertFlash(f.view, f16, f.x, 0.75);
+    REQUIRE(RelL2(y_f16, ref_f16) <= 5e-4);
+    // The two shapes must actually differ on this fixture, or the knob is dead.
+    bool differs = false;
+    for (int h = 0; h < f.shape.out; ++h)
+        if (y_f32[static_cast<std::size_t>(h)] != y_f16[static_cast<std::size_t>(h)])
+            differs = true;
+    REQUIRE(differs);
+    // The f32 output sits closer to the unrounded reference than the f16 one.
+    REQUIRE(RelL2(y_f32, ref_f32) < RelL2(y_f16, ref_f32));
+}
+
+TEST_CASE("cpu moe: fast_dot is deterministic across pool sizes and within tolerance")
+{
+    Fixture f(2048, 512, 2048, Activation::kRelu2Ungated, 51u);
+    f.shape.relu2_clamp = 16.0f;
+    f.shape.down_f32_rows = true;
+    f.shape.fast_dot = true;
+    const auto ref = RefExpertFlash(f.view, f.shape, f.x, 0.625);
+    std::vector<float> first;
+    for (int threads : {1, 8, 24}) {
+        ThreadPool pool(threads);
+        ExpertScratch scratch;
+        REQUIRE(scratch.Resize(f.shape, 1));
+        std::vector<float> y(f.shape.out, 0.0f);
+        lsxcommon::cpu::moe::ExpertFfn(pool, f.view, f.shape, f.x.data(), 0.625f,
+                                      0, scratch, y.data());
+        INFO("threads=" << threads << " relL2=" << RelL2(y, ref));
+        REQUIRE(RelL2(y, ref) <= 5e-4);
+        if (first.empty()) {
+            first = y;
+        } else {
+            REQUIRE(std::memcmp(first.data(), y.data(), y.size() * sizeof(float)) == 0);
+        }
+    }
+}

@@ -144,7 +144,13 @@ bool ResolveThrowaway(void *user, int, int id, Placement *out)
     if (id < 0 || id >= static_cast<int>(arg->experts->placements.size()))
         return false;
     const Placement &src = arg->experts->placements[static_cast<std::size_t>(id)];
+    // The seam fills id/coeff before calling the resolver; the resolver supplies
+    // residency and views only (like the real family resolvers).
+    const int id_keep = out->id;
+    const float coeff_keep = out->coeff;
     *out = src;
+    out->id = id_keep;
+    out->coeff = coeff_keep;
     // The placement's device flag is what the policy reads.
     out->on_device = arg->device_side;
     return true;
@@ -341,5 +347,214 @@ TEST_CASE("seam: an abort leaves the output untouched")
     REQUIRE(e != cudaSuccess);
     const auto got = fx.ReadRouted();
     for (float v : got) { INFO("v=" << v); REQUIRE(v == 7.0f); }
+    FreeHybridContext(ctx);
+}
+
+namespace {
+
+// Test-local reference for the Flash-shaped seam path (relu2 + optional clamp,
+// f32 down rows, batched fast dot): every output row is owned by one thread and
+// the CPU experts accumulate in ascending router order, so the seam's batched
+// result must be BIT-IDENTICAL to this, not merely close.
+std::vector<float> RefSeamFlash(const Experts &ex, const RoutedMoeSpec &spec,
+                                const std::vector<int> &ids,
+                                const std::vector<float> &coeffs,
+                                const std::vector<float> &x_f32)
+{
+    const int k = static_cast<int>(ids.size());
+    std::vector<float> y(kOut, 0.0f);
+    for (int j = 0; j < k; ++j) {
+        const Placement &pl = ex.placements[static_cast<std::size_t>(ids[static_cast<std::size_t>(j)])];
+        std::vector<float> mid(kInter, 0.0f);
+        for (int r = 0; r < kInter; ++r) {
+            float u = 0.0f;
+            REQUIRE(lsxcommon::cpu::moe::RowDotFast(pl.view.up, x_f32.data(), kIn, r, &u));
+            const float v = lsxcommon::cpu::moe::RoundF16(u);
+            float act;
+            if (spec.shape.relu2_clamp > 0.0f) {
+                const float c = spec.shape.relu2_clamp * std::tanh(v / spec.shape.relu2_clamp);
+                const float rr = c > 0.0f ? c : 0.0f;
+                act = rr * rr;
+            } else {
+                act = lsxcommon::cpu::moe::Relu2(v);
+            }
+            mid[static_cast<std::size_t>(r)] = lsxcommon::cpu::moe::RoundF16(act);
+        }
+        for (int h = 0; h < kOut; ++h) {
+            float d = 0.0f;
+            REQUIRE(lsxcommon::cpu::moe::RowDotFast(pl.view.down, mid.data(), kInter, h, &d));
+            if (!spec.shape.down_f32_rows) d = lsxcommon::cpu::moe::RoundF16(d);
+            y[static_cast<std::size_t>(h)] +=
+                coeffs[static_cast<std::size_t>(j)] * d;
+        }
+    }
+    return y;
+}
+
+} // namespace
+
+TEST_CASE("seam: a prepared handoff produces the same layer result")
+{
+    // Flash stages ids/coeffs/latent on a side stream and hands them to the seam
+    // already on the host, so the seam can start the CPU subset while the compute
+    // stream is still running attention. The result must equal the path where
+    // the seam does its own D2H rendezvous.
+    Experts ex(2, /*gated=*/false, /*device_side=*/false);
+    ResolveArg arg{&ex, /*device_side=*/false};
+    auto spec = MakeSpec(2);
+    spec.shape.act = Activation::kRelu2Ungated;
+    spec.ungated_act = reinterpret_cast<UngatedActFn>(0x1);
+    spec.weighted_sum = reinterpret_cast<WeightedSumFn>(0x1);
+    spec.shape.relu2_clamp = 16.0f;
+    spec.shape.down_f32_rows = true;
+    spec.weighted_sum = nullptr;
+    spec.weighted_sum_f32 = reinterpret_cast<WeightedSumF32Fn>(0x1);
+
+    Fixture fx;
+    std::vector<float> x(kIn, 0.03f);
+    fx.UploadActivation(x);
+    fx.UploadRouting({0, 1}, {0.4f, 0.6f});
+
+    HybridContext *ctx = nullptr;
+    std::string err;
+    REQUIRE(InitHybridContext(&ctx, 4, 2, spec, &err));
+    SetHybridMode(ctx, false, true);
+    REQUIRE(RunRoutedMoeHybrid(ctx, fx.stream, 0, spec, fx.d_ids, fx.d_coeff,
+                               fx.d_x, fx.d_routed, ResolveThrowaway, &arg,
+                               nullptr) == cudaSuccess);
+    const auto direct = fx.ReadRouted();
+    FreeHybridContext(ctx);
+
+    // Prepared handoff: the caller's pinned arrays.
+    int *h_ids = nullptr;
+    float *h_coeff = nullptr;
+    __half *h_x = nullptr;
+    REQUIRE(cudaHostAlloc(reinterpret_cast<void **>(&h_ids), 2 * sizeof(int),
+                          cudaHostAllocDefault) == cudaSuccess);
+    REQUIRE(cudaHostAlloc(reinterpret_cast<void **>(&h_coeff), 2 * sizeof(float),
+                          cudaHostAllocDefault) == cudaSuccess);
+    REQUIRE(cudaHostAlloc(reinterpret_cast<void **>(&h_x), kIn * sizeof(__half),
+                          cudaHostAllocDefault) == cudaSuccess);
+    h_ids[0] = 0; h_ids[1] = 1;
+    h_coeff[0] = 0.4f; h_coeff[1] = 0.6f;
+    for (int i = 0; i < kIn; ++i) h_x[i] = __float2half(x[static_cast<std::size_t>(i)]);
+
+    REQUIRE(InitHybridContext(&ctx, 4, 2, spec, &err));
+    SetHybridMode(ctx, false, true);
+    // Seed the device-side d_x/d_ids/d_coeff with GARBAGE: a seam that still
+    // read them instead of the handoff would produce a different answer.
+    std::vector<int> bad_ids(2, 0);
+    std::vector<float> bad_coeff(2, 0.0f);
+    std::vector<__half> bad_x(kIn, __float2half(9.0f));
+    REQUIRE(cudaMemcpy(fx.d_ids, bad_ids.data(), 2 * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(fx.d_coeff, bad_coeff.data(), 2 * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(fx.d_x, bad_x.data(), kIn * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess);
+    RoutedMoeHandoff handoff{h_ids, h_coeff, h_x};
+    REQUIRE(RunRoutedMoeHybrid(ctx, fx.stream, 0, spec, fx.d_ids, fx.d_coeff,
+                               fx.d_x, fx.d_routed, ResolveThrowaway, &arg,
+                               nullptr, &handoff) == cudaSuccess);
+    const auto prepared = fx.ReadRouted();
+    FreeHybridContext(ctx);
+    cudaFreeHost(h_ids); cudaFreeHost(h_coeff); cudaFreeHost(h_x);
+    REQUIRE(direct.size() == prepared.size());
+    for (std::size_t i = 0; i < direct.size(); ++i) {
+        INFO("h=" << i << " direct=" << direct[i] << " prepared=" << prepared[i]);
+        REQUIRE(direct[i] == prepared[i]);
+    }
+    // And the result is not the zero/garbage layer the bad device inputs would
+    // have produced.
+    double mag = 0.0;
+    for (float v : prepared) mag += std::abs(static_cast<double>(v));
+    REQUIRE(mag > 0.0);
+}
+
+TEST_CASE("seam: the fast batched CPU path matches the reference and is deterministic")
+{
+    // shape.fast_dot selects the vector-accumulate dot AND the batched dispatch
+    // (one pool Run for all top-k up rows, one for all output rows) instead of
+    // 2*topk per-expert dispatches. Row ownership is preserved, so the result is
+    // bit-identical to the test reference and to any pool size.
+    Experts ex(3, /*gated=*/false, /*device_side=*/false);
+    ResolveArg arg{&ex, /*device_side=*/false};
+    auto spec = MakeSpec(3);
+    spec.shape.act = Activation::kRelu2Ungated;
+    spec.ungated_act = reinterpret_cast<UngatedActFn>(0x1);
+    spec.weighted_sum = reinterpret_cast<WeightedSumFn>(0x1);
+    spec.shape.relu2_clamp = 16.0f;
+    spec.shape.down_f32_rows = true;
+    spec.shape.fast_dot = true;
+    spec.weighted_sum = nullptr;
+    spec.weighted_sum_f32 = reinterpret_cast<WeightedSumF32Fn>(0x1);
+
+    Fixture fx;
+    std::vector<float> x(kIn);
+    for (int i = 0; i < kIn; ++i) x[static_cast<std::size_t>(i)] = 0.02f * (i - 16);
+    const std::vector<int> ids = {2, 0, 1};
+    const std::vector<float> coeffs = {0.2f, 0.5f, 0.3f};
+    fx.UploadActivation(x);
+    fx.UploadRouting(ids, coeffs);
+
+    int *h_ids = nullptr;
+    float *h_coeff = nullptr;
+    __half *h_x = nullptr;
+    REQUIRE(cudaHostAlloc(reinterpret_cast<void **>(&h_ids), 3 * sizeof(int),
+                          cudaHostAllocDefault) == cudaSuccess);
+    REQUIRE(cudaHostAlloc(reinterpret_cast<void **>(&h_coeff), 3 * sizeof(float),
+                          cudaHostAllocDefault) == cudaSuccess);
+    REQUIRE(cudaHostAlloc(reinterpret_cast<void **>(&h_x), kIn * sizeof(__half),
+                          cudaHostAllocDefault) == cudaSuccess);
+    for (int i = 0; i < 3; ++i) {
+        h_ids[i] = ids[static_cast<std::size_t>(i)];
+        h_coeff[i] = coeffs[static_cast<std::size_t>(i)];
+    }
+    for (int i = 0; i < kIn; ++i) h_x[i] = __float2half(x[static_cast<std::size_t>(i)]);
+    RoutedMoeHandoff handoff{h_ids, h_coeff, h_x};
+
+    // The seam's CPU input is the f16 activation the caller staged, expanded to
+    // f32 once — the reference must run on the same rounded values.
+    std::vector<float> x_half(kIn);
+    for (int i = 0; i < kIn; ++i)
+        x_half[static_cast<std::size_t>(i)] =
+            __half2float(__float2half(x[static_cast<std::size_t>(i)]));
+    const auto ref = RefSeamFlash(ex, spec, ids, coeffs, x_half);
+    std::vector<float> first;
+    for (int threads : {1, 4, 16}) {
+        HybridContext *ctx = nullptr;
+        std::string err;
+        REQUIRE(InitHybridContext(&ctx, threads, 3, spec, &err));
+        SetHybridMode(ctx, false, true);
+        REQUIRE(RunRoutedMoeHybrid(ctx, fx.stream, 0, spec, fx.d_ids, fx.d_coeff,
+                                   fx.d_x, fx.d_routed, ResolveThrowaway, &arg,
+                                   nullptr, &handoff) == cudaSuccess);
+        const auto got = fx.ReadRouted();
+        const auto &st = HybridStats(ctx);
+        REQUIRE(st.experts_cpu == 3);
+        REQUIRE(st.experts_gpu == 0);
+        for (int h = 0; h < kOut; ++h) {
+            INFO("threads=" << threads << " h=" << h << " got=" << got[static_cast<std::size_t>(h)]
+                            << " ref=" << ref[static_cast<std::size_t>(h)]);
+            REQUIRE(got[static_cast<std::size_t>(h)] == ref[static_cast<std::size_t>(h)]);
+        }
+        if (first.empty()) first = got;
+        else REQUIRE(std::memcmp(first.data(), got.data(), got.size() * sizeof(float)) == 0);
+        FreeHybridContext(ctx);
+    }
+    cudaFreeHost(h_ids); cudaFreeHost(h_coeff); cudaFreeHost(h_x);
+}
+
+TEST_CASE("seam: Init accepts a f32-down spec with only weighted_sum_f32")
+{
+    auto spec = MakeSpec(2);
+    spec.shape.act = Activation::kRelu2Ungated;
+    spec.ungated_act = reinterpret_cast<UngatedActFn>(0x1);
+    spec.shape.down_f32_rows = true;
+    spec.weighted_sum = nullptr;  // f16-row launcher absent on purpose
+    HybridContext *ctx = nullptr;
+    std::string err;
+    REQUIRE_FALSE(InitHybridContext(&ctx, 4, 2, spec, &err));
+    REQUIRE(ctx == nullptr);
+    spec.weighted_sum_f32 = reinterpret_cast<WeightedSumF32Fn>(0x1);
+    REQUIRE(InitHybridContext(&ctx, 4, 2, spec, &err));
+    REQUIRE(ctx != nullptr);
     FreeHybridContext(ctx);
 }

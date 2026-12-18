@@ -2,6 +2,9 @@
 
 #include "lsxcommon/mistral_moe_flash_inference_pipeline.h"
 
+#include "mistral_moe_flash_constants.h"
+#include "lsxcommon/exec_dispatch.h"
+#include "lsxcommon/hybrid_policy.h"
 #include "lsxcommon/mistral_moe_flash_kernels.h"
 #include "lsxcommon/log.h"
 #include "lsxcommon/lsx_gemv.h"
@@ -13,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <vector>
@@ -45,6 +49,86 @@ cudaError_t AllocT(T **dst, size_t n)
     if (e != cudaSuccess) return e;
     *dst = static_cast<T *>(p);
     return cudaSuccess;
+}
+
+// ── Hybrid seam adapters (neutral UngatedActFn / WeightedSumF32Fn) ───────────
+// The seam takes the family's own device launchers rather than re-deriving the
+// arithmetic (see cpu_moe_hybrid.h). Both wrap the Flash kernels unchanged:
+// clamped relu2 at the passport's clamp scale, and the F32 coefficient-weighted
+// sum over ascending k.
+cudaError_t SeamFlashClampedRelu2(cudaStream_t stream, const __half *in, int n,
+                                  __half *out)
+{
+    return LaunchFlashClampedRelu2HalfOut(
+        in, out, n, frozen::kActClampScale, stream);
+}
+
+cudaError_t SeamFlashWeightedSumF32(cudaStream_t stream, const float *rows,
+                                    const float *coeffs, int count, int n,
+                                    float *out)
+{
+    return LaunchFlashWeightedSumF32(out, rows, coeffs, count, n, stream);
+}
+
+// Placement resolver for the hybrid seam: reports whether the expert already
+// sits in a device slot (it never does here — the host path does not stage) and
+// hands the seam the pinned host views of the routed expert (w3 = up [I, latent],
+// w2 = down [latent, I], non-gated: w1 empty). The global scales come from the
+// parsed host entry, which the pinned store keeps alive for the session.
+struct FlashPlacementCtx {
+    FlashPinnedWeights *pw = nullptr;
+};
+
+bool FlashResolvePlacement(void *user, int layer, int id,
+                           cpu::moe::Placement *out)
+{
+    auto *ctx = static_cast<FlashPlacementCtx *>(user);
+    if (ctx == nullptr || ctx->pw == nullptr || out == nullptr) return false;
+    FlashPinnedWeights &pw = *ctx->pw;
+    const int E = pw.top.num_experts;
+    if (layer < 0 || layer >= pw.top.layers || id < 0 || id >= E)
+        return false;
+    const size_t flat = static_cast<size_t>(layer) * static_cast<size_t>(E) +
+                        static_cast<size_t>(id);
+    if (flat >= pw.experts.entries.size()) return false;
+    const moe::MoEExpertEntry &e = pw.experts.entries[flat];
+    if (e.host_w3 == nullptr || e.host_w2 == nullptr ||
+        e.host_w3_scales == nullptr || e.host_w2_scales == nullptr)
+        return false;
+    const int latent = pw.top.routed_latent;
+    const int inter = pw.top.moe_inter;
+    out->view.up = {e.host_w3, e.host_w3_scales, e.w3_global_scale, inter,
+                    latent};
+    out->view.down = {e.host_w2, e.host_w2_scales, e.w2_global_scale, latent,
+                      inter};
+    out->view.gate = {};
+    out->view.bytes = e.w3_bytes + e.w3_scales_bytes + e.w2_bytes +
+                      e.w2_scales_bytes;
+    // Device residency: the hybrid path never stages experts, so a slot can only
+    // exist if a previous run staged it. Report it honestly instead of assuming.
+    const int slot = pw.cache.Lookup(static_cast<int>(flat));
+    if (slot >= 0)
+    {
+        out->on_device = true;
+        out->device_slot = slot;
+        const uint8_t *p = pw.cache.d_pack +
+                           static_cast<size_t>(slot) *
+                               static_cast<size_t>(pw.expert_meta.pack_stride);
+        const uint8_t *sc = pw.cache.d_scale +
+                            static_cast<size_t>(slot) *
+                                static_cast<size_t>(pw.expert_meta.scale_stride);
+        out->device.up_packed = p;
+        out->device.up_scales = sc;
+        out->device.up_global_scale = pw.expert_w3_gs[flat];
+        out->device.down_packed = p + pw.expert_meta.up_packed;
+        out->device.down_scales = sc + pw.expert_meta.up_scales;
+        out->device.down_global_scale = pw.expert_w2_gs[flat];
+    }
+    else
+    {
+        out->on_device = false;
+    }
+    return true;
 }
 
 } // namespace
@@ -115,6 +199,13 @@ void FlashSession::Free()
     drop(&d_routed_acc);
     drop(&d_routed_norm_f32);
     drop(&d_routed_norm_bf16);
+    if (hybrid)
+    {
+        cpu::moe::FreeHybridContext(hybrid);
+        hybrid = nullptr;
+    }
+    if (h_latent_f16) cudaFreeHost(h_latent_f16);
+    h_latent_f16 = nullptr;
     drop(&d_logits);
     drop(&d_next_token);
     drop(&d_next_maxv);
@@ -251,6 +342,9 @@ cudaError_t AllocateFlashSession(const FlashPinnedWeights &pw, int capacity,
             cudaSuccess ||
         cudaHostAlloc(reinterpret_cast<void **>(&s.h_router_coeff),
                       kk * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(reinterpret_cast<void **>(&s.h_latent_f16),
+                      static_cast<size_t>(t.routed_latent) * sizeof(__half),
+                      cudaHostAllocDefault) != cudaSuccess ||
         cudaEventCreateWithFlags(&s.router_done, cudaEventDisableTiming) !=
             cudaSuccess ||
         cudaEventCreateWithFlags(&s.copy_done, cudaEventDisableTiming) !=
@@ -262,6 +356,76 @@ cudaError_t AllocateFlashSession(const FlashPinnedWeights &pw, int capacity,
     {
         s.Free();
         return cudaErrorMemoryAllocation;
+    }
+
+    // ── Host-CPU routed-expert backend (neutral hybrid seam, class R1) ───────
+    // Starts when the host has the AVX-512 expert path, the operator has not
+    // chosen off/all-gpu, the model's measured policy allows it, and the routed
+    // experts are resident in the pinned host store (the seam's resolver reads
+    // the parsed entries directly). LSX_CPU_MOE=off keeps the canonical device
+    // path bit-exact.
+    {
+        // Only auto / all-cpu take the hybrid; `off` and `all-gpu` keep the
+        // canonical device path (the hybrid's GPU subset would need staged slots
+        // the device path has not warmed, so "all-gpu" means "do not enter the
+        // seam" for this family).
+        const auto mode = hybrid::ParseMode(std::getenv("LSX_CPU_MOE"));
+        const auto &plan = exec::ActiveExecPlan();
+        const bool pinned_store = pw.experts_pinned;
+        const bool hybrid_mode =
+            mode == hybrid::Mode::kAuto || mode == hybrid::Mode::kAllCpu;
+        const bool start = t.top_k > 0 && pinned_store && hybrid_mode &&
+                           hybrid::ShouldStartHybrid(
+                               mode, /*auto_host_experts=*/true,
+                               plan.cpu_avx512_expert_gemv);
+        if (start)
+        {
+            cpu::moe::RoutedMoeSpec spec;
+            spec.shape.in = t.routed_latent;
+            spec.shape.inter = t.moe_inter;
+            spec.shape.out = t.routed_latent;
+            spec.shape.act = cpu::moe::Activation::kRelu2Ungated;
+            spec.shape.relu2_clamp = frozen::kActClampScale;
+            spec.shape.down_f32_rows = true;
+            spec.shape.fast_dot = true;
+            spec.topk = t.top_k;
+            spec.experts_per_layer = t.num_experts;
+            spec.ungated_act = &SeamFlashClampedRelu2;
+            spec.weighted_sum = nullptr;
+            spec.weighted_sum_f32 = &SeamFlashWeightedSumF32;
+            std::string herr;
+            if (cpu::moe::InitHybridContext(&s.hybrid, plan.cpu_threads_default,
+                                            t.top_k, spec, &herr))
+            {
+                s.hybrid_spec = spec;
+                cpu::moe::SetHybridCpuBudget(s.hybrid, -1);
+                cpu::moe::SetHybridMode(s.hybrid,
+                                        mode == hybrid::Mode::kAllGpu,
+                                        mode == hybrid::Mode::kAllCpu);
+                log::info(absl::StrFormat(
+                    "[mistral-flash] hybrid routed-expert backend on: %d threads, "
+                    "mode %s",
+                    plan.cpu_threads_default, hybrid::ModeName(mode)));
+            }
+            else
+            {
+                log::warn("[mistral-flash] hybrid backend unavailable: " + herr);
+            }
+        }
+        else
+        {
+            const char *reason = "off";
+            if (!plan.cpu_avx512_expert_gemv)
+                reason = "host has no AVX-512 expert path";
+            else if (mode == hybrid::Mode::kOff)
+                reason = "LSX_CPU_MOE=off";
+            else if (mode == hybrid::Mode::kAllGpu)
+                reason = "LSX_CPU_MOE=all-gpu";
+            else if (!pinned_store)
+                reason = "host expert store is not pinned";
+            log::info(absl::StrFormat(
+                "[mistral-flash] hybrid routed-expert backend off (%s)", reason));
+        }
     }
     return cudaSuccess;
 }
@@ -367,17 +531,18 @@ cudaError_t MistralFlashDecodeStep(FlashPinnedWeights &pw, FlashSession &s,
                          t.router_bias_logit, s.d_router_ids,
                          s.d_router_coeff, stream),
                      "router select");
-            // Mark the selection done on the compute stream; the D2H copies to
-            // pinned host memory run on the side stream so no copy activity
-            // sits between the router and the attention kernels in the compute
-            // stream (the old in-loop pageable D2H + stream sync blocked the
-            // host until the whole layer drained: 20 s of a 37 s trace).
-            FLASH_TRY(cudaEventRecord(s.router_sel_done, stream),
-                     "router select event");
+            // The latent expert input (f16 cast of the shortcut's down
+            // projection) is queued before attention so both placements can
+            // rely on it: the device path stages it to the expert slots, the
+            // host path copies it to pinned memory with the router ids. Mark
+            // the selection done AFTER the cast: the side-stream D2H copies wait
+            // on this event and must not overtake the cast kernel.
             FLASH_TRY(LaunchFlashCastF32ToF16(s.d_router_scratch + E,
                                             t.routed_latent, s.d_latent_f16,
                                             stream),
                      "latent cast");
+            FLASH_TRY(cudaEventRecord(s.router_sel_done, stream),
+                     "router select event");
         }
 
         // ── attention mixer ──────────────────────────────────────────────
@@ -594,6 +759,57 @@ cudaError_t MistralFlashDecodeStep(FlashPinnedWeights &pw, FlashSession &s,
                              s.d_update, t.shared_inter, H, false),
                          "shared w2");
 
+                if (s.hybrid != nullptr)
+                {
+                    // Host-CPU routed experts (neutral hybrid seam). The router
+                    // ids, coefficients and latent f16 input are staged to pinned
+                    // host memory on the side stream; waiting on that event is
+                    // cheap because the router kernels were queued BEFORE this
+                    // layer's attention/shared kernels. The seam then resolves
+                    // placement, queues any device-resident hit subset, and folds
+                    // the CPU subset while the compute stream still executes the
+                    // attention/shared kernels queued above (the prepared
+                    // handoff skips the seam's own stream drain).
+                    FLASH_TRY(
+                        cudaStreamWaitEvent(s.copy_stream, s.router_sel_done, 0),
+                        "router select wait");
+                    FLASH_TRY(cudaMemcpyAsync(s.h_router_ids, s.d_router_ids,
+                                              static_cast<size_t>(K) *
+                                                  sizeof(int32_t),
+                                              cudaMemcpyDeviceToHost,
+                                              s.copy_stream),
+                              "router ids copy");
+                    FLASH_TRY(cudaMemcpyAsync(s.h_router_coeff,
+                                              s.d_router_coeff,
+                                              static_cast<size_t>(K) *
+                                                  sizeof(float),
+                                              cudaMemcpyDeviceToHost,
+                                              s.copy_stream),
+                              "router coeff copy");
+                    FLASH_TRY(cudaMemcpyAsync(
+                                  s.h_latent_f16, s.d_latent_f16,
+                                  static_cast<size_t>(t.routed_latent) *
+                                      sizeof(__half),
+                                  cudaMemcpyDeviceToHost, s.copy_stream),
+                              "latent handoff copy");
+                    FLASH_TRY(cudaEventRecord(s.router_done, s.copy_stream),
+                              "router handoff event");
+                    FLASH_TRY(cudaEventSynchronize(s.router_done),
+                              "router handoff wait");
+                    cpu::moe::RoutedMoeHandoff handoff{s.h_router_ids,
+                                                       s.h_router_coeff,
+                                                       s.h_latent_f16};
+                    FlashPlacementCtx rctx{&pw};
+                    FLASH_TRY(cpu::moe::RunRoutedMoeHybrid(
+                                  s.hybrid, stream, l, s.hybrid_spec,
+                                  s.d_router_ids, s.d_router_coeff,
+                                  s.d_latent_f16, s.d_routed_acc,
+                                  &FlashResolvePlacement, &rctx, nullptr,
+                                  &handoff),
+                              "hybrid routed moe");
+                }
+                else
+                {
                 // Routed experts: stage each selected expert into the device
                 // slot cache, then run up -> clamped relu2 -> down as batched
                 // GEMVs (up to 16 experts per launch, kernel parity with the
@@ -735,6 +951,7 @@ cudaError_t MistralFlashDecodeStep(FlashPinnedWeights &pw, FlashSession &s,
                                  stream),
                              "routed acc zero");
                 }
+                } // end device-placement branch
                 FLASH_TRY(LaunchFlashRmsNormF32(s.d_routed_acc, lw.routed_norm,
                                               t.routed_latent, eps,
                                               s.d_routed_norm_f32, stream),

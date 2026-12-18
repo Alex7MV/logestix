@@ -345,3 +345,47 @@ TEST_CASE("cpu moe: one projection streams at a bandwidth-bound rate", "[.rate]"
                 gb * 1e3, s * 1e3, gb * 1e3 / s);
     REQUIRE(sink != 0.0f);
 }
+
+TEST_CASE("cpu moe: the fast tolerance-class dot matches the reference within bound")
+{
+    // RowDotFast is the tolerance-class (R1) fast path: the 32-element products
+    // are reduced with vector accumulator lanes instead of the device's chunk
+    // order. It must therefore NOT be asserted bit-identical to RowDot — what is
+    // pinned here is (a) agreement with the independent f64 reference inside the
+    // rounding budget, (b) repeatability on the same host, and (c) that a shape
+    // the vector walk cannot take (cols % 32 != 0) falls back to RowDot
+    // bit-for-bit instead of reading past the row.
+    for (int cols : {32, 64, 256, 1024, 7168}) {
+        std::vector<uint8_t> pk, sc;
+        const auto p = MakeProj(4, cols, 4321u + static_cast<uint32_t>(cols), pk, sc);
+        std::vector<float> x(static_cast<size_t>(cols));
+        for (int k = 0; k < cols; ++k)
+            x[static_cast<size_t>(k)] = 0.02f * static_cast<float>((k * 7) % 13) - 0.1f;
+        for (int r = 0; r < 4; ++r) {
+            float fast = 0.0f, fast2 = 0.0f, slow = 0.0f;
+            REQUIRE(lsxcommon::cpu::moe::RowDotFast(p, x.data(), cols, r, &fast));
+            REQUIRE(lsxcommon::cpu::moe::RowDotFast(p, x.data(), cols, r, &fast2));
+            REQUIRE(lsxcommon::cpu::moe::RowDot(p, x.data(), cols, r, &slow));
+            const double ref = RefDot(p, x, r);
+            const double tol = 1e-4 * std::max(1.0, std::abs(ref));
+            INFO("cols=" << cols << " row=" << r << " fast=" << fast
+                         << " slow=" << slow << " ref=" << ref);
+            REQUIRE(std::abs(static_cast<double>(fast) - ref) <= tol);
+            REQUIRE(std::abs(static_cast<double>(fast) - slow) <= tol);
+            REQUIRE(fast == fast2);
+        }
+    }
+    // cols = 48 is a multiple of 16 (valid Proj) but not of 32: the fast walk
+    // defers to RowDot, so the two are bit-identical there.
+    std::vector<uint8_t> pk, sc;
+    const auto odd = MakeProj(2, 48, 77u, pk, sc);
+    std::vector<float> x48(48, 0.07f);
+    float fast = 0.0f, slow = 0.0f;
+    REQUIRE(lsxcommon::cpu::moe::RowDotFast(odd, x48.data(), 48, 1, &fast));
+    REQUIRE(lsxcommon::cpu::moe::RowDot(odd, x48.data(), 48, 1, &slow));
+    REQUIRE(fast == slow);
+    // Validation contract mirrors RowDot.
+    float out = 0.0f;
+    REQUIRE_FALSE(lsxcommon::cpu::moe::RowDotFast(odd, x48.data(), 48, 5, &out));
+    REQUIRE_FALSE(lsxcommon::cpu::moe::RowDotFast(odd, x48.data(), 48, 0, nullptr));
+}
