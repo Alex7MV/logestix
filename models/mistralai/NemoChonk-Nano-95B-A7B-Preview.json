@@ -39,9 +39,9 @@
           "result": "pass",
           "cycles": 3,
           "top1_token": 34,
-          "text": "I need respond to user \"The capital of France is\". Should complete: Paris.",
-          "logits_hash": "0526cf7895a73ab2",
-          "date": "2026-12-17"
+          "text": "I need respond to user \"The capital of France is\". Should complete Paris. Should consider perhaps simple. I should respond \"Paris.\" Could say \"The capital of France is Paris.\" Should have no extra. Ensure no trick. Respond concise.The capital of France is **Paris**.",
+          "logits_hash": "67606aa9053d8a11",
+          "date": "2026-12-18"
         },
         "fsi": {
           "result": "pass",
@@ -66,7 +66,7 @@
           "date": "2026-12-17"
         }
       },
-      "notes": "Converted 2026-12-17 on RTX 5090 (sm_120): 40 blocks (8 full DSA, 28 latent MoE), 14336 routed experts, 1056 pinned tensors, 276 vision + 2081 MTP tensors stripped; 59.0 GB tree from the 63.3 GB source. SelfCheck Paris x3 bit-exact; FSI/CODE/DET/MCP are 3/3 on template-derived goldens (the 63 GB MXFP4 consolidated source has no local runner); tool round-trip get_weather {\"city\":\"Paris\"}; 14.81 t/s (r3 14.80) at the canonical 2048-token protocol."
+      "notes": "Converted 2026-12-17 on RTX 5090 (sm_120): 40 blocks (8 full DSA, 28 latent MoE), 14336 routed experts, 1056 pinned tensors, 276 vision + 2081 MTP tensors stripped; 59.0 GB tree from the 63.3 GB source. SelfCheck Paris x3 bit-exact; FSI/CODE/DET/MCP are 3/3 on template-derived goldens (the 63 GB MXFP4 consolidated source has no local runner); tool round-trip get_weather {\"city\":\"Paris\"}; 132.70 t/s auto / 116.22 t/s r3 (bit-exact) at the canonical 2048-token protocol after the 2026-12-18 decode-throughput pass (14.81/14.80 at ingestion; direct lsxbenchmark 136.2 auto; logits_hash re-recorded for the vectorised decode numeric class)."
     }
   },
   "lifecycle_tu": [
