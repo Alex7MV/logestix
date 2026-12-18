@@ -62,6 +62,30 @@ TEST_CASE("Mistral 5 Nano loader uploads the dense graph and expert store",
     REQUIRE(pw.expert_meta.down_scales ==
             static_cast<int64_t>(g.routed_latent) * g.moe_inter / 16);
 
+    // Packed BF16 projections: the coalesced decode GEMVs rely on the slices
+    // being contiguous inside one device buffer.
+    {
+        const auto &lw0 = pw.layers[0];
+        REQUIRE(lw0.gdp_wk.data ==
+                lw0.gdp_wq.data + static_cast<int64_t>(g.gdp_qdim()) * g.hidden);
+        REQUIRE(lw0.gdp_wv.data ==
+                lw0.gdp_wk.data + static_cast<int64_t>(g.gdp_kdim()) * g.hidden);
+        REQUIRE(lw0.gdp_wo_gate.data ==
+                lw0.gdp_wv.data + static_cast<int64_t>(g.gdp_vdim()) * g.hidden);
+        REQUIRE(lw0.gdp_w_decay.data ==
+                lw0.gdp_wo_gate.data +
+                    static_cast<int64_t>(g.gdp_odim()) * g.hidden);
+        REQUIRE(lw0.gdp_w_beta.data ==
+                lw0.gdp_w_decay.data +
+                    static_cast<int64_t>(g.gdp_heads) * g.hidden);
+        const auto &lw3 = pw.layers[3];
+        REQUIRE(lw3.routed_down.data ==
+                lw3.router_gate.data +
+                    static_cast<int64_t>(g.num_experts) * g.hidden);
+        REQUIRE(lw3.indexer_weights_proj.data ==
+                lw3.indexer_wk.data +
+                    static_cast<int64_t>(g.index_head_dim) * g.hidden);
+    }
     for (int l = 0; l < g.layers; ++l)
     {
         const auto &lw = pw.layers[static_cast<size_t>(l)];

@@ -434,9 +434,9 @@ __global__ void lsx_nvfp4_gemv_kernel(
 // Body is the plain lsx_nvfp4_gemv_kernel inner loop (KP k-slicing, fixed
 // 2-chain merge), so each expert row is bit-identical to the single call.
 struct LsxExpertBatchPtrs {
-    const uint8_t *packed[8];
-    const uint8_t *scales[8];
-    float gs[8];
+    const uint8_t *packed[16];
+    const uint8_t *scales[16];
+    float gs[16];
 };
 
 // The per-row GEMV body shared by the by-value and device-table expert batches.
@@ -839,7 +839,7 @@ cudaError_t RunLsxNvfp4GemmSeq1GemmVExpertBatch(
     const uint8_t *const *scales, const float *gs, int count, int x_stride,
     __half *y, int K, int N, bool acc)
 {
-    if (!x || !y || !packed || !scales || !gs || count <= 0 || count > 8 ||
+    if (!x || !y || !packed || !scales || !gs || count <= 0 || count > 16 ||
         K <= 0 || N <= 0)
         return cudaErrorInvalidValue;
     // Preserve the numeric class when the streaming GEMV is not usable:
@@ -892,7 +892,7 @@ cudaError_t RunLsxNvfp4GemmSeq1GemmVExpertBatchF32(
     const uint8_t *const *scales, const float *gs, int count, int x_stride,
     float *y, int K, int N, bool acc)
 {
-    if (!x || !y || !packed || !scales || !gs || count <= 0 || count > 8 ||
+    if (!x || !y || !packed || !scales || !gs || count <= 0 || count > 16 ||
         K <= 0 || N <= 0)
         return cudaErrorInvalidValue;
     // A shape below the streaming kernel's K % 32 contract falls back to the

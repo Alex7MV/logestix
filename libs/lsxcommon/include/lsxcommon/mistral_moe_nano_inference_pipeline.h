@@ -63,7 +63,7 @@ struct NanoSession {
     float *d_full_k_f32 = nullptr;
     float *d_full_v_f32 = nullptr;
     float *d_attn_out = nullptr;  // [full_q]
-    float *d_idx_k_f32 = nullptr; // [index_dim]
+    float *d_idx_k_f32 = nullptr; // [index_dim + index_heads]: k, weights
     float *d_idx_qin_f32 = nullptr; // [H]
     float *d_idx_q_f32 = nullptr;   // [index_heads * index_dim]
     float *d_idx_qdeq = nullptr;    // [index_heads * index_dim]
@@ -92,7 +92,7 @@ struct NanoSession {
     // The compute stream waits on copy_done before it reads the slots.
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t copy_done = nullptr;
-    float *d_latent_in_f32 = nullptr; // [latent]
+    cudaEvent_t router_sel_done = nullptr;
     __half *d_latent_f16 = nullptr;   // [latent]
     __half *d_exp_up_f16 = nullptr;   // [top_k * moe_inter]
     float *d_exp_out_f32 = nullptr;   // [top_k * latent]

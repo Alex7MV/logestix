@@ -37,6 +37,15 @@ cudaError_t LaunchNanoWideWrite(float *streams, const float *update,
                                 int n_streams, float max_forget,
                                 cudaStream_t stream);
 
+// Vectorised BF16 GEMV for the Nano decode projections: y[row] = W.row . x
+// with 16-byte (8 bf16) loads per lane, one warp per output row. out_kind:
+// 0 = F32 (float*), 2 = BF16 (__nv_bfloat16*). Requires K % 8 == 0.
+// Tolerance-class: the per-lane accumulation packs 8 elements per load
+// instead of striding by 32; deterministic fixed warp reduction.
+cudaError_t LaunchNanoBf16Gemv(const __nv_bfloat16 *w, const __nv_bfloat16 *x,
+                               int N, int K, void *y, int out_kind,
+                               cudaStream_t stream);
+
 cudaError_t LaunchNanoCastF32ToF16(const float *src, int n, __half *dst,
                                    cudaStream_t stream);
 cudaError_t LaunchNanoCastF32ToBf16(const float *src, int n,

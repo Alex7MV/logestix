@@ -122,12 +122,93 @@ __global__ void EmbedKernel(const __nv_bfloat16 *__restrict__ embed, int token,
     }
 }
 
-// One block of 512 threads per read row. The mixed row is cached in shared
-// memory so the three streams are read once, the sum-of-squares reduction is a
-// warp shuffle + one barrier (was an 8-barrier block tree), and the cast to the
-// consumer's 16-bit input form is fused. The previous 256-thread version read
-// the streams twice and cost 10.3 us per call (101 calls/token = 1.04 ms/token).
+// Wide residual read: mix = sum_s sigmoid(read_logit[s]) * stream[s], RMSNorm
+// with `weight`, optional 16-bit cast. The 2026-12-18 vectorised path loads
+// 16 bytes per lane from each stream, caches the mixed row as float4 in shared
+// memory, and writes 4 outputs at a time; the scalar kernel stays as the
+// fallback for unaligned inputs or H % 4 != 0. Single block: the 36 KB input
+// is L2-hot right after the preceding WideWrite on the same stream.
 constexpr int kNanoWideReadThreads = 512;
+
+__global__ void WideReadNormVecKernel(const float *__restrict__ streams,
+                                      const float *__restrict__ read_logit,
+                                      const __nv_bfloat16 *__restrict__ weight,
+                                      int H, int nstreams, float eps,
+                                      void *out, int out_kind)
+{
+    extern __shared__ float sm[];
+    float4 *mixv = reinterpret_cast<float4 *>(sm);  // [H/4]
+    float *red = sm + ((H + 3) & ~3);               // [kMaxWarps]
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nb = static_cast<int>(blockDim.x);
+    float factor[8];
+    for (int s = 0; s < nstreams && s < 8; ++s)
+        factor[s] = SigmoidF32(read_logit[s]);
+    const int nvec = H >> 2;
+    float sum = 0.0f;
+    for (int v = tid; v < nvec; v += nb)
+    {
+        float4 mix = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int s = 0; s < nstreams; ++s)
+        {
+            const float4 q = reinterpret_cast<const float4 *>(
+                streams + static_cast<int64_t>(s) * H)[v];
+            const float f = factor[s];
+            mix.x += f * q.x;
+            mix.y += f * q.y;
+            mix.z += f * q.z;
+            mix.w += f * q.w;
+        }
+        mixv[v] = mix;
+        sum += mix.x * mix.x;
+        sum += mix.y * mix.y;
+        sum += mix.z * mix.z;
+        sum += mix.w * mix.w;
+    }
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    if (lane == 0) red[warp] = sum;
+    __syncthreads();
+    const int nwarps = nb >> 5;
+    float total = 0.0f;
+    for (int w = 0; w < nwarps; ++w) total += red[w];
+    const float rstd = rsqrtf(total / static_cast<float>(H) + eps);
+    const uint2 *wv = reinterpret_cast<const uint2 *>(weight);
+    for (int v = tid; v < nvec; v += nb)
+    {
+        const float4 mix = mixv[v];
+        const uint2 wq = wv[v];
+        const float2 wl =
+            __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&wq.x));
+        const float2 wh =
+            __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&wq.y));
+        const float o0 = mix.x * rstd * wl.x;
+        const float o1 = mix.y * rstd * wl.y;
+        const float o2 = mix.z * rstd * wh.x;
+        const float o3 = mix.w * rstd * wh.y;
+        if (out_kind == 0)
+        {
+            reinterpret_cast<float4 *>(out)[v] = make_float4(o0, o1, o2, o3);
+        }
+        else if (out_kind == 1)
+        {
+            __half2 *hp = reinterpret_cast<__half2 *>(out);
+            hp[2 * v] = __floats2half2_rn(o0, o1);
+            hp[2 * v + 1] = __floats2half2_rn(o2, o3);
+        }
+        else
+        {
+            uint32_t *bp = reinterpret_cast<uint32_t *>(out);
+            const __nv_bfloat162 lo = __floats2bfloat162_rn(o0, o1);
+            const __nv_bfloat162 hi = __floats2bfloat162_rn(o2, o3);
+            bp[2 * v] = *reinterpret_cast<const uint32_t *>(&lo);
+            bp[2 * v + 1] = *reinterpret_cast<const uint32_t *>(&hi);
+        }
+    }
+}
 
 __global__ void WideReadNormKernel(const float *__restrict__ streams,
                                    const float *__restrict__ read_logit,
@@ -198,6 +279,52 @@ __global__ void WideWriteKernel(float *__restrict__ streams,
     }
 }
 
+// One warp per output row, 8 warps per block; each lane loads 16 bytes (8 bf16)
+// from W and x per step so K=3072 takes 12 loads per lane instead of 96 scalar
+// ones. The per-lane accumulation order changes (tolerance class): fixed,
+// deterministic, same warp reduction tree as the neutral GEMV.
+__global__ void Bf16GemvKernel(const __nv_bfloat16 *__restrict__ w,
+                               const __nv_bfloat16 *__restrict__ x, int N,
+                               int K, void *__restrict__ y, int out_kind)
+{
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = warp;
+    if (row >= N) return;
+    const uint4 *wrow =
+        reinterpret_cast<const uint4 *>(w + static_cast<int64_t>(row) * K);
+    const uint4 *xv = reinterpret_cast<const uint4 *>(x);
+    const int chunks = K >> 3;
+    float acc = 0.0f;
+    for (int c = lane; c < chunks; c += 32)
+    {
+        const uint4 wq = wrow[c];
+        const uint4 xq = xv[c];
+        const uint32_t w0[4] = {wq.x, wq.y, wq.z, wq.w};
+        const uint32_t x0[4] = {xq.x, xq.y, xq.z, xq.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            const float wa = __uint_as_float(w0[j] << 16);
+            const float wb = __uint_as_float(w0[j] & 0xFFFF0000u);
+            const float xa = __uint_as_float(x0[j] << 16);
+            const float xb = __uint_as_float(x0[j] & 0xFFFF0000u);
+            acc += wa * xa;
+            acc += wb * xb;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0)
+    {
+        if (out_kind == 0)
+            static_cast<float *>(y)[row] = acc;
+        else
+            static_cast<__nv_bfloat16 *>(y)[row] = __float2bfloat16_rn(acc);
+    }
+}
+
 __global__ void CastF32ToF16Kernel(const float *__restrict__ src, int n,
                                    __half *__restrict__ dst)
 {
@@ -216,38 +343,44 @@ __global__ void CastF32ToBf16Kernel(const float *__restrict__ src, int n,
 
 // ── router ──────────────────────────────────────────────────────────────────
 
-// Router stage 2: top-k selection over the E keys, one block. Selection rule
-// is exactly the serial one of the old kernel: highest key wins, ties prefer
-// the lower expert id, a key equal to the -FLT_MAX sentinel is never chosen
-// (strict > in the ascending scan). The block reduction combines candidates
-// under the same total order, so the result is identical.
+// Router top-k selection over the E keys, one block of 256 threads (8 warps).
+// Rule is exactly the serial one of the original kernel: highest key wins,
+// ties prefer the lower expert id, a key equal to the -FLT_MAX sentinel is
+// never chosen (strict > in the ascending scan). Each thread scans its
+// strided experts, the warp combines with the same total order via xor
+// shuffles, and one shared-memory step merges the 8 warps per k. Two barriers
+// per k instead of an 8-barrier block tree per k (the block tree cost 11 us
+// per launch = 0.30 ms/token); a selected expert is overwritten with the
+// -FLT_MAX sentinel instead of scanning the k chosen ids per candidate.
 __global__ void RouterSelectKernel(const float *__restrict__ logits,
                                    const float *__restrict__ bias, int E, int K,
                                    float routed_scale,
                                    int32_t *__restrict__ out_ids,
                                    float *__restrict__ out_coeff)
 {
-    extern __shared__ float smf[];
-    float *sk = smf;                       // [E] keys (mutable: taken = -inf)
+    extern __shared__ float sm[];
+    float *sk = sm;                        // [E] keys
     float *ss = sk + E;                    // [E] sigmoid scores
-    float *rk = ss + E;                    // [blockDim] reduction keys
-    int *ri = reinterpret_cast<int *>(rk + blockDim.x);  // [blockDim]
+    float *wred = ss + E;                  // [8] warp best keys
+    int *wrid = reinterpret_cast<int *>(wred + 8);  // [8] warp best ids
+    int *sel = wrid + 8;                   // [16] chosen ids
+    float *chosen = reinterpret_cast<float *>(sel + 16);  // [16] chosen scores
     const int tid = static_cast<int>(threadIdx.x);
-    const int nt = static_cast<int>(blockDim.x);
-    for (int e = tid; e < E; e += nt)
+    const int nb = static_cast<int>(blockDim.x);
+    for (int e = tid; e < E; e += nb)
     {
         const float sc = SigmoidF32(logits[e]);
         ss[e] = sc;
         sk[e] = sc + bias[e];
     }
     __syncthreads();
-
-    float chosen_sc[16];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     for (int k = 0; k < K; ++k)
     {
         float bk = -FLT_MAX;
         int bi = E;
-        for (int e = tid; e < E; e += nt)
+        for (int e = tid; e < E; e += nb)
         {
             const float v = sk[e];
             if (v > bk)
@@ -256,47 +389,54 @@ __global__ void RouterSelectKernel(const float *__restrict__ logits,
                 bi = e;
             }
         }
-        rk[tid] = bk;
-        ri[tid] = bi;
-        __syncthreads();
-        for (int s = nt / 2; s > 0; s >>= 1)
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
         {
-            if (tid < s)
+            const float k2 = __shfl_xor_sync(0xFFFFFFFFu, bk, off);
+            const int i2 = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (k2 > bk || (k2 == bk && i2 < bi))
             {
-                const float k1 = rk[tid], k2 = rk[tid + s];
-                const int i1 = ri[tid], i2 = ri[tid + s];
-                if (k2 > k1 || (k2 == k1 && i2 < i1))
-                {
-                    rk[tid] = k2;
-                    ri[tid] = i2;
-                }
+                bk = k2;
+                bi = i2;
             }
-            __syncthreads();
         }
+        if (lane == 0)
+        {
+            wred[warp] = bk;
+            wrid[warp] = bi;
+        }
+        __syncthreads();
         if (tid == 0)
         {
-            const int best = ri[0];
-            if (best >= 0 && best < E)
+            float gk = wred[0];
+            int gi = wrid[0];
+            for (int w = 1; w < 8; ++w)
             {
-                out_ids[k] = best;
-                chosen_sc[k] = ss[best];
-                sk[best] = -FLT_MAX;  // mark taken: sentinel, never chosen again
+                const float k2 = wred[w];
+                const int i2 = wrid[w];
+                if (k2 > gk || (k2 == gk && i2 < gi))
+                {
+                    gk = k2;
+                    gi = i2;
+                }
             }
-            else
-            {
-                out_ids[k] = -1;
-                chosen_sc[k] = 0.0f;
-            }
+            sel[k] = gi;
+            const bool valid = gi >= 0 && gi < E;
+            out_ids[k] = valid ? gi : -1;
+            chosen[k] = valid ? ss[gi] : 0.0f;
+            // Mark taken with the initial -FLT_MAX sentinel: the strict `>`
+            // scan never selects it again, exactly like the original kernel.
+            if (valid) sk[gi] = -FLT_MAX;
         }
         __syncthreads();
     }
     if (tid == 0)
     {
         float chosen_sum = 0.0f;
-        for (int k = 0; k < K; ++k) chosen_sum += chosen_sc[k];
+        for (int k = 0; k < K; ++k) chosen_sum += chosen[k];
         const float inv = chosen_sum > 0.0f ? 1.0f / chosen_sum : 0.0f;
         for (int k = 0; k < K; ++k)
-            out_coeff[k] = chosen_sc[k] * inv * routed_scale;
+            out_coeff[k] = chosen[k] * inv * routed_scale;
     }
 }
 
@@ -950,9 +1090,18 @@ cudaError_t LaunchNanoWideReadNorm(const float *streams,
         H > 16384 || n_streams <= 0 || n_streams > 8 || out_dtype < 0 ||
         out_dtype > 2)
         return cudaErrorInvalidValue;
-    const size_t smem = (static_cast<size_t>(H) + 64) * sizeof(float);
-    WideReadNormKernel<<<1, kNanoWideReadThreads, smem, stream>>>(
-        streams, read_logit, weight, H, n_streams, eps, out, out_dtype);
+    const bool vec = (H & 3) == 0 &&
+                     (reinterpret_cast<uintptr_t>(streams) & 15u) == 0 &&
+                     (reinterpret_cast<uintptr_t>(weight) & 7u) == 0 &&
+                     (reinterpret_cast<uintptr_t>(out) &
+                      (out_dtype == 0 ? 15u : 7u)) == 0;
+    const size_t smem = (static_cast<size_t>((H + 3) & ~3) + 64) * sizeof(float);
+    if (vec)
+        WideReadNormVecKernel<<<1, kNanoWideReadThreads, smem, stream>>>(
+            streams, read_logit, weight, H, n_streams, eps, out, out_dtype);
+    else
+        WideReadNormKernel<<<1, kNanoWideReadThreads, smem, stream>>>(
+            streams, read_logit, weight, H, n_streams, eps, out, out_dtype);
     return cudaGetLastError();
 }
 
@@ -969,6 +1118,19 @@ cudaError_t LaunchNanoWideWrite(float *streams, const float *update,
     WideWriteKernel<<<Grid(total), kBlock, 0, stream>>>(
         streams, update, write_logit, retention_logit, H, nstreams,
         max_forget);
+    return cudaGetLastError();
+}
+
+cudaError_t LaunchNanoBf16Gemv(const __nv_bfloat16 *w, const __nv_bfloat16 *x,
+                               int N, int K, void *y, int out_kind,
+                               cudaStream_t stream)
+{
+    if (!w || !x || !y || N <= 0 || K <= 0 || (K & 7) != 0 ||
+        (out_kind != 0 && out_kind != 2))
+        return cudaErrorInvalidValue;
+    const int warps = 8;
+    const int grid = (N + warps - 1) / warps;
+    Bf16GemvKernel<<<grid, 256, 0, stream>>>(w, x, N, K, y, out_kind);
     return cudaGetLastError();
 }
 
@@ -998,9 +1160,9 @@ cudaError_t LaunchNanoRouterSelect(const float *logits, const float *bias,
     if (!logits || !bias || !out_ids || !out_coeff || E <= 0 || E > 4096 ||
         K <= 0 || K > 16)
         return cudaErrorInvalidValue;
-    constexpr int kSelThreads = 128;
-    const size_t smem = (static_cast<size_t>(2) * E + 2 * kSelThreads) *
-                        sizeof(float);
+    constexpr int kSelThreads = 256;
+    const size_t smem =
+        (static_cast<size_t>(2) * E + 8 + 8 + 16 + 16) * sizeof(float);
     RouterSelectKernel<<<1, kSelThreads, smem, stream>>>(
         logits, bias, E, K, routed_scale, out_ids, out_coeff);
     return cudaGetLastError();

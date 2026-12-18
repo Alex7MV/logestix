@@ -86,7 +86,6 @@ void NanoSession::Free()
     drop(&d_idx_qin_f32);
     drop(&d_idx_q_f32);
     drop(&d_idx_qdeq);
-    drop(&d_idx_weights);
     drop(&d_idx_wscaled);
     drop(&d_idx_scores);
     drop(&d_mqa_logits);
@@ -97,7 +96,6 @@ void NanoSession::Free()
     drop(&d_router_ids);
     drop(&d_router_coeff);
     drop(&d_router_scratch);
-    drop(&d_latent_in_f32);
     drop(&d_latent_f16);
     drop(&d_exp_up_f16);
     drop(&d_exp_out_f32);
@@ -109,6 +107,8 @@ void NanoSession::Free()
     router_done = nullptr;
     if (copy_done) cudaEventDestroy(copy_done);
     copy_done = nullptr;
+    if (router_sel_done) cudaEventDestroy(router_sel_done);
+    router_sel_done = nullptr;
     if (copy_stream) cudaStreamDestroy(copy_stream);
     copy_stream = nullptr;
     drop(&d_exp_down_f16);
@@ -176,7 +176,9 @@ cudaError_t AllocateNanoSession(const NanoPinnedWeights &pw, int capacity,
     e = alloc(&s.d_mlp_h_f16, static_cast<size_t>(max_h));
     e = alloc(&s.d_f16, static_cast<size_t>(std::max(H, full_q)));
     e = alloc(&s.d_f16_v, static_cast<size_t>(std::max(full_kv, 1)));
-    e = alloc(&s.d_conv_raw_bf16, static_cast<size_t>(conv_dim));
+    e = alloc(&s.d_conv_raw_bf16,
+              static_cast<size_t>(conv_dim + odim + t.gdp_heads +
+                                  t.gdp_heads * t.gdp_householder));
     e = alloc(&s.d_conv_out_bf16, static_cast<size_t>(conv_dim));
     e = alloc(&s.d_gdp_decay_bf16, static_cast<size_t>(t.gdp_heads));
     e = alloc(&s.d_gdp_beta_bf16,
@@ -198,11 +200,12 @@ cudaError_t AllocateNanoSession(const NanoPinnedWeights &pw, int capacity,
     e = alloc(&s.d_full_k_f32, static_cast<size_t>(full_kv));
     e = alloc(&s.d_full_v_f32, static_cast<size_t>(full_kv));
     e = alloc(&s.d_attn_out, static_cast<size_t>(full_q));
-    e = alloc(&s.d_idx_k_f32, static_cast<size_t>(t.index_head_dim));
+    e = alloc(&s.d_idx_k_f32,
+              static_cast<size_t>(t.index_head_dim + t.index_heads));
+    s.d_idx_weights = s.d_idx_k_f32 + t.index_head_dim;
     e = alloc(&s.d_idx_qin_f32, static_cast<size_t>(H));
     e = alloc(&s.d_idx_q_f32, static_cast<size_t>(idx_q));
     e = alloc(&s.d_idx_qdeq, static_cast<size_t>(idx_q));
-    e = alloc(&s.d_idx_weights, static_cast<size_t>(t.index_heads));
     e = alloc(&s.d_idx_wscaled, static_cast<size_t>(t.index_heads));
     e = alloc(&s.d_idx_scores, static_cast<size_t>(capacity));
     e = alloc(&s.d_mqa_logits,
@@ -220,8 +223,9 @@ cudaError_t AllocateNanoSession(const NanoPinnedWeights &pw, int capacity,
                                       t.index_head_dim);
     e = alloc(&s.d_router_ids, static_cast<size_t>(t.top_k));
     e = alloc(&s.d_router_coeff, static_cast<size_t>(t.top_k));
-    e = alloc(&s.d_router_scratch, static_cast<size_t>(2) * t.num_experts);
-    e = alloc(&s.d_latent_in_f32, static_cast<size_t>(t.routed_latent));
+    e = alloc(&s.d_router_scratch,
+              static_cast<size_t>(std::max(2 * t.num_experts,
+                                           t.num_experts + t.routed_latent)));
     e = alloc(&s.d_latent_f16, static_cast<size_t>(t.routed_latent));
     e = alloc(&s.d_exp_up_f16,
               static_cast<size_t>(std::max(t.top_k, 1)) *
@@ -250,6 +254,8 @@ cudaError_t AllocateNanoSession(const NanoPinnedWeights &pw, int capacity,
         cudaEventCreateWithFlags(&s.router_done, cudaEventDisableTiming) !=
             cudaSuccess ||
         cudaEventCreateWithFlags(&s.copy_done, cudaEventDisableTiming) !=
+            cudaSuccess ||
+        cudaEventCreateWithFlags(&s.router_sel_done, cudaEventDisableTiming) !=
             cudaSuccess ||
         cudaStreamCreateWithFlags(&s.copy_stream, cudaStreamNonBlocking) !=
             cudaSuccess)
@@ -350,99 +356,62 @@ cudaError_t MistralNanoDecodeStep(NanoPinnedWeights &pw, NanoSession &s,
                          lw.shortcut_norm, H, t.residual_streams, eps,
                          s.d_shortcut_bf16, 2, stream),
                      "shortcut read norm");
-            NANO_TRY(gemv::RunLxGemmVec(
-                         stream, lw.router_gate.data, s.d_shortcut_bf16, 1, E,
-                         H, LxDtype::kBF16, LxDtype::kBF16, 1.0f,
-                         s.d_router_scratch, LxDtype::kF32, 0.0f),
-                     "router gate gemv");
+            NANO_TRY(LaunchNanoBf16Gemv(
+                         lw.router_gate.data, s.d_shortcut_bf16,
+                         E + t.routed_latent, H, s.d_router_scratch, 0,
+                         stream),
+                     "router gate + down gemv");
             NANO_TRY(LaunchNanoRouterSelect(
                          s.d_router_scratch, lw.router_biases, E, K,
                          static_cast<float>(t.routed_scale), s.d_router_ids,
                          s.d_router_coeff, stream),
                      "router select");
-            // Copy the selection to pinned host memory and mark it ready with
-            // an event right here, BEFORE the attention block is enqueued:
-            // the host then waits only for the router while the attention
-            // kernels keep the GPU busy (the old in-loop stream sync + pageable
-            // D2H blocked until the whole layer drained: 20 s of a 37 s trace).
-            NANO_TRY(cudaMemcpyAsync(s.h_router_ids, s.d_router_ids,
-                                     static_cast<size_t>(K) *
-                                         sizeof(int32_t),
-                                     cudaMemcpyDeviceToHost, stream),
-                     "router ids copy");
-            NANO_TRY(cudaMemcpyAsync(s.h_router_coeff, s.d_router_coeff,
-                                     static_cast<size_t>(K) * sizeof(float),
-                                     cudaMemcpyDeviceToHost, stream),
-                     "router coeff copy");
-            NANO_TRY(cudaEventRecord(s.router_done, stream), "router event");
-            NANO_TRY(gemv::RunLxGemmVec(
-                         stream, lw.routed_down.data, s.d_shortcut_bf16, 1,
-                         t.routed_latent, H, LxDtype::kBF16, LxDtype::kBF16,
-                         1.0f, s.d_latent_in_f32, LxDtype::kF32, 0.0f),
-                     "routed down proj");
-            NANO_TRY(LaunchNanoCastF32ToF16(s.d_latent_in_f32, t.routed_latent,
-                                            s.d_latent_f16, stream),
+            // Mark the selection done on the compute stream; the D2H copies to
+            // pinned host memory run on the side stream so no copy activity
+            // sits between the router and the attention kernels in the compute
+            // stream (the old in-loop pageable D2H + stream sync blocked the
+            // host until the whole layer drained: 20 s of a 37 s trace).
+            NANO_TRY(cudaEventRecord(s.router_sel_done, stream),
+                     "router select event");
+            NANO_TRY(LaunchNanoCastF32ToF16(s.d_router_scratch + E,
+                                            t.routed_latent, s.d_latent_f16,
+                                            stream),
                      "latent cast");
         }
 
         // ── attention mixer ──────────────────────────────────────────────
         if (!full)
         {
+            // One packed GEMV over [wq|wk|wv|wo_gate|w_decay|w_beta].
+            const int gdp_rows = qdim + kdim + vdim + odim + t.gdp_heads +
+                                 t.gdp_heads * t.gdp_householder;
+            NANO_TRY(LaunchNanoBf16Gemv(lw.gdp_wq.data, s.d_bf16, gdp_rows, H,
+                                        s.d_conv_raw_bf16, 2, stream),
+                     "gdp qkv gate gemv");
             __nv_bfloat16 *qraw = s.d_conv_raw_bf16;
             __nv_bfloat16 *kraw = qraw + qdim;
             __nv_bfloat16 *vraw = kraw + kdim;
-            NANO_TRY(gemv::RunLxGemmVec(
-                         stream, lw.gdp_wq.data, s.d_bf16, 1, qdim, H,
-                         LxDtype::kBF16, LxDtype::kBF16, 1.0f, qraw,
-                         LxDtype::kBF16, 0.0f),
-                     "gdp wq");
-            NANO_TRY(gemv::RunLxGemmVec(
-                         stream, lw.gdp_wk.data, s.d_bf16, 1, kdim, H,
-                         LxDtype::kBF16, LxDtype::kBF16, 1.0f, kraw,
-                         LxDtype::kBF16, 0.0f),
-                     "gdp wk");
-            NANO_TRY(gemv::RunLxGemmVec(
-                         stream, lw.gdp_wv.data, s.d_bf16, 1, vdim, H,
-                         LxDtype::kBF16, LxDtype::kBF16, 1.0f, vraw,
-                         LxDtype::kBF16, 0.0f),
-                     "gdp wv");
-            NANO_TRY(gemv::RunLxGemmVec(
-                         stream, lw.gdp_wo_gate.data, s.d_bf16, 1, odim, H,
-                         LxDtype::kBF16, LxDtype::kBF16, 1.0f,
-                         s.d_gdp_gate_bf16, LxDtype::kBF16, 0.0f),
-                     "gdp wo_gate");
-            NANO_TRY(gemv::RunLxGemmVec(
-                         stream, lw.gdp_w_decay.data, s.d_bf16, 1,
-                         t.gdp_heads, H, LxDtype::kBF16, LxDtype::kBF16, 1.0f,
-                         s.d_gdp_decay_bf16, LxDtype::kBF16, 0.0f),
-                     "gdp w_decay");
-            NANO_TRY(gemv::RunLxGemmVec(
-                         stream, lw.gdp_w_beta.data, s.d_bf16, 1,
-                         t.gdp_heads * t.gdp_householder, H, LxDtype::kBF16,
-                         LxDtype::kBF16, 1.0f, s.d_gdp_beta_bf16,
-                         LxDtype::kBF16, 0.0f),
-                     "gdp w_beta");
+            __nv_bfloat16 *gatep = vraw + vdim;
+            __nv_bfloat16 *decayp = gatep + odim;
+            __nv_bfloat16 *betap = decayp + t.gdp_heads;
             NANO_TRY(LaunchNanoGdpConvUpdate(
                          qraw, kraw, vraw, lw.gdp_q_conv.data,
                          lw.gdp_k_conv.data, lw.gdp_v_conv.data, qdim, kdim,
                          vdim, conv_state_layer, s.d_conv_out_bf16, stream),
                      "gdp conv");
             NANO_TRY(LaunchNanoGdpRecurrence(
-                         s.d_conv_out_bf16, s.d_gdp_decay_bf16,
-                         s.d_gdp_beta_bf16, lw.gdp_a_log, lw.gdp_dt_bias,
-                         t.gdp_heads, t.gdp_k_head, t.gdp_v_head,
-                         t.gdp_householder, 1e-6f, 1.0f / sqrtf(static_cast<float>(t.gdp_k_head)),
+                         s.d_conv_out_bf16, decayp, betap, lw.gdp_a_log,
+                         lw.gdp_dt_bias, t.gdp_heads, t.gdp_k_head,
+                         t.gdp_v_head, t.gdp_householder, 1e-6f,
+                         1.0f / sqrtf(static_cast<float>(t.gdp_k_head)),
                          gdp_state_layer, s.d_gdp_o_bf16, stream),
                      "gdp recurrence");
-            NANO_TRY(LaunchNanoGdpONorm(s.d_gdp_o_bf16, s.d_gdp_gate_bf16,
-                                        lw.gdp_o_norm, t.gdp_heads,
-                                        t.gdp_v_head, eps, s.d_gdp_onorm_bf16,
-                                        stream),
+            NANO_TRY(LaunchNanoGdpONorm(s.d_gdp_o_bf16, gatep, lw.gdp_o_norm,
+                                        t.gdp_heads, t.gdp_v_head, eps,
+                                        s.d_gdp_onorm_bf16, stream),
                      "gdp o_norm");
-            NANO_TRY(gemv::RunLxGemmVec(
-                         stream, lw.gdp_wo.data, s.d_gdp_onorm_bf16, 1, H,
-                         odim, LxDtype::kBF16, LxDtype::kBF16, 1.0f,
-                         s.d_update, LxDtype::kF32, 0.0f),
+            NANO_TRY(LaunchNanoBf16Gemv(lw.gdp_wo.data, s.d_gdp_onorm_bf16, H,
+                                        odim, s.d_update, 0, stream),
                      "gdp wo");
         }
         else
@@ -469,16 +438,11 @@ cudaError_t MistralNanoDecodeStep(NanoPinnedWeights &pw, NanoSession &s,
             // the top-k window.
             NANO_TRY(LaunchNanoCastF32ToBf16(s.d_norm, H, s.d_bf16, stream),
                      "indexer input cast");
-            NANO_TRY(gemv::RunLxGemmVec(
-                         stream, lw.indexer_wk.data, s.d_bf16, 1, idx_dim, H,
-                         LxDtype::kBF16, LxDtype::kBF16, 1.0f,
-                         s.d_idx_k_f32, LxDtype::kF32, 0.0f),
-                     "indexer wk");
-            NANO_TRY(gemv::RunLxGemmVec(
-                         stream, lw.indexer_weights_proj.data, s.d_bf16, 1,
-                         t.index_heads, H, LxDtype::kBF16, LxDtype::kBF16,
-                         1.0f, s.d_idx_weights, LxDtype::kF32, 0.0f),
-                     "indexer weights_proj");
+            NANO_TRY(LaunchNanoBf16Gemv(
+                         lw.indexer_wk.data, s.d_bf16,
+                         idx_dim + t.index_heads, H, s.d_idx_k_f32, 0,
+                         stream),
+                     "indexer wk + weights gemv");
             NANO_TRY(LaunchNanoIndexerKWrite(
                          s.d_idx_k_f32, lw.indexer_k_norm_w,
                          lw.indexer_k_norm_b, idx_dim, 1e-6f, 1e-10f,
@@ -630,10 +594,25 @@ cudaError_t MistralNanoDecodeStep(NanoPinnedWeights &pw, NanoSession &s,
 
                 // Routed experts: stage each selected expert into the device
                 // slot cache, then run up -> clamped relu2 -> down as batched
-                // GEMVs (8 experts per launch, kernel parity with the single
-                // call) and one coefficient-weighted sum. The old loop issued
-                // five launches per expert (50 per layer, 1400 per token) and
-                // blocked the host on a pageable D2H + stream sync.
+                // GEMVs (up to 16 experts per launch, kernel parity with the
+                // single call) and one coefficient-weighted sum. The old loop
+                // issued five launches per expert (50 per layer, 1400 per
+                // token) and blocked the host on a pageable D2H + stream sync.
+                NANO_TRY(cudaStreamWaitEvent(s.copy_stream, s.router_sel_done,
+                                             0),
+                         "router select wait");
+                NANO_TRY(cudaMemcpyAsync(s.h_router_ids, s.d_router_ids,
+                                         static_cast<size_t>(K) *
+                                             sizeof(int32_t),
+                                         cudaMemcpyDeviceToHost, s.copy_stream),
+                         "router ids copy");
+                NANO_TRY(cudaMemcpyAsync(s.h_router_coeff, s.d_router_coeff,
+                                         static_cast<size_t>(K) *
+                                             sizeof(float),
+                                         cudaMemcpyDeviceToHost, s.copy_stream),
+                         "router coeff copy");
+                NANO_TRY(cudaEventRecord(s.router_done, s.copy_stream),
+                         "router event");
                 NANO_TRY(cudaEventSynchronize(s.router_done), "router wait");
                 const int32_t *h_ids = s.h_router_ids;
                 const float *h_coeff = s.h_router_coeff;
@@ -697,9 +676,9 @@ cudaError_t MistralNanoDecodeStep(NanoPinnedWeights &pw, NanoSession &s,
                 }
                 if (m > 0)
                 {
-                    for (int off = 0; off < m; off += 8)
+                    for (int off = 0; off < m; off += 16)
                     {
-                        const int cnt = std::min(8, m - off);
+                        const int cnt = std::min(16, m - off);
                         NANO_TRY(lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatch(
                                      stream, s.d_latent_f16, up_p + off,
                                      up_s + off, gs_up + off, cnt, 0,
@@ -714,9 +693,9 @@ cudaError_t MistralNanoDecodeStep(NanoPinnedWeights &pw, NanoSession &s,
                                  static_cast<int64_t>(m) * t.moe_inter,
                                  clamp_scale, stream),
                              "expert relu2");
-                    for (int off = 0; off < m; off += 8)
+                    for (int off = 0; off < m; off += 16)
                     {
-                        const int cnt = std::min(8, m - off);
+                        const int cnt = std::min(16, m - off);
                         NANO_TRY(
                             lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExpertBatchF32(
                                 stream,
@@ -762,11 +741,9 @@ cudaError_t MistralNanoDecodeStep(NanoPinnedWeights &pw, NanoSession &s,
                                                  t.routed_latent,
                                                  s.d_routed_norm_bf16, stream),
                          "routed norm cast");
-                NANO_TRY(gemv::RunLxGemmVec(
-                             stream, lw.routed_up.data, s.d_routed_norm_bf16,
-                             1, H, t.routed_latent, LxDtype::kBF16,
-                             LxDtype::kBF16, 1.0f, s.d_aux_f32, LxDtype::kF32,
-                             0.0f),
+                NANO_TRY(LaunchNanoBf16Gemv(
+                             lw.routed_up.data, s.d_routed_norm_bf16, H,
+                             t.routed_latent, s.d_aux_f32, 0, stream),
                          "routed up proj");
                 NANO_TRY(LaunchNanoAccumScaledF32(s.d_update, s.d_aux_f32,
                                                   1.0f, H, stream),
@@ -787,9 +764,8 @@ cudaError_t MistralNanoDecodeStep(NanoPinnedWeights &pw, NanoSession &s,
                                     pw.final_norm, H, t.residual_streams,
                                     eps, s.d_bf16, 2, stream),
              "final read norm");
-    NANO_TRY(gemv::RunLxGemmVec(stream, pw.head.data, s.d_bf16, 1, t.vocab, H,
-                                LxDtype::kBF16, LxDtype::kBF16, 1.0f,
-                                s.d_logits, LxDtype::kF32, 0.0f),
+    NANO_TRY(LaunchNanoBf16Gemv(pw.head.data, s.d_bf16, t.vocab, H,
+                                s.d_logits, 0, stream),
              "lm head");
     return cudaSuccess;
 }
