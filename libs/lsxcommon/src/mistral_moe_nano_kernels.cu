@@ -122,33 +122,56 @@ __global__ void EmbedKernel(const __nv_bfloat16 *__restrict__ embed, int token,
     }
 }
 
+// One block of 512 threads per read row. The mixed row is cached in shared
+// memory so the three streams are read once, the sum-of-squares reduction is a
+// warp shuffle + one barrier (was an 8-barrier block tree), and the cast to the
+// consumer's 16-bit input form is fused. The previous 256-thread version read
+// the streams twice and cost 10.3 us per call (101 calls/token = 1.04 ms/token).
+constexpr int kNanoWideReadThreads = 512;
+
 __global__ void WideReadNormKernel(const float *__restrict__ streams,
                                    const float *__restrict__ read_logit,
                                    const __nv_bfloat16 *__restrict__ weight,
-                                   int H, int nstreams, float eps,
-                                   float *__restrict__ out)
+                                   int H, int nstreams, float eps, void *out,
+                                   int out_kind)
 {
-    __shared__ float red[kBlock];
-    const int tid = threadIdx.x;
+    extern __shared__ float sm[];
+    float *mixs = sm;      // [H]
+    float *red = sm + H;   // [kMaxWarps]
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nb = static_cast<int>(blockDim.x);
     float factor[8];
     for (int s = 0; s < nstreams && s < 8; ++s)
         factor[s] = SigmoidF32(read_logit[s]);
     float sum = 0.0f;
-    for (int i = tid; i < H; i += blockDim.x)
+    for (int i = tid; i < H; i += nb)
     {
         float mix = 0.0f;
         for (int s = 0; s < nstreams; ++s)
             mix += factor[s] * streams[static_cast<int64_t>(s) * H + i];
+        mixs[i] = mix;
         sum += mix * mix;
     }
-    const float total = BlockSum(red, sum, blockDim.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    if (lane == 0) red[warp] = sum;
+    __syncthreads();
+    const int nwarps = nb >> 5;
+    float total = 0.0f;
+    for (int w = 0; w < nwarps; ++w) total += red[w];
     const float rstd = rsqrtf(total / static_cast<float>(H) + eps);
-    for (int i = tid; i < H; i += blockDim.x)
+    for (int i = tid; i < H; i += nb)
     {
-        float mix = 0.0f;
-        for (int s = 0; s < nstreams; ++s)
-            mix += factor[s] * streams[static_cast<int64_t>(s) * H + i];
-        out[i] = mix * rstd * __bfloat162float(weight[i]);
+        const float v = mixs[i] * rstd * __bfloat162float(weight[i]);
+        if (out_kind == 0)
+            static_cast<float *>(out)[i] = v;
+        else if (out_kind == 1)
+            static_cast<__half *>(out)[i] = __float2half_rn(v);
+        else
+            static_cast<__nv_bfloat16 *>(out)[i] = __float2bfloat16_rn(v);
     }
 }
 
@@ -301,6 +324,20 @@ __global__ void AccumScaledF32Kernel(float *__restrict__ dst,
         dst[i] += coeff * src[i];
 }
 
+__global__ void WeightedSumF32Kernel(float *__restrict__ out,
+                                     const float *__restrict__ rows,
+                                     const float *__restrict__ coeff, int count,
+                                     int n)
+{
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x)
+    {
+        float acc = 0.0f;
+        for (int k = 0; k < count; ++k) acc += coeff[k] * rows[k * n + i];
+        out[i] = acc;
+    }
+}
+
 __global__ void RmsNormF32Kernel(const float *__restrict__ x,
                                  const __nv_bfloat16 *__restrict__ w, int n,
                                  float eps, float *__restrict__ out)
@@ -370,6 +407,29 @@ __global__ void GdpConvUpdateKernel(const __nv_bfloat16 *__restrict__ qraw,
     }
 }
 
+// Register-tiled Gated DeltaProduct recurrence. One block of 256 threads per
+// head: 64 value lanes x 4 dim chunks (32 dims each). Every thread keeps its
+// 32 state floats in registers for the whole token and streams the state row
+// to/from global memory once per call; the 4 chunk threads of a value lane
+// combine their partial dots with two warp shuffles. The previous version
+// kept the state row in GLOBAL memory and one thread per value lane walked
+// all 128 dims for decay, dot, update and output on every call: 64 us per
+// launch, 2.05 ms/token. Fixed reduction order (chunk partials combined with
+// xor 1 then xor 2; warp sums 0..3 ascending) so the result is deterministic.
+constexpr int kNanoGdpThreads = 256;
+constexpr int kNanoGdpChunks = 4;        // dim chunks per value lane
+constexpr int kNanoGdpChunkDims = 32;    // dims per chunk (khead <= 128)
+constexpr int kNanoGdpChunkStride = 33;  // +1 pad: 4 chunks hit distinct banks
+constexpr int kNanoGdpMaxU = 8;
+
+__device__ __forceinline__ float GdpWarpSum(float v)
+{
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    return v;
+}
+
 __global__ void GdpRecurrenceKernel(const __nv_bfloat16 *__restrict__ conv_out,
                                     const __nv_bfloat16 *__restrict__ decay_logits,
                                     const __nv_bfloat16 *__restrict__ beta_logits,
@@ -380,15 +440,13 @@ __global__ void GdpRecurrenceKernel(const __nv_bfloat16 *__restrict__ conv_out,
                                     float *__restrict__ state,
                                     __nv_bfloat16 *__restrict__ out)
 {
-    __shared__ float red[128];
-    extern __shared__ float sh[];
+    __shared__ float qn[kNanoGdpChunks * kNanoGdpChunkStride];
+    __shared__ float kn[kNanoGdpMaxU * kNanoGdpChunks * kNanoGdpChunkStride];
+    __shared__ float decay_s;
+    __shared__ float beta_s[kNanoGdpMaxU];
+    __shared__ float wsum[8];
     const int h = blockIdx.x;
     const int tid = threadIdx.x;
-    float *qn = sh;                 // [khead]
-    float *kn = qn + khead;         // [U*khead]
-    float *beta = kn + U * khead;   // [U]
-    float *decay_s = beta + U;      // [1]
-
     const int qdim = heads * khead;
     const int kdim = heads * U * khead;
     const __nv_bfloat16 *q = conv_out + static_cast<int64_t>(h) * khead;
@@ -397,81 +455,99 @@ __global__ void GdpRecurrenceKernel(const __nv_bfloat16 *__restrict__ conv_out,
     const __nv_bfloat16 *vbase =
         conv_out + qdim + kdim + static_cast<int64_t>(h) * U * vhead;
 
+    // The padded chunk slots (and every chunk past ceil(khead/32)) are read by
+    // the register loop below, so clear the buffers first: uninitialised shared
+    // memory is how a 0 * garbage term turned the synthetic decode into NaN.
+    for (int i = tid; i < kNanoGdpChunks * kNanoGdpChunkStride;
+         i += kNanoGdpThreads)
+        qn[i] = 0.0f;
+    {
+        const int kn_floats = U * kNanoGdpChunks * kNanoGdpChunkStride;
+        for (int i = tid; i < kn_floats; i += kNanoGdpThreads) kn[i] = 0.0f;
+    }
+    // ── shared prep: gates, q/k L2 normalisation ───────────────────────────
     if (tid == 0)
     {
-        const float x =
-            __bfloat162float(decay_logits[h]) + dt_bias[h];
+        const float x = __bfloat162float(decay_logits[h]) + dt_bias[h];
         const float sp = x <= 20.0f ? log1pf(expf(x)) : x;
         const float logdec = -expf(a_log[h]) * sp;
-        decay_s[0] = expf(logdec);
-        for (int u = 0; u < U; ++u)
-            beta[u] = SigmoidF32(__bfloat162float(beta_logits[h * U + u]));
+        decay_s = expf(logdec);
     }
-    // q L2 normalisation.
+    if (tid < U) beta_s[tid] = SigmoidF32(__bfloat162float(beta_logits[h * U + tid]));
+    // q L2 normalisation: threads 0..127 cover the dims (khead <= 128).
+    float qv = (tid < khead) ? __bfloat162float(q[tid]) : 0.0f;
+    wsum[tid >> 5] = GdpWarpSum(qv * qv);
+    __syncthreads();
     {
-        float ss = 0.0f;
-        for (int d = tid; d < khead; d += blockDim.x)
-        {
-            const float v = __bfloat162float(q[d]);
-            ss += v * v;
-        }
-        red[tid] = ss;
-        __syncthreads();
-        for (int off = blockDim.x / 2; off > 0; off >>= 1)
-        {
-            if (tid < off) red[tid] += red[tid + off];
-            __syncthreads();
-        }
-        const float rstd = rsqrtf(red[0] + l2_eps);
-        for (int d = tid; d < khead; d += blockDim.x)
-            qn[d] = __bfloat162float(q[d]) * rstd * scale;
-        __syncthreads();
+        const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        const float rstd = rsqrtf(ss + l2_eps);
+        if (tid < khead)
+            qn[(tid >> 5) * kNanoGdpChunkStride + (tid & 31)] =
+                qv * rstd * scale;
     }
-    // k L2 normalisation for each householder update.
     for (int u = 0; u < U; ++u)
     {
         const __nv_bfloat16 *ku = kbase + static_cast<int64_t>(u) * khead;
-        float ss = 0.0f;
-        for (int d = tid; d < khead; d += blockDim.x)
-        {
-            const float v = __bfloat162float(ku[d]);
-            ss += v * v;
-        }
-        red[tid] = ss;
+        float kv = (tid < khead) ? __bfloat162float(ku[tid]) : 0.0f;
         __syncthreads();
-        for (int off = blockDim.x / 2; off > 0; off >>= 1)
-        {
-            if (tid < off) red[tid] += red[tid + off];
-            __syncthreads();
-        }
-        const float rstd = rsqrtf(red[0] + l2_eps);
-        for (int d = tid; d < khead; d += blockDim.x)
-            kn[u * khead + d] = __bfloat162float(ku[d]) * rstd;
+        wsum[tid >> 5] = GdpWarpSum(kv * kv);
         __syncthreads();
+        const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        const float rstd = rsqrtf(ss + l2_eps);
+        if (tid < khead)
+            kn[(u * kNanoGdpChunks + (tid >> 5)) * kNanoGdpChunkStride +
+               (tid & 31)] = kv * rstd;
     }
-    // Recurrence: each thread owns one value lane i.
-    float *st = state + static_cast<int64_t>(h) * vhead * khead;
-    if (tid < vhead)
+    __syncthreads();
+
+    // ── per-thread register state: v lane = tid/4, chunk = tid%4 ───────────
+    const int v = tid >> 2;
+    const int qc = tid & 3;
+    const bool vvalid = v < vhead;
+    const int vsafe = vvalid ? v : 0;
+    const int dbase = qc * kNanoGdpChunkDims;
+    float *stp = state + (static_cast<int64_t>(h) * vhead + vsafe) * khead;
+    float st[kNanoGdpChunkDims];
+#pragma unroll
+    for (int r = 0; r < kNanoGdpChunkDims; ++r)
     {
-        float *row = st + static_cast<int64_t>(tid) * khead;
-        for (int u = 0; u < U; ++u)
+        const int d = dbase + r;
+        st[r] = (vvalid && d < khead) ? stp[d] : 0.0f;
+    }
+    for (int u = 0; u < U; ++u)
+    {
+        if (u == 0)
         {
-            if (u == 0)
-            {
-                const float dec = decay_s[0];
-                for (int d = 0; d < khead; ++d) row[d] *= dec;
-            }
-            const float *kn_u = kn + u * khead;
-            float dot = 0.0f;
-            for (int d = 0; d < khead; ++d) dot += row[d] * kn_u[d];
-            const float vu =
-                __bfloat162float(vbase[static_cast<int64_t>(u) * vhead + tid]);
-            const float vnew = beta[u] * (vu - dot);
-            for (int d = 0; d < khead; ++d) row[d] += vnew * kn_u[d];
+            const float dec = decay_s;
+#pragma unroll
+            for (int r = 0; r < kNanoGdpChunkDims; ++r) st[r] *= dec;
         }
-        float o = 0.0f;
-        for (int d = 0; d < khead; ++d) o += row[d] * qn[d];
-        out[static_cast<int64_t>(h) * vhead + tid] = __float2bfloat16_rn(o);
+        const float *kn_u =
+            kn + (u * kNanoGdpChunks + qc) * kNanoGdpChunkStride;
+        float dot = 0.0f;
+#pragma unroll
+        for (int r = 0; r < kNanoGdpChunkDims; ++r) dot += st[r] * kn_u[r];
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+        const float vu =
+            __bfloat162float(vbase[static_cast<int64_t>(u) * vhead + vsafe]);
+        const float vnew = beta_s[u] * (vu - dot);
+#pragma unroll
+        for (int r = 0; r < kNanoGdpChunkDims; ++r) st[r] += vnew * kn_u[r];
+    }
+    const float *qn_q = qn + qc * kNanoGdpChunkStride;
+    float o = 0.0f;
+#pragma unroll
+    for (int r = 0; r < kNanoGdpChunkDims; ++r) o += st[r] * qn_q[r];
+    o += __shfl_xor_sync(0xFFFFFFFFu, o, 1);
+    o += __shfl_xor_sync(0xFFFFFFFFu, o, 2);
+    if (vvalid && qc == 0)
+        out[static_cast<int64_t>(h) * vhead + v] = __float2bfloat16_rn(o);
+#pragma unroll
+    for (int r = 0; r < kNanoGdpChunkDims; ++r)
+    {
+        const int d = dbase + r;
+        if (vvalid && d < khead) stp[d] = st[r];
     }
 }
 
@@ -867,14 +943,16 @@ cudaError_t LaunchNanoEmbed(const __nv_bfloat16 *embed, int token,
 cudaError_t LaunchNanoWideReadNorm(const float *streams,
                                    const float *read_logit,
                                    const __nv_bfloat16 *weight, int H,
-                                   int nstreams, float eps, float *out,
-                                   cudaStream_t stream)
+                                   int n_streams, float eps, void *out,
+                                   int out_dtype, cudaStream_t stream)
 {
     if (!streams || !read_logit || !weight || !out || H <= 0 ||
-        nstreams <= 0 || nstreams > 8)
+        H > 16384 || n_streams <= 0 || n_streams > 8 || out_dtype < 0 ||
+        out_dtype > 2)
         return cudaErrorInvalidValue;
-    WideReadNormKernel<<<1, kBlock, 0, stream>>>(streams, read_logit, weight, H,
-                                                 nstreams, eps, out);
+    const size_t smem = (static_cast<size_t>(H) + 64) * sizeof(float);
+    WideReadNormKernel<<<1, kNanoWideReadThreads, smem, stream>>>(
+        streams, read_logit, weight, H, n_streams, eps, out, out_dtype);
     return cudaGetLastError();
 }
 
@@ -946,6 +1024,18 @@ cudaError_t LaunchNanoAccumScaledF32(float *dst, const float *src, float coeff,
     return cudaGetLastError();
 }
 
+cudaError_t LaunchNanoWeightedSumF32(float *out, const float *rows,
+                                     const float *coeff, int count, int n,
+                                     cudaStream_t stream)
+{
+    if (n <= 0) return cudaSuccess;
+    if (!out || !rows || !coeff || count <= 0 || count > 16)
+        return cudaErrorInvalidValue;
+    WeightedSumF32Kernel<<<Grid(n), kBlock, 0, stream>>>(out, rows, coeff,
+                                                         count, n);
+    return cudaGetLastError();
+}
+
 cudaError_t LaunchNanoRmsNormF32(const float *x, const __nv_bfloat16 *w, int n,
                                  float eps, float *out, cudaStream_t stream)
 {
@@ -982,12 +1072,10 @@ cudaError_t LaunchNanoGdpRecurrence(const __nv_bfloat16 *conv_out,
                                     __nv_bfloat16 *out, cudaStream_t stream)
 {
     if (!conv_out || !decay_logits || !beta_logits || !a_log || !dt_bias ||
-        !state || !out || heads <= 0 || khead <= 0 || vhead <= 0 || vhead > 128 || U <= 0 ||
-        U > 8)
+        !state || !out || heads <= 0 || khead <= 0 || khead > 128 ||
+        vhead <= 0 || vhead > 64 || U <= 0 || U > kNanoGdpMaxU)
         return cudaErrorInvalidValue;
-    const size_t smem = sizeof(float) *
-                        static_cast<size_t>(khead + U * khead + U + 1);
-    GdpRecurrenceKernel<<<heads, 128, smem, stream>>>(
+    GdpRecurrenceKernel<<<heads, kNanoGdpThreads, 0, stream>>>(
         conv_out, decay_logits, beta_logits, a_log, dt_bias, heads, khead,
         vhead, U, l2_eps, scale, state, out);
     return cudaGetLastError();

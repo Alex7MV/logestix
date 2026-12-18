@@ -21,11 +21,14 @@ cudaError_t LaunchNanoEmbed(const __nv_bfloat16 *embed, int token,
                             cudaStream_t stream);
 
 // mix = sum_s sigmoid(read_logit[s]) * streams[s]; out = RMSNorm(mix, weight).
+// out_dtype: 0 = F32 (float*), 1 = F16 (__half*), 2 = BF16 (__nv_bfloat16*);
+// every consumer of the normed row wants one of the two 16-bit forms, so the
+// cast is fused into the read instead of paying a second launch.
 cudaError_t LaunchNanoWideReadNorm(const float *streams,
                                    const float *read_logit,
                                    const __nv_bfloat16 *weight, int H,
-                                   int n_streams, float eps, float *out,
-                                   cudaStream_t stream);
+                                   int n_streams, float eps, void *out,
+                                   int out_dtype, cudaStream_t stream);
 
 // new_stream[s] = stream[s] * retention[s] + update * write[s].
 cudaError_t LaunchNanoWideWrite(float *streams, const float *update,
@@ -55,6 +58,11 @@ cudaError_t LaunchNanoClampedRelu2Half(__half *x, int64_t n, float clamp_scale,
 
 cudaError_t LaunchNanoAccumScaledF32(float *dst, const float *src, float coeff,
                                      int n, cudaStream_t stream);
+
+// out[i] = sum_{k ascending} coeff[k] * rows[k*n + i].
+cudaError_t LaunchNanoWeightedSumF32(float *out, const float *rows,
+                                     const float *coeff, int count, int n,
+                                     cudaStream_t stream);
 
 // Plain RMSNorm over one F32 row with a BF16 weight.
 cudaError_t LaunchNanoRmsNormF32(const float *x, const __nv_bfloat16 *w, int n,

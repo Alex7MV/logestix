@@ -40,7 +40,7 @@
           "cycles": 3,
           "top1_token": 34,
           "text": "I need respond to user \"The capital of France is\". Should complete: Paris.",
-          "logits_hash": "6508d59f7b3bf2cd",
+          "logits_hash": "0526cf7895a73ab2",
           "date": "2026-12-17"
         },
         "fsi": {

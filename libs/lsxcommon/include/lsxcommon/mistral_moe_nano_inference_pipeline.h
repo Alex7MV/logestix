@@ -79,12 +79,23 @@ struct NanoSession {
     // MoE scratch.
     int32_t *d_router_ids = nullptr;  // [top_k]
     float *d_router_coeff = nullptr;  // [top_k]
-    float *d_router_scratch = nullptr; // [2 * num_experts]: scores, keys
+    float *d_router_scratch = nullptr; // [2 * num_experts]: router logits
+    // Pinned host mirror of the router selection + the event that says the
+    // router (and its D2H copy) is ready. Waiting on that event instead of
+    // cudaStreamSynchronize lets the attention/shared-expert kernels queued
+    // after it keep running while the host stages the experts.
+    int32_t *h_router_ids = nullptr;
+    float *h_router_coeff = nullptr;
+    cudaEvent_t router_done = nullptr;
+    // Side stream for expert slot H2D copies: the copies overlap the attention
+    // and shared-expert kernels instead of serialising on the compute stream.
+    // The compute stream waits on copy_done before it reads the slots.
+    cudaStream_t copy_stream = nullptr;
+    cudaEvent_t copy_done = nullptr;
     float *d_latent_in_f32 = nullptr; // [latent]
     __half *d_latent_f16 = nullptr;   // [latent]
-    float *d_exp_up_f32 = nullptr;    // [moe_inter]
-    __half *d_exp_up_f16 = nullptr;   // [moe_inter]
-    float *d_exp_out_f32 = nullptr;   // [latent]
+    __half *d_exp_up_f16 = nullptr;   // [top_k * moe_inter]
+    float *d_exp_out_f32 = nullptr;   // [top_k * latent]
     __half *d_exp_down_f16 = nullptr; // [latent]
     float *d_routed_acc = nullptr;    // [latent]
     float *d_routed_norm_f32 = nullptr;

@@ -105,7 +105,8 @@ TEST_CASE("nano kernels: wide residual read/write", "[mistral_nano][kernels]")
     CUDA_OK(cudaMemcpy(d_retl, retl.data(), S * 4, cudaMemcpyHostToDevice));
     CUDA_OK(cudaMemcpy(d_w, hw.data(), H * 2, cudaMemcpyHostToDevice));
 
-    CUDA_OK(LaunchNanoWideReadNorm(d_streams, d_rl, d_w, H, S, 1e-5f, d_out, 0));
+    CUDA_OK(LaunchNanoWideReadNorm(d_streams, d_rl, d_w, H, S, 1e-5f, d_out, 0,
+                                   0));
     CUDA_OK(cudaMemcpy(out.data(), d_out, H * 4, cudaMemcpyDeviceToHost));
     std::vector<float> mix(H, 0.0f);
     for (int i = 0; i < H; ++i)
@@ -388,6 +389,103 @@ TEST_CASE("nano sparse MQA decode latency budget at 2048-token context",
     cudaFree(d_out);
     cudaFree(d_logits);
     cudaFree(d_idx);
+}
+
+TEST_CASE("nano GDP recurrence decode latency budget at Nano geometry",
+          "[mistral_nano][kernels][budget]")
+{
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0)
+        SKIP("no CUDA device");
+#if defined(NDEBUG)
+#else
+    SKIP("latency budget requires an optimized build (NDEBUG)");
+#endif
+    // Real GDP decode geometry: 24 heads, khead 128, vhead 64, 3 Householder
+    // steps, 32 blocks per token. nsys 2026-12-18 on the 55-60 t/s tree:
+    // 64 us per launch, 2.05 ms/token (the state row lived in global memory
+    // and one thread per value lane walked all 128 dims six times per token).
+    constexpr int kHeads = 24, kK = 128, kV = 64, kU = 3;
+    const int qdim = kHeads * kK;
+    const int kdim = kHeads * kU * kK;
+    const int vdim = kHeads * kU * kV;
+    const int conv_dim = qdim + kdim + vdim;
+    __nv_bfloat16 *d_conv = DevAlloc<__nv_bfloat16>(conv_dim);
+    __nv_bfloat16 *d_decay = DevAlloc<__nv_bfloat16>(kHeads);
+    __nv_bfloat16 *d_beta = DevAlloc<__nv_bfloat16>(kHeads * kU);
+    float *d_alog = DevAlloc<float>(kHeads);
+    float *d_dtb = DevAlloc<float>(kHeads);
+    float *d_state = DevAlloc<float>(static_cast<size_t>(kHeads) * kV * kK);
+    __nv_bfloat16 *d_out = DevAlloc<__nv_bfloat16>(kHeads * kV);
+    REQUIRE((d_conv && d_decay && d_beta && d_alog && d_dtb && d_state && d_out));
+    std::vector<__nv_bfloat16> hconv(conv_dim), hdec(kHeads), hbeta(kHeads * kU);
+    for (size_t i = 0; i < hconv.size(); ++i)
+        hconv[i] = __float2bfloat16_rn(0.01f * static_cast<float>(i % 29) - 0.1f);
+    for (int i = 0; i < kHeads; ++i)
+    {
+        hdec[i] = __float2bfloat16_rn(0.1f * static_cast<float>(i % 7) - 0.2f);
+        for (int u = 0; u < kU; ++u)
+            hbeta[i * kU + u] =
+                __float2bfloat16_rn(-0.3f + 0.2f * static_cast<float>(u));
+    }
+    std::vector<float> halog(kHeads), hdtb(kHeads);
+    for (int i = 0; i < kHeads; ++i)
+    {
+        halog[i] = -0.5f - 0.01f * static_cast<float>(i);
+        hdtb[i] = 0.25f + 0.01f * static_cast<float>(i);
+    }
+    CUDA_OK(cudaMemcpy(d_conv, hconv.data(), hconv.size() * 2,
+                       cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_decay, hdec.data(), kHeads * 2,
+                       cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_beta, hbeta.data(), kHeads * kU * 2,
+                       cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_alog, halog.data(), kHeads * 4,
+                       cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_dtb, hdtb.data(), kHeads * 4,
+                       cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemset(d_state, 0,
+                       static_cast<size_t>(kHeads) * kV * kK * 4));
+    cudaStream_t stream = nullptr;
+    CUDA_OK(cudaStreamCreate(&stream));
+    auto once = [&]() {
+        REQUIRE(LaunchNanoGdpRecurrence(
+                    d_conv, d_decay, d_beta, d_alog, d_dtb, kHeads, kK, kV,
+                    kU, 1e-6f, 1.0f / 11.313708f, d_state, d_out,
+                    stream) == cudaSuccess);
+    };
+    for (int i = 0; i < 20; ++i) once();
+    CUDA_OK(cudaStreamSynchronize(stream));
+    cudaEvent_t a = nullptr, b = nullptr;
+    CUDA_OK(cudaEventCreate(&a));
+    CUDA_OK(cudaEventCreate(&b));
+    constexpr int kIters = 100;
+    double best_us = 1e30;
+    for (int series = 0; series < 3; ++series)
+    {
+        CUDA_OK(cudaEventRecord(a, stream));
+        for (int i = 0; i < kIters; ++i) once();
+        CUDA_OK(cudaEventRecord(b, stream));
+        CUDA_OK(cudaEventSynchronize(b));
+        float ms = 0.0f;
+        CUDA_OK(cudaEventElapsedTime(&ms, a, b));
+        best_us = std::min(best_us, static_cast<double>(ms) * 1000.0 / kIters);
+    }
+    INFO("GDP recurrence decode: " << best_us << " us");
+    kernel_budget::Require("mistral_nano.gdp_recurrence.decode", best_us,
+                           kernel_budget::Kind::kMax,
+                           "24 heads x k128 v64 U=3 at Nano decode geometry "
+                           "(32 launches per token)");
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    cudaStreamDestroy(stream);
+    cudaFree(d_conv);
+    cudaFree(d_decay);
+    cudaFree(d_beta);
+    cudaFree(d_alog);
+    cudaFree(d_dtb);
+    cudaFree(d_state);
+    cudaFree(d_out);
 }
 
 TEST_CASE("nano kernels: GDP conv + Householder recurrence", "[mistral_nano][kernels]")
