@@ -576,7 +576,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - store `mistralai/NemoChonk-Nano-95B-A7B-Preview` (env `LSX_TEST_MISTRAL_5_NANO_95B_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|nvfp4, sha256 `43ef82f1e0a1…`, selfcheck pass, fsi pass, code pass, det pass, mcp pass
 - lifecycle TUs: `mistral_moe_nano_model.cpp`, `mistral_moe_nano_inference_pipeline.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes; dec: no
-- perf: 14.8 t/s (r3, 2026-12-17)
+- perf: 116.22 t/s (r3, 2026-12-18)
 - report: `docs/model-reports/2026-12-17-NemoChonk-Nano-95B-A7B-Preview.md`
 - notes: 95B-A7B Mistral 5 Nano: GDP linear attention + DSA sparse MQA, 3-stream wide residual, 512-expert latent MoE top-10
 

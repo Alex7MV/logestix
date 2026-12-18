@@ -109,6 +109,10 @@ struct NanoPinnedWeights {
     gpu::ExpertDeviceCache cache;
     NanoExpertRecord expert_meta;
     int expert_slots = 0;
+    // True when the routed-expert host store was parsed in parallel and pinned
+    // with cudaHostRegister at load: staging copies are then genuinely
+    // asynchronous DMAs, and the host LRU/EnsureResident path is bypassed.
+    bool experts_pinned = false;
     // Per-expert NVFP4 global scales, captured the first time an expert is
     // staged. The host MoEExpertDb LRU evicts parsed entries under its own
     // max_open bound (entries become zeroed), so a cache HIT must not read the

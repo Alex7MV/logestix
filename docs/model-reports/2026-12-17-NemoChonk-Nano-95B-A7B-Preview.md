@@ -7,8 +7,8 @@
 | Source | 63.3 GB (`63 283 851 710` B of tensors), 4 `consolidated-*` shards, 60 861 tensors, `params.json` + `tekken.json` v15 (no `config.json`) |
 | Converted tree | 59 007 598 083 B, 14 411 Arrow files: 1 056 pinned tensors (4 globals + 948 BF16/F32 layer edges + 104 NVFP4 planes across 32 layers) and 14 336 routed-expert arrows (`experts/layer_<b>/exp_<e>.arrow`, uniform) |
 | Hardware | 1 × RTX 5090 (32 GB), 768 GB host RAM, CUDA 13.5 / driver 620.73.04, `linux-release-znver4-aocc` |
-| Runtime | token-by-token decode; 3-stream wide residual; GDP linear attention (conv width 4 + Householder delta rule) + DSA sparse MQA (NoPE, indexer 4×128 top-2048, FP8 indexer + FP8 KV cache); streamed mmap `ExpertStore` + device slot LRU (4 555 slots of 20 480) |
-| Date | 2026-12-17 |
+| Runtime | token-by-token decode; 3-stream wide residual; GDP linear attention (conv width 4 + Householder delta rule) + DSA sparse MQA (NoPE, indexer 4×128 top-2048, FP8 indexer + FP8 KV cache); pinned routed-expert host store + device slot LRU (6 669 slots of 20 480) |
+| Date | 2026-12-17 (ingestion gates); 2026-12-18 (decode-throughput pass) |
 | Reference | `mistral/Mistral5-NemoChonk-Preview` (`vllm/models/mistral/mistral_large5/nvidia/{model,moe,mlp,gdp,gdp_log_decay,gdp_decode_prep,indexer,sparse_mqa,sparse_mqa_fp8_cache,wide_residual}.py`) and `mistral-common` 1.13.0 tekken v15 |
 
 **Verdict at a glance:** a 95B-total / 7B-active hybrid that ports cleanly once
@@ -18,9 +18,10 @@ MoE (experts live in a 768-wide latent space, router reads the pre-attention
 stream), the clamped squared-ReLU, the DSA indexer with FP8 keys and a
 power-of-two KV cache, and the tekken v15 frame. On the real weights the
 converted model is coherent and deterministic: Paris ×3 with bit-identical
-logits (`6e6db8fda3af19e9`), FSI/CODE/DET/MCP 3/3, native tool round-trip
-`get_weather {"city": "Paris"}`, and **14.81 t/s** at the canonical 2048-token
-protocol on one RTX 5090.
+logits (`67606aa9053d8a11`), FSI/CODE/DET/MCP 3/3, native tool round-trip
+`get_weather {"city": "Paris"}`, and **132.70 t/s** auto / **116.22 t/s**
+bit-exact at the canonical 2048-token protocol on one RTX 5090 after the
+decode-throughput pass (14.81 / 14.80 t/s at ingestion).
 
 ---
 
@@ -117,22 +118,55 @@ exceeds its `max_open` bound; a device-cache hit then paired a resident slot wit
 a zero scale, so the same token could take a different path depending on which
 entries happened to be parsed. The loader now keeps host per-expert scale arrays
 sized to `layers × experts`, filled when an expert is first staged. After that
-the three cycles are bit-identical (`6e6db8fda3af19e9`).
+the three cycles are bit-identical (`6e6db8fda3af19e9` at ingestion; the hash
+was re-recorded after the later decode-throughput passes, `67606aa9053d8a11`
+on the final tree).
 
-**Measured results** (RTX 5090, `linux-release-znver4-aocc`, 2026‑12‑17,
-7 842 MiB pinned dense graph + 4 555 / 20 480 expert slots, converted tree
-59.0 GB):
+**Measured results** (RTX 5090, `linux-release-znver4-aocc`, 2026‑12‑18,
+7 842 MiB pinned dense graph + 6 669 / 20 480 expert slots, converted tree
+59.0 GB; the five gates were re-run after the decode-throughput pass and the
+perf rows were seeded by the baseline harness):
 
 | gate | result |
 |---|---|
-| SelfCheck ("Paris") | **PASS** — bit-exact over 3 cycles, `logits_hash 6e6db8fda3af19e9`, top-1 `34`, framed; the answer window closes with "…The capital of France is **Paris**." |
+| SelfCheck ("Paris") | **PASS** — bit-exact over 3 cycles, `logits_hash 67606aa9053d8a11`, top-1 `34`, framed; the answer window closes with "…The capital of France is **Paris**." |
 | tool-call round-trip | **PASS** — native `get_weather {"city": "Paris"}` rendered and parsed on real weights |
 | FSI parity | **3/3** (template-derived golden; answer read after `[/THINK]`, id 35) |
 | CODE parity | **3/3** (template-derived golden) |
 | DET parity (3 runs each) | **3/3**, deterministic |
 | MCP payload parity (JSON-RPC 2.0) | **3/3**, byte-exact (`exact=true`) on all three payloads including `-32602` |
 | artifact verify | **PASS** — 14 411/14 411 files, `declared_mask == actual_mask = 35` (f32/bf16/nvfp4), deep 56 272 MiB payload audit, 0 problems |
-| decode throughput | **14.81 t/s** auto / **14.80 t/s** r3 (bit-exact) at the canonical 2048-token protocol (TTFT 3 583.2 / 3 522.3 ms, 146.5 / 146.4 W avg, 162.1 / 165.6 W peak, 6 891 / 6 895 power samples) |
+| decode throughput | **132.70 t/s** auto / **116.22 t/s** r3 (bit-exact) at the canonical 2048-token protocol (TTFT 275.6 / 293.2 ms, 376.9 / 360.3 W avg, 397.4 / 376.9 W peak, 769 / 878 power samples); a direct benchmark binary run of the same prompt reproduced **136.2 / 136.1 t/s** auto |
+
+**Decode throughput: what changed.** The first seeded row (14.81 t/s) was
+host-copy bound: each token staged up to 280 routed-expert records through
+pageable `cudaMemcpy` calls and blocked the host on a stream sync, and the
+2.0 ms of GPU kernels per token were dominated by a single-block router
+(741 us), a serial sparse-MQA pass (1.2 ms at a 2048-token context) and
+unfused stream reads. Three passes of measurement-driven changes (one change
+set per commit, each with a kernel budget test) raised the canonical
+2048-token rate 9× to 132.70 t/s auto: the 48 GB routed-expert host store is
+parsed in parallel and pinned so staging is an asynchronous DMA on a side
+stream that overlaps attention and shared-expert work; the router became a
+vectorised BF16 GEMV plus a 256-thread single-block top-k select; sparse MQA
+is four passes (warp-per-key logits, per-head softmax, 4-way key-split value
+sum, reduce); the GDP Householder recurrence keeps its state row in registers
+across the three rank-1 steps; the BF16 projections are packed row-wise
+(`[wq|wk|wv|wo_gate|w_decay|w_beta]` is one 18 528×3 072 GEMV per GDP layer,
+`gate|down` one 1 280×3 072 GEMV per MoE layer, `indexer wk|weights_proj` one
+132×3 072 GEMV) and consumed by a 16-byte-load BF16 GEMV; routed experts run
+in 16-expert batches with one activation and one weighted-sum launch per
+layer; and the wide-residual read is a float4 single-block kernel with fused
+16-bit output casts. On the final 2048-token trace the compute stream is
+94.7% busy (14.81 s of kernels inside a 15.63 s span, 0.83 s of gaps) and
+the largest single kernel is the BF16 GEMV at 7.66 s (mostly the 1.61 GB
+BF16 LM head and the 3.64 GB/token GDP projections, ~1.5 TB/s effective, near
+the card's 1.79 TB/s roof). The bit-exact `r3` mode is 12% slower by design:
+it pins the deterministic streaming NVFP4 GEMV for the linears instead of
+the tensor-core fast path, a difference hidden while the host copies
+dominated. Two candidates were measured and rejected: a wider BF16 GEMV on
+the head shape (262 144×3 072: 954 → 947 us, parity) and a 128-thread variant
+of the wide-read kernel (4.10 us vs 2.77 us for the 512-thread one).
 
 **What we did not measure, and why.** The 63 GB MXFP4 source is a consolidated
 release whose reference runner targets multiple GPUs and has no `transformers`
@@ -193,11 +227,11 @@ pattern, tokenizer verdict, ballast count). Geometry summary:
 | `libs/lsxcommon/include/lsxcommon/mistral_moe_nano_convert.h` | `NanoTopology`, tensor classifier, converter entry |
 | `libs/lsxcommon/src/mistral_moe_nano_convert.cpp` | `params.json` parse, classifier, per-plane quantization, expert repack/requant, index writer |
 | `libs/lsxcommon/include/lsxcommon/mistral_moe_nano_load.h` | pinned weights, layer weights, expert store handles |
-| `libs/lsxcommon/src/mistral_moe_nano_load.cpp` | upload, neutral `MoEExpertDb` + `ExpertDeviceCache`, host expert-scale arrays |
+| `libs/lsxcommon/src/mistral_moe_nano_load.cpp` | upload, neutral `MoEExpertDb` + `ExpertDeviceCache`, host expert-scale arrays, row-packed BF16 projections, parallel-parse + pinned routed-expert host store (`LSX_MISTRAL_NANO_PIN_EXPERTS=0` keeps the mmap LRU) |
 | `libs/lsxcommon/include/lsxcommon/mistral_moe_nano_kernels.h` | kernel launcher contract |
-| `libs/lsxcommon/src/mistral_moe_nano_kernels.cu` | wide residual, router, clamped relu2, GDP conv + recurrence + gated o_norm, indexer, FP8 KV write, sparse MQA |
-| `libs/lsxcommon/include/lsxcommon/mistral_moe_nano_inference_pipeline.h` | session + generation contract |
-| `libs/lsxcommon/src/mistral_moe_nano_inference_pipeline.cu` | `NanoSession` allocation, token-by-token decode, sampling/streaming/abort |
+| `libs/lsxcommon/src/mistral_moe_nano_kernels.cu` | wide residual (scalar + float4 read/norm paths, fused casts), vectorised BF16 GEMV, router select, clamped relu2, GDP conv + recurrence + gated o_norm, indexer, FP8 KV write, 4-pass sparse MQA, weighted sum |
+| `libs/lsxcommon/include/lsxcommon/mistral_moe_nano_inference_pipeline.h` | session + generation contract (compute/copy streams, router events) |
+| `libs/lsxcommon/src/mistral_moe_nano_inference_pipeline.cu` | `NanoSession` allocation, token-by-token decode, side-stream expert staging, batched expert GEMVs, sampling/streaming/abort |
 | `libs/lsxcommon/src/mistral_moe_nano_model.{h,cpp}` | `Mistral5NanoMoeModel` (`kType "mistral-5-nano-95b"`), geometry gate, Paris SelfCheck, v15 tool bridge |
 | `libs/lsxcommon/src/mistral_moe_tool_format.{h,cpp}` | `MistralFormat::kMistral5` v15 render/parse codec |
 | `libs/lsxcommon/src/tokenizer_convert.cpp`, `tokenizer.cpp`, `model_integrity.cpp` | `BuildTokenizerArrowFilesTekken`, `tokenizer_kind 15`, `BuildAndVerifyTokenizerTekken` |
@@ -210,8 +244,8 @@ pattern, tokenizer verdict, ballast count). Geometry summary:
 |---|---|
 | `tests/test_mistral_moe_nano_tokenizer.cpp` | synthetic tekken bridge + real `tekken.json` encode parity against mistral-common 1.13.0 (17 assertions) |
 | `tests/test_mistral_moe_nano_convert.cpp` | synthetic checkpoint (`test_mistral_moe_nano_fixture.h`): classification, raw/F32/NVFP4 records, expert layout, index counts (328 assertions) |
-| `tests/test_mistral_moe_nano_loader.cpp` | synthetic converted tree: upload, expert cache slot staging/LRU, missing-tensor refusals (181 assertions) |
-| `tests/test_mistral_moe_nano_kernels.cu` | every family kernel vs a host reference (300 assertions): wide residual read/write, router sigmoid+bias top-k with tie order, clamped relu2, GDP conv + Householder recurrence, FP8 KV cache, indexer K/Q/scores, sparse MQA |
+| `tests/test_mistral_moe_nano_loader.cpp` | synthetic converted tree: upload, packed BF16 projection slices, expert cache slot staging/LRU, pinned routed-expert store, missing-tensor refusals (195 assertions) |
+| `tests/test_mistral_moe_nano_kernels.cu` | every family kernel vs a host reference (2 931 assertions, 11 cases in Release): wide residual read/write (float4 and scalar cast paths), vectorised BF16 GEMV, router sigmoid+bias top-k with tie order, clamped relu2, GDP conv + Householder recurrence, FP8 KV cache, indexer K/Q/scores, sparse MQA, plus latency budgets for router, sparse MQA, GDP recurrence, BF16 GEMV and wide read/norm |
 | `tests/test_mistral_moe_nano_tool_framing.cpp` | v15 render text vs mistral-common transcripts (plain, effort validation, tools + call + result) and token-bridge render/parse round-trip |
 | `tests/test_mistral_moe_nano_model.cpp` | synthetic end-to-end Load/Infer: determinism, final-logits bit equality, streaming callback, pre-set abort, unload |
 | `tests/test_selfcheck_driver.cpp` (`test_mistral_moe_nano_selfcheck`) | Paris ×3 bit-exact + real-weight tool round-trip |
@@ -257,7 +291,10 @@ Digest and sizes: `sha256(artifact.fb) = 43ef82f1e0a1df0400b570655bc9583709bcba0
 ### Gates (real weights, Release/AOCC tree)
 
 Serial runs on `build/linux-release-znver4-aocc`, `-j 1`, `LSX_ARTIFACT_ROOT`
-and `LSX_SOURCE_ROOT` exported:
+and `LSX_SOURCE_ROOT` exported; the five real-weight gates and the perf row
+were re-run on 2026-12-18 after the decode-throughput pass (timings below are
+the re-run, which is why the generation gates are ~4× faster than at
+ingestion):
 
 | target | verdict |
 |---|---|
@@ -266,19 +303,19 @@ and `LSX_SOURCE_ROOT` exported:
 | `test_mistral_moe_nano_tokenizer` | pass — synthetic + real `tekken.json` parity (Debug) |
 | `test_mistral_moe_nano_model` | pass (0.47 s, Debug) |
 | `test_mistral_moe_nano_tool_framing` | pass (0.10 s, Debug) |
-| `test_mistral_moe_nano_kernels` | pass (0.34 s, Debug; 300 assertions) |
-| `test_mistral_moe_nano_selfcheck` | **pass** — Paris ×3 bit-exact `6e6db8fda3af19e9`, top-1 34, tool round-trip green (35.33 s) |
-| `test_mistral_moe_nano_fsi_selfcheck` | **3/3** (82.67 s), template-derived golden |
-| `test_mistral_moe_nano_code_selfcheck` | **3/3** (66.43 s), template-derived golden |
-| `test_mistral_moe_nano_det_selfcheck` | **3/3** deterministic (214.72 s), template-derived golden |
-| `test_mistral_moe_nano_mcp_selfcheck` | **3/3** `exact=true` (79.14 s), protocol-defined golden |
-| `test_perf_baseline_mistral_nano` | **seeded** — 14.81 t/s `perf`, 14.80 t/s `r3` at 2048 tokens (recorded by the passing test) |
+| `test_mistral_moe_nano_kernels` | pass (2 931 assertions, 11 cases in Release; budget cases skip in Debug) |
+| `test_mistral_moe_nano_selfcheck` | **pass** — Paris ×3 bit-exact `67606aa9053d8a11`, top-1 34, tool round-trip green (29.36 s) |
+| `test_mistral_moe_nano_fsi_selfcheck` | **3/3** (21.02 s), template-derived golden |
+| `test_mistral_moe_nano_code_selfcheck` | **3/3** (19.97 s), template-derived golden |
+| `test_mistral_moe_nano_det_selfcheck` | **3/3** deterministic (35.37 s), template-derived golden |
+| `test_mistral_moe_nano_mcp_selfcheck` | **3/3** `exact=true` (21.39 s), protocol-defined golden |
+| `test_perf_baseline_mistral_nano` | **seeded** — 132.70 t/s `perf`, 116.22 t/s `r3` at 2048 tokens (recorded by the passing test, 73.77 s) |
 
 Debug-scoped run: `ctest --test-dir build/linux-debug -R
 "test_mistral_moe_nano_(convert|loader|tokenizer|model|tool_framing|kernels)"
 -j1` → 6/6 pass; the five real-weight gates SKIP in Debug by design (no artifact
 loaded there). Fast-guard sweep `ctest --test-dir build/linux-debug -L fast -j24`
-→ 241/241 pass (15 SKIP are store-dependent guards).
+→ 242 targets, 0 failed, 6 store-dependent SKIP.
 
 ### Golden provenance
 
@@ -304,23 +341,85 @@ multiplied by a zero global scale. The loader now keeps host arrays
 expert is first staged (`EnsureMistralNanoExpertResident`), and the pipeline
 reads them. After the fix the three cycles are bit-identical.
 
-### Throughput: what the seeded baseline measures on this card
+### Throughput: baseline and the decode-throughput pass
 
-Measured by `test_perf_baseline_mistral_nano` on the real artifact (canonical
-protocol: prompt `"The capital of France is"`, 2048 generated tokens):
+Canonical protocol: prompt `"The capital of France is"`, 2048 generated
+tokens; `perf` = per-GPU auto policy, `r3` = `FastMathMode::kOff` (the
+bit-exact / selfcheck class). Rows seeded by `test_perf_baseline_mistral_nano`
+(`tests/perf/perf_baselines.json`):
 
-| mode | t/s | TTFT | avg W | peak W | slots |
-|---|---|---|---|---|---|
-| `perf` (auto fast-math) | **14.81** | 3 583.20 ms | 146.51 | 162.10 | 4 555 |
-| `r3` (bit-exact, `FastMathMode::kOff`) | **14.80** | 3 522.26 ms | 146.41 | 165.60 | 4 513 |
+| date | mode | t/s | TTFT | avg W | peak W | slots |
+|---|---|---|---|---|---|---|
+| 2026-12-17 | `perf` (after ingestion) | 14.81 | 3 583.20 ms | 146.51 | 162.10 | 4 555 |
+| 2026-12-17 | `r3` (after ingestion) | 14.80 | 3 522.26 ms | 146.41 | 165.60 | 4 513 |
+| 2026-12-18 | `perf` (after the pass) | **132.70** | 275.63 ms | 376.92 | 397.40 | 6 669 |
+| 2026-12-18 | `r3` (after the pass) | **116.22** | 293.16 ms | 360.27 | 376.86 | 6 627 |
 
-The decode is bound by the expert store: 28 MoE blocks × 10 experts = 280 expert
-records of 3.37 MiB each (~990 MB) are read per token, and the working set fits
-the 4 555 device slots (≈15.0 GiB of the card); the 7 842 MiB dense graph
-(embedding + head alone are 2 × 1.61 GB BF16) leaves the rest of the 32 GB card
-to the slot cache. The near-zero `perf`/`r3` gap (0.01 t/s) is expected: the
-NVFP4 lane is the same on both, the bit-exact mode only pins the fast-math
-class.
+Direct `lsxbenchmark --bench` runs of the same prompt on the final tree gave
+136.2 and 136.1 t/s auto (TTFT 273.9 / 274.0 ms, 381.9 / 385.6 W avg); the
+harness row is the canonical oracle and the 2.5% gap between harness and CLI
+matches the recording difference seen on other families.
+
+Pass structure (one commit per pass, budget test red before each change):
+
+| pass | levers | canonical t/s |
+|---|---|---|
+| ingestion | none (baseline) | 14.81 / 14.80 |
+| 1 (`a16262a3`) | router GEMV + select; parallel-parse pinned expert store; 4-pass sparse MQA | 60.8 |
+| 2 (`2567e35a`) | register-tiled GDP recurrence; event-pipelined MoE with side-stream staging; 8-expert batches; fused wide-read cast | 109.9 |
+| 3 (final) | vectorised BF16 GEMV; row-packed projections (GDP / router+down / indexer); 16-expert batches; router-selection D2H on the copy stream; router sentinel select; float4 wide-read/norm | 132.70 / 116.22 (direct 136.2) |
+
+Measured kernel attribution (nsys `-t cuda`, 2048 tokens; the trace below is
+the 131 t/s tree just before the last wide-read/router micro-pass, compute
+stream 13, 15.63 s span):
+
+| kernel | launches | GPU time | note |
+|---|---|---|---|
+| `Bf16GemvKernel` | 266 643 | 7 664 ms | packed GDP (32/token), router+down, routed up, 1.61 GB LM head |
+| `WideReadNormKernel` | 208 767 | 1 006 ms | ~102 reads/token; 4.84 us each before the float4 path |
+| expert batch GEMV (up / down) | 57 876 + 57 876 | 918 + 794 ms | 10 experts/layer in one launch each |
+| `GdpRecurrenceKernel` | 66 144 | 832 ms | budget 12.2 us/launch |
+| NVFP4 GEMV (K-factors 2/4/8) | 157 244 | 737 + 524 + 149 ms | full-attention, dense and shared-expert linears |
+| `RouterSelectKernel` | 57 876 | 488 ms | 28 launches/token |
+| `SparseMqaValueKernel` | 16 536 | 319 ms | 2048-token context |
+| `WideWriteKernel` | 148 824 | 300 ms | 2.0 us/launch, near the launch floor |
+| `RmsNormF32Kernel` / `CastF32ToF16Kernel` / `ClampedRelu2HalfKernel` | ~204 000 | 141 / 128 / 122 ms | fused-cast leftovers |
+| all kernels | 2 416 893 | 14 807 ms | 94.7% of the 15.63 s compute-stream span; gaps 827 ms |
+
+Host-side wait is no longer the wall: the old pageable D2H + stream sync
+(`cudaEventSynchronize` 6.84 s, 20 s of a 37 s trace) disappeared when the
+router selection moved to pinned host memory on the copy stream (2.98 s of
+memcpy on the side stream overlaps compute; 6 669 resident expert slots keep
+almost every routed expert a device hit). The largest remaining gap is a
+single 270 ms `lsx_nvfp4_gemv_kernel -> expert_batch` stall (first-token
+expert staging) plus 45 ms greedy finalize and 25 ms indexer->cast.
+
+Kernel latency budgets added to `tests/perf/kernel_budgets.json` (all on
+`rtx 5090`, best of 3–5 series, budget = 1.35× worst observation):
+
+| budget | observed | budget |
+|---|---|---|
+| `mistral_nano.router.decode` (GEMV + select) | 7.29 us | 9.84 us |
+| `mistral_nano.sparse_mqa.decode` | 34.71 us | 46.86 us |
+| `mistral_nano.gdp_recurrence.decode` | 12.22 us | 16.49 us |
+| `mistral_nano.bf16_gemv.gdp_shape` (18 528×3 072) | 67.47 us | 91.09 us |
+| `mistral_nano.wide_read_norm.decode` (L2-hot) | 2.77 us | 3.73 us |
+
+**Rejected experiments (measured).** (1) A wider BF16 GEMV on the LM-head
+shape 262 144×3 072 was parity (954 → 947 us) — the shape is DRAM-bound at
+~1.6 TB/s either way, so the vector kernel's win is on the small/medium
+shapes and the head rides it unchanged. (2) A 128-thread wide-read/norm
+launch measured 4.10 us vs 2.77 us at 512 threads (reverted; 256 threads
+measured 3.10 us). (3) NVFP4 compression of the BF16 edges stays rejected
+from ingestion: the GDP decay is exponential in weight values and the
+BF16/F32 edges are the numeric contract.
+
+**SelfCheck hash chronology.** `6e6db8fda3af19e9` (ingestion) →
+`0526cf7895a73ab2` (passes 1+2: BF16 GEMV accumulation order changed the
+last logit bits) → `67606aa9053d8a11` (pass 3: float4 wide-read/norm reduction
+order and vectorised BF16 GEMV order). Each hash was recorded from three
+bit-exact cycles inside its numeric class; determinism (run-to-run memcmp,
+DET 3/3) holds after each pass.
 
 ### Open items
 
@@ -333,3 +432,9 @@ class.
   `index_topk`) is covered by `LaunchNanoIndexerScores`/host-side selection and
   by kernel parity, but no real-weight generation at > 2048 tokens was run here;
   the canonical 2048-token perf protocol is the longest measured context.
+- The bit-exact `r3` route runs the deterministic streaming NVFP4 GEMV instead
+  of the tensor-core fast path and is therefore ~12% slower (116.22 vs 132.70
+  t/s); that is the numeric-class contract, not a regression. Further decode
+  gains would have to cut bytes or fuse the wide-residual read into the
+  consuming GEMV input: kernels are 94.7% of the compute-stream span and the
+  dominant BF16 GEMV already runs at ~1.5 TB/s of the 1.79 TB/s roof.

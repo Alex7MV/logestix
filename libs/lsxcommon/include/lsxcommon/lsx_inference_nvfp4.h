@@ -306,7 +306,7 @@ cudaError_t RunLsxNvfp4GemmSeq1GemmVF32(
 // expert e's own input slice x + e*x_stride (down projection over the
 // contiguous relu²(up) outputs). Same per-row math and k-order as
 // RunLsxNvfp4GemmSeq1GemmV, so each expert's row is bit-identical to the
-// single call. count <= 8.
+// single call. count <= 16.
 cudaError_t RunLsxNvfp4GemmSeq1GemmVExpertBatch(
     cudaStream_t stream, const __half *x, const uint8_t *const *packed,
     const uint8_t *const *scales, const float *gs, int count, int x_stride,

@@ -122,33 +122,137 @@ __global__ void EmbedKernel(const __nv_bfloat16 *__restrict__ embed, int token,
     }
 }
 
+// Wide residual read: mix = sum_s sigmoid(read_logit[s]) * stream[s], RMSNorm
+// with `weight`, optional 16-bit cast. The 2026-12-18 vectorised path loads
+// 16 bytes per lane from each stream, caches the mixed row as float4 in shared
+// memory, and writes 4 outputs at a time; the scalar kernel stays as the
+// fallback for unaligned inputs or H % 4 != 0. Single block: the 36 KB input
+// is L2-hot right after the preceding WideWrite on the same stream.
+constexpr int kNanoWideReadThreads = 512;
+
+__global__ void WideReadNormVecKernel(const float *__restrict__ streams,
+                                      const float *__restrict__ read_logit,
+                                      const __nv_bfloat16 *__restrict__ weight,
+                                      int H, int nstreams, float eps,
+                                      void *out, int out_kind)
+{
+    extern __shared__ float sm[];
+    float4 *mixv = reinterpret_cast<float4 *>(sm);  // [H/4]
+    float *red = sm + ((H + 3) & ~3);               // [kMaxWarps]
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nb = static_cast<int>(blockDim.x);
+    float factor[8];
+    for (int s = 0; s < nstreams && s < 8; ++s)
+        factor[s] = SigmoidF32(read_logit[s]);
+    const int nvec = H >> 2;
+    float sum = 0.0f;
+    for (int v = tid; v < nvec; v += nb)
+    {
+        float4 mix = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int s = 0; s < nstreams; ++s)
+        {
+            const float4 q = reinterpret_cast<const float4 *>(
+                streams + static_cast<int64_t>(s) * H)[v];
+            const float f = factor[s];
+            mix.x += f * q.x;
+            mix.y += f * q.y;
+            mix.z += f * q.z;
+            mix.w += f * q.w;
+        }
+        mixv[v] = mix;
+        sum += mix.x * mix.x;
+        sum += mix.y * mix.y;
+        sum += mix.z * mix.z;
+        sum += mix.w * mix.w;
+    }
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    if (lane == 0) red[warp] = sum;
+    __syncthreads();
+    const int nwarps = nb >> 5;
+    float total = 0.0f;
+    for (int w = 0; w < nwarps; ++w) total += red[w];
+    const float rstd = rsqrtf(total / static_cast<float>(H) + eps);
+    const uint2 *wv = reinterpret_cast<const uint2 *>(weight);
+    for (int v = tid; v < nvec; v += nb)
+    {
+        const float4 mix = mixv[v];
+        const uint2 wq = wv[v];
+        const float2 wl =
+            __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&wq.x));
+        const float2 wh =
+            __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&wq.y));
+        const float o0 = mix.x * rstd * wl.x;
+        const float o1 = mix.y * rstd * wl.y;
+        const float o2 = mix.z * rstd * wh.x;
+        const float o3 = mix.w * rstd * wh.y;
+        if (out_kind == 0)
+        {
+            reinterpret_cast<float4 *>(out)[v] = make_float4(o0, o1, o2, o3);
+        }
+        else if (out_kind == 1)
+        {
+            __half2 *hp = reinterpret_cast<__half2 *>(out);
+            hp[2 * v] = __floats2half2_rn(o0, o1);
+            hp[2 * v + 1] = __floats2half2_rn(o2, o3);
+        }
+        else
+        {
+            uint32_t *bp = reinterpret_cast<uint32_t *>(out);
+            const __nv_bfloat162 lo = __floats2bfloat162_rn(o0, o1);
+            const __nv_bfloat162 hi = __floats2bfloat162_rn(o2, o3);
+            bp[2 * v] = *reinterpret_cast<const uint32_t *>(&lo);
+            bp[2 * v + 1] = *reinterpret_cast<const uint32_t *>(&hi);
+        }
+    }
+}
+
 __global__ void WideReadNormKernel(const float *__restrict__ streams,
                                    const float *__restrict__ read_logit,
                                    const __nv_bfloat16 *__restrict__ weight,
-                                   int H, int nstreams, float eps,
-                                   float *__restrict__ out)
+                                   int H, int nstreams, float eps, void *out,
+                                   int out_kind)
 {
-    __shared__ float red[kBlock];
-    const int tid = threadIdx.x;
+    extern __shared__ float sm[];
+    float *mixs = sm;      // [H]
+    float *red = sm + H;   // [kMaxWarps]
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nb = static_cast<int>(blockDim.x);
     float factor[8];
     for (int s = 0; s < nstreams && s < 8; ++s)
         factor[s] = SigmoidF32(read_logit[s]);
     float sum = 0.0f;
-    for (int i = tid; i < H; i += blockDim.x)
+    for (int i = tid; i < H; i += nb)
     {
         float mix = 0.0f;
         for (int s = 0; s < nstreams; ++s)
             mix += factor[s] * streams[static_cast<int64_t>(s) * H + i];
+        mixs[i] = mix;
         sum += mix * mix;
     }
-    const float total = BlockSum(red, sum, blockDim.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    if (lane == 0) red[warp] = sum;
+    __syncthreads();
+    const int nwarps = nb >> 5;
+    float total = 0.0f;
+    for (int w = 0; w < nwarps; ++w) total += red[w];
     const float rstd = rsqrtf(total / static_cast<float>(H) + eps);
-    for (int i = tid; i < H; i += blockDim.x)
+    for (int i = tid; i < H; i += nb)
     {
-        float mix = 0.0f;
-        for (int s = 0; s < nstreams; ++s)
-            mix += factor[s] * streams[static_cast<int64_t>(s) * H + i];
-        out[i] = mix * rstd * __bfloat162float(weight[i]);
+        const float v = mixs[i] * rstd * __bfloat162float(weight[i]);
+        if (out_kind == 0)
+            static_cast<float *>(out)[i] = v;
+        else if (out_kind == 1)
+            static_cast<__half *>(out)[i] = __float2half_rn(v);
+        else
+            static_cast<__nv_bfloat16 *>(out)[i] = __float2bfloat16_rn(v);
     }
 }
 
@@ -175,6 +279,52 @@ __global__ void WideWriteKernel(float *__restrict__ streams,
     }
 }
 
+// One warp per output row, 8 warps per block; each lane loads 16 bytes (8 bf16)
+// from W and x per step so K=3072 takes 12 loads per lane instead of 96 scalar
+// ones. The per-lane accumulation order changes (tolerance class): fixed,
+// deterministic, same warp reduction tree as the neutral GEMV.
+__global__ void Bf16GemvKernel(const __nv_bfloat16 *__restrict__ w,
+                               const __nv_bfloat16 *__restrict__ x, int N,
+                               int K, void *__restrict__ y, int out_kind)
+{
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = warp;
+    if (row >= N) return;
+    const uint4 *wrow =
+        reinterpret_cast<const uint4 *>(w + static_cast<int64_t>(row) * K);
+    const uint4 *xv = reinterpret_cast<const uint4 *>(x);
+    const int chunks = K >> 3;
+    float acc = 0.0f;
+    for (int c = lane; c < chunks; c += 32)
+    {
+        const uint4 wq = wrow[c];
+        const uint4 xq = xv[c];
+        const uint32_t w0[4] = {wq.x, wq.y, wq.z, wq.w};
+        const uint32_t x0[4] = {xq.x, xq.y, xq.z, xq.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            const float wa = __uint_as_float(w0[j] << 16);
+            const float wb = __uint_as_float(w0[j] & 0xFFFF0000u);
+            const float xa = __uint_as_float(x0[j] << 16);
+            const float xb = __uint_as_float(x0[j] & 0xFFFF0000u);
+            acc += wa * xa;
+            acc += wb * xb;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0)
+    {
+        if (out_kind == 0)
+            static_cast<float *>(y)[row] = acc;
+        else
+            static_cast<__nv_bfloat16 *>(y)[row] = __float2bfloat16_rn(acc);
+    }
+}
+
 __global__ void CastF32ToF16Kernel(const float *__restrict__ src, int n,
                                    __half *__restrict__ dst)
 {
@@ -193,64 +343,100 @@ __global__ void CastF32ToBf16Kernel(const float *__restrict__ src, int n,
 
 // ── router ──────────────────────────────────────────────────────────────────
 
-__global__ void RouterKernel(const __nv_bfloat16 *__restrict__ gate,
-                             const __nv_bfloat16 *__restrict__ x,
-                             const float *__restrict__ bias, int E, int K,
-                             int H, float routed_scale,
-                             int32_t *__restrict__ out_ids,
-                             float *__restrict__ out_coeff)
+// Router top-k selection over the E keys, one block of 256 threads (8 warps).
+// Rule is exactly the serial one of the original kernel: highest key wins,
+// ties prefer the lower expert id, a key equal to the -FLT_MAX sentinel is
+// never chosen (strict > in the ascending scan). Each thread scans its
+// strided experts, the warp combines with the same total order via xor
+// shuffles, and one shared-memory step merges the 8 warps per k. Two barriers
+// per k instead of an 8-barrier block tree per k (the block tree cost 11 us
+// per launch = 0.30 ms/token); a selected expert is overwritten with the
+// -FLT_MAX sentinel instead of scanning the k chosen ids per candidate.
+__global__ void RouterSelectKernel(const float *__restrict__ logits,
+                                   const float *__restrict__ bias, int E, int K,
+                                   float routed_scale,
+                                   int32_t *__restrict__ out_ids,
+                                   float *__restrict__ out_coeff)
 {
     extern __shared__ float sm[];
-    float *score = sm;       // [E]
-    float *key = sm + E;     // [E]
-    int32_t *sel = reinterpret_cast<int32_t *>(sm + 2 * E);  // [16]
-    const int tid = threadIdx.x;
-    for (int e = tid; e < E; e += blockDim.x)
+    float *sk = sm;                        // [E] keys
+    float *ss = sk + E;                    // [E] sigmoid scores
+    float *wred = ss + E;                  // [8] warp best keys
+    int *wrid = reinterpret_cast<int *>(wred + 8);  // [8] warp best ids
+    int *sel = wrid + 8;                   // [16] chosen ids
+    float *chosen = reinterpret_cast<float *>(sel + 16);  // [16] chosen scores
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nb = static_cast<int>(blockDim.x);
+    for (int e = tid; e < E; e += nb)
     {
-        const __nv_bfloat16 *wr = gate + static_cast<int64_t>(e) * H;
-        float acc = 0.0f;
-        for (int k = 0; k < H; ++k)
-            acc += __bfloat162float(wr[k]) * __bfloat162float(x[k]);
-        const float sc = SigmoidF32(acc);
-        score[e] = sc;
-        key[e] = sc + bias[e];
+        const float sc = SigmoidF32(logits[e]);
+        ss[e] = sc;
+        sk[e] = sc + bias[e];
     }
     __syncthreads();
-    if (tid == 0)
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    for (int k = 0; k < K; ++k)
     {
-        if (K > 16) K = 16;
-        float chosen_sum = 0.0f;
-        float chosen_sc[16];
-        for (int k = 0; k < K; ++k)
+        float bk = -FLT_MAX;
+        int bi = E;
+        for (int e = tid; e < E; e += nb)
         {
-            int best = -1;
-            float bestv = -FLT_MAX;
-            for (int e = 0; e < E; ++e)
+            const float v = sk[e];
+            if (v > bk)
             {
-                bool taken = false;
-                for (int j = 0; j < k; ++j)
-                    if (sel[j] == e)
-                    {
-                        taken = true;
-                        break;
-                    }
-                if (taken) continue;
-                if (key[e] > bestv)
+                bk = v;
+                bi = e;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+        {
+            const float k2 = __shfl_xor_sync(0xFFFFFFFFu, bk, off);
+            const int i2 = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (k2 > bk || (k2 == bk && i2 < bi))
+            {
+                bk = k2;
+                bi = i2;
+            }
+        }
+        if (lane == 0)
+        {
+            wred[warp] = bk;
+            wrid[warp] = bi;
+        }
+        __syncthreads();
+        if (tid == 0)
+        {
+            float gk = wred[0];
+            int gi = wrid[0];
+            for (int w = 1; w < 8; ++w)
+            {
+                const float k2 = wred[w];
+                const int i2 = wrid[w];
+                if (k2 > gk || (k2 == gk && i2 < gi))
                 {
-                    bestv = key[e];
-                    best = e;
+                    gk = k2;
+                    gi = i2;
                 }
             }
-            sel[k] = best;
-            chosen_sc[k] = best >= 0 ? score[best] : 0.0f;
-            chosen_sum += chosen_sc[k];
+            sel[k] = gi;
+            const bool valid = gi >= 0 && gi < E;
+            out_ids[k] = valid ? gi : -1;
+            chosen[k] = valid ? ss[gi] : 0.0f;
+            // Mark taken with the initial -FLT_MAX sentinel: the strict `>`
+            // scan never selects it again, exactly like the original kernel.
+            if (valid) sk[gi] = -FLT_MAX;
         }
+        __syncthreads();
+    }
+    if (tid == 0)
+    {
+        float chosen_sum = 0.0f;
+        for (int k = 0; k < K; ++k) chosen_sum += chosen[k];
         const float inv = chosen_sum > 0.0f ? 1.0f / chosen_sum : 0.0f;
         for (int k = 0; k < K; ++k)
-        {
-            out_ids[k] = sel[k];
-            out_coeff[k] = chosen_sc[k] * inv * routed_scale;
-        }
+            out_coeff[k] = chosen[k] * inv * routed_scale;
     }
 }
 
@@ -276,6 +462,20 @@ __global__ void AccumScaledF32Kernel(float *__restrict__ dst,
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
          i += gridDim.x * blockDim.x)
         dst[i] += coeff * src[i];
+}
+
+__global__ void WeightedSumF32Kernel(float *__restrict__ out,
+                                     const float *__restrict__ rows,
+                                     const float *__restrict__ coeff, int count,
+                                     int n)
+{
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x)
+    {
+        float acc = 0.0f;
+        for (int k = 0; k < count; ++k) acc += coeff[k] * rows[k * n + i];
+        out[i] = acc;
+    }
 }
 
 __global__ void RmsNormF32Kernel(const float *__restrict__ x,
@@ -347,6 +547,29 @@ __global__ void GdpConvUpdateKernel(const __nv_bfloat16 *__restrict__ qraw,
     }
 }
 
+// Register-tiled Gated DeltaProduct recurrence. One block of 256 threads per
+// head: 64 value lanes x 4 dim chunks (32 dims each). Every thread keeps its
+// 32 state floats in registers for the whole token and streams the state row
+// to/from global memory once per call; the 4 chunk threads of a value lane
+// combine their partial dots with two warp shuffles. The previous version
+// kept the state row in GLOBAL memory and one thread per value lane walked
+// all 128 dims for decay, dot, update and output on every call: 64 us per
+// launch, 2.05 ms/token. Fixed reduction order (chunk partials combined with
+// xor 1 then xor 2; warp sums 0..3 ascending) so the result is deterministic.
+constexpr int kNanoGdpThreads = 256;
+constexpr int kNanoGdpChunks = 4;        // dim chunks per value lane
+constexpr int kNanoGdpChunkDims = 32;    // dims per chunk (khead <= 128)
+constexpr int kNanoGdpChunkStride = 33;  // +1 pad: 4 chunks hit distinct banks
+constexpr int kNanoGdpMaxU = 8;
+
+__device__ __forceinline__ float GdpWarpSum(float v)
+{
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    return v;
+}
+
 __global__ void GdpRecurrenceKernel(const __nv_bfloat16 *__restrict__ conv_out,
                                     const __nv_bfloat16 *__restrict__ decay_logits,
                                     const __nv_bfloat16 *__restrict__ beta_logits,
@@ -357,15 +580,13 @@ __global__ void GdpRecurrenceKernel(const __nv_bfloat16 *__restrict__ conv_out,
                                     float *__restrict__ state,
                                     __nv_bfloat16 *__restrict__ out)
 {
-    __shared__ float red[128];
-    extern __shared__ float sh[];
+    __shared__ float qn[kNanoGdpChunks * kNanoGdpChunkStride];
+    __shared__ float kn[kNanoGdpMaxU * kNanoGdpChunks * kNanoGdpChunkStride];
+    __shared__ float decay_s;
+    __shared__ float beta_s[kNanoGdpMaxU];
+    __shared__ float wsum[8];
     const int h = blockIdx.x;
     const int tid = threadIdx.x;
-    float *qn = sh;                 // [khead]
-    float *kn = qn + khead;         // [U*khead]
-    float *beta = kn + U * khead;   // [U]
-    float *decay_s = beta + U;      // [1]
-
     const int qdim = heads * khead;
     const int kdim = heads * U * khead;
     const __nv_bfloat16 *q = conv_out + static_cast<int64_t>(h) * khead;
@@ -374,81 +595,99 @@ __global__ void GdpRecurrenceKernel(const __nv_bfloat16 *__restrict__ conv_out,
     const __nv_bfloat16 *vbase =
         conv_out + qdim + kdim + static_cast<int64_t>(h) * U * vhead;
 
+    // The padded chunk slots (and every chunk past ceil(khead/32)) are read by
+    // the register loop below, so clear the buffers first: uninitialised shared
+    // memory is how a 0 * garbage term turned the synthetic decode into NaN.
+    for (int i = tid; i < kNanoGdpChunks * kNanoGdpChunkStride;
+         i += kNanoGdpThreads)
+        qn[i] = 0.0f;
+    {
+        const int kn_floats = U * kNanoGdpChunks * kNanoGdpChunkStride;
+        for (int i = tid; i < kn_floats; i += kNanoGdpThreads) kn[i] = 0.0f;
+    }
+    // ── shared prep: gates, q/k L2 normalisation ───────────────────────────
     if (tid == 0)
     {
-        const float x =
-            __bfloat162float(decay_logits[h]) + dt_bias[h];
+        const float x = __bfloat162float(decay_logits[h]) + dt_bias[h];
         const float sp = x <= 20.0f ? log1pf(expf(x)) : x;
         const float logdec = -expf(a_log[h]) * sp;
-        decay_s[0] = expf(logdec);
-        for (int u = 0; u < U; ++u)
-            beta[u] = SigmoidF32(__bfloat162float(beta_logits[h * U + u]));
+        decay_s = expf(logdec);
     }
-    // q L2 normalisation.
+    if (tid < U) beta_s[tid] = SigmoidF32(__bfloat162float(beta_logits[h * U + tid]));
+    // q L2 normalisation: threads 0..127 cover the dims (khead <= 128).
+    float qv = (tid < khead) ? __bfloat162float(q[tid]) : 0.0f;
+    wsum[tid >> 5] = GdpWarpSum(qv * qv);
+    __syncthreads();
     {
-        float ss = 0.0f;
-        for (int d = tid; d < khead; d += blockDim.x)
-        {
-            const float v = __bfloat162float(q[d]);
-            ss += v * v;
-        }
-        red[tid] = ss;
-        __syncthreads();
-        for (int off = blockDim.x / 2; off > 0; off >>= 1)
-        {
-            if (tid < off) red[tid] += red[tid + off];
-            __syncthreads();
-        }
-        const float rstd = rsqrtf(red[0] + l2_eps);
-        for (int d = tid; d < khead; d += blockDim.x)
-            qn[d] = __bfloat162float(q[d]) * rstd * scale;
-        __syncthreads();
+        const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        const float rstd = rsqrtf(ss + l2_eps);
+        if (tid < khead)
+            qn[(tid >> 5) * kNanoGdpChunkStride + (tid & 31)] =
+                qv * rstd * scale;
     }
-    // k L2 normalisation for each householder update.
     for (int u = 0; u < U; ++u)
     {
         const __nv_bfloat16 *ku = kbase + static_cast<int64_t>(u) * khead;
-        float ss = 0.0f;
-        for (int d = tid; d < khead; d += blockDim.x)
-        {
-            const float v = __bfloat162float(ku[d]);
-            ss += v * v;
-        }
-        red[tid] = ss;
+        float kv = (tid < khead) ? __bfloat162float(ku[tid]) : 0.0f;
         __syncthreads();
-        for (int off = blockDim.x / 2; off > 0; off >>= 1)
-        {
-            if (tid < off) red[tid] += red[tid + off];
-            __syncthreads();
-        }
-        const float rstd = rsqrtf(red[0] + l2_eps);
-        for (int d = tid; d < khead; d += blockDim.x)
-            kn[u * khead + d] = __bfloat162float(ku[d]) * rstd;
+        wsum[tid >> 5] = GdpWarpSum(kv * kv);
         __syncthreads();
+        const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        const float rstd = rsqrtf(ss + l2_eps);
+        if (tid < khead)
+            kn[(u * kNanoGdpChunks + (tid >> 5)) * kNanoGdpChunkStride +
+               (tid & 31)] = kv * rstd;
     }
-    // Recurrence: each thread owns one value lane i.
-    float *st = state + static_cast<int64_t>(h) * vhead * khead;
-    if (tid < vhead)
+    __syncthreads();
+
+    // ── per-thread register state: v lane = tid/4, chunk = tid%4 ───────────
+    const int v = tid >> 2;
+    const int qc = tid & 3;
+    const bool vvalid = v < vhead;
+    const int vsafe = vvalid ? v : 0;
+    const int dbase = qc * kNanoGdpChunkDims;
+    float *stp = state + (static_cast<int64_t>(h) * vhead + vsafe) * khead;
+    float st[kNanoGdpChunkDims];
+#pragma unroll
+    for (int r = 0; r < kNanoGdpChunkDims; ++r)
     {
-        float *row = st + static_cast<int64_t>(tid) * khead;
-        for (int u = 0; u < U; ++u)
+        const int d = dbase + r;
+        st[r] = (vvalid && d < khead) ? stp[d] : 0.0f;
+    }
+    for (int u = 0; u < U; ++u)
+    {
+        if (u == 0)
         {
-            if (u == 0)
-            {
-                const float dec = decay_s[0];
-                for (int d = 0; d < khead; ++d) row[d] *= dec;
-            }
-            const float *kn_u = kn + u * khead;
-            float dot = 0.0f;
-            for (int d = 0; d < khead; ++d) dot += row[d] * kn_u[d];
-            const float vu =
-                __bfloat162float(vbase[static_cast<int64_t>(u) * vhead + tid]);
-            const float vnew = beta[u] * (vu - dot);
-            for (int d = 0; d < khead; ++d) row[d] += vnew * kn_u[d];
+            const float dec = decay_s;
+#pragma unroll
+            for (int r = 0; r < kNanoGdpChunkDims; ++r) st[r] *= dec;
         }
-        float o = 0.0f;
-        for (int d = 0; d < khead; ++d) o += row[d] * qn[d];
-        out[static_cast<int64_t>(h) * vhead + tid] = __float2bfloat16_rn(o);
+        const float *kn_u =
+            kn + (u * kNanoGdpChunks + qc) * kNanoGdpChunkStride;
+        float dot = 0.0f;
+#pragma unroll
+        for (int r = 0; r < kNanoGdpChunkDims; ++r) dot += st[r] * kn_u[r];
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+        const float vu =
+            __bfloat162float(vbase[static_cast<int64_t>(u) * vhead + vsafe]);
+        const float vnew = beta_s[u] * (vu - dot);
+#pragma unroll
+        for (int r = 0; r < kNanoGdpChunkDims; ++r) st[r] += vnew * kn_u[r];
+    }
+    const float *qn_q = qn + qc * kNanoGdpChunkStride;
+    float o = 0.0f;
+#pragma unroll
+    for (int r = 0; r < kNanoGdpChunkDims; ++r) o += st[r] * qn_q[r];
+    o += __shfl_xor_sync(0xFFFFFFFFu, o, 1);
+    o += __shfl_xor_sync(0xFFFFFFFFu, o, 2);
+    if (vvalid && qc == 0)
+        out[static_cast<int64_t>(h) * vhead + v] = __float2bfloat16_rn(o);
+#pragma unroll
+    for (int r = 0; r < kNanoGdpChunkDims; ++r)
+    {
+        const int d = dbase + r;
+        if (vvalid && d < khead) stp[d] = st[r];
     }
 }
 
@@ -651,67 +890,171 @@ __global__ void KvWriteKernel(const __half *__restrict__ k,
     }
 }
 
-__global__ void SparseMqaKernel(const __half *__restrict__ q,
-                                const float *__restrict__ k_cache,
-                                const float *__restrict__ v_cache,
-                                const int32_t *__restrict__ indices,
-                                int n_sel, int heads, int head_dim, float scale,
-                                float *__restrict__ out)
+// Sparse MQA decode over the selected indices: 16 Q heads over one K/V head
+// (NoPE, head_dim 256). Two kernels: (A) one warp per (head, key) computes the
+// scaling dot and writes the per-head score, fully parallel across keys and
+// heads; (B) one block per head computes the softmax normalisers and the
+// weighted V sum, each thread owning one output dim and walking the keys in
+// ascending order. Deterministic: fixed reduction trees, fixed key order.
+//
+// Why two kernels: the first flash-style rewrite packed everything into one
+// block per head with 8 warps (16 blocks total on a 170-SM card) where each
+// warp walked its keys serially; the per-key dependency chain (loads ->
+// shuffle reduce -> expf -> acc) dominated and measured 245 us even after the
+// register spill was fixed (STACK 64 -> 0). The former serial kernel cost
+// 1.22 ms per launch at a 2048-token context (20.2 s of a 57.5 s trace) and
+// grew linearly with context.
+constexpr int kNanoMqaDimsPerLane = 8;   // head_dim <= 256
+constexpr int kNanoMqaKeysPerBlock = 8;  // warps per block, one key each
+
+__global__ void SparseMqaLogitsKernel(const __half *__restrict__ q,
+                                      const float *__restrict__ k_cache,
+                                      const int32_t *__restrict__ indices,
+                                      int n_sel, int heads, int head_dim,
+                                      int blocks_per_head, float scale,
+                                      float *__restrict__ logits)
 {
-    extern __shared__ float sm[];
-    float *logits = sm;
-    float *red = sm + n_sel;
-    const int head = blockIdx.x;
-    const int tid = threadIdx.x;
+    const int head = static_cast<int>(blockIdx.x) / blocks_per_head;
+    const int chunk = static_cast<int>(blockIdx.x) % blocks_per_head;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int j = chunk * kNanoMqaKeysPerBlock + warp;
+    if (j >= n_sel) return;
+    const int idx = indices[j];
+    float *dst = logits + static_cast<int64_t>(head) * n_sel + j;
+    if (idx < 0)
+    {
+        if (lane == 0) *dst = -FLT_MAX;
+        return;
+    }
     const __half *qh = q + static_cast<int64_t>(head) * head_dim;
-    for (int j = 0; j < n_sel; ++j)
+    const float *kt = k_cache + static_cast<int64_t>(idx) * head_dim;
+    float dot = 0.0f;
+#pragma unroll
+    for (int r = 0; r < kNanoMqaDimsPerLane; ++r)
+    {
+        const int d = r * 32 + lane;
+        if (d < head_dim) dot += __half2float(qh[d]) * kt[d];
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+    if (lane == 0) *dst = dot * scale;
+}
+
+// Pass B: one block per head computes the softmax normaliser and rewrites the
+// scores in place as normalised weights.
+__global__ void SparseMqaProbsKernel(float *__restrict__ logits, int n_sel)
+{
+    __shared__ float red[256];
+    const int head = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    float *lg = logits + static_cast<int64_t>(head) * n_sel;
+    float lmax = -FLT_MAX;
+    for (int j = tid; j < n_sel; j += 256)
+    {
+        const float v = lg[j];
+        if (v > lmax) lmax = v;
+    }
+    red[tid] = lmax;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1)
+    {
+        if (tid < s) red[tid] = fmaxf(red[tid], red[tid + s]);
+        __syncthreads();
+    }
+    const float mx = red[0];
+    float lsum = 0.0f;
+    if (mx != -FLT_MAX)
+    {
+        for (int j = tid; j < n_sel; j += 256)
+        {
+            const float v = lg[j];
+            const float p = (v == -FLT_MAX) ? 0.0f : __expf(v - mx);
+            lsum += p;
+            lg[j] = p;
+        }
+    }
+    red[tid] = lsum;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1)
+    {
+        if (tid < s) red[tid] += red[tid + s];
+        __syncthreads();
+    }
+    const float inv = red[0] > 0.0f ? 1.0f / red[0] : 0.0f;
+    if (mx != -FLT_MAX)
+        for (int j = tid; j < n_sel; j += 256) lg[j] *= inv;
+}
+
+// Pass C: weighted V sum over one key split of one head. Splitting the keys
+// across 4 blocks multiplies the block count (16 -> 64) so the latency of the
+// per-key value loads hides behind other warps; keys are walked in ascending
+// order inside a split and the splits are summed in ascending order, so the
+// result is deterministic. Unrolled by 8 so the broadcast weight/index loads
+// and the per-dim value loads overlap. Invalid keys carry weight 0 and read
+// row 0, so the multiply contributes zero.
+constexpr int kNanoMqaKeySplits = 4;
+
+__global__ void SparseMqaValueKernel(const float *__restrict__ probs,
+                                     const float *__restrict__ v_cache,
+                                     const int32_t *__restrict__ indices,
+                                     int n_sel, int head_dim,
+                                     float *__restrict__ partials)
+{
+    const int split = static_cast<int>(blockIdx.x);
+    const int head = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid >= head_dim) return;
+    const float *pr = probs + static_cast<int64_t>(head) * n_sel;
+    const int chunk = (n_sel + kNanoMqaKeySplits - 1) / kNanoMqaKeySplits;
+    const int j0 = split * chunk;
+    const int j1 = (j0 + chunk) < n_sel ? (j0 + chunk) : n_sel;
+    float acc = 0.0f;
+    int j = j0;
+    for (; j + 8 <= j1; j += 8)
+    {
+        float p[8];
+        int ix[8];
+        float vv[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u)
+        {
+            p[u] = pr[j + u];
+            const int idx = indices[j + u];
+            ix[u] = idx < 0 ? 0 : idx;
+        }
+#pragma unroll
+        for (int u = 0; u < 8; ++u)
+            vv[u] = v_cache[static_cast<int64_t>(ix[u]) * head_dim + tid];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) acc += p[u] * vv[u];
+    }
+    for (; j < j1; ++j)
     {
         const int idx = indices[j];
-        float dot = 0.0f;
-        if (idx >= 0)
-        {
-            const float *kt = k_cache + static_cast<int64_t>(idx) * head_dim;
-            for (int d = tid; d < head_dim; d += blockDim.x)
-                dot += __half2float(qh[d]) * kt[d];
-        }
-        red[tid] = dot;
-        __syncthreads();
-        for (int off = blockDim.x / 2; off > 0; off >>= 1)
-        {
-            if (tid < off) red[tid] += red[tid + off];
-            __syncthreads();
-        }
-        if (tid == 0) logits[j] = idx >= 0 ? red[0] * scale : -FLT_MAX;
-        __syncthreads();
+        const int safe = idx < 0 ? 0 : idx;
+        acc += pr[j] *
+               v_cache[static_cast<int64_t>(safe) * head_dim + tid];
     }
-    if (tid == 0)
-    {
-        float mx = -FLT_MAX;
-        for (int j = 0; j < n_sel; ++j) mx = fmaxf(mx, logits[j]);
-        float sum = 0.0f;
-        for (int j = 0; j < n_sel; ++j)
-        {
-            const float p = expf(logits[j] - mx);
-            logits[j] = p;
-            sum += p;
-        }
-        const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
-        for (int j = 0; j < n_sel; ++j) logits[j] *= inv;
-    }
-    __syncthreads();
-    float *oh = out + static_cast<int64_t>(head) * head_dim;
-    for (int d = tid; d < head_dim; d += blockDim.x)
-    {
-        float acc = 0.0f;
-        for (int j = 0; j < n_sel; ++j)
-        {
-            const int idx = indices[j];
-            if (idx < 0 || logits[j] == 0.0f) continue;
-            acc += logits[j] *
-                   v_cache[static_cast<int64_t>(idx) * head_dim + d];
-        }
-        oh[d] = acc;
-    }
+    partials[(static_cast<int64_t>(split) * gridDim.y + head) * head_dim +
+             tid] = acc;
+}
+
+// Pass D: sum the key-split partials in ascending split order.
+__global__ void SparseMqaReduceKernel(const float *__restrict__ partials,
+                                      int heads, int head_dim,
+                                      float *__restrict__ out)
+{
+    const int head = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid >= head_dim) return;
+    float acc = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kNanoMqaKeySplits; ++s)
+        acc += partials[(static_cast<int64_t>(s) * heads + head) * head_dim +
+                        tid];
+    out[static_cast<int64_t>(head) * head_dim + tid] = acc;
 }
 
 __global__ void FillIndicesKernel(int32_t *__restrict__ indices, int n, int topk)
@@ -740,14 +1083,25 @@ cudaError_t LaunchNanoEmbed(const __nv_bfloat16 *embed, int token,
 cudaError_t LaunchNanoWideReadNorm(const float *streams,
                                    const float *read_logit,
                                    const __nv_bfloat16 *weight, int H,
-                                   int nstreams, float eps, float *out,
-                                   cudaStream_t stream)
+                                   int n_streams, float eps, void *out,
+                                   int out_dtype, cudaStream_t stream)
 {
     if (!streams || !read_logit || !weight || !out || H <= 0 ||
-        nstreams <= 0 || nstreams > 8)
+        H > 16384 || n_streams <= 0 || n_streams > 8 || out_dtype < 0 ||
+        out_dtype > 2)
         return cudaErrorInvalidValue;
-    WideReadNormKernel<<<1, kBlock, 0, stream>>>(streams, read_logit, weight, H,
-                                                 nstreams, eps, out);
+    const bool vec = (H & 3) == 0 &&
+                     (reinterpret_cast<uintptr_t>(streams) & 15u) == 0 &&
+                     (reinterpret_cast<uintptr_t>(weight) & 7u) == 0 &&
+                     (reinterpret_cast<uintptr_t>(out) &
+                      (out_dtype == 0 ? 15u : 7u)) == 0;
+    const size_t smem = (static_cast<size_t>((H + 3) & ~3) + 64) * sizeof(float);
+    if (vec)
+        WideReadNormVecKernel<<<1, kNanoWideReadThreads, smem, stream>>>(
+            streams, read_logit, weight, H, n_streams, eps, out, out_dtype);
+    else
+        WideReadNormKernel<<<1, kNanoWideReadThreads, smem, stream>>>(
+            streams, read_logit, weight, H, n_streams, eps, out, out_dtype);
     return cudaGetLastError();
 }
 
@@ -764,6 +1118,19 @@ cudaError_t LaunchNanoWideWrite(float *streams, const float *update,
     WideWriteKernel<<<Grid(total), kBlock, 0, stream>>>(
         streams, update, write_logit, retention_logit, H, nstreams,
         max_forget);
+    return cudaGetLastError();
+}
+
+cudaError_t LaunchNanoBf16Gemv(const __nv_bfloat16 *w, const __nv_bfloat16 *x,
+                               int N, int K, void *y, int out_kind,
+                               cudaStream_t stream)
+{
+    if (!w || !x || !y || N <= 0 || K <= 0 || (K & 7) != 0 ||
+        (out_kind != 0 && out_kind != 2))
+        return cudaErrorInvalidValue;
+    const int warps = 8;
+    const int grid = (N + warps - 1) / warps;
+    Bf16GemvKernel<<<grid, 256, 0, stream>>>(w, x, N, K, y, out_kind);
     return cudaGetLastError();
 }
 
@@ -785,17 +1152,19 @@ cudaError_t LaunchNanoCastF32ToBf16(const float *src, int n,
     return cudaGetLastError();
 }
 
-cudaError_t LaunchNanoRouter(const __nv_bfloat16 *gate, const __nv_bfloat16 *x,
-                             const float *bias, int E, int K, int H,
-                             float routed_scale, int32_t *out_ids,
-                             float *out_coeff, cudaStream_t stream)
+cudaError_t LaunchNanoRouterSelect(const float *logits, const float *bias,
+                                   int E, int K, float routed_scale,
+                                   int32_t *out_ids, float *out_coeff,
+                                   cudaStream_t stream)
 {
-    if (!gate || !x || !bias || !out_ids || !out_coeff || E <= 0 || K <= 0 ||
-        K > 16 || H <= 0)
+    if (!logits || !bias || !out_ids || !out_coeff || E <= 0 || E > 4096 ||
+        K <= 0 || K > 16)
         return cudaErrorInvalidValue;
-    const size_t smem = (2 * static_cast<size_t>(E) + K) * sizeof(float);
-    RouterKernel<<<1, kBlock, smem, stream>>>(gate, x, bias, E, K, H,
-                                              routed_scale, out_ids, out_coeff);
+    constexpr int kSelThreads = 256;
+    const size_t smem =
+        (static_cast<size_t>(2) * E + 8 + 8 + 16 + 16) * sizeof(float);
+    RouterSelectKernel<<<1, kSelThreads, smem, stream>>>(
+        logits, bias, E, K, routed_scale, out_ids, out_coeff);
     return cudaGetLastError();
 }
 
@@ -814,6 +1183,18 @@ cudaError_t LaunchNanoAccumScaledF32(float *dst, const float *src, float coeff,
     if (n <= 0) return cudaSuccess;
     if (!dst || !src) return cudaErrorInvalidValue;
     AccumScaledF32Kernel<<<Grid(n), kBlock, 0, stream>>>(dst, src, coeff, n);
+    return cudaGetLastError();
+}
+
+cudaError_t LaunchNanoWeightedSumF32(float *out, const float *rows,
+                                     const float *coeff, int count, int n,
+                                     cudaStream_t stream)
+{
+    if (n <= 0) return cudaSuccess;
+    if (!out || !rows || !coeff || count <= 0 || count > 16)
+        return cudaErrorInvalidValue;
+    WeightedSumF32Kernel<<<Grid(n), kBlock, 0, stream>>>(out, rows, coeff,
+                                                         count, n);
     return cudaGetLastError();
 }
 
@@ -853,12 +1234,10 @@ cudaError_t LaunchNanoGdpRecurrence(const __nv_bfloat16 *conv_out,
                                     __nv_bfloat16 *out, cudaStream_t stream)
 {
     if (!conv_out || !decay_logits || !beta_logits || !a_log || !dt_bias ||
-        !state || !out || heads <= 0 || khead <= 0 || vhead <= 0 || vhead > 128 || U <= 0 ||
-        U > 8)
+        !state || !out || heads <= 0 || khead <= 0 || khead > 128 ||
+        vhead <= 0 || vhead > 64 || U <= 0 || U > kNanoGdpMaxU)
         return cudaErrorInvalidValue;
-    const size_t smem = sizeof(float) *
-                        static_cast<size_t>(khead + U * khead + U + 1);
-    GdpRecurrenceKernel<<<heads, 128, smem, stream>>>(
+    GdpRecurrenceKernel<<<heads, kNanoGdpThreads, 0, stream>>>(
         conv_out, decay_logits, beta_logits, a_log, dt_bias, heads, khead,
         vhead, U, l2_eps, scale, state, out);
     return cudaGetLastError();
@@ -952,14 +1331,32 @@ cudaError_t LaunchNanoKvWrite(const __half *k, const __half *v, int head_dim,
 cudaError_t LaunchNanoSparseMqa(const __half *q, const float *k_cache,
                                 const float *v_cache, const int32_t *indices,
                                 int n_sel, int heads, int head_dim, float scale,
-                                float *out, cudaStream_t stream)
+                                float *logits_scratch, float *out,
+                                cudaStream_t stream)
 {
-    if (!q || !k_cache || !v_cache || !indices || !out || n_sel <= 0 ||
-        heads <= 0 || head_dim <= 0 || head_dim > 256)
+    if (!q || !k_cache || !v_cache || !indices || !logits_scratch || !out ||
+        n_sel <= 0 || heads <= 0 || head_dim <= 0 || head_dim > 256)
         return cudaErrorInvalidValue;
-    const size_t smem = (static_cast<size_t>(n_sel) + kBlock) * sizeof(float);
-    SparseMqaKernel<<<heads, kBlock, smem, stream>>>(
-        q, k_cache, v_cache, indices, n_sel, heads, head_dim, scale, out);
+    float *logits = logits_scratch;
+    float *partials = logits_scratch +
+                      static_cast<size_t>(heads) * static_cast<size_t>(n_sel);
+    const int blocks_per_head =
+        (n_sel + kNanoMqaKeysPerBlock - 1) / kNanoMqaKeysPerBlock;
+    SparseMqaLogitsKernel<<<heads * blocks_per_head, 256, 0, stream>>>(
+        q, k_cache, indices, n_sel, heads, head_dim, blocks_per_head, scale,
+        logits);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return e;
+    SparseMqaProbsKernel<<<heads, 256, 0, stream>>>(logits, n_sel);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) return e;
+    const dim3 value_grid(kNanoMqaKeySplits, heads);
+    SparseMqaValueKernel<<<value_grid, 256, 0, stream>>>(
+        logits, v_cache, indices, n_sel, head_dim, partials);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) return e;
+    SparseMqaReduceKernel<<<heads, 256, 0, stream>>>(partials, heads,
+                                                     head_dim, out);
     return cudaGetLastError();
 }
 

@@ -328,6 +328,7 @@ void FreeMistralNanoWeights(NanoPinnedWeights &pw)
     delete[] pw.cache.h_free;
     pw.cache = gpu::ExpertDeviceCache{};
     pw.experts.Free();
+    pw.experts_pinned = false;
     pw.expert_slots = 0;
     pw.expert_meta = NanoExpertRecord{};
     pw.expert_w3_gs.clear();
@@ -458,6 +459,33 @@ cudaError_t LoadMistralNanoWeights(const std::string &model_path,
             *dst = static_cast<const __nv_bfloat16 *>(p);
             return cudaSuccess;
         };
+        // Copies one BF16 tensor into an existing device buffer (part of a
+        // packed multi-projection weight) after validating its shape.
+        auto copy_bf16_into = [&](const char *name, __nv_bfloat16 *dst,
+                                  int64_t rows, int64_t cols) -> cudaError_t {
+            const TensorView *v = Find(*rv, name);
+            if (!v)
+                return fail(absl::StrCat(tag, ": missing ", name));
+            if (v->dtype != "BF16" ||
+                v->bytes != static_cast<size_t>(rows * cols) * 2)
+                return fail(absl::StrCat(tag, ": ", name, " shape mismatch"));
+            const cudaError_t cp =
+                cudaMemcpy(static_cast<void *>(dst), v->data, v->bytes,
+                           cudaMemcpyHostToDevice);
+            if (cp != cudaSuccess) return cp;
+            return cudaSuccess;
+        };
+        // Allocates @p bytes on the device, records the allocation for Free()
+        // and returns the pointer.
+        auto alloc_owned = [&](size_t bytes, void **out) -> cudaError_t {
+            void *p = nullptr;
+            const cudaError_t ce = cudaMalloc(&p, bytes);
+            if (ce != cudaSuccess) return ce;
+            pw.owned.push_back(p);
+            pw.resident_bytes += bytes;
+            *out = p;
+            return cudaSuccess;
+        };
         auto up_f32_ptr = [&](const char *name, const float **dst,
                               size_t want_count) -> cudaError_t {
             const TensorView *v = Find(*rv, name);
@@ -487,21 +515,46 @@ cudaError_t LoadMistralNanoWeights(const std::string &model_path,
 
         if (!lw.is_full)
         {
-            e = up_bf16("attention.wq.weight", &lw.gdp_wq, QDim, H);
+            // The five H-column GDP projections are packed row-concatenated
+            // [wq | wk | wv | wo_gate | w_decay | w_beta] into one device
+            // buffer so the decode step reads them with ONE GEMV (the old six
+            // calls averaged 1.27 TB/s; two of them were 24/72-row kernels
+            // paying the 5.7 us launch floor each). Same total bytes.
+            const int64_t fused_rows =
+                static_cast<int64_t>(QDim) + KDim + VDim + ODim +
+                top.gdp_heads + top.gdp_heads * top.gdp_householder;
+            __nv_bfloat16 *base = nullptr;
+            e = alloc_owned(static_cast<size_t>(fused_rows) * H * 2,
+                            reinterpret_cast<void **>(&base));
             if (e != cudaSuccess) return e;
-            e = up_bf16("attention.wk.weight", &lw.gdp_wk, KDim, H);
-            if (e != cudaSuccess) return e;
-            e = up_bf16("attention.wv.weight", &lw.gdp_wv, VDim, H);
-            if (e != cudaSuccess) return e;
+            struct Slice {
+                const char *name;
+                int64_t rows;
+                NanoBf16Weight *w;
+            };
+            const Slice slices[] = {
+                {"attention.wq.weight", QDim, &lw.gdp_wq},
+                {"attention.wk.weight", KDim, &lw.gdp_wk},
+                {"attention.wv.weight", VDim, &lw.gdp_wv},
+                {"attention.wo_gate.weight", ODim, &lw.gdp_wo_gate},
+                {"attention.w_decay.weight", top.gdp_heads, &lw.gdp_w_decay},
+                {"attention.w_beta.weight",
+                 static_cast<int64_t>(top.gdp_heads) * top.gdp_householder,
+                 &lw.gdp_w_beta},
+            };
+            int64_t row = 0;
+            for (const Slice &sl : slices)
+            {
+                e = copy_bf16_into(sl.name, base + row * H, sl.rows, H);
+                if (e != cudaSuccess) return e;
+                sl.w->data = base + row * H;
+                sl.w->rows = sl.rows;
+                sl.w->cols = H;
+                sl.w->bytes = sl.rows * H * 2;
+                row += sl.rows;
+            }
+            // wo has a different column count (ODim), so it stays separate.
             e = up_bf16("attention.wo.weight", &lw.gdp_wo, H, ODim);
-            if (e != cudaSuccess) return e;
-            e = up_bf16("attention.wo_gate.weight", &lw.gdp_wo_gate, ODim, H);
-            if (e != cudaSuccess) return e;
-            e = up_bf16("attention.w_decay.weight", &lw.gdp_w_decay,
-                        top.gdp_heads, H);
-            if (e != cudaSuccess) return e;
-            e = up_bf16("attention.w_beta.weight", &lw.gdp_w_beta,
-                        top.gdp_heads * top.gdp_householder, H);
             if (e != cudaSuccess) return e;
             e = up_bf16("attention.q_conv1d.weight", &lw.gdp_q_conv, QDim,
                         top.conv_kernel);
@@ -538,8 +591,33 @@ cudaError_t LoadMistralNanoWeights(const std::string &model_path,
 
         if (lw.is_moe)
         {
-            e = up_bf16("gate.weight", &lw.router_gate, E, H);
-            if (e != cudaSuccess) return e;
+            // gate [E, H] and routed_expert_down_proj [latent, H] share the
+            // shortcut input row: pack them into one buffer for one GEMV
+            // (outputs are contiguous F32: logits then latent).
+            {
+                const int64_t fused_rows =
+                    static_cast<int64_t>(E) + top.routed_latent;
+                __nv_bfloat16 *base = nullptr;
+                e = alloc_owned(static_cast<size_t>(fused_rows) * H * 2,
+                                reinterpret_cast<void **>(&base));
+                if (e != cudaSuccess) return e;
+                e = copy_bf16_into("gate.weight", base, E, H);
+                if (e != cudaSuccess) return e;
+                e = copy_bf16_into("routed_expert_down_proj.weight",
+                                   base + static_cast<int64_t>(E) * H,
+                                   top.routed_latent, H);
+                if (e != cudaSuccess) return e;
+                lw.router_gate.data = base;
+                lw.router_gate.rows = E;
+                lw.router_gate.cols = H;
+                lw.router_gate.bytes = static_cast<int64_t>(E) * H * 2;
+                lw.routed_down.data =
+                    base + static_cast<int64_t>(E) * H;
+                lw.routed_down.rows = top.routed_latent;
+                lw.routed_down.cols = H;
+                lw.routed_down.bytes =
+                    static_cast<int64_t>(top.routed_latent) * H * 2;
+            }
             e = up_f32_ptr("router_biases", &lw.router_biases,
                            static_cast<size_t>(E));
             if (e != cudaSuccess) return e;
@@ -547,9 +625,6 @@ cudaError_t LoadMistralNanoWeights(const std::string &model_path,
                             static_cast<size_t>(H) * 2);
             if (e != cudaSuccess) return e;
             e = up_f32_ptr("shortcut_read_logit", &lw.shortcut_read_logit, 3);
-            if (e != cudaSuccess) return e;
-            e = up_bf16("routed_expert_down_proj.weight", &lw.routed_down,
-                        top.routed_latent, H);
             if (e != cudaSuccess) return e;
             e = up_bf16_ptr("routed_expert_norm.weight", &lw.routed_norm,
                             static_cast<size_t>(top.routed_latent) * 2);
@@ -593,12 +668,36 @@ cudaError_t LoadMistralNanoWeights(const std::string &model_path,
                 e = take("attention.indexer.wq_b.weight", lw.indexer_wq_b,
                          top.index_heads * top.index_head_dim, H);
                 if (e != cudaSuccess) return e;
-                e = up_bf16("attention.indexer.wk.weight",
-                            &lw.indexer_wk, top.index_head_dim, H);
-                if (e != cudaSuccess) return e;
-                e = up_bf16("attention.indexer.weights_proj.weight",
-                            &lw.indexer_weights_proj, top.index_heads, H);
-                if (e != cudaSuccess) return e;
+                // indexer.wk [idx_dim, H] and weights_proj [idx_heads, H]
+                // read the same normed row: one packed buffer, one GEMV.
+                {
+                    const int64_t fused_rows =
+                        static_cast<int64_t>(top.index_head_dim) +
+                        top.index_heads;
+                    __nv_bfloat16 *base = nullptr;
+                    e = alloc_owned(static_cast<size_t>(fused_rows) * H * 2,
+                                    reinterpret_cast<void **>(&base));
+                    if (e != cudaSuccess) return e;
+                    e = copy_bf16_into("attention.indexer.wk.weight", base,
+                                       top.index_head_dim, H);
+                    if (e != cudaSuccess) return e;
+                    e = copy_bf16_into(
+                        "attention.indexer.weights_proj.weight",
+                        base + static_cast<int64_t>(top.index_head_dim) * H,
+                        top.index_heads, H);
+                    if (e != cudaSuccess) return e;
+                    lw.indexer_wk.data = base;
+                    lw.indexer_wk.rows = top.index_head_dim;
+                    lw.indexer_wk.cols = H;
+                    lw.indexer_wk.bytes =
+                        static_cast<int64_t>(top.index_head_dim) * H * 2;
+                    lw.indexer_weights_proj.data =
+                        base + static_cast<int64_t>(top.index_head_dim) * H;
+                    lw.indexer_weights_proj.rows = top.index_heads;
+                    lw.indexer_weights_proj.cols = H;
+                    lw.indexer_weights_proj.bytes =
+                        static_cast<int64_t>(top.index_heads) * H * 2;
+                }
                 e = up_bf16_ptr("attention.indexer.q_input_norm.weight",
                                 &lw.indexer_q_norm_w,
                                 static_cast<size_t>(H) * 2);
@@ -661,6 +760,34 @@ cudaError_t LoadMistralNanoWeights(const std::string &model_path,
         error = absl::StrCat("expert store load failed: ", pw.experts.error_msg);
         return cudaErrorInvalidValue;
     }
+    // Pin the whole routed-expert host store (the Nano set is ~48 GB and the
+    // host has 768 GB RAM): a pageable cudaMemcpyAsync blocks the host until
+    // the stream drains, which was 10.7 s of a 19.4 s token trace. With the
+    // store pinned every staging copy is an asynchronous DMA. Set
+    // LSX_MISTRAL_NANO_PIN_EXPERTS=0 to fall back to the mmap LRU store.
+    const bool pin_experts = [] {
+        const char *v = std::getenv("LSX_MISTRAL_NANO_PIN_EXPERTS");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (pin_experts)
+    {
+        for (int l = 0; l < top.layers; ++l)
+            if (top.ffn_layer_types[static_cast<size_t>(l)] != "moe")
+                for (int e = 0; e < E; ++e)
+                    pw.experts.paths[static_cast<size_t>(l) * E + e].clear();
+        pw.experts.pin_chunk_bytes = int64_t{4} << 30;
+        pw.experts.LoadParallelParse(32);
+        if (pw.experts.PinChunked<moe::MoEExpertDb::PinLayout::kStream>(32))
+            pw.experts_pinned = true;
+        else
+        {
+            pw.experts.lru.clear();
+            lsxcommon::log::warn(
+                "[mistral-nano-expert] host pinning unavailable; falling back "
+                "to the mmap LRU store (set LSX_MISTRAL_NANO_PIN_EXPERTS=0 to "
+                "skip the attempt)");
+        }
+    }
 
     const int total_experts = top.layers * E;
     pw.expert_w3_gs.assign(static_cast<size_t>(total_experts), 0.0f);
@@ -677,9 +804,14 @@ cudaError_t LoadMistralNanoWeights(const std::string &model_path,
     {
         size_t free_bytes = 0, total_bytes = 0;
         if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess)
+            // The 8 GiB default reserve is calibrated for families with big
+            // generation arenas; this model's whole session scratch is well
+            // under 200 MiB at the canonical context, so a 1 GiB reserve is
+            // enough and the freed ~7 GiB buys ~2100 more expert slots.
             slots = lifecycle::ExpertCacheSlots(
                 free_bytes, per_expert, total_experts,
-                perf::CurrentKnobs().expert_slots_pct);
+                perf::CurrentKnobs().expert_slots_pct,
+                static_cast<std::size_t>(1) << 30);
     }
     if (slots <= 0) slots = std::min(total_experts, 16);
     if (slots > total_experts) slots = total_experts;
@@ -706,7 +838,7 @@ int EnsureMistralNanoExpertResident(NanoPinnedWeights &pw, int layer, int eid,
     int slot = c.Lookup(flat);
     if (slot >= 0) return slot;
 
-    pw.experts.EnsureResident(layer, eid, stream);
+    if (!pw.experts_pinned) pw.experts.EnsureResident(layer, eid, stream);
     const size_t idx = static_cast<size_t>(flat);
     if (idx >= pw.experts.entries.size() ||
         pw.experts.entries[idx].host_w3 == nullptr ||

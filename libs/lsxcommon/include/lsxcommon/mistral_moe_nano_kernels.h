@@ -21,11 +21,14 @@ cudaError_t LaunchNanoEmbed(const __nv_bfloat16 *embed, int token,
                             cudaStream_t stream);
 
 // mix = sum_s sigmoid(read_logit[s]) * streams[s]; out = RMSNorm(mix, weight).
+// out_dtype: 0 = F32 (float*), 1 = F16 (__half*), 2 = BF16 (__nv_bfloat16*);
+// every consumer of the normed row wants one of the two 16-bit forms, so the
+// cast is fused into the read instead of paying a second launch.
 cudaError_t LaunchNanoWideReadNorm(const float *streams,
                                    const float *read_logit,
                                    const __nv_bfloat16 *weight, int H,
-                                   int n_streams, float eps, float *out,
-                                   cudaStream_t stream);
+                                   int n_streams, float eps, void *out,
+                                   int out_dtype, cudaStream_t stream);
 
 // new_stream[s] = stream[s] * retention[s] + update * write[s].
 cudaError_t LaunchNanoWideWrite(float *streams, const float *update,
@@ -34,18 +37,29 @@ cudaError_t LaunchNanoWideWrite(float *streams, const float *update,
                                 int n_streams, float max_forget,
                                 cudaStream_t stream);
 
+// Vectorised BF16 GEMV for the Nano decode projections: y[row] = W.row . x
+// with 16-byte (8 bf16) loads per lane, one warp per output row. out_kind:
+// 0 = F32 (float*), 2 = BF16 (__nv_bfloat16*). Requires K % 8 == 0.
+// Tolerance-class: the per-lane accumulation packs 8 elements per load
+// instead of striding by 32; deterministic fixed warp reduction.
+cudaError_t LaunchNanoBf16Gemv(const __nv_bfloat16 *w, const __nv_bfloat16 *x,
+                               int N, int K, void *y, int out_kind,
+                               cudaStream_t stream);
+
 cudaError_t LaunchNanoCastF32ToF16(const float *src, int n, __half *dst,
                                    cudaStream_t stream);
 cudaError_t LaunchNanoCastF32ToBf16(const float *src, int n,
                                     __nv_bfloat16 *dst, cudaStream_t stream);
 
-// Sigmoid-score top-k router with a score-space load-balancing bias. Ties
-// prefer the lower expert id. coeffs are the raw sigmoid scores of the selected
-// experts, renormalized and multiplied by routed_scale.
-cudaError_t LaunchNanoRouter(const __nv_bfloat16 *gate, const __nv_bfloat16 *x,
-                             const float *bias, int E, int K, int H,
-                             float routed_scale, int32_t *out_ids,
-                             float *out_coeff, cudaStream_t stream);
+// Sigmoid-score top-k router selection with a score-space load-balancing bias,
+// from the E F32 logits the neutral BF16 GEMV produced (gate . x). Ties prefer
+// the lower expert id; a -FLT_MAX sentinel key is never chosen. coeffs are the
+// raw sigmoid scores of the selected experts, renormalized and multiplied by
+// routed_scale.
+cudaError_t LaunchNanoRouterSelect(const float *logits, const float *bias,
+                                   int E, int K, float routed_scale,
+                                   int32_t *out_ids, float *out_coeff,
+                                   cudaStream_t stream);
 
 // relu(clamp * tanh(x / clamp))^2 in FP16, in place.
 cudaError_t LaunchNanoClampedRelu2Half(__half *x, int64_t n, float clamp_scale,
@@ -53,6 +67,11 @@ cudaError_t LaunchNanoClampedRelu2Half(__half *x, int64_t n, float clamp_scale,
 
 cudaError_t LaunchNanoAccumScaledF32(float *dst, const float *src, float coeff,
                                      int n, cudaStream_t stream);
+
+// out[i] = sum_{k ascending} coeff[k] * rows[k*n + i].
+cudaError_t LaunchNanoWeightedSumF32(float *out, const float *rows,
+                                     const float *coeff, int count, int n,
+                                     cudaStream_t stream);
 
 // Plain RMSNorm over one F32 row with a BF16 weight.
 cudaError_t LaunchNanoRmsNormF32(const float *x, const __nv_bfloat16 *w, int n,
@@ -123,11 +142,14 @@ cudaError_t LaunchNanoKvWrite(const __half *k, const __half *v, int head_dim,
                               int pos, cudaStream_t stream);
 
 // Sparse MQA decode over the selected indices (-1 padded): 16 Q heads attend
-// one K/V head of head_dim 256, output F32 [heads*head_dim].
+// one K/V head of head_dim 256, output F32 [heads*head_dim]. `logits_scratch`
+// is F32 device scratch of heads*n_sel + 4*heads*head_dim floats (per-head
+// scores/normalised weights, then the key-split V partials).
 cudaError_t LaunchNanoSparseMqa(const __half *q, const float *k_cache,
                                 const float *v_cache, const int32_t *indices,
                                 int n_sel, int heads, int head_dim, float scale,
-                                float *out, cudaStream_t stream);
+                                float *logits_scratch, float *out,
+                                cudaStream_t stream);
 
 // indices[0..n-1] = 0..n-1, indices[n..topk-1] = -1.
 cudaError_t LaunchNanoFillIndices(int32_t *indices, int n, int topk,

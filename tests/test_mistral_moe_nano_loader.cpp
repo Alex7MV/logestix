@@ -62,6 +62,30 @@ TEST_CASE("Mistral 5 Nano loader uploads the dense graph and expert store",
     REQUIRE(pw.expert_meta.down_scales ==
             static_cast<int64_t>(g.routed_latent) * g.moe_inter / 16);
 
+    // Packed BF16 projections: the coalesced decode GEMVs rely on the slices
+    // being contiguous inside one device buffer.
+    {
+        const auto &lw0 = pw.layers[0];
+        REQUIRE(lw0.gdp_wk.data ==
+                lw0.gdp_wq.data + static_cast<int64_t>(g.gdp_qdim()) * g.hidden);
+        REQUIRE(lw0.gdp_wv.data ==
+                lw0.gdp_wk.data + static_cast<int64_t>(g.gdp_kdim()) * g.hidden);
+        REQUIRE(lw0.gdp_wo_gate.data ==
+                lw0.gdp_wv.data + static_cast<int64_t>(g.gdp_vdim()) * g.hidden);
+        REQUIRE(lw0.gdp_w_decay.data ==
+                lw0.gdp_wo_gate.data +
+                    static_cast<int64_t>(g.gdp_odim()) * g.hidden);
+        REQUIRE(lw0.gdp_w_beta.data ==
+                lw0.gdp_w_decay.data +
+                    static_cast<int64_t>(g.gdp_heads) * g.hidden);
+        const auto &lw3 = pw.layers[3];
+        REQUIRE(lw3.routed_down.data ==
+                lw3.router_gate.data +
+                    static_cast<int64_t>(g.num_experts) * g.hidden);
+        REQUIRE(lw3.indexer_weights_proj.data ==
+                lw3.indexer_wk.data +
+                    static_cast<int64_t>(g.index_head_dim) * g.hidden);
+    }
     for (int l = 0; l < g.layers; ++l)
     {
         const auto &lw = pw.layers[static_cast<size_t>(l)];
@@ -130,7 +154,23 @@ TEST_CASE("Mistral 5 Nano loader uploads the dense graph and expert store",
         }
     }
 
-    // Expert staging: mmap view -> device slot, with LRU hits/evictions.
+    // Expert staging: pinned host store -> device slot, with LRU hits/evictions.
+    // The whole 48 GB expert set of the real model fits host RAM, so the loader
+    // pins it at load (parallel parse + cudaHostRegister) and every per-token
+    // staging copy becomes a real asynchronous DMA instead of a host-blocking
+    // pageable copy (nsys: 10.7 s of 19.4 s in cudaMemcpyAsync).
+    REQUIRE(pw.experts_pinned);
+    const int64_t parse_calls_at_load = pw.experts.parse_calls;
+    REQUIRE(parse_calls_at_load > 0);
+    {
+        const auto &v = pw.experts.entries[static_cast<size_t>(
+            3 * g.num_experts + 1)];
+        REQUIRE(v.host_w3 != nullptr);
+        REQUIRE(v.host_w2 != nullptr);
+        cudaPointerAttributes attr{};
+        REQUIRE(cudaPointerGetAttributes(&attr, v.host_w3) == cudaSuccess);
+        REQUIRE(attr.type == cudaMemoryTypeHost);
+    }
     const int s0 = EnsureMistralNanoExpertResident(pw, 3, 1, nullptr, err);
     INFO("expert error: " << err);
     REQUIRE(s0 >= 0);
@@ -146,6 +186,8 @@ TEST_CASE("Mistral 5 Nano loader uploads the dense graph and expert store",
     REQUIRE(pw.cache.misses == 3);
     const int s2b = EnsureMistralNanoExpertResident(pw, 5, 3, nullptr, err);
     REQUIRE(s2b == s2);
+    // Staging reads the pinned host entries; it must never re-parse a file.
+    REQUIRE(pw.experts.parse_calls == parse_calls_at_load);
 
     FreeMistralNanoWeights(pw);
     REQUIRE(pw.cache.d_base == nullptr);

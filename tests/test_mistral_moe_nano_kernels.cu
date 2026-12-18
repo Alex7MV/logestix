@@ -13,6 +13,8 @@
 #include <cstring>
 #include <vector>
 
+#include "test_kernel_budget.h"
+
 using namespace lsxcommon::mistral_nano;
 using Catch::Approx;
 
@@ -35,6 +37,13 @@ T *DevAlloc(size_t n)
 }
 
 __host__ __device__ float Sig(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+// Round-to-nearest F16 (kind 1) / BF16 (kind 2) of a host float.
+inline float p_kind_round(float x, int kind)
+{
+    if (kind == 1) return __half2float(__float2half_rn(x));
+    return __bfloat162float(__float2bfloat16_rn(x));
+}
 
 // Independent host reference for the SIGNED F8_E4M3 tensor values the kernels
 // quantise/cache (a different type from the unsigned NVFP4 block scale).
@@ -102,7 +111,8 @@ TEST_CASE("nano kernels: wide residual read/write", "[mistral_nano][kernels]")
     CUDA_OK(cudaMemcpy(d_retl, retl.data(), S * 4, cudaMemcpyHostToDevice));
     CUDA_OK(cudaMemcpy(d_w, hw.data(), H * 2, cudaMemcpyHostToDevice));
 
-    CUDA_OK(LaunchNanoWideReadNorm(d_streams, d_rl, d_w, H, S, 1e-5f, d_out, 0));
+    CUDA_OK(LaunchNanoWideReadNorm(d_streams, d_rl, d_w, H, S, 1e-5f, d_out, 0,
+                                   0));
     CUDA_OK(cudaMemcpy(out.data(), d_out, H * 4, cudaMemcpyDeviceToHost));
     std::vector<float> mix(H, 0.0f);
     for (int i = 0; i < H; ++i)
@@ -134,6 +144,129 @@ TEST_CASE("nano kernels: wide residual read/write", "[mistral_nano][kernels]")
     cudaFree(d_retl); cudaFree(d_out); cudaFree(d_w);
 }
 
+TEST_CASE("nano wide residual read+norm vector and scalar cast paths",
+          "[mistral_nano][kernels]")
+{
+    // H=12 takes the float4 vector path; H=6 (not divisible by 4) takes the
+    // scalar fallback. All three output kinds are compared to the same host
+    // reference value (cast with round-to-nearest).
+    for (int H : {12, 6})
+    {
+        constexpr int S = 3;
+        std::vector<float> streams(S * H), rl = {0.5f, -0.25f, 1.0f};
+        std::vector<__nv_bfloat16> w(H);
+        for (int i = 0; i < S * H; ++i)
+            streams[i] = 0.01f * ((i * 7) % 13 - 6);
+        for (int i = 0; i < H; ++i)
+            w[i] = __float2bfloat16_rn(0.9f + 0.05f * (i % 5));
+        float *d_streams = DevAlloc<float>(S * H);
+        float *d_rl = DevAlloc<float>(S);
+        __nv_bfloat16 *d_w = DevAlloc<__nv_bfloat16>(H);
+        REQUIRE((d_streams && d_rl && d_w));
+        CUDA_OK(cudaMemcpy(d_streams, streams.data(), S * H * 4,
+                           cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(d_rl, rl.data(), S * 4, cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(d_w, w.data(), H * 2, cudaMemcpyHostToDevice));
+        std::vector<float> mix(H, 0.0f);
+        for (int i = 0; i < H; ++i)
+            for (int s = 0; s < S; ++s)
+                mix[i] += Sig(rl[s]) * streams[s * H + i];
+        float var = 0.0f;
+        for (int i = 0; i < H; ++i) var += mix[i] * mix[i];
+        var /= H;
+        const float rstd = 1.0f / sqrtf(var + 1e-5f);
+        for (int kind : {0, 1, 2})
+        {
+            const size_t esz = kind == 0 ? 4 : 2;
+            void *d_out = nullptr;
+            REQUIRE(cudaMalloc(&d_out, H * esz) == cudaSuccess);
+            CUDA_OK(LaunchNanoWideReadNorm(d_streams, d_rl, d_w, H, S, 1e-5f,
+                                           d_out, kind, 0));
+            std::vector<float> got(H);
+            if (kind == 0)
+            {
+                CUDA_OK(cudaMemcpy(got.data(), d_out, H * 4,
+                                   cudaMemcpyDeviceToHost));
+            }
+            else if (kind == 1)
+            {
+                std::vector<__half> hb(H);
+                CUDA_OK(cudaMemcpy(hb.data(), d_out, H * 2,
+                                   cudaMemcpyDeviceToHost));
+                for (int i = 0; i < H; ++i) got[i] = __half2float(hb[i]);
+            }
+            else
+            {
+                std::vector<__nv_bfloat16> hb(H);
+                CUDA_OK(cudaMemcpy(hb.data(), d_out, H * 2,
+                                   cudaMemcpyDeviceToHost));
+                for (int i = 0; i < H; ++i) got[i] = __bfloat162float(hb[i]);
+            }
+            for (int i = 0; i < H; ++i)
+            {
+                const float ref = mix[i] * rstd * __bfloat162float(w[i]);
+                const float want =
+                    kind == 0 ? ref
+                              : p_kind_round(ref, kind);
+                CHECK(got[i] == Approx(want).margin(kind == 0 ? 1e-5f : 1e-2f));
+            }
+            cudaFree(d_out);
+        }
+        cudaFree(d_streams);
+        cudaFree(d_rl);
+        cudaFree(d_w);
+    }
+}
+
+TEST_CASE("nano bf16 gemv matches the host reference", "[mistral_nano][kernels]")
+{
+    for (int kind : {0, 2})
+    {
+        const int N = 48, K = 96;
+        std::vector<__nv_bfloat16> w(static_cast<size_t>(N) * K),
+            x(static_cast<size_t>(K));
+        for (size_t i = 0; i < w.size(); ++i)
+            w[i] = __float2bfloat16_rn(0.01f * static_cast<float>(i % 37) - 0.18f);
+        for (int i = 0; i < K; ++i)
+            x[i] = __float2bfloat16_rn(0.02f * static_cast<float>(i % 23) - 0.2f);
+        __nv_bfloat16 *d_w = DevAlloc<__nv_bfloat16>(w.size());
+        __nv_bfloat16 *d_x = DevAlloc<__nv_bfloat16>(K);
+        void *d_y = kind == 0 ? static_cast<void *>(DevAlloc<float>(N))
+                              : static_cast<void *>(DevAlloc<__nv_bfloat16>(N));
+        REQUIRE((d_w && d_x && d_y));
+        CUDA_OK(cudaMemcpy(d_w, w.data(), w.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(d_x, x.data(), K * 2, cudaMemcpyHostToDevice));
+        CUDA_OK(LaunchNanoBf16Gemv(d_w, d_x, N, K, d_y, kind, 0));
+        std::vector<float> got(N);
+        if (kind == 0)
+        {
+            CUDA_OK(cudaMemcpy(got.data(), d_y, N * 4,
+                               cudaMemcpyDeviceToHost));
+        }
+        else
+        {
+            std::vector<__nv_bfloat16> hb(N);
+            CUDA_OK(cudaMemcpy(hb.data(), d_y, N * 2,
+                               cudaMemcpyDeviceToHost));
+            for (int r = 0; r < N; ++r) got[r] = __bfloat162float(hb[r]);
+        }
+        for (int r = 0; r < N; ++r)
+        {
+            float ref = 0.0f;
+            for (int k = 0; k < K; ++k)
+                ref += __bfloat162float(w[static_cast<size_t>(r) * K + k]) *
+                       __bfloat162float(x[k]);
+            const float want = kind == 0
+                                   ? ref
+                                   : __bfloat162float(__float2bfloat16_rn(ref));
+            CHECK(got[r] == Approx(want).margin(kind == 0 ? 1e-4f : 0.01f));
+        }
+        cudaFree(d_w);
+        cudaFree(d_x);
+        cudaFree(d_y);
+    }
+}
+
 TEST_CASE("nano kernels: router sigmoid+bias top-k", "[mistral_nano][kernels]")
 {
     const int E = 6, K = 3, H = 8;
@@ -146,16 +279,23 @@ TEST_CASE("nano kernels: router sigmoid+bias top-k", "[mistral_nano][kernels]")
     for (int k = 0; k < H; ++k) gate[4 * H + k] = gate[1 * H + k];
     std::vector<float> bias = {0.0f, 0.5f, -10.0f, -10.0f, 0.5f, -10.0f};
 
-    __nv_bfloat16 *d_gate = DevAlloc<__nv_bfloat16>(E * H);
-    __nv_bfloat16 *d_x = DevAlloc<__nv_bfloat16>(H);
+    std::vector<float> logits(E, 0.0f);
+    for (int e = 0; e < E; ++e)
+    {
+        float acc = 0.0f;
+        for (int k = 0; k < H; ++k)
+            acc += __bfloat162float(gate[e * H + k]) * __bfloat162float(x[k]);
+        logits[e] = acc;
+    }
+    float *d_logits = DevAlloc<float>(E);
     float *d_bias = DevAlloc<float>(E);
     int32_t *d_ids = DevAlloc<int32_t>(K);
     float *d_coeff = DevAlloc<float>(K);
-    CUDA_OK(cudaMemcpy(d_gate, gate.data(), E * H * 2, cudaMemcpyHostToDevice));
-    CUDA_OK(cudaMemcpy(d_x, x.data(), H * 2, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_logits, logits.data(), E * 4,
+                       cudaMemcpyHostToDevice));
     CUDA_OK(cudaMemcpy(d_bias, bias.data(), E * 4, cudaMemcpyHostToDevice));
-    CUDA_OK(LaunchNanoRouter(d_gate, d_x, d_bias, E, K, H, 3.16f, d_ids,
-                             d_coeff, 0));
+    CUDA_OK(LaunchNanoRouterSelect(d_logits, d_bias, E, K, 3.16f, d_ids,
+                                   d_coeff, 0));
     std::vector<int32_t> ids(K);
     std::vector<float> coeff(K);
     CUDA_OK(cudaMemcpy(ids.data(), d_ids, K * 4, cudaMemcpyDeviceToHost));
@@ -211,8 +351,385 @@ TEST_CASE("nano kernels: router sigmoid+bias top-k", "[mistral_nano][kernels]")
     CHECK(__half2float(hv[1]) == Approx(want8).margin(5e-2f));
     const float want40 = std::pow(16.0f * std::tanh(40.0f / 16.0f), 2.0f);
     CHECK(__half2float(hv[3]) == Approx(want40).margin(0.2f));
-    cudaFree(d_gate); cudaFree(d_x); cudaFree(d_bias); cudaFree(d_ids);
+    cudaFree(d_logits); cudaFree(d_bias); cudaFree(d_ids);
     cudaFree(d_coeff); cudaFree(dv);
+}
+
+TEST_CASE("nano wide residual read+norm decode latency budget",
+          "[mistral_nano][kernels][budget]")
+{
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0)
+        SKIP("no CUDA device");
+#if defined(NDEBUG)
+#else
+    SKIP("latency budget requires an optimized build (NDEBUG)");
+#endif
+    // Real decode geometry: 3 streams x hidden 3072 F32 -> BF16 (the FFN read),
+    // one launch per read (~102 per token). nsys 2026-12-18 on the 131 t/s
+    // tree: 4.8 us per launch, 1 006 ms of the 15.6 s trace. The 36 KB input is
+    // L2-resident by construction (the preceding WideWrite touched the same
+    // buffer on the same stream), so no L2 flush here: the budget measures the
+    // real latency, launch floor plus one block's memory pass.
+    constexpr int H = 3072, S = 3;
+    float *d_streams = DevAlloc<float>(S * H);
+    float *d_rl = DevAlloc<float>(S);
+    __nv_bfloat16 *d_w = DevAlloc<__nv_bfloat16>(H);
+    __nv_bfloat16 *d_out = DevAlloc<__nv_bfloat16>(H);
+    REQUIRE((d_streams && d_rl && d_w && d_out));
+    CUDA_OK(cudaMemset(d_streams, 0, S * H * 4));
+    CUDA_OK(cudaMemset(d_rl, 0, S * 4));
+    CUDA_OK(cudaMemset(d_w, 0, H * 2));
+    cudaStream_t stream = nullptr;
+    CUDA_OK(cudaStreamCreate(&stream));
+    auto once = [&]() {
+        REQUIRE(LaunchNanoWideReadNorm(d_streams, d_rl, d_w, H, S, 1e-6f,
+                                       d_out, 2, stream) == cudaSuccess);
+    };
+    for (int i = 0; i < 50; ++i) once();
+    CUDA_OK(cudaStreamSynchronize(stream));
+    cudaEvent_t a = nullptr, b = nullptr;
+    CUDA_OK(cudaEventCreate(&a));
+    CUDA_OK(cudaEventCreate(&b));
+    constexpr int kIters = 200;
+    double best_us = 1e30;
+    for (int series = 0; series < 5; ++series)
+    {
+        CUDA_OK(cudaEventRecord(a, stream));
+        for (int i = 0; i < kIters; ++i) once();
+        CUDA_OK(cudaEventRecord(b, stream));
+        CUDA_OK(cudaEventSynchronize(b));
+        float ms = 0.0f;
+        CUDA_OK(cudaEventElapsedTime(&ms, a, b));
+        best_us = std::min(best_us, static_cast<double>(ms) * 1000.0 / kIters);
+    }
+    INFO("wide read+norm: " << best_us << " us");
+    kernel_budget::Require("mistral_nano.wide_read_norm.decode", best_us,
+                           kernel_budget::Kind::kMax,
+                           "H=3072, 3 streams F32 -> BF16, L2-hot (102 launches "
+                           "per token)");
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    cudaStreamDestroy(stream);
+    cudaFree(d_streams);
+    cudaFree(d_rl);
+    cudaFree(d_w);
+    cudaFree(d_out);
+}
+
+TEST_CASE("nano router decode latency budget at Nano geometry",
+          "[mistral_nano][kernels][budget]")
+{
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0)
+        SKIP("no CUDA device");
+#if defined(NDEBUG)
+#else
+    SKIP("latency budget requires an optimized build (NDEBUG)");
+#endif
+    // Real decode geometry: E=512 experts, hidden 3072, top-10, one launch per
+    // MoE layer (28 per token). nsys 2026-12-18 on the 4.8 t/s tree: 740 us per
+    // launch, 5.7 s of a 19.4 s trace (29% of everything, 21 ms/token).
+    constexpr int E = 512, H = 3072, K = 10;
+    std::vector<__nv_bfloat16> gate(static_cast<size_t>(E) * H),
+        x(static_cast<size_t>(H));
+    for (size_t i = 0; i < gate.size(); ++i)
+        gate[i] = __float2bfloat16_rn(0.002f * static_cast<float>(i % 37) - 0.03f);
+    for (int i = 0; i < H; ++i)
+        x[i] = __float2bfloat16_rn(0.01f * static_cast<float>(i % 29) - 0.1f);
+    std::vector<float> bias(static_cast<size_t>(E));
+    for (int e = 0; e < E; ++e) bias[e] = 0.01f * static_cast<float>(e % 11);
+    __nv_bfloat16 *d_gate = DevAlloc<__nv_bfloat16>(gate.size());
+    __nv_bfloat16 *d_x = DevAlloc<__nv_bfloat16>(H);
+    float *d_bias = DevAlloc<float>(E);
+    float *d_logits = DevAlloc<float>(E);
+    int32_t *d_ids = DevAlloc<int32_t>(K);
+    float *d_coeff = DevAlloc<float>(K);
+    REQUIRE((d_gate && d_x && d_bias && d_logits && d_ids && d_coeff));
+    CUDA_OK(cudaMemcpy(d_gate, gate.data(), gate.size() * 2,
+                       cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_x, x.data(), H * 2, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_bias, bias.data(), E * 4, cudaMemcpyHostToDevice));
+    cudaStream_t stream = nullptr;
+    CUDA_OK(cudaStreamCreate(&stream));
+    // Time the production router: the vectorised BF16 GEMV logits + the fused
+    // sigmoid/bias top-k selection.
+    auto once = [&]() {
+        REQUIRE(LaunchNanoBf16Gemv(d_gate, d_x, E, H, d_logits, 0, stream) ==
+                cudaSuccess);
+        REQUIRE(LaunchNanoRouterSelect(d_logits, d_bias, E, K, 3.16f, d_ids,
+                                       d_coeff, stream) == cudaSuccess);
+    };
+    for (int i = 0; i < 20; ++i) once();
+    CUDA_OK(cudaStreamSynchronize(stream));
+    cudaEvent_t a = nullptr, b = nullptr;
+    CUDA_OK(cudaEventCreate(&a));
+    CUDA_OK(cudaEventCreate(&b));
+    constexpr int kIters = 100;
+    double best_us = 1e30;
+    for (int series = 0; series < 3; ++series)
+    {
+        CUDA_OK(cudaEventRecord(a, stream));
+        for (int i = 0; i < kIters; ++i) once();
+        CUDA_OK(cudaEventRecord(b, stream));
+        CUDA_OK(cudaEventSynchronize(b));
+        float ms = 0.0f;
+        CUDA_OK(cudaEventElapsedTime(&ms, a, b));
+        best_us = std::min(best_us, static_cast<double>(ms) * 1000.0 / kIters);
+    }
+    INFO("router decode: " << best_us << " us");
+    kernel_budget::Require("mistral_nano.router.decode", best_us,
+                           kernel_budget::Kind::kMax,
+                           "E=512, top_k=10, hidden 3072 at Nano decode geometry "
+                           "(28 launches per token)");
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    cudaStreamDestroy(stream);
+    cudaFree(d_gate);
+    cudaFree(d_x);
+    cudaFree(d_bias);
+    cudaFree(d_logits);
+    cudaFree(d_ids);
+    cudaFree(d_coeff);
+}
+
+TEST_CASE("nano sparse MQA decode latency budget at 2048-token context",
+          "[mistral_nano][kernels][budget]")
+{
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0)
+        SKIP("no CUDA device");
+#if defined(NDEBUG)
+#else
+    SKIP("latency budget requires an optimized build (NDEBUG)");
+#endif
+    // Real DSA decode geometry at a full 2048-token context: 16 Q heads over
+    // one 256-dim FP8-dequantised K/V head, n_sel = 2048 (every cached token
+    // selected), 8 blocks per token. nsys 2026-12-18 on the 38 t/s tree:
+    // 1.22 ms per launch, 20.2 s of a 57.5 s canonical trace (35%), and it
+    // grows linearly with context because one block per head walked the keys
+    // serially (one dot + two __syncthreads barriers per key).
+    constexpr int kHeads = 16, kHeadDim = 256, kSel = 2048;
+    __half *d_q = DevAlloc<__half>(static_cast<size_t>(kHeads) * kHeadDim);
+    float *d_k = DevAlloc<float>(static_cast<size_t>(kSel) * kHeadDim);
+    float *d_v = DevAlloc<float>(static_cast<size_t>(kSel) * kHeadDim);
+    float *d_out = DevAlloc<float>(static_cast<size_t>(kHeads) * kHeadDim);
+    float *d_logits = DevAlloc<float>(
+        static_cast<size_t>(kHeads) * kSel +
+        static_cast<size_t>(4) * kHeads * kHeadDim);
+    int32_t *d_idx = DevAlloc<int32_t>(kSel);
+    REQUIRE((d_q && d_k && d_v && d_out && d_logits && d_idx));
+    std::vector<__half> hq(static_cast<size_t>(kHeads) * kHeadDim);
+    for (size_t i = 0; i < hq.size(); ++i)
+        hq[i] = __float2half(0.01f * static_cast<float>(i % 23) - 0.1f);
+    std::vector<float> hk(static_cast<size_t>(kSel) * kHeadDim);
+    std::vector<float> hv(static_cast<size_t>(kSel) * kHeadDim);
+    for (size_t i = 0; i < hk.size(); ++i)
+    {
+        hk[i] = 0.02f * static_cast<float>(i % 31) - 0.3f;
+        hv[i] = 0.03f * static_cast<float>(i % 17) - 0.2f;
+    }
+    std::vector<int32_t> hidx(kSel);
+    for (int j = 0; j < kSel; ++j) hidx[j] = j;
+    CUDA_OK(cudaMemcpy(d_q, hq.data(), hq.size() * 2,
+                       cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_k, hk.data(), hk.size() * 4,
+                       cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_v, hv.data(), hv.size() * 4,
+                       cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_idx, hidx.data(), kSel * 4,
+                       cudaMemcpyHostToDevice));
+    cudaStream_t stream = nullptr;
+    CUDA_OK(cudaStreamCreate(&stream));
+    auto once = [&]() {
+        REQUIRE(LaunchNanoSparseMqa(d_q, d_k, d_v, d_idx, kSel, kHeads,
+                                    kHeadDim, 1.0f / 16.0f, d_logits, d_out,
+                                    stream) == cudaSuccess);
+    };
+    for (int i = 0; i < 10; ++i) once();
+    CUDA_OK(cudaStreamSynchronize(stream));
+    cudaEvent_t a = nullptr, b = nullptr;
+    CUDA_OK(cudaEventCreate(&a));
+    CUDA_OK(cudaEventCreate(&b));
+    constexpr int kIters = 50;
+    double best_us = 1e30;
+    for (int series = 0; series < 3; ++series)
+    {
+        CUDA_OK(cudaEventRecord(a, stream));
+        for (int i = 0; i < kIters; ++i) once();
+        CUDA_OK(cudaEventRecord(b, stream));
+        CUDA_OK(cudaEventSynchronize(b));
+        float ms = 0.0f;
+        CUDA_OK(cudaEventElapsedTime(&ms, a, b));
+        best_us = std::min(best_us, static_cast<double>(ms) * 1000.0 / kIters);
+    }
+    INFO("sparse MQA decode: " << best_us << " us");
+    kernel_budget::Require("mistral_nano.sparse_mqa.decode", best_us,
+                           kernel_budget::Kind::kMax,
+                           "16 heads x 256 dims, n_sel=2048 at 2048-token context "
+                           "(8 launches per token)");
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    cudaStreamDestroy(stream);
+    cudaFree(d_q);
+    cudaFree(d_k);
+    cudaFree(d_v);
+    cudaFree(d_out);
+    cudaFree(d_logits);
+    cudaFree(d_idx);
+}
+
+TEST_CASE("nano bf16 gemv decode latency budget at the fused GDP shape",
+          "[mistral_nano][kernels][budget]")
+{
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0)
+        SKIP("no CUDA device");
+#if defined(NDEBUG)
+#else
+    SKIP("latency budget requires an optimized build (NDEBUG)");
+#endif
+    // Fused GDP projection shape: 32 layers x [18528 x 3072] BF16 -> BF16 per
+    // token (113.9 MB per launch). The old six separate GEMVs averaged
+    // 1.27 TB/s; this one is a single streaming pass.
+    constexpr int N = 18528, K = 3072;
+    __nv_bfloat16 *d_w = DevAlloc<__nv_bfloat16>(static_cast<size_t>(N) * K);
+    __nv_bfloat16 *d_x = DevAlloc<__nv_bfloat16>(K);
+    __nv_bfloat16 *d_y = DevAlloc<__nv_bfloat16>(N);
+    REQUIRE((d_w && d_x && d_y));
+    CUDA_OK(cudaMemset(d_w, 0, static_cast<size_t>(N) * K * 2));
+    CUDA_OK(cudaMemset(d_x, 0, K * 2));
+    cudaStream_t stream = nullptr;
+    CUDA_OK(cudaStreamCreate(&stream));
+    auto once = [&]() {
+        REQUIRE(LaunchNanoBf16Gemv(d_w, d_x, N, K, d_y, 2, stream) ==
+                cudaSuccess);
+    };
+    for (int i = 0; i < 10; ++i) once();
+    CUDA_OK(cudaStreamSynchronize(stream));
+    cudaEvent_t a = nullptr, b = nullptr;
+    CUDA_OK(cudaEventCreate(&a));
+    CUDA_OK(cudaEventCreate(&b));
+    constexpr int kIters = 50;
+    double best_us = 1e30;
+    for (int series = 0; series < 3; ++series)
+    {
+        CUDA_OK(cudaEventRecord(a, stream));
+        for (int i = 0; i < kIters; ++i) once();
+        CUDA_OK(cudaEventRecord(b, stream));
+        CUDA_OK(cudaEventSynchronize(b));
+        float ms = 0.0f;
+        CUDA_OK(cudaEventElapsedTime(&ms, a, b));
+        best_us = std::min(best_us, static_cast<double>(ms) * 1000.0 / kIters);
+    }
+    INFO("bf16 gemv fused GDP shape: " << best_us << " us");
+    kernel_budget::Require("mistral_nano.bf16_gemv.gdp_shape", best_us,
+                           kernel_budget::Kind::kMax,
+                           "N=18528 K=3072 BF16->BF16, one GEMV per GDP layer "
+                           "(32 launches per token)");
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    cudaStreamDestroy(stream);
+    cudaFree(d_w);
+    cudaFree(d_x);
+    cudaFree(d_y);
+}
+
+TEST_CASE("nano GDP recurrence decode latency budget at Nano geometry",
+          "[mistral_nano][kernels][budget]")
+{
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0)
+        SKIP("no CUDA device");
+#if defined(NDEBUG)
+#else
+    SKIP("latency budget requires an optimized build (NDEBUG)");
+#endif
+    // Real GDP decode geometry: 24 heads, khead 128, vhead 64, 3 Householder
+    // steps, 32 blocks per token. nsys 2026-12-18 on the 55-60 t/s tree:
+    // 64 us per launch, 2.05 ms/token (the state row lived in global memory
+    // and one thread per value lane walked all 128 dims six times per token).
+    constexpr int kHeads = 24, kK = 128, kV = 64, kU = 3;
+    const int qdim = kHeads * kK;
+    const int kdim = kHeads * kU * kK;
+    const int vdim = kHeads * kU * kV;
+    const int conv_dim = qdim + kdim + vdim;
+    __nv_bfloat16 *d_conv = DevAlloc<__nv_bfloat16>(conv_dim);
+    __nv_bfloat16 *d_decay = DevAlloc<__nv_bfloat16>(kHeads);
+    __nv_bfloat16 *d_beta = DevAlloc<__nv_bfloat16>(kHeads * kU);
+    float *d_alog = DevAlloc<float>(kHeads);
+    float *d_dtb = DevAlloc<float>(kHeads);
+    float *d_state = DevAlloc<float>(static_cast<size_t>(kHeads) * kV * kK);
+    __nv_bfloat16 *d_out = DevAlloc<__nv_bfloat16>(kHeads * kV);
+    REQUIRE((d_conv && d_decay && d_beta && d_alog && d_dtb && d_state && d_out));
+    std::vector<__nv_bfloat16> hconv(conv_dim), hdec(kHeads), hbeta(kHeads * kU);
+    for (size_t i = 0; i < hconv.size(); ++i)
+        hconv[i] = __float2bfloat16_rn(0.01f * static_cast<float>(i % 29) - 0.1f);
+    for (int i = 0; i < kHeads; ++i)
+    {
+        hdec[i] = __float2bfloat16_rn(0.1f * static_cast<float>(i % 7) - 0.2f);
+        for (int u = 0; u < kU; ++u)
+            hbeta[i * kU + u] =
+                __float2bfloat16_rn(-0.3f + 0.2f * static_cast<float>(u));
+    }
+    std::vector<float> halog(kHeads), hdtb(kHeads);
+    for (int i = 0; i < kHeads; ++i)
+    {
+        halog[i] = -0.5f - 0.01f * static_cast<float>(i);
+        hdtb[i] = 0.25f + 0.01f * static_cast<float>(i);
+    }
+    CUDA_OK(cudaMemcpy(d_conv, hconv.data(), hconv.size() * 2,
+                       cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_decay, hdec.data(), kHeads * 2,
+                       cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_beta, hbeta.data(), kHeads * kU * 2,
+                       cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_alog, halog.data(), kHeads * 4,
+                       cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_dtb, hdtb.data(), kHeads * 4,
+                       cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemset(d_state, 0,
+                       static_cast<size_t>(kHeads) * kV * kK * 4));
+    cudaStream_t stream = nullptr;
+    CUDA_OK(cudaStreamCreate(&stream));
+    auto once = [&]() {
+        REQUIRE(LaunchNanoGdpRecurrence(
+                    d_conv, d_decay, d_beta, d_alog, d_dtb, kHeads, kK, kV,
+                    kU, 1e-6f, 1.0f / 11.313708f, d_state, d_out,
+                    stream) == cudaSuccess);
+    };
+    for (int i = 0; i < 20; ++i) once();
+    CUDA_OK(cudaStreamSynchronize(stream));
+    cudaEvent_t a = nullptr, b = nullptr;
+    CUDA_OK(cudaEventCreate(&a));
+    CUDA_OK(cudaEventCreate(&b));
+    constexpr int kIters = 100;
+    double best_us = 1e30;
+    for (int series = 0; series < 3; ++series)
+    {
+        CUDA_OK(cudaEventRecord(a, stream));
+        for (int i = 0; i < kIters; ++i) once();
+        CUDA_OK(cudaEventRecord(b, stream));
+        CUDA_OK(cudaEventSynchronize(b));
+        float ms = 0.0f;
+        CUDA_OK(cudaEventElapsedTime(&ms, a, b));
+        best_us = std::min(best_us, static_cast<double>(ms) * 1000.0 / kIters);
+    }
+    INFO("GDP recurrence decode: " << best_us << " us");
+    kernel_budget::Require("mistral_nano.gdp_recurrence.decode", best_us,
+                           kernel_budget::Kind::kMax,
+                           "24 heads x k128 v64 U=3 at Nano decode geometry "
+                           "(32 launches per token)");
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    cudaStreamDestroy(stream);
+    cudaFree(d_conv);
+    cudaFree(d_decay);
+    cudaFree(d_beta);
+    cudaFree(d_alog);
+    cudaFree(d_dtb);
+    cudaFree(d_state);
+    cudaFree(d_out);
 }
 
 TEST_CASE("nano kernels: GDP conv + Householder recurrence", "[mistral_nano][kernels]")
@@ -515,13 +1032,14 @@ TEST_CASE("nano kernels: FP8 KV cache, indexer, sparse MQA",
     float *dvc2 = DevAlloc<float>(cap * sdim);
     int32_t *didx = DevAlloc<int32_t>(3);
     float *dso = DevAlloc<float>(sheads * sdim);
+    float *dmlog = DevAlloc<float>(sheads * 3 + 4 * sheads * sdim);
     CUDA_OK(cudaMemcpy(dhq, hq.data(), sheads * sdim * 2, cudaMemcpyHostToDevice));
     CUDA_OK(cudaMemcpy(dkc2, kcache.data(), cap * sdim * 4, cudaMemcpyHostToDevice));
     CUDA_OK(cudaMemcpy(dvc2, vcache.data(), cap * sdim * 4, cudaMemcpyHostToDevice));
     CUDA_OK(cudaMemcpy(didx, idx.data(), 3 * 4, cudaMemcpyHostToDevice));
     const float ss = 0.25f;
     CUDA_OK(LaunchNanoSparseMqa(dhq, dkc2, dvc2, didx, 3, sheads, sdim, ss,
-                                dso, 0));
+                                dmlog, dso, 0));
     std::vector<float> so(sheads * sdim);
     CUDA_OK(cudaMemcpy(so.data(), dso, sheads * sdim * 4, cudaMemcpyDeviceToHost));
     for (int h = 0; h < sheads; ++h)
@@ -548,5 +1066,5 @@ TEST_CASE("nano kernels: FP8 KV cache, indexer, sparse MQA",
     cudaFree(dkraw); cudaFree(dikc); cudaFree(dq); cudaFree(dw);
     cudaFree(dqd); cudaFree(dws); cudaFree(dscores);
     cudaFree(dhq); cudaFree(dkc2); cudaFree(dvc2); cudaFree(didx);
-    cudaFree(dso);
+    cudaFree(dso); cudaFree(dmlog);
 }

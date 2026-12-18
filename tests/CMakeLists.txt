@@ -2375,6 +2375,8 @@ target_include_directories(test_mistral_moe_nano_kernels PRIVATE
 set_target_properties(test_mistral_moe_nano_kernels PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
 target_link_libraries(test_mistral_moe_nano_kernels PRIVATE lsxstorage lsxcommon
     Catch2::Catch2WithMain arrow_shared)
+target_compile_definitions(test_mistral_moe_nano_kernels PRIVATE
+    LSX_KERNEL_BUDGETS_FILE="${LSX_KERNEL_BUDGETS}")
 
 add_executable(test_mistral_moe_nano_model test_mistral_moe_nano_model.cpp)
 target_include_directories(test_mistral_moe_nano_model PRIVATE

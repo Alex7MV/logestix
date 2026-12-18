@@ -236,7 +236,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | **qwen4-35b-a3b** (`int8-w8a16`, sm_86) | **RED** (top1 2894, `5901a1d38e421c62`, R5; the same target's native tool case is also red — R2) | **3/3** | 3/3 | 3/3 | 3/3 |
 | xing4.0-29b-a4b | PASS | 3/3 | 3/3 | 3/3 | — |
 | **mistral-large-4-1t** | PASS (x3, `747bf131f1ac557f`) | 3/3 (template) | 3/3 (template) | 3/3 | **debt** (§2) |
-| **mistral-5-nano-95b** (NemoChonk-Nano-95B) | PASS (x3, `6e6db8fda3af19e9`, framed) | 3/3 (template) | 3/3 (template) | 3/3 (deterministic=true) | 3/3 (exact) |
+| **mistral-5-nano-95b** (NemoChonk-Nano-95B) | PASS (x3, `67606aa9053d8a11`, framed) | 3/3 (template) | 3/3 (template) | 3/3 (deterministic=true) | 3/3 (exact) |
 | deepseek-v4-pro-0813 | PASS | **2/3** (FSI-02) | 3/3 | 3/3 | — |
 | **deepseek-v4.1-flash** | PASS (x3, `b759bc84b820b4de`) ‡ | **1/3** | **1/3** | **2/3** (DET-03) | — |
 | **deepseek-v4.1-flash-1017** | PASS (x3, `94974df500455a90`, framed) § | 3/3 | **2/3** (CODE-03) § | 3/3 (deterministic=true) | — |

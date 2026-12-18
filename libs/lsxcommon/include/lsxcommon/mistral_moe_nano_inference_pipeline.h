@@ -63,13 +63,14 @@ struct NanoSession {
     float *d_full_k_f32 = nullptr;
     float *d_full_v_f32 = nullptr;
     float *d_attn_out = nullptr;  // [full_q]
-    float *d_idx_k_f32 = nullptr; // [index_dim]
+    float *d_idx_k_f32 = nullptr; // [index_dim + index_heads]: k, weights
     float *d_idx_qin_f32 = nullptr; // [H]
     float *d_idx_q_f32 = nullptr;   // [index_heads * index_dim]
     float *d_idx_qdeq = nullptr;    // [index_heads * index_dim]
     float *d_idx_weights = nullptr; // [index_heads]
     float *d_idx_wscaled = nullptr; // [index_heads]
     float *d_idx_scores = nullptr;  // [capacity]
+    float *d_mqa_logits = nullptr;  // [heads * index_topk + 4 * heads * head_dim]
     int32_t *d_topk_indices = nullptr; // [index_topk]
     float *d_k_cache = nullptr;     // [full_layers][capacity * full_head_dim]
     float *d_v_cache = nullptr;
@@ -78,11 +79,23 @@ struct NanoSession {
     // MoE scratch.
     int32_t *d_router_ids = nullptr;  // [top_k]
     float *d_router_coeff = nullptr;  // [top_k]
-    float *d_latent_in_f32 = nullptr; // [latent]
+    float *d_router_scratch = nullptr; // [2 * num_experts]: router logits
+    // Pinned host mirror of the router selection + the event that says the
+    // router (and its D2H copy) is ready. Waiting on that event instead of
+    // cudaStreamSynchronize lets the attention/shared-expert kernels queued
+    // after it keep running while the host stages the experts.
+    int32_t *h_router_ids = nullptr;
+    float *h_router_coeff = nullptr;
+    cudaEvent_t router_done = nullptr;
+    // Side stream for expert slot H2D copies: the copies overlap the attention
+    // and shared-expert kernels instead of serialising on the compute stream.
+    // The compute stream waits on copy_done before it reads the slots.
+    cudaStream_t copy_stream = nullptr;
+    cudaEvent_t copy_done = nullptr;
+    cudaEvent_t router_sel_done = nullptr;
     __half *d_latent_f16 = nullptr;   // [latent]
-    float *d_exp_up_f32 = nullptr;    // [moe_inter]
-    __half *d_exp_up_f16 = nullptr;   // [moe_inter]
-    float *d_exp_out_f32 = nullptr;   // [latent]
+    __half *d_exp_up_f16 = nullptr;   // [top_k * moe_inter]
+    float *d_exp_out_f32 = nullptr;   // [top_k * latent]
     __half *d_exp_down_f16 = nullptr; // [latent]
     float *d_routed_acc = nullptr;    // [latent]
     float *d_routed_norm_f32 = nullptr;
