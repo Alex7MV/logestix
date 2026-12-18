@@ -807,6 +807,295 @@ arrow::Status BuildTokenizerArrowFilesTikToken(
     return arrow::Status::OK();
 }
 
+// ── Tekken v15 bridge (Mistral 5) ───────────────────────────────────────────
+
+arrow::Status BuildTokenizerArrowFilesTekken(
+    const std::string &tekken_json_path,
+    const std::filesystem::path &pinned_dir,
+    const TokenizerSpecialPolicy &policy)
+{
+    std::ifstream f(tekken_json_path, std::ios::binary | std::ios::ate);
+    if (!f) return arrow::Status::IOError("tekken: cannot open ",
+                                          tekken_json_path);
+    const auto sz = f.tellg();
+    f.seekg(0);
+    std::string json(static_cast<size_t>(sz), '\0');
+    f.read(json.data(), sz);
+
+    simdjson::dom::parser parser;
+    simdjson::dom::element root;
+    auto perr = parser.parse(simdjson::padded_string(json)).get(root);
+    if (perr != simdjson::SUCCESS)
+        return arrow::Status::Invalid("tekken: JSON parse failed: ",
+                                      simdjson::error_message(perr));
+    simdjson::dom::object obj;
+    if (root.get_object().get(obj) != simdjson::SUCCESS)
+        return arrow::Status::Invalid("tekken: root is not an object");
+
+    // config: version + default_num_special_tokens / default_vocab_size.
+    int64_t num_special = 0;
+    int64_t total_vocab = 0;
+    {
+        simdjson::dom::object cfg;
+        if (obj["config"].get_object().get(cfg) != simdjson::SUCCESS)
+            return arrow::Status::Invalid("tekken: missing config object");
+        int64_t v = 0;
+        if (cfg["default_num_special_tokens"].get_int64().get(v) !=
+            simdjson::SUCCESS)
+            return arrow::Status::Invalid(
+                "tekken: config.default_num_special_tokens missing");
+        num_special = v;
+        if (cfg["default_vocab_size"].get_int64().get(v) != simdjson::SUCCESS)
+            return arrow::Status::Invalid(
+                "tekken: config.default_vocab_size missing");
+        total_vocab = v;
+        if (num_special <= 0 || total_vocab <= num_special ||
+            num_special > 65536 || total_vocab > (1 << 24))
+            return arrow::Status::Invalid("tekken: bad vocabulary size config");
+    }
+
+    struct RegEntry {
+        int64_t rank = -1;
+        std::string bytes;
+    };
+    std::vector<RegEntry> reg;
+    {
+        simdjson::dom::array arr;
+        if (obj["vocab"].get_array().get(arr) != simdjson::SUCCESS)
+            return arrow::Status::Invalid("tekken: missing vocab array");
+        reg.reserve(261144);
+        for (auto v : arr)
+        {
+            simdjson::dom::object e;
+            if (v.get_object().get(e) != simdjson::SUCCESS)
+                return arrow::Status::Invalid("tekken: malformed vocab entry");
+            int64_t rank = -1;
+            if (e["rank"].get_int64().get(rank) != simdjson::SUCCESS ||
+                rank < 0)
+                return arrow::Status::Invalid(
+                    "tekken: vocab entry missing rank");
+            std::string_view b64;
+            if (e["token_bytes"].get_string().get(b64) != simdjson::SUCCESS)
+                return arrow::Status::Invalid(
+                    "tekken: vocab entry missing token_bytes");
+            RegEntry r;
+            r.rank = rank;
+            std::vector<uint8_t> raw;
+            if (!Base64Decode(std::string(b64), raw))
+                return arrow::Status::Invalid(
+                    "tekken: token_bytes is not valid base64");
+            r.bytes.assign(reinterpret_cast<const char *>(raw.data()),
+                           raw.size());
+            reg.push_back(std::move(r));
+        }
+    }
+    std::sort(reg.begin(), reg.end(),
+              [](const RegEntry &a, const RegEntry &b) {
+                  return a.rank < b.rank;
+              });
+    if (static_cast<int64_t>(reg.size()) != total_vocab - num_special)
+        return arrow::Status::Invalid(
+            "tekken: vocab has ", reg.size(), " entries, expected ",
+            total_vocab - num_special);
+    for (size_t i = 0; i < reg.size(); ++i)
+        if (reg[i].rank != static_cast<int64_t>(i))
+            return arrow::Status::Invalid(
+                "tekken: vocab ranks are not dense 0..N-1");
+
+    struct SpecEntry {
+        int64_t rank = -1;
+        std::string str;
+    };
+    std::vector<SpecEntry> specials;
+    {
+        simdjson::dom::array arr;
+        if (obj["special_tokens"].get_array().get(arr) == simdjson::SUCCESS)
+        {
+            for (auto v : arr)
+            {
+                simdjson::dom::object e;
+                if (v.get_object().get(e) != simdjson::SUCCESS)
+                    return arrow::Status::Invalid(
+                        "tekken: malformed special_tokens entry");
+                int64_t rank = -1;
+                std::string_view s;
+                if (e["rank"].get_int64().get(rank) != simdjson::SUCCESS ||
+                    rank < 0 || rank >= num_special)
+                    return arrow::Status::Invalid(
+                        "tekken: bad special_tokens rank");
+                if (e["token_str"].get_string().get(s) != simdjson::SUCCESS)
+                    return arrow::Status::Invalid(
+                        "tekken: special_tokens entry missing token_str");
+                specials.push_back({rank, std::string(s)});
+            }
+        }
+        if (specials.size() > static_cast<size_t>(num_special))
+            return arrow::Status::Invalid("tekken: too many special_tokens");
+        std::sort(specials.begin(), specials.end(),
+                  [](const SpecEntry &a, const SpecEntry &b) {
+                      return a.rank < b.rank;
+                  });
+        std::vector<bool> seen(static_cast<size_t>(num_special), false);
+        for (auto &s : specials)
+        {
+            if (seen[static_cast<size_t>(s.rank)])
+                return arrow::Status::Invalid(
+                    "tekken: duplicate special_tokens rank");
+            seen[static_cast<size_t>(s.rank)] = true;
+        }
+        for (int64_t i = 0; i < num_special; ++i)
+            if (!seen[static_cast<size_t>(i)])
+                specials.push_back(
+                    {i, std::string("<SPECIAL_") + std::to_string(i) + ">"});
+    }
+    std::sort(specials.begin(), specials.end(),
+              [](const SpecEntry &a, const SpecEntry &b) {
+                  return a.rank < b.rank;
+              });
+
+    absl::flat_hash_map<std::string, int32_t> key_to_id;
+    absl::flat_hash_map<int32_t, std::string> id_to_key;
+    absl::flat_hash_set<int32_t> special_ids;
+    key_to_id.reserve(static_cast<size_t>(total_vocab) * 2);
+    id_to_key.reserve(static_cast<size_t>(total_vocab) * 2);
+
+    for (const auto &s : specials)
+    {
+        const auto id = static_cast<int32_t>(s.rank);
+        id_to_key[id] = s.str;
+        special_ids.insert(id);
+    }
+    for (size_t i = 0; i < reg.size(); ++i)
+    {
+        const int32_t id = static_cast<int32_t>(num_special + i);
+        std::string key = byte_unicode::bytes_to_key(
+            reinterpret_cast<const uint8_t *>(reg[i].bytes.data()),
+            reg[i].bytes.size());
+        auto [it, inserted] = key_to_id.emplace(key, id);
+        if (!inserted && it->second != id)
+            return arrow::Status::Invalid(
+                "tekken: duplicate token bytes at vocab rank ", i);
+        id_to_key[id] = key;
+    }
+
+    // Explicit merge table: for every base token emit every split (a, b) whose
+    // halves are lower-id tokens. The merge rank is the merged token id, so the
+    // lowest-ranked adjacent pair wins exactly as tiktoken's BPE does.
+    std::vector<MergeRow> merges;
+    merges.reserve(600000);
+    for (size_t i = 0; i < reg.size(); ++i)
+    {
+        const int32_t id = static_cast<int32_t>(num_special + i);
+        const std::string &b = reg[i].bytes;
+        if (b.size() < 2) continue;
+        for (size_t split = 1; split < b.size(); ++split)
+        {
+            std::string ka = byte_unicode::bytes_to_key(
+                reinterpret_cast<const uint8_t *>(b.data()), split);
+            std::string kb = byte_unicode::bytes_to_key(
+                reinterpret_cast<const uint8_t *>(b.data() + split),
+                b.size() - split);
+            auto ia = key_to_id.find(ka);
+            auto ib = key_to_id.find(kb);
+            if (ia == key_to_id.end() || ib == key_to_id.end()) continue;
+            if (ia->second >= id || ib->second >= id) continue;
+            MergeRow r;
+            r.merge_left = ia->second;
+            r.merge_right = ib->second;
+            r.merge_rank = id;
+            r.merge_token_id = id;
+            merges.push_back(r);
+        }
+    }
+    std::sort(merges.begin(), merges.end(),
+              [](const MergeRow &a, const MergeRow &b) {
+                  if (a.merge_left != b.merge_left)
+                      return a.merge_left < b.merge_left;
+                  return a.merge_right < b.merge_right;
+              });
+
+    std::array<int32_t, 256> byte_to_token_id{};
+    for (int b = 0; b < 256; ++b)
+    {
+        const uint8_t b8 = static_cast<uint8_t>(b);
+        const std::string key = byte_unicode::bytes_to_key(&b8, 1);
+        auto it = key_to_id.find(key);
+        if (it == key_to_id.end())
+            return arrow::Status::Invalid(
+                "tekken: byte token missing for byte ", b);
+        byte_to_token_id[static_cast<size_t>(b)] = it->second;
+    }
+
+    const int32_t vocab_size = static_cast<int32_t>(total_vocab);
+    std::vector<VocabRow> vocab_rows;
+    vocab_rows.resize(static_cast<size_t>(vocab_size));
+    for (int32_t id = 0; id < vocab_size; ++id)
+    {
+        auto it = id_to_key.find(id);
+        if (it == id_to_key.end())
+            return arrow::Status::Invalid("tekken: missing vocab id ", id);
+        auto &row = vocab_rows[static_cast<size_t>(id)];
+        row.token_id = id;
+        const bool special = special_ids.count(id) > 0;
+        row.is_special = special ? 1 : 0;
+        if (special)
+        {
+            row.token_bytes.assign(
+                reinterpret_cast<const uint8_t *>(it->second.data()),
+                reinterpret_cast<const uint8_t *>(it->second.data()) +
+                    it->second.size());
+        }
+        else
+        {
+            std::vector<uint8_t> bytes;
+            if (!byte_unicode::key_to_bytes(it->second, bytes))
+                return arrow::Status::Invalid(
+                    "tekken: vocab key not in byte-glyph space");
+            row.token_bytes = std::move(bytes);
+        }
+    }
+
+    auto find_special = [&](const char *name) -> int32_t {
+        for (const auto &s : specials)
+            if (s.str == name) return static_cast<int32_t>(s.rank);
+        return -1;
+    };
+    int32_t bos_id = find_special("<s>");
+    int32_t eos_id = find_special("</s>");
+    int32_t pad_id = find_special("<pad>");
+    int32_t unk_id = find_special("<unk>");
+    if (bos_id < 0 || eos_id < 0)
+        return arrow::Status::Invalid(
+            "tekken: <s>/</s> not present in special_tokens");
+    if (policy.bos_id != INT32_MIN) bos_id = policy.bos_id;
+    if (policy.eos_id != INT32_MIN) eos_id = policy.eos_id;
+    if (policy.pad_id != INT32_MIN) pad_id = policy.pad_id;
+
+    TokenizerVocabMeta meta;
+    meta.bos_id = bos_id;
+    meta.eos_id = eos_id;
+    meta.pad_id = pad_id;
+    meta.unk_id = unk_id < 0 ? 0 : unk_id;
+    meta.vocab_size = vocab_size;
+    meta.byte_to_token_id = byte_to_token_id;
+    meta.tokenizer_kind = 15;
+    meta.base_vocab_size = vocab_size;
+
+    auto vbatch = TokenizerVocabSchema::MakeBatch(vocab_rows, meta);
+    if (!vbatch.ok()) return vbatch.status();
+    auto mbatch = TokenizerMergesSchema::MakeBatch(
+        merges, static_cast<int32_t>(merges.size()));
+    if (!mbatch.ok()) return mbatch.status();
+    ARROW_RETURN_NOT_OK(
+        WriteRecordBatchToFile(*vbatch, pinned_dir / "tokenizer_vocab.arrow"));
+    ARROW_RETURN_NOT_OK(WriteRecordBatchToFile(
+        *mbatch, pinned_dir / "tokenizer_merges.arrow"));
+    lsxcommon::log::info(absl::StrCat(
+        "tekken: wrote tokenizer arrows (special=", num_special,
+        " base=", reg.size(), " merges=", merges.size(), ")"));
+    return arrow::Status::OK();
+}
+
 // ── SentencePiece-BPE bridge (AliceAI) ──────────────────────────────────────
 
 namespace {

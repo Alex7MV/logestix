@@ -109,6 +109,17 @@ arrow::Status BuildAndVerifyTokenizer(
     return VerifyTokenizerArtifacts(pinned_dir, required_specials);
 }
 
+arrow::Status BuildAndVerifyTokenizerTekken(
+    const std::string &tekken_json_path,
+    const std::filesystem::path &pinned_dir,
+    const TokenizerSpecialIds &required_specials,
+    const TokenizerSpecialPolicy &policy)
+{
+    ARROW_RETURN_NOT_OK(
+        BuildTokenizerArrowFilesTekken(tekken_json_path, pinned_dir, policy));
+    return VerifyTokenizerArtifacts(pinned_dir, required_specials);
+}
+
 arrow::Status BuildAndVerifyTokenizerSentencePiece(
     const std::string &tokenizer_model_path,
     const std::filesystem::path &pinned_dir,

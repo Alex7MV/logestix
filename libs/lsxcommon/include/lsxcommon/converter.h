@@ -232,6 +232,17 @@ arrow::Status BuildTokenizerArrowFilesTikToken(
     const std::filesystem::path &pinned_dir,
     const TikTokenSpecialPolicy &policy = {});
 
+// Tekken v15 (Mistral 5 / n4-v6) bridge. Parses `tekken.json` (special table
+// occupying ids 0..num_special-1 + byte-level BPE ranks offset by
+// num_special), derives the explicit merge table from the rank order and
+// writes the common tokenizer_vocab/tokenizer_merges pair with
+// tokenizer_kind = 15 (grouped-number Mistral pretokenizer, no literal
+// special-token scanning - matching mistral-common's Tekkenizer.encode).
+arrow::Status BuildTokenizerArrowFilesTekken(
+    const std::string &tekken_json_path,
+    const std::filesystem::path &pinned_dir,
+    const TokenizerSpecialPolicy &policy = {});
+
 // SentencePiece-BPE bridge (AliceAI). Parses the protobuf `tokenizer.model`
 // (identity normalizer, U+2581 word marker, byte fallback), derives BPE merge
 // rules from the piece set + scores, and writes the same

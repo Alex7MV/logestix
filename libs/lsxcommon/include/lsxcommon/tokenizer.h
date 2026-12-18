@@ -48,6 +48,10 @@ struct ArrowTokenizerDb {
     // 5 = byte-level BPE with the Ling pattern: apostrophe contractions, one
     //     optional-prefix letter run, ONE digit per number word, punctuation
     //     run (LingWordStream, same BPE table as kind 3).
+    // 15 = tekken v15 (Mistral 5): the kind-12 grouped-number pretokenizer over
+    //     an explicit merge table, with NO literal processing of special
+    //     tokens (the reference Tekkenizer.encode leaves specials out of the
+    //     BPE model).
     int32_t tokenizer_kind = 0;
     // tokenizer_kind == 2 only. Ids >= base_vocab_size are added tokens that
     // the reference encoder matches literally (tiktoken allowed_special="all");
