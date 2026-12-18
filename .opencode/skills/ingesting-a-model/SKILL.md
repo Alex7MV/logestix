@@ -438,20 +438,32 @@ readable. This is an artifact, not a status note: a
 later session must be able to re-read it instead of replaying the ingestion,
 and an operator must be able to publish it as-is.
 
-It has two clearly separated parts:
+It must be written in the **canonical shape** defined in
+`docs/model-reports/README.md` § "Canonical shape" and machine-checked by
+`test_model_report_guard` (label `fast`). The shape is:
 
-- **`Publish-ready post`** — English, no repository-internal paths or
-  codenames. State what was converted and on what hardware; what the
-  checkpoint forced into the engine (the semantics that are easy to get
-  wrong) and which reference was used; the artifact-level defects/traps found
-  in the checkpoint (config/tokenizer/generation-config), each with the
-  observed failure mode and a concrete suggestion to the authors; measured
-  numbers (gates, determinism, tool round-trip, perf); and what was **not**
-  measured and why.
-- **`Evidence`** — internal references: the stage-0 design and plan,
-  the `docs/OPEN_TASKS.md` row + its `docs/open-tasks/live/` file, `docs/SELFCHECK_MATRIX.md`, perf rows,
-  and the exact gate results. A SKIP/debt entry stays a gap; never rewrite it
-  as a pass.
+1. H1 title `# <name> — <report kind> (YYYY-MM-DD)` on the first non-empty line;
+2. a **metadata table** (`| | |` + rows: Model, Converted layout, Source,
+   Converted tree, Hardware, Runtime, Date, Reference) before the first `## `;
+3. a `**Verdict at a glance:**` paragraph, then `---`;
+4. **`## Publish-ready post`** — English, no repository-internal path prefixes
+   (`/mnt/`, `libs/`, `tests/`, `docs/`, `tools/`, `apps/`, `src/`) or
+   codenames. State what was converted and on what hardware; what the
+   checkpoint forced into the engine (the semantics that are easy to get
+   wrong) and which reference was used; the artifact-level defects/traps found
+   in the checkpoint (config/tokenizer/generation-config), each with the
+   observed failure mode and a concrete suggestion to the authors; measured
+   numbers (gates, determinism, tool round-trip, perf); and explicitly what
+   was **not** measured and why (the guard requires the phrase
+   "not measured" or "did not measure");
+5. **`## Evidence`** — internal references: the stage-0 design and plan,
+   the `docs/OPEN_TASKS.md` row + its `docs/open-tasks/live/` file, `docs/SELFCHECK_MATRIX.md`, perf rows,
+   the converter command/digest, artifact structure, tests and the exact gate
+   results. A SKIP/debt entry stays a gap; never rewrite it as a pass.
+
+Do not write the report as a free-form status file: the first draft of the
+2026-12-17 NemoChonk report had to be restructured by hand into this shape, and
+the guard exists so the next ingestion cannot repeat that.
 
 Write it **after** the real-weight gates (stage 8) so the numbers in the post
 are measured, not projected. Do not include secrets, customer data or
@@ -717,10 +729,11 @@ are shared drivers parameterised by the manifest:
       a router and needs no model section); `test_model_suite_guard` and
       `test_code_naming_guard` green.
 - [ ] Model report artifact (stage 9) written to
-      `docs/model-reports/YYYY-MM-DD-<model-card-name>.md`, with a
-      publish-ready English
-      post and an evidence section; every number it quotes matches the gate
-      files, and declared debt is named as debt.
+      `docs/model-reports/YYYY-MM-DD-<model-card-name>.md` in the canonical
+      shape (`docs/model-reports/README.md` § "Canonical shape": H1, metadata
+      table, `## Publish-ready post`, `## Evidence`) and listed in the README
+      index table; `test_model_report_guard` green; every number it quotes
+      matches the gate files, and declared debt is named as debt.
 
 ## Verification
 
@@ -841,7 +854,8 @@ proves them — no sweep is needed for that, and none was ever needed.
   "proves" sufficient can be useless (or harmful) in the engine. Calibrate by
   re-converting the engine's own tree.
 - Shipping without the stage 9 model report (or writing the report before the
-  real-weight gates, so its numbers are projections and drift from the tree).
+  real-weight gates, so its numbers are projections and drift from the tree),
+  or writing it in a free-form shape that `test_model_report_guard` rejects.
 - Rewriting a golden, or a perf row, to make a gate pass. Goldens are source
   parity (`docs/OPEN_ENDEDNESS.md`); perf rows are re-seeded through the harness
   with its own evidence, never by hand.

@@ -3885,6 +3885,13 @@ lsx_add_test(NAME test_exec_dispatch_guard LABEL fast
 lsx_add_test(NAME test_path_shape_guard LABEL fast LINK lsxstorage
     DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
 
+# ── Model report canonical shape (docs/model-reports/README.md) ───────────
+# Host-only scan of docs/model-reports/: index coverage + the canonical shape
+# for reports dated on/after the README's cutoff (publish-ready post before
+# Evidence, metadata table, no internal paths in the publishable section).
+lsx_add_test(NAME test_model_report_guard LABEL fast
+    DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
+
 # ── The I3 admission gate in ModelBase::BeginLoad ─────────────────────────
 # Host-only: the gate is a pure function of the declared mask and the active
 # target, and the target is injectable for tests.

@@ -133,7 +133,7 @@ so do not "fix" a future mismatch by putting one of those on it.
 | host C++ style, logging, git | skill **`coding-conventions`** |
 | containers/strings in host C++ | skill **`absl-in-cuda-cpp`** |
 | NVFP4 / Blackwell kernel rules | skill **`nvfp4-blackwell-conventions`** |
-| an ingested model's report | `docs/model-reports/YYYY-MM-DD-<name>.md` |
+| an ingested model's report | `docs/model-reports/YYYY-MM-DD-<name>.md` — canonical shape in `docs/model-reports/README.md`, guarded by `test_model_report_guard` |
 
 A number in prose rots; the registries do not. When this file and a
 machine-checked registry disagree, the registry wins.

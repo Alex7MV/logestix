@@ -33,6 +33,36 @@ What goes in (mandatory):
 Keep the publishable section free of repository-internal file paths; move those
 to Evidence. Do not rewrite a gate result: a SKIP is a gap, never a pass.
 
+## Canonical shape (mandatory for every report dated on/after 2026-12-17)
+
+`test_model_report_guard` (label `fast`) enforces the shape below, so a report
+written from memory fails the guard sweep instead of waiting for a later
+hand-edit:
+
+1. **Title** — the first non-empty line is an H1 of the form
+   `# <name> — <report kind> (YYYY-MM-DD)` (an em-dash separator).
+2. **Metadata table** — a markdown table (`| | |` header + `|---|---|` rows)
+   directly after the title, before the first `## ` section. The standard rows:
+   Model, Converted layout, Source, Converted tree, Hardware, Runtime, Date,
+   Reference.
+3. **`**Verdict at a glance:**`** paragraph after the table (3–10 lines), then
+   a horizontal rule.
+4. **`## Publish-ready post`** — English, publishable as-is, no
+   repository-internal path prefixes (`/mnt/`, `libs/`, `tests/`, `docs/`,
+   `tools/`, `apps/`, `src/`); it must state what was **not** measured
+   ("not measured" / "did not measure") and carry the checkpoint notes for the
+   authors.
+5. **`## Evidence`** — after the post: Stage 0 triage, Registry, Code, Tests,
+   Convert (command, digest), artifact structure, Gates (with timings), golden
+   provenance, perf rows, Open items. Internal paths and codenames live here.
+6. The filename appears in the index table at the bottom of this file.
+
+The report for `mistral-5-nano-95b`
+(`docs/model-reports/2026-12-17-NemoChonk-Nano-95B-A7B-Preview.md`) is the
+reference example of this shape. Reports dated before 2026-12-17 keep their
+historical shapes (they are measurements, not templates); when one is touched
+again, bring it to the canonical shape in the same commit.
+
 Three entries here are not models, and one is not a model at all but a
 **toolchain capability**. `2026-12-05-cuda-13.5-driver-unlock.md` reports what the
 13.5 driver opened, what was measured against the frozen gates, and what was
@@ -90,6 +120,7 @@ only thing the row could tell you.
 | Mellum2-12B-A2.5B-Thinking | `2026-11-29-Mellum2-12B-A2.5B-Thinking.md` |
 | `int8-w8a16` Ampere profile (codec, not a model) | `2026-11-30-ampere-int8-w8a16.md` |
 | host CPU routed-expert backend (layer, not a model) | `2026-12-01-host-cpu-moe-backend.md` |
+| Amazon-FMR/Ergo | `2026-12-02-Ergo.md` |
 | Qwen3.5-9B (Orin NX, `int8-w8a16`) | `2026-12-03-Qwen3.5-9B-orin-int8-w8a16.md` |
 | Granite-Switch-4.1-8B (Orin NX, `int8-w8a16`) | `2026-12-04-Granite-Switch-4.1-8B-orin-int8-w8a16.md` |
 | Qwen4-35B-A3B | `2026-12-04-Qwen4-35B-A3B.md` |
@@ -100,6 +131,8 @@ only thing the row could tell you.
 | GigaChat family, four members (comparison) | `2026-12-06-GigaChat-3.5-vs-Omni-vs-4-Comparison.md` |
 | Thinking Machines Inkling family, four members (comparison) | `2026-12-06-ThinkingMachines-Inkling-Family-Comparison.md` |
 | MedGemma-2-26B-A4B-IT | `2026-12-06-MedGemma-2-26B-A4B-IT.md` |
+| MedGemma-2-E4B-IT | `2026-12-06-MedGemma-2-E4B-IT.md` |
+| MedGemma-2-E4B-IT (`int8-w8a16`, Jetson Orin NX) | `2026-12-08-MedGemma-2-E4B-IT-Orin-int8-w8a16.md` |
 | ZAYA1.5-8B-Diffusion | `2026-12-11-ZAYA1.5-8B-Diffusion.md` |
 | ZAYA1.5-8B-Diffusion (`int8-w8a16`, Jetson Orin NX) | `2026-12-12-ZAYA1.5-8B-Diffusion-Orin-int8-w8a16.md` |
 | Feynman-0-Flash | `2026-12-14-Feynman-0-Flash.md` |
