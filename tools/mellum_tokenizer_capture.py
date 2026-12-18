@@ -53,7 +53,7 @@ CASES = [
     # CJK / Cyrillic / emoji.
     "你好世界",
     "こんにちは",
-    "Привет мир",
+    "\u041f\u0440\u0438\u0432\u0435\u0442\u0020\u043c\u0438\u0440",
     "🙂🙃",
     "a🙂b",
     # Code shapes (this is a coding model).

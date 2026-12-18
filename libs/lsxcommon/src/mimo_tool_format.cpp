@@ -13,7 +13,7 @@ namespace lsxcommon {
 using lsxnetwork::json::JsonEscape;
 namespace mimo {
 namespace {
-// Dedup Ф4: BPE append (cap 65536) is the shared lsxcommon::tools body.
+// Dedup phase 4: BPE append (cap 65536) is the shared lsxcommon::tools body.
 using lsxcommon::tools::AppendEncoded;
 inline bool AppendMimoEncoded(const ArrowTokenizerDb &tok, std::string_view text,
                               std::vector<int32_t> &ids)

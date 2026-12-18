@@ -14,7 +14,7 @@
 
 namespace lsxcommon::hy {
 namespace {
-// Dedup Ф4: BPE append (cap 1<<20, empty fast path) is the shared tools body.
+// Dedup phase 4: BPE append (cap 1<<20, empty fast path) is the shared tools body.
 using lsxcommon::tools::AppendEncodedLarge;
 using lsxcommon::tools::AppendEncodedLarge;
 inline bool AppendEncoded(const ArrowTokenizerDb &tok, std::string_view text,
@@ -23,7 +23,7 @@ inline bool AppendEncoded(const ArrowTokenizerDb &tok, std::string_view text,
     return AppendEncodedLarge(tok, text, ids);
 }
 
-// Dedup Ф4: the Python-tojson helpers are the shared lsxcommon::tools
+// Dedup phase 4: the Python-tojson helpers are the shared lsxcommon::tools
 // implementations (byte-identical move); local aliases keep call sites stable.
 using lsxcommon::tools::PyJsonString;
 using lsxcommon::tools::PyJsonValue;

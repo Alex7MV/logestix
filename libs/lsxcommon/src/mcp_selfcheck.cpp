@@ -19,7 +19,7 @@
 namespace lsxcommon {
 namespace mcp {
 namespace {
-// Dedup Ф5: the fence stripper, the reasoning cut, the echo cut, the JSON
+// Dedup phase 5: the fence stripper, the reasoning cut, the echo cut, the JSON
 // extractor and the log escaper are the shared lsxcommon::selfcheck bodies.
 using lsxcommon::selfcheck::CutPromptEcho;
 using lsxcommon::selfcheck::EscapeForLog;

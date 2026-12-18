@@ -18,7 +18,7 @@ namespace lsxcommon::ornith {
 // ornith call sites stable).
 using OrnithMoeExpertDeviceCache = gpu::ExpertDeviceCache;
 
-// Dedup Ф6: the weights structs and the loader are the neutral
+// Dedup phase 6: the weights structs and the loader are the neutral
 // lsxcommon::moe template (lsx_moe_load.h); the public family names stay.
 using OrnithMoeLayerWeights = lsxcommon::moe::MoeLayerWeights;
 using OrnithMoePinnedWeights = lsxcommon::moe::MoePinnedWeights<OrnithMoeTopology>;

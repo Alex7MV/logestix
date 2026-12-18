@@ -14,7 +14,7 @@
 
 namespace lsxcommon::qwen_moe {
 
-// Dedup Ф6: the weights structs and the loader are the neutral
+// Dedup phase 6: the weights structs and the loader are the neutral
 // lsxcommon::moe template (lsx_moe_load.h); the public family names stay.
 using QwenMoeLayerWeights = lsxcommon::moe::MoeLayerWeights;
 using QwenMoePinnedWeights = lsxcommon::moe::MoePinnedWeights<QwenMoeTopology>;

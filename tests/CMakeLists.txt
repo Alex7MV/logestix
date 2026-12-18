@@ -89,10 +89,10 @@ lsx_add_test(NAME test_safetensors LINK lsxcommon
 # ── Shared converter write helpers (host-only, synthetic batches) ──────
 lsx_add_test(NAME test_converter_helpers LINK lsxcommon)
 
-# ── Neutral tool-format JSON helpers (dedup Ф4, host-only goldens) ─────
+# ── Neutral tool-format JSON helpers (dedup phase 4, host-only goldens) ─────
 lsx_add_test(NAME test_tool_format_json LINK lsxcommon)
 
-# ── Neutral config/selfcheck host helpers (dedup Ф5, host-only) ────────
+# ── Neutral config/selfcheck host helpers (dedup phase 5, host-only) ────────
 lsx_add_test(NAME test_config_json LINK lsxcommon)
 
 # ── TaskMosaic advisory DAG (host-only, domain-neutral pipeline) ───────────
@@ -1262,7 +1262,7 @@ set_tests_properties(test_cpu_moe_hybrid_seam PROPERTIES
                      RESOURCE_LOCK gpu
                      ENVIRONMENT "LSX_CPU_MOE_THREADS=8")
 
-# ── Neutral elementwise cast kernels (dedup Ф3, one per direction) ──────
+# ── Neutral elementwise cast kernels (dedup phase 3, one per direction) ──────
 lsx_add_cuda_test(NAME test_kernels_common LABEL inference)
 # RESOURCE_LOCK: this test cudaMallocs its own device buffers and launches; the
 # helper does not add the lock, so a neighbour sampling free VRAM sees it.
@@ -1288,7 +1288,7 @@ lsx_add_cuda_test(NAME test_router_topk_dispatch LABEL inference TIMEOUT 300)
 set_tests_properties(test_router_topk_dispatch PROPERTIES
     RESOURCE_LOCK "gpu" SKIP_RETURN_CODE 4)
 
-# ── Neutral AttnRes depth mixer (shared by alice / kimi-k3, dedup Ф3) ───
+# ── Neutral AttnRes depth mixer (shared by alice / kimi-k3, dedup phase 3) ───
 # FMAD_OFF mirrors the family TUs; the kernel itself uses explicit *_rn so
 # the result is flag-independent (pinned by the CPU-reference cases).
 lsx_add_cuda_test(NAME test_attnres_kernels FMAD_OFF LABEL inference)

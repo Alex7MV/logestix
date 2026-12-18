@@ -13,7 +13,8 @@ namespace taskmosaic::advisory {
 
 /// One declarative numeric rule: the first match in @p pattern (capture group
 /// @p capture_group) is multiplied and offset before it becomes a slot value, so
-/// "5 лет" -> 5 * 12 + 0 and "1.5 года" -> 1.5 * 12 stays expressible.
+/// a Russian "5 let" phrase -> 5 * 12 + 0 and "1.5 goda" -> 1.5 * 12 stays
+/// expressible.
 struct RegexRule {
     std::string pattern;
     int capture_group = 1;

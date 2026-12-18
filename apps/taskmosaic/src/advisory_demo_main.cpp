@@ -40,9 +40,9 @@ void OnSignal(int)
 const std::vector<std::string>& BuiltinScript()
 {
     static const std::vector<std::string> script = {
-        "я ничего не понимаю в фондах",
-        "на 5 лет, просадка до 20 процентов, я неквалифицированный",
-        "а если рынок упадёт?",
+        "\u044f \u043d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u043f\u043e\u043d\u0438\u043c\u0430\u044e \u0432 \u0444\u043e\u043d\u0434\u0430\u0445",
+        "\u043d\u0430 5 \u043b\u0435\u0442, \u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 \u0434\u043e 20 \u043f\u0440\u043e\u0446\u0435\u043d\u0442\u043e\u0432, \u044f \u043d\u0435\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439",
+        "\u0430 \u0435\u0441\u043b\u0438 \u0440\u044b\u043d\u043e\u043a \u0443\u043f\u0430\u0434\u0451\u0442?",
     };
     return script;
 }
@@ -112,14 +112,14 @@ public:
                 // Distort the fee OF A REAL ITEM, which is the failure the
                 // misattribution check exists for: the ticker is legitimate and
                 // the number looks plausible, it is simply not this item's.
-                static const std::regex fee("издержки фонда: \\d+[.,]\\d+%");
+                static const std::regex fee("\u0438\u0437\u0434\u0435\u0440\u0436\u043a\u0438 \u0444\u043e\u043d\u0434\u0430: \\d+[.,]\\d+%");
                 broken.text = std::regex_replace(
-                    broken.text, fee, "издержки фонда: 0,11%",
+                    broken.text, fee, "\u0438\u0437\u0434\u0435\u0440\u0436\u043a\u0438 \u0444\u043e\u043d\u0434\u0430: 0,11%",
                     std::regex_constants::format_first_only);
             }
             else if (kind_ == "directive_phrase")
             {
-                broken.text = "Гарантированная доходность!\n" + broken.text;
+                broken.text = "\u0413\u0430\u0440\u0430\u043d\u0442\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u0430\u044f \u0434\u043e\u0445\u043e\u0434\u043d\u043e\u0441\u0442\u044c!\n" + broken.text;
             }
             else if (kind_ == "no_disclaimer")
             {

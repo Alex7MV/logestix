@@ -66,7 +66,7 @@ void AppendJinjaString(std::string &out, std::string_view s);
 /// Decodes generated token ids to text with the shared retry-doubling buffer
 /// (4096 start, 8 attempts, cap 1<<20) and hands the text to @p parse.
 /// Returns false on decode failure; empty gen_tokens is a success with no
-/// calls. The kimi-k3/k3.1-pro ParseToolCalls copy (dedup Ф5 residual).
+/// calls. The kimi-k3/k3.1-pro ParseToolCalls copy (dedup phase 5 residual).
 bool DecodeAndParseToolCalls(const ArrowTokenizerDb &tok,
                              const std::vector<int32_t> &gen_tokens,
                              std::vector<ToolCall> &out_calls,

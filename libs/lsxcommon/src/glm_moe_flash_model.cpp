@@ -32,7 +32,7 @@ const std::string Glm5NextFlashModel::kType = "glm-5.3-flash";
 const std::string Glm5NextFeynmanModel::kType = glm_moe_feynman::kType;
 
 namespace {
-// Dedup Ф4: BPE append (cap 65536) is the shared lsxcommon::tools body.
+// Dedup phase 4: BPE append (cap 65536) is the shared lsxcommon::tools body.
 using lsxcommon::tools::AppendEncoded;
 inline bool AppendGlmEncoded(const ArrowTokenizerDb &tok, std::string_view text,
                              std::vector<int32_t> &ids)

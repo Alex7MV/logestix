@@ -14,7 +14,7 @@
 namespace lsxcommon {
 using lsxnetwork::json::JsonEscape;
 namespace {
-// Dedup Ф4: BPE append (cap 65536) is the shared lsxcommon::tools body.
+// Dedup phase 4: BPE append (cap 65536) is the shared lsxcommon::tools body.
 using lsxcommon::tools::AppendEncoded;
 inline bool AppendQwenEncoded(const ArrowTokenizerDb &tok, std::string_view text,
                               std::vector<int32_t> &ids)
@@ -22,7 +22,7 @@ inline bool AppendQwenEncoded(const ArrowTokenizerDb &tok, std::string_view text
     return AppendEncoded(tok, text, ids);
 }
 
-// Dedup Ф4: Jinja tojson string escaping is the shared lsxcommon::tools body.
+// Dedup phase 4: Jinja tojson string escaping is the shared lsxcommon::tools body.
 using lsxcommon::tools::AppendJinjaString;
 
 // Control sentinels injected as their own vocab ids.

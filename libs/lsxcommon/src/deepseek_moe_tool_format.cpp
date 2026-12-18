@@ -12,7 +12,7 @@
 
 namespace lsxcommon {
 namespace {
-// Dedup Ф4: compact JSON serializer is the shared lsxcommon::tools body.
+// Dedup phase 4: compact JSON serializer is the shared lsxcommon::tools body.
 using lsxcommon::tools::SerializeJson;
 
 constexpr std::string_view kBos = "<｜begin▁of▁sentence｜>";

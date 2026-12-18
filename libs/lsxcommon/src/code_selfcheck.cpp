@@ -18,7 +18,7 @@
 namespace lsxcommon {
 namespace code {
 namespace {
-// Dedup Ф5: fence stripper, JSON extractor and the log escaper are the shared
+// Dedup phase 5: fence stripper, JSON extractor and the log escaper are the shared
 // lsxcommon::selfcheck bodies.
 using lsxcommon::selfcheck::EscapeForLog;
 using lsxcommon::selfcheck::ExtractMinifiedJson;

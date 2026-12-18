@@ -1,90 +1,91 @@
-# Ф3 закрыта: AttnRes depth mixer + конверсионные ядра + прибор dedup_scan
+# Phase 3 closed: AttnRes depth mixer + conversion kernels + dedup_scan tool
 
-Дата: 2026-11-20
-Ветка: `refactor/dedup-audit-2026-11`
-План: `docs/superpowers/plans/2026-11-20-dedup-full-audit.md` (Task 1–3),
-замещает `2026-11-03-dedup-phase3-kernel-primitives.md`.
-Дизайн: `docs/superpowers/specs/2026-11-20-dedup-full-audit-design.md`.
+Date: 2026-11-20
+Branch: `refactor/dedup-audit-2026-11`
+Plan: `docs/superpowers/plans/2026-11-20-dedup-full-audit.md` (Task 1–3),
+replaces `2026-11-03-dedup-phase3-kernel-primitives.md`.
+Design: `docs/superpowers/specs/2026-11-20-dedup-full-audit-design.md`.
 
-## Что сделано
+## What was done
 
-### Task 1 — прибор `tools/dedup_scan.py`
+### Task 1 — the `tools/dedup_scan.py` tool
 
-Эталонный измеритель остатка дублирования (read-only, exit 0 всегда):
-нормализованные тела `__global__` (174→180 `.cu/.cuh`) и хост-функций,
-группировка побайтово идентичных тел **без учёта имени** (старый скан
-группировал только одноимённые — переименованные копии не видел).
-Юнит-тест `tools/test_dedup_scan.py` (6 кейсов, ctest `test_dedup_scan`,
-label fast) пинит правила группировки на синтетических фикстурах.
+The reference meter for the duplication residue (read-only, always exit 0):
+normalised bodies of `__global__` kernels (174→180 `.cu/.cuh`) and host
+functions, grouping byte-identical bodies **ignoring the name** (the old scan
+grouped only same-named bodies and therefore missed renamed copies).
+Unit test `tools/test_dedup_scan.py` (6 cases, ctest `test_dedup_scan`,
+label fast) pins the grouping rules on synthetic fixtures.
 
-Baseline (main @ 911ba823): **52 группы ядер / 929 лишних строк,
-26 хост-групп / 1271 строка**.
+Baseline (main @ 911ba823): **52 kernel groups / 929 extra lines,
+26 host groups / 1271 lines**.
 
 ### Task 2 — `depth_mix_kernel` → `lsx_kernels_attnres.cuh`
 
-- Нейтральное ядро `kernels::AttnResDepthMixKernel<MaxSrc>`; инстанцирования
-  `<64>` (alice) и `<16>` (kimi-k3) сохраняют smem-раскладку побайтово.
-- **Отступление от старого плана (зафиксировано в дизайне):** перенос в
-  `lsx_attn_inference.cu` невозможен дословно — alice/kimi-k3 живут в
-  `-fmad=false` ТУ, а `lsxcommon_qwen_cu` — с contraction. Поэтому заголовок
-  инклюзится семейными ТУ, и каждая `+`/`*`/`/` заменена на
-  `__fadd_rn/__fmul_rn/__fdiv_rn` (flag-independent, паттерн
-  `lsx_kernels_*.cuh`)._block_sum перенесён с trailing `__syncthreads()`
-  варианта kimi (добавляет барьер, не значение).
-- Семейные guard-ы (`n_sources > 64`, `n_src <= 0 || n_src > 16`) остались в
-  семейных лаунчерах; коды ошибок не менялись.
-- Provenance: построчный diff исходного тела против нейтрального —
+- Neutral kernel `kernels::AttnResDepthMixKernel<MaxSrc>`; the `<64>` (alice)
+  and `<16>` (kimi-k3) instantiations keep the shared-memory layout
+  byte-for-byte.
+- **Deviation from the old plan (recorded in the design):** the move into
+  `lsx_attn_inference.cu` cannot be verbatim — alice/kimi-k3 live in
+  `-fmad=false` TUs while `lsxcommon_qwen_cu` has contraction enabled.
+  Therefore the header is included by the family TUs, and every `+`/`*`/`/`
+  is replaced with `__fadd_rn/__fmul_rn/__fdiv_rn` (flag-independent,
+  `lsx_kernels_*.cuh` pattern). `_block_sum` is taken from kimi's variant with
+  the trailing `__syncthreads()` (adds a barrier, not a value).
+- Family guards (`n_sources > 64`, `n_src <= 0 || n_src > 16`) stay in the
+  family launchers; error codes unchanged.
+- Provenance: line-by-line diff of the source body against the neutral one —
   `/mnt/fast_storage/tmp/dedup-audit/depthmix-provenance-diff.txt`
-  (только санкционированные дельты: `*_rn`, `MaxSrc`, `scratch[256]`=kBlock,
-  trailing barrier, имя/форматирование).
-- Тест `tests/test_attnres_kernels.cu` (FMAD_OFF, label inference):
-  CPU-эталон double-precision, `n_src ∈ {1,3,5,cap}`, `hidden ∈ {8,32,64,2048}`.
+  (only the sanctioned deltas: `*_rn`, `MaxSrc`, `scratch[256]`=kBlock,
+  trailing barrier, name/formatting).
+- Test `tests/test_attnres_kernels.cu` (FMAD_OFF, label inference):
+  double-precision CPU reference, `n_src ∈ {1,3,5,cap}`, `hidden ∈ {8,32,64,2048}`.
 
-### Task 3 — конверсионные ядра → `lsx_kernels_common.cuh`
+### Task 3 — conversion kernels → `lsx_kernels_common.cuh`
 
-Одно grid-stride `int64_t` ядро на направление (шаблон `SrcT/DstT` с
-дефолтами — weak linkage, иначе multiple definition host stub при линковке):
+One grid-stride `int64_t` kernel per direction (template `SrcT/DstT` with
+defaults — weak linkage, otherwise multiple definition of the host stub at
+link time):
 `F32ToF16Kernel`, `F16ToF32Kernel`, `F32ToBf16Kernel` (`_rn`),
 `Bf16ToF16Kernel`, `Bf16ToF32Kernel`, `F16ToBf16Kernel`.
 
-Удалены 29 семейных копий в 12 файлах: gigachat×2, glm-flash, mistral,
-mistral-large4, xing, nemotron×2 (порядок аргументов `(src,n,dst)` сохранён
-на вызовах), qwen-exp, deepseek `load.cuh`-пара (static-ядра в заголовке),
-deepseek pipeline-пара (`half_to_float_f2h_kernel`).
+Removed 29 family copies in 12 files: gigachat×2, glm-flash, mistral,
+mistral-large4, xing, nemotron×2 (argument order `(src,n,dst)` preserved at
+the call sites), qwen-exp, deepseek `load.cuh` pair (static kernels in the
+header), deepseek pipeline pair (`half_to_float_f2h_kernel`).
 
-**Намеренно оставлены:** glm-flash `bf16_to_f16` (uint8-битовый вход —
-другая сигнатура), `flash_f16_to_f32` (scale-аргумент), `scale_f32_to_f16`
-(умножение — не cast), deepseek `clamp_*` (clamp — не cast),
-`silu_mul` deepseek (асимметричный clamp, зафиксировано в
-`lsx_kernels_act.cuh:14`).
+**Deliberately kept:** glm-flash `bf16_to_f16` (uint8 input — different
+signature), `flash_f16_to_f32` (scale argument), `scale_f32_to_f16`
+(multiplication — not a cast), deepseek `clamp_*` (clamp — not a cast),
+deepseek `silu_mul` (asymmetric clamp, recorded in `lsx_kernels_act.cuh:14`).
 
-Тест `tests/test_kernels_common.cu` (label inference): все 6 направлений ×
-`n ∈ {1,255,1024,100000}` с capped grid 1024 (grid-stride покрытие),
-побитовое сравнение с хостовыми интринсиками; отдельный кейс контракта
-`n=0` (лаунчеры guards `n<=0 → cudaSuccess` без запуска).
+Test `tests/test_kernels_common.cu` (label inference): all 6 directions ×
+`n ∈ {1,255,1024,100000}` with capped grid 1024 (grid-stride coverage),
+bitwise comparison against host intrinsics; a separate `n=0` contract case
+(launchers guard `n<=0 → cudaSuccess` without launching).
 
-## Верификация
+## Verification
 
-- Уровень 0: provenance-diff приложены (см. выше); `dedup_provenance.py`
-  для точечных переносов даёт «missing 0» на ядрах-источниках.
-- Уровень 1: debug-сборка 0 новых warnings; `test_attnres_kernels`,
+- Level 0: provenance diffs attached (see above); `dedup_provenance.py` for
+  point moves reports "missing 0" on the source kernels.
+- Level 1: debug build 0 new warnings; `test_attnres_kernels`,
   `test_kernels_common`, `test_alice_moe_kernels`, `test_kimi_k3_kernels`
-  PASS; fast-свип 155/156 (единственный сбой — `test_gpu_perf`,
-  VRAM-проба, чувствительная к параллельным GPU-тестам; поодиночке PASS,
-  предсуществующая флейк-чувствительность, файлы не тронуты).
-- Уровень 2: см. итоговый отчёт аудита
-  (`2026-11-20-dedup-full-audit-closed.md`) — общий побитовый барьер
-  release-znver4-aocc для всех фаз.
+  PASS; fast sweep 155/156 (the only failure — `test_gpu_perf`, a VRAM probe
+  sensitive to parallel GPU tests; passes alone, a pre-existing
+  flake-sensitivity, files untouched).
+- Level 2: see the final audit report
+  (`2026-11-20-dedup-full-audit-closed.md`) — the shared bitwise barrier
+  release-znver4-aocc for all phases.
 
-## Числа (прибор dedup_scan, до/после всего цикла)
+## Numbers (dedup_scan tool, before/after the whole cycle)
 
-| метрика | baseline | после |
+| metric | baseline | after |
 |---|---|---|
-| группы ядер | 52 | 21 |
-| лишние строки ядер | 929 | 578 |
-| хост-группы | 26 | 8 |
-| лишние строки хоста | 1271 | 239 |
+| kernel groups | 52 | 21 |
+| extra kernel lines | 929 | 578 |
+| host groups | 26 | 8 |
+| extra host lines | 1271 | 239 |
 
-Остаток объяснён в итоговом отчёте (deepseek flash/pro пары — блокер Ф2;
-gemma-dense↔muse — разные `-fmad` флаги и разные тела combine/split;
-паспортные проверки и делегаты — намеренно семейные).
+The remainder is explained in the final report (deepseek flash/pro pairs —
+phase 2 blocker; gemma-dense↔muse — different `-fmad` flags and different
+combine/split bodies; passport checks and delegates — deliberately family-side).

@@ -15,7 +15,8 @@ exactly one fund is qualification-gated, a long-horizon fund never claims a shor
 minimum term), and the fact that the pipeline is driven entirely from these two
 documents.
 
-Nothing in `libs/taskmosaic/` mentions funds, tickers, ОФЗ or ПИФы. That is
+Nothing in `libs/taskmosaic/` mentions funds, tickers, OFZ bonds or PIFs (Russian
+mutual funds). That is
 machine-checked by
 `tests/test_taskmosaic_guided_advisory_dag.cpp` → "library source carries no
 domain vocabulary", so this directory is the only place the vertical exists. A
@@ -31,12 +32,15 @@ build/linux-debug/apps/taskmosaic/taskmosaic_advisory_demo \
 
 The built-in script is the three-turn scenario the tests pin:
 
-1. `я ничего не понимаю в фондах` → a beginner asking for the basics: the
+1. the beginner utterance ("I don't understand anything about funds") → a
+   beginner asking for the basics: the
    clarifier opens with the explanation preamble and asks at most two questions.
-2. `на 5 лет, просадка до 20 процентов, я неквалифицированный` → slots complete,
+2. the three-slot utterance ("for 5 years, drawdown up to 20 percent, I am
+   unqualified") → slots complete,
    the deterministic solver filters and scores, the reply compares the Top-3 and
    carries the disclaimer.
-3. `а если рынок упадёт?` → the objection is answered from the *same*
+3. the objection utterance ("what if the market falls?") → the objection is
+   answered from the *same*
    `DecisionEvidence` the comparison used.
 
 Every turn prints its trace — matched slots, how many candidates each hard

@@ -200,7 +200,7 @@ TEST_CASE("tekken bridge matches mistral-common v15 on the real checkpoint",
         {"The capital of France is", {2599, 9056, 1398, 10188, 1460}},
         {"Hello, world!", {21424, 1044, 7451, 1033}},
         {" 1234567", {1032, 1049, 16557, 28299}},
-        {"Привет мир", {18705, 3118, 1891, 41964}},
+        {"\u041f\u0440\u0438\u0432\u0435\u0442\u0020\u043c\u0438\u0440", {18705, 3118, 1891, 41964}},
     };
     for (const auto &c : cases)
     {

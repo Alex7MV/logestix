@@ -66,9 +66,9 @@ using namespace taskmosaic::advisory;
 TEST_CASE("advisory text: case folding, whitespace, yo",
           "[taskmosaic][advisory]")
 {
-    CHECK(NormalizeUtf8("  ПРИВЕТ,   Мир \n") == "привет, мир");
-    CHECK(NormalizeUtf8("Ёжик") == "ёжик");
-    CHECK(NormalizeUtf8("Ёжик", true) == "ежик");
+    CHECK(NormalizeUtf8("  \u041f\u0420\u0418\u0412\u0415\u0422,   \u041c\u0438\u0440 \n") == "\u043f\u0440\u0438\u0432\u0435\u0442, \u043c\u0438\u0440");
+    CHECK(NormalizeUtf8("\u0401\u0436\u0438\u043a") == "\u0451\u0436\u0438\u043a");
+    CHECK(NormalizeUtf8("\u0401\u0436\u0438\u043a", true) == "\u0435\u0436\u0438\u043a");
     CHECK(NormalizeUtf8("a\tb\r\nc") == "a b c");
     CHECK(NormalizeUtf8("") == "");
     CHECK(NormalizeUtf8("   ") == "");
@@ -76,17 +76,17 @@ TEST_CASE("advisory text: case folding, whitespace, yo",
 
 TEST_CASE("advisory text: word boundaries", "[taskmosaic][advisory]")
 {
-    CHECK(FindPhrase("я неквалифицированный инвестор",
-                     "квалифицированный") == std::string::npos);
-    CHECK(FindPhrase("я квалифицированный инвестор",
-                     "квалифицированный") == 3);
-    CHECK(FindPhrase("на два года", "год") == std::string::npos);
-    CHECK(FindPhrase("на год вперёд", "год") == 5);
-    CHECK(CountPhrase("год, год и ещё год", "год") == 3);
-    CHECK(CountPhrase("года", "год") == 0);
+    CHECK(FindPhrase("\u044f \u043d\u0435\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439 \u0438\u043d\u0432\u0435\u0441\u0442\u043e\u0440",
+                     "\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439") == std::string::npos);
+    CHECK(FindPhrase("\u044f \u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439 \u0438\u043d\u0432\u0435\u0441\u0442\u043e\u0440",
+                     "\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439") == 3);
+    CHECK(FindPhrase("\u043d\u0430 \u0434\u0432\u0430 \u0433\u043e\u0434\u0430", "\u0433\u043e\u0434") == std::string::npos);
+    CHECK(FindPhrase("\u043d\u0430 \u0433\u043e\u0434 \u0432\u043f\u0435\u0440\u0451\u0434", "\u0433\u043e\u0434") == 5);
+    CHECK(CountPhrase("\u0433\u043e\u0434, \u0433\u043e\u0434 \u0438 \u0435\u0449\u0451 \u0433\u043e\u0434", "\u0433\u043e\u0434") == 3);
+    CHECK(CountPhrase("\u0433\u043e\u0434\u0430", "\u0433\u043e\u0434") == 0);
     // A phrase that starts the string and one that ends it are both bounded.
-    CHECK(FindPhrase("год", "год") == 0);
-    CHECK(CountPhrase("", "год") == 0);
+    CHECK(FindPhrase("\u0433\u043e\u0434", "\u0433\u043e\u0434") == 0);
+    CHECK(CountPhrase("", "\u0433\u043e\u0434") == 0);
 }
 
 TEST_CASE("advisory value: micros round-trip is integer-only",
@@ -131,9 +131,9 @@ TEST_CASE("advisory: library source carries no domain vocabulary",
     // here (tests/ is allowed) and never in the library. Cyrillic stems match as
     // substrings; the short Latin stems match at word boundaries.
     const std::vector<std::string> stems = {
-        "finmayak", "фин маяк", "пиф", "бпиф", "фонд", "fund", "инвест",
-        "облигац", "акци", "доходност", "офз", "золот", "просадк",
-        "квалифицирован", "портфел", "portfolio", "etf"};
+        "finmayak", "\u0444\u0438\u043d \u043c\u0430\u044f\u043a", "\u043f\u0438\u0444", "\u0431\u043f\u0438\u0444", "\u0444\u043e\u043d\u0434", "fund", "\u0438\u043d\u0432\u0435\u0441\u0442",
+        "\u043e\u0431\u043b\u0438\u0433\u0430\u0446", "\u0430\u043a\u0446\u0438", "\u0434\u043e\u0445\u043e\u0434\u043d\u043e\u0441\u0442", "\u043e\u0444\u0437", "\u0437\u043e\u043b\u043e\u0442", "\u043f\u0440\u043e\u0441\u0430\u0434\u043a",
+        "\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d", "\u043f\u043e\u0440\u0442\u0444\u0435\u043b", "portfolio", "etf"};
     const std::vector<std::string> short_latin = {"fund", "etf"};
 
     const fs::path root{LSX_SOURCE_DIR};
@@ -192,7 +192,7 @@ const char* kCriterionA =
     R"J({"id":"c","weight":100,"kind":"numeric_range","field":"score",)J"
     R"J("direction":"higher_better","range":[0,10]})J";
 
-const char* kGuardBanned = R"("banned_phrases":["гарантированн"])";
+const char* kGuardBanned = "\"banned_phrases\":[\"\u0433\u0430\u0440\u0430\u043d\u0442\u0438\u0440\u043e\u0432\u0430\u043d\u043d\"]";
 
 /// The minimal valid document, with every knob exposed so one test can break
 /// exactly one thing. Defaults are the frozen values later tasks rely on.
@@ -209,7 +209,7 @@ struct ConfigDoc
     std::string guard_number = R"("\\d+(?:[.,]\\d+)?")";
     std::string guard_banned = kGuardBanned;
     std::string extra_identifiers = "[]";
-    std::string disclaimer = R"("не рекомендация")";
+    std::string disclaimer = "\"\u043d\u0435 \u0440\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0430\u0446\u0438\u044f\"";
     std::string tolerance = "0";
     std::string retries = "1";
     std::string clarifier_limit = "2";
@@ -294,7 +294,7 @@ TEST_CASE("advisory config: minimal document parses", "[taskmosaic][advisory]")
     CHECK(cfg.scoring.criteria[0].weight == 100);
     CHECK(cfg.scoring.top_k == 3);
     CHECK(cfg.render.max_retries == 1);
-    CHECK(cfg.guard.required_disclaimer == "не рекомендация");
+    CHECK(cfg.guard.required_disclaimer == "\u043d\u0435 \u0440\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0430\u0446\u0438\u044f");
     REQUIRE(cfg.FindSlot("a") != nullptr);
     CHECK(cfg.FindSlot("b") == nullptr);
     CHECK(cfg.FindCatalogField("score") != nullptr);
@@ -438,17 +438,17 @@ TEST_CASE("advisory config: banned phrases and phrase tables are stored normalis
           "[taskmosaic][advisory]")
 {
     ConfigDoc d;
-    d.guard_banned = R"("banned_phrases":["ГАРАНТИРОВАНН","  Покупайте   только "])";
+    d.guard_banned = "\"banned_phrases\":[\"\u0413\u0410\u0420\u0410\u041d\u0422\u0418\u0420\u041e\u0412\u0410\u041d\u041d\",\"  \u041f\u043e\u043a\u0443\u043f\u0430\u0439\u0442\u0435   \u0442\u043e\u043b\u044c\u043a\u043e \"]";
     d.slots = R"J({"key":"a","type":"integer","label":"A","question":"A?",)J"
-              R"("phrases":[{"phrase":"Два Года","value":24}]})";
+              "\"phrases\":[{\"phrase\":\"\u0414\u0432\u0430 \u0413\u043e\u0434\u0430\",\"value\":24}]}";
     AdvisoryConfig cfg;
     std::vector<ConfigError> errs;
     const bool ok = ParseAdvisoryConfig(d.Render(), cfg, errs);
     INFO(Joined(errs));
     REQUIRE(ok);
-    CHECK(cfg.guard.banned_phrases[0] == "гарантированн");
-    CHECK(cfg.guard.banned_phrases[1] == "покупайте только");
-    CHECK(cfg.slots[0].phrases[0].first == "два года");
+    CHECK(cfg.guard.banned_phrases[0] == "\u0433\u0430\u0440\u0430\u043d\u0442\u0438\u0440\u043e\u0432\u0430\u043d\u043d");
+    CHECK(cfg.guard.banned_phrases[1] == "\u043f\u043e\u043a\u0443\u043f\u0430\u0439\u0442\u0435 \u0442\u043e\u043b\u044c\u043a\u043e");
+    CHECK(cfg.slots[0].phrases[0].first == "\u0434\u0432\u0430 \u0433\u043e\u0434\u0430");
 }
 
 // ── Task 3: declarative catalogue ──────────────────────────────────────────
@@ -592,15 +592,15 @@ TEST_CASE("advisory catalog: rejects malformed items with a document path",
 
 namespace {
 
-const char* kSlotHorizon = R"J({"key":"horizon_months","type":"integer","required":true,"label":"срок","question":"На какой срок?","min":1,"max":120,"regex":[{"pattern":"(\\d+)\\s*(?:год\\w*|лет\\w*)","multiplier":12}],"phrases":[{"phrase":"полгода","value":6},{"phrase":"два года","value":24},{"phrase":"год","value":12}]})J";
+const char* kSlotHorizon = "{\"key\":\"horizon_months\",\"type\":\"integer\",\"required\":true,\"label\":\"\u0441\u0440\u043e\u043a\",\"question\":\"\u041d\u0430 \u043a\u0430\u043a\u043e\u0439 \u0441\u0440\u043e\u043a?\",\"min\":1,\"max\":120,\"regex\":[{\"pattern\":\"(\\\\d+)\\\\s*(?:\u0433\u043e\u0434\\\\w*|\u043b\u0435\u0442\\\\w*)\",\"multiplier\":12}],\"phrases\":[{\"phrase\":\"\u043f\u043e\u043b\u0433\u043e\u0434\u0430\",\"value\":6},{\"phrase\":\"\u0434\u0432\u0430 \u0433\u043e\u0434\u0430\",\"value\":24},{\"phrase\":\"\u0433\u043e\u0434\",\"value\":12}]}";
 
-const char* kSlotTolerance = R"J({"key":"tolerance","type":"float","required":true,"label":"просадка","question":"Какая просадка терпима?","min":0,"max":100,"regex":[{"pattern":"(\\d+(?:[.,]\\d+)?)\\s*(?:процент\\w*|%)","multiplier":1}]})J";
+const char* kSlotTolerance = "{\"key\":\"tolerance\",\"type\":\"float\",\"required\":true,\"label\":\"\u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430\",\"question\":\"\u041a\u0430\u043a\u0430\u044f \u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 \u0442\u0435\u0440\u043f\u0438\u043c\u0430?\",\"min\":0,\"max\":100,\"regex\":[{\"pattern\":\"(\\\\d+(?:[.,]\\\\d+)?)\\\\s*(?:\u043f\u0440\u043e\u0446\u0435\u043d\u0442\\\\w*|%)\",\"multiplier\":1}]}";
 
-const char* kSlotQualification = R"J({"key":"qualification","type":"enum","required":true,"label":"статус","question":"Вы квалифицированный?","values":["qualified","unqualified"],"phrases":[{"phrase":"неквалифицированный","value":"unqualified"},{"phrase":"квалифицированный","value":"qualified"}]})J";
+const char* kSlotQualification = "{\"key\":\"qualification\",\"type\":\"enum\",\"required\":true,\"label\":\"\u0441\u0442\u0430\u0442\u0443\u0441\",\"question\":\"\u0412\u044b \u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439?\",\"values\":[\"qualified\",\"unqualified\"],\"phrases\":[{\"phrase\":\"\u043d\u0435\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439\",\"value\":\"unqualified\"},{\"phrase\":\"\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439\",\"value\":\"qualified\"}]}";
 
-const char* kSlotNote = R"J({"key":"note","type":"string","label":"заметка","question":"Заметка?","phrases":[{"phrase":"срочно","value":"urgent"}]})J";
+const char* kSlotNote = "{\"key\":\"note\",\"type\":\"string\",\"label\":\"\u0437\u0430\u043c\u0435\u0442\u043a\u0430\",\"question\":\"\u0417\u0430\u043c\u0435\u0442\u043a\u0430?\",\"phrases\":[{\"phrase\":\"\u0441\u0440\u043e\u0447\u043d\u043e\",\"value\":\"urgent\"}]}";
 
-const char* kSlotAware = R"J({"key":"market_aware","type":"boolean","label":"опыт","question":"Есть опыт?","phrases":[{"phrase":"да","value":true},{"phrase":"нет","value":false}]})J";
+const char* kSlotAware = "{\"key\":\"market_aware\",\"type\":\"boolean\",\"label\":\"\u043e\u043f\u044b\u0442\",\"question\":\"\u0415\u0441\u0442\u044c \u043e\u043f\u044b\u0442?\",\"phrases\":[{\"phrase\":\"\u0434\u0430\",\"value\":true},{\"phrase\":\"\u043d\u0435\u0442\",\"value\":false}]}";
 
 AdvisoryConfig ExtractConfig(const std::string& slots)
 {
@@ -645,7 +645,7 @@ TEST_CASE("advisory extract: integer multiplier and comma decimal",
     SlotMap slots;
     bool sticky = false;
     const ExtractionResult r =
-        ExtractSlots("хочу на 5 лет, просадка до 20,5 процента", slots, cfg, sticky);
+        ExtractSlots("\u0445\u043e\u0447\u0443 \u043d\u0430 5 \u043b\u0435\u0442, \u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 \u0434\u043e 20,5 \u043f\u0440\u043e\u0446\u0435\u043d\u0442\u0430", slots, cfg, sticky);
     CHECK(AsInt(slots, "horizon_months") == 60);
     const auto tol = slots.find("tolerance");
     REQUIRE(tol != slots.end());
@@ -664,12 +664,12 @@ TEST_CASE("advisory extract: longest phrase wins and a suffix is not a match",
     SlotMap slots;
     bool sticky = false;
 
-    // "неквалифицированный" must not also satisfy "квалифицированный".
-    ExtractSlots("я неквалифицированный", slots, cfg, sticky);
+    // "\u043d\u0435\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439" must not also satisfy "\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439".
+    ExtractSlots("\u044f \u043d\u0435\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439", slots, cfg, sticky);
     CHECK(AsStr(slots, "qualification") == "unqualified");
 
-    // "два года" (24) beats the bare "год" (12).
-    ExtractSlots("на два года", slots, cfg, sticky);
+    // "\u0434\u0432\u0430 \u0433\u043e\u0434\u0430" (24) beats the bare "\u0433\u043e\u0434" (12).
+    ExtractSlots("\u043d\u0430 \u0434\u0432\u0430 \u0433\u043e\u0434\u0430", slots, cfg, sticky);
     CHECK(AsInt(slots, "horizon_months") == 24);
 }
 
@@ -679,26 +679,26 @@ TEST_CASE("advisory extract: a correction replaces the earlier value",
     const AdvisoryConfig cfg = FullExtractConfig();
     SlotMap slots;
     bool sticky = false;
-    ExtractionResult r = ExtractSlots("на 2 года", slots, cfg, sticky);
+    ExtractionResult r = ExtractSlots("\u043d\u0430 2 \u0433\u043e\u0434\u0430", slots, cfg, sticky);
     CHECK(AsInt(slots, "horizon_months") == 24);
     CHECK(r.changed);
 
-    r = ExtractSlots("нет, лучше на 7 лет", slots, cfg, sticky);
+    r = ExtractSlots("\u043d\u0435\u0442, \u043b\u0443\u0447\u0448\u0435 \u043d\u0430 7 \u043b\u0435\u0442", slots, cfg, sticky);
     CHECK(AsInt(slots, "horizon_months") == 84);
     CHECK(r.changed);
-    // "нет" is a declared boolean phrase too, so the count is not asserted; the
+    // "\u043d\u0435\u0442" is a declared boolean phrase too, so the count is not asserted; the
     // horizon match is what the correction is about.
     bool horizon_seen = false;
     for (const SlotMatch& m : r.matches)
         if (m.slot == "horizon_months")
         {
             horizon_seen = true;
-            CHECK(m.matched_text == "7 лет");
+            CHECK(m.matched_text == "7 \u043b\u0435\u0442");
         }
     CHECK(horizon_seen);
 
     // A turn that repeats the same value changes nothing.
-    r = ExtractSlots("на 7 лет", slots, cfg, sticky);
+    r = ExtractSlots("\u043d\u0430 7 \u043b\u0435\u0442", slots, cfg, sticky);
     CHECK_FALSE(r.changed);
 }
 
@@ -708,7 +708,7 @@ TEST_CASE("advisory extract: clamping keeps the value and records it",
     const AdvisoryConfig cfg = FullExtractConfig();
     SlotMap slots;
     bool sticky = false;
-    const ExtractionResult r = ExtractSlots("на 300 лет", slots, cfg, sticky);
+    const ExtractionResult r = ExtractSlots("\u043d\u0430 300 \u043b\u0435\u0442", slots, cfg, sticky);
     CHECK(AsInt(slots, "horizon_months") == 120);  // 3600 clamped to the max
     REQUIRE(r.matches.size() == 1);
     CHECK(r.matches[0].clamped);
@@ -728,7 +728,7 @@ TEST_CASE("advisory extract: missing required slots keep declaration order",
     CHECK(r.missing_required_slots[2] == "qualification");
     CHECK_FALSE(r.changed);
 
-    r = ExtractSlots("просадка 15 процентов", slots, cfg, sticky);
+    r = ExtractSlots("\u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 15 \u043f\u0440\u043e\u0446\u0435\u043d\u0442\u043e\u0432", slots, cfg, sticky);
     REQUIRE(r.missing_required_slots.size() == 2);
     CHECK(r.missing_required_slots[0] == "horizon_months");
     CHECK(r.missing_required_slots[1] == "qualification");
@@ -743,24 +743,24 @@ TEST_CASE("advisory extract: explain-from-scratch is sticky, objection is not",
     AdvisoryConfig cfg;
     std::vector<ConfigError> errs;
     REQUIRE(ParseAdvisoryConfig(d.Render(), cfg, errs));
-    cfg.explain.phrases = {NormalizeUtf8("ничего не понимаю")};
-    cfg.objection.phrases = {NormalizeUtf8("а если рынок упадёт")};
-    cfg.objection.answer = "падение возможно";
+    cfg.explain.phrases = {NormalizeUtf8("\u043d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u043f\u043e\u043d\u0438\u043c\u0430\u044e")};
+    cfg.objection.phrases = {NormalizeUtf8("\u0430 \u0435\u0441\u043b\u0438 \u0440\u044b\u043d\u043e\u043a \u0443\u043f\u0430\u0434\u0451\u0442")};
+    cfg.objection.answer = "\u043f\u0430\u0434\u0435\u043d\u0438\u0435 \u0432\u043e\u0437\u043c\u043e\u0436\u043d\u043e";
 
     SlotMap slots;
     bool sticky = false;
     ExtractionResult r =
-        ExtractSlots("я ничего не понимаю", slots, cfg, sticky);
+        ExtractSlots("\u044f \u043d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u043f\u043e\u043d\u0438\u043c\u0430\u044e", slots, cfg, sticky);
     CHECK(r.wants_explanation);
     CHECK(sticky);
 
-    r = ExtractSlots("на 3 года", slots, cfg, sticky);
+    r = ExtractSlots("\u043d\u0430 3 \u0433\u043e\u0434\u0430", slots, cfg, sticky);
     CHECK(r.wants_explanation);  // session memory
     CHECK_FALSE(r.objection);
 
-    r = ExtractSlots("а если рынок упадет?", slots, cfg, sticky);
-    CHECK(r.objection);  // folded ё: "упадёт" and "упадет" are the same phrase
-    CHECK(r.objection_answer == "падение возможно");
+    r = ExtractSlots("\u0430 \u0435\u0441\u043b\u0438 \u0440\u044b\u043d\u043e\u043a \u0443\u043f\u0430\u0434\u0435\u0442?", slots, cfg, sticky);
+    CHECK(r.objection);  // folded \u0451: "\u0443\u043f\u0430\u0434\u0451\u0442" and "\u0443\u043f\u0430\u0434\u0435\u0442" are the same phrase
+    CHECK(r.objection_answer == "\u043f\u0430\u0434\u0435\u043d\u0438\u0435 \u0432\u043e\u0437\u043c\u043e\u0436\u043d\u043e");
 }
 
 TEST_CASE("advisory extract: boolean and string slots", "[taskmosaic][advisory]")
@@ -768,7 +768,7 @@ TEST_CASE("advisory extract: boolean and string slots", "[taskmosaic][advisory]"
     const AdvisoryConfig cfg = FullExtractConfig();
     SlotMap slots;
     bool sticky = false;
-    ExtractSlots("опыт есть, да. и срочно", slots, cfg, sticky);
+    ExtractSlots("\u043e\u043f\u044b\u0442 \u0435\u0441\u0442\u044c, \u0434\u0430. \u0438 \u0441\u0440\u043e\u0447\u043d\u043e", slots, cfg, sticky);
     const auto aware = slots.find("market_aware");
     REQUIRE(aware != slots.end());
     CHECK(std::get<bool>(aware->second));
@@ -1042,8 +1042,8 @@ GuardFixture MakeGuardFixture()
     d.criteria = R"J({"id":"cost","weight":100,"kind":"numeric_range","field":"ter","direction":"lower_better","range":[0,3]})J";
     d.diversification = R"J({"field":"group","max_per_group":2})J";
     d.top_k = "2";
-    d.disclaimer = R"J("не рекомендация")J";
-    d.guard_banned = R"J("banned_phrases":["гарантированн","покупайте только"])J";
+    d.disclaimer = "\"\u043d\u0435 \u0440\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0430\u0446\u0438\u044f\"";
+    d.guard_banned = "\"banned_phrases\":[\"\u0433\u0430\u0440\u0430\u043d\u0442\u0438\u0440\u043e\u0432\u0430\u043d\u043d\",\"\u043f\u043e\u043a\u0443\u043f\u0430\u0439\u0442\u0435 \u0442\u043e\u043b\u044c\u043a\u043e\"]";
 
     GuardFixture f;
     std::vector<ConfigError> errs;
@@ -1089,9 +1089,9 @@ TEST_CASE("advisory guard: a clean reply passes", "[taskmosaic][advisory]")
 {
     const GuardFixture f = MakeGuardFixture();
     const std::string text =
-        "AAA — издержки 0,45%, просадка 18\n"
-        "AA2 — издержки 1,20%, просадка 30\n"
-        "не рекомендация";
+        "AAA — \u0438\u0437\u0434\u0435\u0440\u0436\u043a\u0438 0,45%, \u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 18\n"
+        "AA2 — \u0438\u0437\u0434\u0435\u0440\u0436\u043a\u0438 1,20%, \u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 30\n"
+        "\u043d\u0435 \u0440\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0430\u0446\u0438\u044f";
     const GuardVerdict v =
         CheckRenderedReply(text, f.evidence, SlotMap{}, f.cfg);
     INFO(Describe(v));
@@ -1104,7 +1104,7 @@ TEST_CASE("advisory guard: an invented identifier is refused",
 {
     const GuardFixture f = MakeGuardFixture();
     const std::string text =
-        "AAA — 0,45%\nAA2 — 1,20%\nZZZ обещает 18\nне рекомендация";
+        "AAA — 0,45%\nAA2 — 1,20%\nZZZ \u043e\u0431\u0435\u0449\u0430\u0435\u0442 18\n\u043d\u0435 \u0440\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0430\u0446\u0438\u044f";
     const GuardVerdict v =
         CheckRenderedReply(text, f.evidence, SlotMap{}, f.cfg);
     INFO(Describe(v));
@@ -1118,7 +1118,7 @@ TEST_CASE("advisory guard: a number that is nowhere in evidence is refused",
 {
     const GuardFixture f = MakeGuardFixture();
     const std::string text =
-        "AAA — 0,45%\nAA2 — 1,20%\nдоходность 9,99\nне рекомендация";
+        "AAA — 0,45%\nAA2 — 1,20%\n\u0434\u043e\u0445\u043e\u0434\u043d\u043e\u0441\u0442\u044c 9,99\n\u043d\u0435 \u0440\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0430\u0446\u0438\u044f";
     const GuardVerdict v =
         CheckRenderedReply(text, f.evidence, SlotMap{}, f.cfg);
     INFO(Describe(v));
@@ -1132,7 +1132,7 @@ TEST_CASE("advisory guard: swapped values are misattributed, not unknown",
 {
     const GuardFixture f = MakeGuardFixture();
     const std::string text =
-        "AAA — 1,20%\nAA2 — 0,45%\nне рекомендация";
+        "AAA — 1,20%\nAA2 — 0,45%\n\u043d\u0435 \u0440\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0430\u0446\u0438\u044f";
     const GuardVerdict v =
         CheckRenderedReply(text, f.evidence, SlotMap{}, f.cfg);
     INFO(Describe(v));
@@ -1148,14 +1148,14 @@ TEST_CASE("advisory guard: a directive phrase is refused",
 {
     const GuardFixture f = MakeGuardFixture();
     const std::string text =
-        "AAA — 0,45%, AA2 — 1,20%. Гарантированная доходность!\n"
-        "не рекомендация";
+        "AAA — 0,45%, AA2 — 1,20%. \u0413\u0430\u0440\u0430\u043d\u0442\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u0430\u044f \u0434\u043e\u0445\u043e\u0434\u043d\u043e\u0441\u0442\u044c!\n"
+        "\u043d\u0435 \u0440\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0430\u0446\u0438\u044f";
     const GuardVerdict v =
         CheckRenderedReply(text, f.evidence, SlotMap{}, f.cfg);
     INFO(Describe(v));
     CHECK_FALSE(v.ok);
     CHECK(CountCode(v, GuardCode::kBannedPhrase) == 1);
-    CHECK(HasOffender(v, GuardCode::kBannedPhrase, "гарантированн"));
+    CHECK(HasOffender(v, GuardCode::kBannedPhrase, "\u0433\u0430\u0440\u0430\u043d\u0442\u0438\u0440\u043e\u0432\u0430\u043d\u043d"));
 }
 
 TEST_CASE("advisory guard: the disclaimer is mandatory",
@@ -1171,7 +1171,7 @@ TEST_CASE("advisory guard: the disclaimer is mandatory",
 
     // Case and spacing do not matter: the guard compares normalised text.
     const std::string shouty =
-        "AAA — 0,45%\nAA2 — 1,20%\nНЕ   РЕКОМЕНДАЦИЯ";
+        "AAA — 0,45%\nAA2 — 1,20%\n\u041d\u0415   \u0420\u0415\u041a\u041e\u041c\u0415\u041d\u0414\u0410\u0426\u0418\u042f";
     v = CheckRenderedReply(shouty, f.evidence, SlotMap{}, f.cfg);
     INFO(Describe(v));
     CHECK(v.ok);
@@ -1181,7 +1181,7 @@ TEST_CASE("advisory guard: every evidenced item must be mentioned",
           "[taskmosaic][advisory]")
 {
     const GuardFixture f = MakeGuardFixture();
-    const std::string text = "AAA — 0,45%, просадка 18\nне рекомендация";
+    const std::string text = "AAA — 0,45%, \u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 18\n\u043d\u0435 \u0440\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0430\u0446\u0438\u044f";
     const GuardVerdict v =
         CheckRenderedReply(text, f.evidence, SlotMap{}, f.cfg);
     INFO(Describe(v));
@@ -1212,12 +1212,12 @@ namespace {
 GuardFixture MakeRenderFixture()
 {
     ConfigDoc d;
-    d.slots = R"J({"key":"horizon_months","type":"integer","required":true,"label":"срок","question":"Срок?"})J";
+    d.slots = "{\"key\":\"horizon_months\",\"type\":\"integer\",\"required\":true,\"label\":\"\u0441\u0440\u043e\u043a\",\"question\":\"\u0421\u0440\u043e\u043a?\"}";
     d.catalog_fields = kGuardFields;
     d.criteria = R"J({"id":"cost","weight":100,"kind":"numeric_range","field":"ter","direction":"lower_better","range":[0,3]})J";
     d.diversification = R"J({"field":"group","max_per_group":2})J";
     d.top_k = "2";
-    d.disclaimer = R"J("не рекомендация")J";
+    d.disclaimer = "\"\u043d\u0435 \u0440\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0430\u0446\u0438\u044f\"";
     d.reply_template =
         R"J("{{preamble}}{{#each items}}{{item.rank}} {{item.ticker}} — {{item.ter}}% {{item.dd}} {{slot.horizon_months}}\n{{/each}}{{disclaimer}}")J";
     d.objection_template = R"J("{{preamble}}{{objection_answer}} {{disclaimer}}")J";
@@ -1232,8 +1232,8 @@ GuardFixture MakeRenderFixture()
     INFO(with_render.Render());
     REQUIRE(cfg_ok);
     f.cfg.render.decimal_separator = ',';
-    f.cfg.domain.explanation_preamble = "Начнём с основ.";
-    f.cfg.objection.answer = "падение возможно";
+    f.cfg.domain.explanation_preamble = "\u041d\u0430\u0447\u043d\u0451\u043c \u0441 \u043e\u0441\u043d\u043e\u0432.";
+    f.cfg.objection.answer = "\u043f\u0430\u0434\u0435\u043d\u0438\u0435 \u0432\u043e\u0437\u043c\u043e\u0436\u043d\u043e";
     const bool cat_ok = ParseCatalog(kGuardCatalog, f.cfg, f.catalog, errs);
     INFO(Joined(errs));
     REQUIRE(cat_ok);
@@ -1257,7 +1257,7 @@ RenderRequest MakeRenderRequest(const GuardFixture& f, const SlotMap& slots,
     request.evidence = &f.evidence;
     request.slots = &slots;
     request.config = &f.cfg;
-    request.utterance = "тест";
+    request.utterance = "\u0442\u0435\u0441\u0442";
     request.kind = kind;
     request.wants_explanation = wants_explanation;
     return request;
@@ -1277,7 +1277,7 @@ TEST_CASE("advisory render: every placeholder resolves from evidence",
     // Floats render with two decimals and the configured decimal mark, so a
     // comparison table reads consistently down the column.
     CHECK(r.text ==
-          "1 AAA — 0,45% 18,00 60\n2 AA2 — 1,20% 30,00 60\nне рекомендация");
+          "1 AAA — 0,45% 18,00 60\n2 AA2 — 1,20% 30,00 60\n\u043d\u0435 \u0440\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0430\u0446\u0438\u044f");
 
     // By construction the deterministic renderer is guard-clean.
     const GuardVerdict v = CheckRenderedReply(r.text, f.evidence, slots, f.cfg);
@@ -1293,12 +1293,12 @@ TEST_CASE("advisory render: the preamble appears only when asked",
     TemplateTextGenerator gen(f.cfg);
 
     const RenderResult quiet = gen.Generate(MakeRenderRequest(f, slots));
-    CHECK(quiet.text.find("Начнём с основ.") == std::string::npos);
+    CHECK(quiet.text.find("\u041d\u0430\u0447\u043d\u0451\u043c \u0441 \u043e\u0441\u043d\u043e\u0432.") == std::string::npos);
 
     const RenderResult explained =
         gen.Generate(MakeRenderRequest(f, slots, RenderKind::kReply, true));
     INFO(explained.text);
-    CHECK(explained.text.rfind("Начнём с основ.", 0) == 0);
+    CHECK(explained.text.rfind("\u041d\u0430\u0447\u043d\u0451\u043c \u0441 \u043e\u0441\u043d\u043e\u0432.", 0) == 0);
 }
 
 TEST_CASE("advisory render: the objection template carries the configured answer",
@@ -1311,7 +1311,7 @@ TEST_CASE("advisory render: the objection template carries the configured answer
         gen.Generate(MakeRenderRequest(f, slots, RenderKind::kObjection));
     INFO(r.text);
     REQUIRE(r.ok);
-    CHECK(r.text == "падение возможно не рекомендация");
+    CHECK(r.text == "\u043f\u0430\u0434\u0435\u043d\u0438\u0435 \u0432\u043e\u0437\u043c\u043e\u0436\u043d\u043e \u043d\u0435 \u0440\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0430\u0446\u0438\u044f");
 }
 
 TEST_CASE("advisory render: an unknown placeholder renders empty",
@@ -1336,7 +1336,7 @@ TEST_CASE("advisory render: the fallback card names every compared item",
     INFO(card);
     CHECK(card.find("AAA") != std::string::npos);
     CHECK(card.find("AA2") != std::string::npos);
-    CHECK(card.find("не рекомендация") != std::string::npos);
+    CHECK(card.find("\u043d\u0435 \u0440\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0430\u0446\u0438\u044f") != std::string::npos);
     const GuardVerdict v = CheckRenderedReply(card, f.evidence, slots, f.cfg);
     INFO(Describe(v));
     CHECK(v.ok);
@@ -1348,7 +1348,7 @@ namespace {
 
 const char* kEngineFields = R"J([{"key":"cost","type":"float","required":true},{"key":"horizon","type":"integer","required":true},{"key":"is_qual_only","type":"boolean","required":true},{"key":"group","type":"string","required":true}])J";
 
-const char* kEngineSlots = R"J({"key":"qualification","type":"enum","required":true,"label":"статус","question":"Вы квалифицированный?","help":"Это про доступ к некоторым инструментам.","values":["qualified","unqualified"],"phrases":[{"phrase":"неквалифицированный","value":"unqualified"},{"phrase":"квалифицированный","value":"qualified"}]},{"key":"horizon_months","type":"integer","required":true,"label":"срок","question":"На какой срок?","help":"Срок — это когда деньги понадобятся обратно.","min":1,"max":600,"regex":[{"pattern":"(\\d+)\\s*(?:год\\w*|лет\\w*)","multiplier":12}],"phrases":[{"phrase":"два года","value":24}]},{"key":"tolerance","type":"float","required":true,"label":"просадка","question":"Какая просадка терпима?","regex":[{"pattern":"(\\d+(?:[.,]\\d+)?)\\s*(?:процент\\w*|%)","multiplier":1}]},{"key":"asset_preference","type":"enum","label":"предпочтение","question":"Какие активы ближе?","values":["x","y","z"]})J";
+const char* kEngineSlots = "{\"key\":\"qualification\",\"type\":\"enum\",\"required\":true,\"label\":\"\u0441\u0442\u0430\u0442\u0443\u0441\",\"question\":\"\u0412\u044b \u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439?\",\"help\":\"\u042d\u0442\u043e \u043f\u0440\u043e \u0434\u043e\u0441\u0442\u0443\u043f \u043a \u043d\u0435\u043a\u043e\u0442\u043e\u0440\u044b\u043c \u0438\u043d\u0441\u0442\u0440\u0443\u043c\u0435\u043d\u0442\u0430\u043c.\",\"values\":[\"qualified\",\"unqualified\"],\"phrases\":[{\"phrase\":\"\u043d\u0435\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439\",\"value\":\"unqualified\"},{\"phrase\":\"\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439\",\"value\":\"qualified\"}]},{\"key\":\"horizon_months\",\"type\":\"integer\",\"required\":true,\"label\":\"\u0441\u0440\u043e\u043a\",\"question\":\"\u041d\u0430 \u043a\u0430\u043a\u043e\u0439 \u0441\u0440\u043e\u043a?\",\"help\":\"\u0421\u0440\u043e\u043a — \u044d\u0442\u043e \u043a\u043e\u0433\u0434\u0430 \u0434\u0435\u043d\u044c\u0433\u0438 \u043f\u043e\u043d\u0430\u0434\u043e\u0431\u044f\u0442\u0441\u044f \u043e\u0431\u0440\u0430\u0442\u043d\u043e.\",\"min\":1,\"max\":600,\"regex\":[{\"pattern\":\"(\\\\d+)\\\\s*(?:\u0433\u043e\u0434\\\\w*|\u043b\u0435\u0442\\\\w*)\",\"multiplier\":12}],\"phrases\":[{\"phrase\":\"\u0434\u0432\u0430 \u0433\u043e\u0434\u0430\",\"value\":24}]},{\"key\":\"tolerance\",\"type\":\"float\",\"required\":true,\"label\":\"\u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430\",\"question\":\"\u041a\u0430\u043a\u0430\u044f \u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 \u0442\u0435\u0440\u043f\u0438\u043c\u0430?\",\"regex\":[{\"pattern\":\"(\\\\d+(?:[.,]\\\\d+)?)\\\\s*(?:\u043f\u0440\u043e\u0446\u0435\u043d\u0442\\\\w*|%)\",\"multiplier\":1}]},{\"key\":\"asset_preference\",\"type\":\"enum\",\"label\":\"\u043f\u0440\u0435\u0434\u043f\u043e\u0447\u0442\u0435\u043d\u0438\u0435\",\"question\":\"\u041a\u0430\u043a\u0438\u0435 \u0430\u043a\u0442\u0438\u0432\u044b \u0431\u043b\u0438\u0436\u0435?\",\"values\":[\"x\",\"y\",\"z\"]}";
 
 const char* kEngineCriteria = R"J({"id":"cost","weight":30,"kind":"numeric_range","field":"cost","direction":"lower_better","range":[0,3]},{"id":"horizon","weight":70,"kind":"client_cap","field":"horizon","slot":"horizon_months","cap_range":12})J";
 
@@ -1370,8 +1370,8 @@ EngineFixture MakeEngineFixture(bool fallback_with_disclaimer = true)
     d.top_k = "2";
     d.retries = "2";  // the demo's budget: two retries, then the card
     d.diversification = R"J({"field":"group","max_per_group":1})J";
-    d.disclaimer = R"J("не рекомендация")J";
-    d.guard_banned = R"J("banned_phrases":["гарантированн","покупайте только"])J";
+    d.disclaimer = "\"\u043d\u0435 \u0440\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0430\u0446\u0438\u044f\"";
+    d.guard_banned = "\"banned_phrases\":[\"\u0433\u0430\u0440\u0430\u043d\u0442\u0438\u0440\u043e\u0432\u0430\u043d\u043d\",\"\u043f\u043e\u043a\u0443\u043f\u0430\u0439\u0442\u0435 \u0442\u043e\u043b\u044c\u043a\u043e\"]";
     d.reply_template = R"J("{{preamble}}{{#each items}}{{item.ticker}} — {{item.cost}}\n{{/each}}{{disclaimer}}")J";
     d.objection_template = R"J("{{preamble}}{{objection_answer}} {{disclaimer}}")J";
     d.fallback_template = fallback_with_disclaimer
@@ -1385,10 +1385,10 @@ EngineFixture MakeEngineFixture(bool fallback_with_disclaimer = true)
     INFO(d.Render());
     REQUIRE(cfg_ok);
     f.cfg.render.decimal_separator = ',';
-    f.cfg.domain.explanation_preamble = "Объясняю с нуля.";
-    f.cfg.explain.phrases = {NormalizeUtf8("ничего не понимаю")};
-    f.cfg.objection.phrases = {NormalizeUtf8("а если рынок упадёт")};
-    f.cfg.objection.answer = "падение возможно";
+    f.cfg.domain.explanation_preamble = "\u041e\u0431\u044a\u044f\u0441\u043d\u044f\u044e \u0441 \u043d\u0443\u043b\u044f.";
+    f.cfg.explain.phrases = {NormalizeUtf8("\u043d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u043f\u043e\u043d\u0438\u043c\u0430\u044e")};
+    f.cfg.objection.phrases = {NormalizeUtf8("\u0430 \u0435\u0441\u043b\u0438 \u0440\u044b\u043d\u043e\u043a \u0443\u043f\u0430\u0434\u0451\u0442")};
+    f.cfg.objection.answer = "\u043f\u0430\u0434\u0435\u043d\u0438\u0435 \u0432\u043e\u0437\u043c\u043e\u0436\u043d\u043e";
     const bool cat_ok = ParseCatalog(kSolveCatalog, f.cfg, f.catalog, errs);
     INFO(Joined(errs));
     REQUIRE(cat_ok);
@@ -1458,21 +1458,21 @@ TEST_CASE("advisory engine: two turns fill the slots then recommend",
     ScriptedGenerator gen(f.cfg);
     AdvisoryEngine engine(f.cfg, f.catalog, gen);
 
-    AdvisoryTurn turn = engine.Converse("на 2 года, неквалифицированный");
+    AdvisoryTurn turn = engine.Converse("\u043d\u0430 2 \u0433\u043e\u0434\u0430, \u043d\u0435\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439");
     CHECK(turn.kind == TurnKind::kClarify);
     REQUIRE(turn.missing.size() == 1);
     CHECK(turn.missing[0] == "tolerance");
-    CHECK(turn.reply.find("Какая просадка терпима?") != std::string::npos);
+    CHECK(turn.reply.find("\u041a\u0430\u043a\u0430\u044f \u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 \u0442\u0435\u0440\u043f\u0438\u043c\u0430?") != std::string::npos);
     CHECK(turn.attempts == 0);
     CHECK_FALSE(turn.evidence.has_value());
 
-    turn = engine.Converse("просадка до 20 процентов");
+    turn = engine.Converse("\u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 \u0434\u043e 20 \u043f\u0440\u043e\u0446\u0435\u043d\u0442\u043e\u0432");
     INFO(turn.reply);
     CHECK(turn.kind == TurnKind::kRecommend);
     REQUIRE(turn.evidence.has_value());
     CHECK(turn.evidence->top.size() == 2);
     CHECK(turn.guard.ok);
-    CHECK(turn.reply.find("не рекомендация") != std::string::npos);
+    CHECK(turn.reply.find("\u043d\u0435 \u0440\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0430\u0446\u0438\u044f") != std::string::npos);
     for (const ScoredItem& item : turn.evidence->top)
         CHECK(turn.reply.find(item.item->token) != std::string::npos);
 }
@@ -1484,17 +1484,17 @@ TEST_CASE("advisory engine: three turns with a mid-dialogue correction",
     ScriptedGenerator gen(f.cfg);
     AdvisoryEngine engine(f.cfg, f.catalog, gen);
 
-    AdvisoryTurn turn = engine.Converse("на 2 года, неквалифицированный");
+    AdvisoryTurn turn = engine.Converse("\u043d\u0430 2 \u0433\u043e\u0434\u0430, \u043d\u0435\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439");
     CHECK(turn.kind == TurnKind::kClarify);
     CHECK(SlotInt(engine.state(), "horizon_months") == 24);
 
-    turn = engine.Converse("нет, лучше на 7 лет");
+    turn = engine.Converse("\u043d\u0435\u0442, \u043b\u0443\u0447\u0448\u0435 \u043d\u0430 7 \u043b\u0435\u0442");
     CHECK(turn.kind == TurnKind::kClarify);  // tolerance is still missing
     CHECK(SlotInt(engine.state(), "horizon_months") == 84);
     CHECK(turn.missing.size() == 1);
     CHECK(turn.missing[0] == "tolerance");
 
-    turn = engine.Converse("просадка 20 процентов");
+    turn = engine.Converse("\u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 20 \u043f\u0440\u043e\u0446\u0435\u043d\u0442\u043e\u0432");
     CHECK(turn.kind == TurnKind::kRecommend);
     REQUIRE(turn.evidence.has_value());
     CHECK(turn.guard.ok);
@@ -1507,14 +1507,14 @@ TEST_CASE("advisory engine: the clarifier asks at most two questions and explain
     ScriptedGenerator gen(f.cfg);
     AdvisoryEngine engine(f.cfg, f.catalog, gen);
 
-    const AdvisoryTurn turn = engine.Converse("я ничего не понимаю");
+    const AdvisoryTurn turn = engine.Converse("\u044f \u043d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u043f\u043e\u043d\u0438\u043c\u0430\u044e");
     INFO(turn.reply);
     CHECK(turn.kind == TurnKind::kClarify);
     CHECK(turn.missing.size() == 3);          // all three required slots
     CHECK(CountChar(turn.reply, '?') <= 2);   // clarifier_limit
-    CHECK(turn.reply.rfind("Объясняю с нуля.", 0) == 0);
-    const bool has_help = turn.reply.find("Это про доступ") != std::string::npos ||
-        turn.reply.find("Срок — это когда") != std::string::npos;
+    CHECK(turn.reply.rfind("\u041e\u0431\u044a\u044f\u0441\u043d\u044f\u044e \u0441 \u043d\u0443\u043b\u044f.", 0) == 0);
+    const bool has_help = turn.reply.find("\u042d\u0442\u043e \u043f\u0440\u043e \u0434\u043e\u0441\u0442\u0443\u043f") != std::string::npos ||
+        turn.reply.find("\u0421\u0440\u043e\u043a — \u044d\u0442\u043e \u043a\u043e\u0433\u0434\u0430") != std::string::npos;
     CHECK(has_help);
     CHECK(TraceHas(turn, "SlotExtractor"));
     CHECK(TraceHas(turn, "Clarifier"));
@@ -1528,9 +1528,9 @@ TEST_CASE("advisory engine: a guard violation triggers a diagnosed retry",
     gen.mode = ScriptedGenerator::Mode::kFirstBroken;
     AdvisoryEngine engine(f.cfg, f.catalog, gen);
 
-    engine.Converse("на 2 года, неквалифицированный, просадка 20 процентов");
+    engine.Converse("\u043d\u0430 2 \u0433\u043e\u0434\u0430, \u043d\u0435\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439, \u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 20 \u043f\u0440\u043e\u0446\u0435\u043d\u0442\u043e\u0432");
     const AdvisoryTurn turn =
-        engine.Converse("просадка 20 процентов");
+        engine.Converse("\u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 20 \u043f\u0440\u043e\u0446\u0435\u043d\u0442\u043e\u0432");
 
     INFO(turn.reply);
     CHECK(turn.kind == TurnKind::kRecommend);
@@ -1551,7 +1551,7 @@ TEST_CASE("advisory engine: exhausted retries fall back to a guarded card",
     AdvisoryEngine engine(f.cfg, f.catalog, gen);
 
     const AdvisoryTurn turn =
-        engine.Converse("на 2 года, неквалифицированный, просадка 20 процентов");
+        engine.Converse("\u043d\u0430 2 \u0433\u043e\u0434\u0430, \u043d\u0435\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439, \u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 20 \u043f\u0440\u043e\u0446\u0435\u043d\u0442\u043e\u0432");
     INFO(turn.reply);
     CHECK(turn.kind == TurnKind::kRecommend);
     CHECK(turn.attempts == 3);  // max_retries 2 -> three attempts
@@ -1571,7 +1571,7 @@ TEST_CASE("advisory engine: a broken fallback is an error, never an unguarded an
     AdvisoryEngine engine(f.cfg, f.catalog, gen);
 
     const AdvisoryTurn turn =
-        engine.Converse("на 2 года, неквалифицированный, просадка 20 процентов");
+        engine.Converse("\u043d\u0430 2 \u0433\u043e\u0434\u0430, \u043d\u0435\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439, \u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 20 \u043f\u0440\u043e\u0446\u0435\u043d\u0442\u043e\u0432");
     INFO(turn.reply);
     CHECK(turn.kind == TurnKind::kError);
     CHECK_FALSE(turn.guard.ok);
@@ -1590,11 +1590,11 @@ TEST_CASE("advisory engine: an objection reuses the same evidence",
     AdvisoryEngine engine(f.cfg, f.catalog, gen);
 
     const AdvisoryTurn rec =
-        engine.Converse("на 2 года, неквалифицированный, просадка 20 процентов");
+        engine.Converse("\u043d\u0430 2 \u0433\u043e\u0434\u0430, \u043d\u0435\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439, \u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 20 \u043f\u0440\u043e\u0446\u0435\u043d\u0442\u043e\u0432");
     REQUIRE(rec.kind == TurnKind::kRecommend);
     REQUIRE(rec.evidence.has_value());
 
-    const AdvisoryTurn objection = engine.Converse("а если рынок упадёт?");
+    const AdvisoryTurn objection = engine.Converse("\u0430 \u0435\u0441\u043b\u0438 \u0440\u044b\u043d\u043e\u043a \u0443\u043f\u0430\u0434\u0451\u0442?");
     INFO(objection.reply);
     INFO("guard: " << Describe(objection.guard));
     CHECK(objection.kind == TurnKind::kObjection);
@@ -1602,7 +1602,7 @@ TEST_CASE("advisory engine: an objection reuses the same evidence",
     CHECK(DescribeEvidence(*objection.evidence) ==
           DescribeEvidence(*rec.evidence));
     CHECK(objection.guard.ok);
-    CHECK(objection.reply.find("падение возможно") != std::string::npos);
+    CHECK(objection.reply.find("\u043f\u0430\u0434\u0435\u043d\u0438\u0435 \u0432\u043e\u0437\u043c\u043e\u0436\u043d\u043e") != std::string::npos);
 }
 
 TEST_CASE("advisory engine: an objection before any evidence is grounded, not invented",
@@ -1612,12 +1612,12 @@ TEST_CASE("advisory engine: an objection before any evidence is grounded, not in
     ScriptedGenerator gen(f.cfg);
     AdvisoryEngine engine(f.cfg, f.catalog, gen);
 
-    const AdvisoryTurn turn = engine.Converse("а если рынок упадёт?");
+    const AdvisoryTurn turn = engine.Converse("\u0430 \u0435\u0441\u043b\u0438 \u0440\u044b\u043d\u043e\u043a \u0443\u043f\u0430\u0434\u0451\u0442?");
     INFO(turn.reply);
     CHECK(turn.kind == TurnKind::kObjection);
     CHECK_FALSE(turn.evidence.has_value());
     CHECK(TraceHas(turn, "objection_without_evidence"));
-    CHECK(turn.reply == "падение возможно");
+    CHECK(turn.reply == "\u043f\u0430\u0434\u0435\u043d\u0438\u0435 \u0432\u043e\u0437\u043c\u043e\u0436\u043d\u043e");
 }
 
 TEST_CASE("advisory engine: a turn that adds nothing is recorded",
@@ -1627,8 +1627,8 @@ TEST_CASE("advisory engine: a turn that adds nothing is recorded",
     ScriptedGenerator gen(f.cfg);
     AdvisoryEngine engine(f.cfg, f.catalog, gen);
 
-    engine.Converse("на 2 года");
-    const AdvisoryTurn second = engine.Converse("на 2 года");
+    engine.Converse("\u043d\u0430 2 \u0433\u043e\u0434\u0430");
+    const AdvisoryTurn second = engine.Converse("\u043d\u0430 2 \u0433\u043e\u0434\u0430");
     CHECK(second.kind == TurnKind::kClarify);
     CHECK(TraceHas(second, "no_slot_progress"));
 }
@@ -1641,7 +1641,7 @@ TEST_CASE("advisory engine: timings are measured per node",
     AdvisoryEngine engine(f.cfg, f.catalog, gen);
 
     const AdvisoryTurn turn =
-        engine.Converse("на 2 года, неквалифицированный, просадка 20 процентов");
+        engine.Converse("\u043d\u0430 2 \u0433\u043e\u0434\u0430, \u043d\u0435\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439, \u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 20 \u043f\u0440\u043e\u0446\u0435\u043d\u0442\u043e\u0432");
     REQUIRE(turn.evidence.has_value());
     CHECK(turn.evidence->solver_micros > 0);
     CHECK(turn.turn_micros >= turn.evidence->solver_micros);
@@ -1663,7 +1663,7 @@ TEST_CASE("advisory render: pros and cons render as a readable list",
     // The catalogue keeps pros/cons outside the typed field map (they are lists
     // of prose), so the renderer joins them itself.
     const char* fields = R"J([{"key":"ter","type":"float","required":true},{"key":"group","type":"string","required":true}])J";
-    const char* catalog = R"J({"items":[{"id":"A11","ticker":"AAA","name":"Alpha","ter":0.45,"group":"x","pros":["низкие издержки","высокая ликвидность"],"cons":["мало риска"]},{"id":"A22","ticker":"AA2","name":"Beta","ter":1.20,"group":"y"}]})J";
+    const char* catalog = "{\"items\":[{\"id\":\"A11\",\"ticker\":\"AAA\",\"name\":\"Alpha\",\"ter\":0.45,\"group\":\"x\",\"pros\":[\"\u043d\u0438\u0437\u043a\u0438\u0435 \u0438\u0437\u0434\u0435\u0440\u0436\u043a\u0438\",\"\u0432\u044b\u0441\u043e\u043a\u0430\u044f \u043b\u0438\u043a\u0432\u0438\u0434\u043d\u043e\u0441\u0442\u044c\"],\"cons\":[\"\u043c\u0430\u043b\u043e \u0440\u0438\u0441\u043a\u0430\"]},{\"id\":\"A22\",\"ticker\":\"AA2\",\"name\":\"Beta\",\"ter\":1.20,\"group\":\"y\"}]}";
     ConfigDoc d;
     d.slots = "";
     d.catalog_fields = fields;
@@ -1691,9 +1691,9 @@ TEST_CASE("advisory render: pros and cons render as a readable list",
     const RenderResult r = gen.Generate(request);
     INFO(r.text);
     REQUIRE(r.ok);
-    CHECK(r.text.find("+: низкие издержки; высокая ликвидность") !=
+    CHECK(r.text.find("+: \u043d\u0438\u0437\u043a\u0438\u0435 \u0438\u0437\u0434\u0435\u0440\u0436\u043a\u0438; \u0432\u044b\u0441\u043e\u043a\u0430\u044f \u043b\u0438\u043a\u0432\u0438\u0434\u043d\u043e\u0441\u0442\u044c") !=
           std::string::npos);
-    CHECK(r.text.find("-: мало риска") != std::string::npos);
+    CHECK(r.text.find("-: \u043c\u0430\u043b\u043e \u0440\u0438\u0441\u043a\u0430") != std::string::npos);
     CHECK(r.text.find("AA2 +:  -:") != std::string::npos);
 }
 
@@ -1705,7 +1705,7 @@ TEST_CASE("advisory guard: the rejected count is evidence too",
     const char* fields = R"J([{"key":"ter","type":"float","required":true},{"key":"horizon","type":"integer","required":true},{"key":"group","type":"string","required":true}])J";
     const char* catalog = R"J({"items":[{"id":"A11","ticker":"AAA","name":"Alpha","ter":0.45,"horizon":12,"group":"x"},{"id":"A22","ticker":"AA2","name":"Beta","ter":1.20,"horizon":12,"group":"y"},{"id":"A33","ticker":"AA3","name":"Gamma","ter":2.00,"horizon":120,"group":"z"}]})J";
     ConfigDoc d;
-    d.slots = R"J({"key":"horizon_months","type":"integer","required":true,"label":"срок","question":"Срок?"})J";
+    d.slots = "{\"key\":\"horizon_months\",\"type\":\"integer\",\"required\":true,\"label\":\"\u0441\u0440\u043e\u043a\",\"question\":\"\u0421\u0440\u043e\u043a?\"}";
     d.catalog_fields = fields;
     d.criteria = R"J({"id":"cost","weight":100,"kind":"numeric_range","field":"ter","direction":"lower_better","range":[0,3]})J";
     d.constraints = R"J({"id":"horizon_fit","reason":"too long","check":{"field":"horizon","op":"le","slot":"horizon_months"}})J";
@@ -1726,7 +1726,7 @@ TEST_CASE("advisory guard: the rejected count is evidence too",
     REQUIRE(ev.rejected.size() == 1);
 
     const std::string text =
-        "AAA — 0,45\nAA2 — 1,20\nисключён 1 вариант\nне рекомендация";
+        "AAA — 0,45\nAA2 — 1,20\n\u0438\u0441\u043a\u043b\u044e\u0447\u0451\u043d 1 \u0432\u0430\u0440\u0438\u0430\u043d\u0442\n\u043d\u0435 \u0440\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0430\u0446\u0438\u044f";
     const GuardVerdict v = CheckRenderedReply(text, ev, slots, cfg);
     INFO(Describe(v));
     CHECK(v.ok);
@@ -1839,7 +1839,7 @@ TEST_CASE("advisory example: the scripted three-turn scenario is grounded",
     AdvisoryEngine engine(f.cfg, f.catalog, gen);
 
     // Turn 1: a beginner asks for the basics.
-    AdvisoryTurn turn = engine.Converse("я ничего не понимаю в фондах");
+    AdvisoryTurn turn = engine.Converse("\u044f \u043d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u043f\u043e\u043d\u0438\u043c\u0430\u044e \u0432 \u0444\u043e\u043d\u0434\u0430\u0445");
     INFO(turn.reply);
     CHECK(turn.kind == TurnKind::kClarify);
     CHECK(turn.reply.rfind(f.cfg.domain.explanation_preamble, 0) == 0);
@@ -1848,7 +1848,7 @@ TEST_CASE("advisory example: the scripted three-turn scenario is grounded",
 
     // Turn 2: the conditions arrive in one reply.
     turn = engine.Converse(
-        "на 5 лет, просадка до 20 процентов, я неквалифицированный");
+        "\u043d\u0430 5 \u043b\u0435\u0442, \u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 \u0434\u043e 20 \u043f\u0440\u043e\u0446\u0435\u043d\u0442\u043e\u0432, \u044f \u043d\u0435\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439");
     INFO(turn.reply);
     INFO("missing=" << [&] { std::string s; for (const auto& m : turn.missing) s += m + ","; return s; }());
     INFO("slots=" << engine.state().slots.size() << " kind=" << static_cast<int>(turn.kind));
@@ -1884,7 +1884,7 @@ TEST_CASE("advisory example: the scripted three-turn scenario is grounded",
 
     // Turn 3: the user pushes back, and the answer is grounded in turn 2.
     const std::string evidence_before = DescribeEvidence(*turn.evidence);
-    const AdvisoryTurn objection = engine.Converse("а если рынок упадёт?");
+    const AdvisoryTurn objection = engine.Converse("\u0430 \u0435\u0441\u043b\u0438 \u0440\u044b\u043d\u043e\u043a \u0443\u043f\u0430\u0434\u0451\u0442?");
     INFO(objection.reply);
     CHECK(objection.kind == TurnKind::kObjection);
     REQUIRE(objection.evidence.has_value());
@@ -1922,14 +1922,14 @@ TEST_CASE("advisory render: the objection answer may cite a slot",
     // The configured answer is itself a template: an answer that cannot name the
     // user's own horizon would have to be rewritten per turn.
     GuardFixture f = MakeRenderFixture();
-    f.cfg.objection.answer = "ваш срок — {{slot.horizon_months}} мес.";
+    f.cfg.objection.answer = "\u0432\u0430\u0448 \u0441\u0440\u043e\u043a — {{slot.horizon_months}} \u043c\u0435\u0441.";
     const SlotMap slots = RenderSlots();
     TemplateTextGenerator gen(f.cfg);
     const RenderResult r =
         gen.Generate(MakeRenderRequest(f, slots, RenderKind::kObjection));
     INFO(r.text);
     REQUIRE(r.ok);
-    CHECK(r.text.find("ваш срок — 60 мес.") != std::string::npos);
+    CHECK(r.text.find("\u0432\u0430\u0448 \u0441\u0440\u043e\u043a — 60 \u043c\u0435\u0441.") != std::string::npos);
     CHECK(r.text.find("{{") == std::string::npos);
 }
 
@@ -1940,14 +1940,14 @@ TEST_CASE("advisory render: the preamble separates itself from the body",
     // two sentences together when the preamble is present.
     GuardFixture f = MakeRenderFixture();
     f.cfg.render.objection_template = "{{preamble}}{{objection_answer}}";
-    f.cfg.objection.answer = "падение возможно";
+    f.cfg.objection.answer = "\u043f\u0430\u0434\u0435\u043d\u0438\u0435 \u0432\u043e\u0437\u043c\u043e\u0436\u043d\u043e";
     const SlotMap slots = RenderSlots();
     TemplateTextGenerator gen(f.cfg);
     const RenderResult r =
         gen.Generate(MakeRenderRequest(f, slots, RenderKind::kObjection, true));
     INFO(r.text);
     REQUIRE(r.ok);
-    CHECK(r.text == "Начнём с основ.\n\nпадение возможно");
+    CHECK(r.text == "\u041d\u0430\u0447\u043d\u0451\u043c \u0441 \u043e\u0441\u043d\u043e\u0432.\n\n\u043f\u0430\u0434\u0435\u043d\u0438\u0435 \u0432\u043e\u0437\u043c\u043e\u0436\u043d\u043e");
 }
 
 TEST_CASE("advisory perf: the deterministic nodes cost microseconds",
@@ -1966,7 +1966,7 @@ TEST_CASE("advisory perf: the deterministic nodes cost microseconds",
     // Warm up: compile the declarative regexes and touch every code path once.
     bool sticky = false;
     const std::string utterance =
-        "на 5 лет, просадка до 20 процентов, я неквалифицированный";
+        "\u043d\u0430 5 \u043b\u0435\u0442, \u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 \u0434\u043e 20 \u043f\u0440\u043e\u0446\u0435\u043d\u0442\u043e\u0432, \u044f \u043d\u0435\u043a\u0432\u0430\u043b\u0438\u0444\u0438\u0446\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439";
     ExtractSlots(utterance, slots, f.cfg, sticky);
     const DecisionEvidence warm = Solve(slots, f.catalog, f.cfg);
     CheckRenderedReply("x", warm, slots, f.cfg);
@@ -1981,9 +1981,9 @@ TEST_CASE("advisory perf: the deterministic nodes cost microseconds",
     };
     const DecisionEvidence ev = Solve(slots, f.catalog, f.cfg);
     const std::string clean =
-        "MMF «Денежный рынок», издержки 0,25%, просадка 0,50%\n"
-        "OZS короткие ОФЗ 0,60% 4,00%\nOZL длинные ОФЗ 0,70% 15,00%\n"
-        "Исключено: 6. " + f.cfg.guard.required_disclaimer;
+        "MMF «\u0414\u0435\u043d\u0435\u0436\u043d\u044b\u0439 \u0440\u044b\u043d\u043e\u043a», \u0438\u0437\u0434\u0435\u0440\u0436\u043a\u0438 0,25%, \u043f\u0440\u043e\u0441\u0430\u0434\u043a\u0430 0,50%\n"
+        "OZS \u043a\u043e\u0440\u043e\u0442\u043a\u0438\u0435 \u041e\u0424\u0417 0,60% 4,00%\nOZL \u0434\u043b\u0438\u043d\u043d\u044b\u0435 \u041e\u0424\u0417 0,70% 15,00%\n"
+        "\u0418\u0441\u043a\u043b\u044e\u0447\u0435\u043d\u043e: 6. " + f.cfg.guard.required_disclaimer;
     auto time_guard = [&] {
         const auto started = std::chrono::steady_clock::now();
         for (int i = 0; i < kRuns; ++i)

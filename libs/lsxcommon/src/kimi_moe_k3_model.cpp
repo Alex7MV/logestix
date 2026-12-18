@@ -182,7 +182,7 @@ bool KimiK3Model::ParseToolCalls(const ArrowTokenizerDb &tok,
                                  const std::vector<int32_t> &gen_tokens,
                                  std::vector<ToolCall> &out_calls) const
 {
-    // Dedup Ф5: the decode-retry wrapper is the shared lsxcommon::tools body.
+    // Dedup phase 5: the decode-retry wrapper is the shared lsxcommon::tools body.
     return tools::DecodeAndParseToolCalls(tok, gen_tokens, out_calls,
                                           ParseKimiK3ToolCalls);
 }

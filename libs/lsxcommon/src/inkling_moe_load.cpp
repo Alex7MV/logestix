@@ -24,7 +24,7 @@
 
 namespace lsxcommon::inkling {
 namespace {
-// Dedup Ф5: numeric config field reader is the shared lsxcommon::config body.
+// Dedup phase 5: numeric config field reader is the shared lsxcommon::config body.
 using lsxcommon::config::GetDouble;
 inline bool get_d(simdjson::ondemand::object &o, const char *k, double &out)
 {

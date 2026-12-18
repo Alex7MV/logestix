@@ -8,8 +8,9 @@ namespace taskmosaic::advisory {
 
 /// Case-folds ASCII and Cyrillic, collapses whitespace runs to one space and
 /// trims. Punctuation survives, because a phrase match that ignores it would
-/// fire inside a word. @p fold_yo additionally maps "ё" to "е"; it is off by
-/// default so a config that distinguishes the two keeps working.
+/// fire inside a word. @p fold_yo additionally folds Cyrillic U+0451 to
+/// U+0435; it is off by default so a config that distinguishes the two keeps
+/// working.
 std::string NormalizeUtf8(std::string_view in, bool fold_yo = false);
 
 /// True when byte @p c can start or continue a word in normalised text. ASCII

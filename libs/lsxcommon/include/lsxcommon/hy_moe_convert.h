@@ -112,7 +112,7 @@ struct HyPassportGeometry {
 };
 
 // The frozen passport as a geometry struct (one definition shared by the
-// converter and the loader; dedup Ф5).
+// converter and the loader; dedup phase 5).
 HyPassportGeometry HyMemoryPassportGeometry();
 
 // Model identity + policy for one conversion. The default is Hy-Memory's;

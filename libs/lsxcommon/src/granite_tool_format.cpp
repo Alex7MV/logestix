@@ -13,7 +13,7 @@
 
 namespace lsxcommon {
 namespace {
-// Dedup Ф4: BPE append (cap 65536) is the shared lsxcommon::tools body.
+// Dedup phase 4: BPE append (cap 65536) is the shared lsxcommon::tools body.
 using lsxcommon::tools::AppendEncoded;
 
 using lsxnetwork::json::JsonEscape;

@@ -23,7 +23,7 @@
 
 namespace lsxcommon::nemotron_moe {
 namespace {
-// Dedup Ф5: single-tensor upload is the shared lsxcommon::fastload body.
+// Dedup phase 5: single-tensor upload is the shared lsxcommon::fastload body.
 using lsxcommon::fastload::UploadOne;
 
 constexpr const char *kFormatTag = "logestix-nemotron-nvfp4";

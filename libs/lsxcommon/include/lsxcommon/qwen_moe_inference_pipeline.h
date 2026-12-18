@@ -23,7 +23,7 @@
 namespace lsxcommon {
 namespace qwen_moe {
 
-// Dedup Ф6: the scratch struct and the driver are the neutral
+// Dedup phase 6: the scratch struct and the driver are the neutral
 // lsxcommon::moe template (lsx_moe_inference_pipeline.h); public names stay.
 using QwenMoeGenScratch = lsxcommon::moe::MoeGenScratch;
 

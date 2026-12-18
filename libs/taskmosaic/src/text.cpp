@@ -103,10 +103,11 @@ std::string NormalizeUtf8(std::string_view in, bool fold_yo)
             continue;
         }
 
-        // Cyrillic uppercase А–Я (U+0410..U+042F) -> lowercase а–я. The range
-        // straddles two UTF-8 leads: А–П (D0 90..9F) -> D0 B0..BF, and
-        // Р–Я (D0 A0..AF) -> D1 80..8F. A single +0x20 on the trailing byte
-        // would produce invalid UTF-8 for the second half.
+        // Cyrillic uppercase U+0410..U+042F -> lowercase U+0430..U+044F. The
+        // range straddles two UTF-8 leads: U+0410..U+041F (D0 90..9F) ->
+        // D0 B0..BF, and U+0420..U+042F (D0 A0..AF) -> D1 80..8F. A single
+        // +0x20 on the trailing byte would produce invalid UTF-8 for the
+        // second half.
         if (c == 0xD0 && i + 1 < in.size())
         {
             const unsigned char trail = static_cast<unsigned char>(in[i + 1]);
@@ -124,7 +125,7 @@ std::string NormalizeUtf8(std::string_view in, bool fold_yo)
                 i += 2;
                 continue;
             }
-            // Ё (U+0401) -> ё (U+0451), folded further when asked.
+            // U+0401 -> U+0451, folded further to U+0435 when asked.
             if (trail == 0x81)
             {
                 if (fold_yo)
@@ -141,7 +142,7 @@ std::string NormalizeUtf8(std::string_view in, bool fold_yo)
                 continue;
             }
         }
-        // Optional ё -> е folding.
+        // Optional U+0451 -> U+0435 folding.
         if (fold_yo && c == 0xD1 && i + 1 < in.size() &&
             static_cast<unsigned char>(in[i + 1]) == 0x91)
         {

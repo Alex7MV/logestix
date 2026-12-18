@@ -17,7 +17,7 @@
 namespace lsxcommon {
 namespace det {
 namespace {
-// Dedup Ф5: fence stripper, reasoning cut, echo cut and the log escaper are the
+// Dedup phase 5: fence stripper, reasoning cut, echo cut and the log escaper are the
 // shared lsxcommon::selfcheck bodies.
 using lsxcommon::selfcheck::CutPromptEcho;
 using lsxcommon::selfcheck::EscapeForLog;

@@ -35,10 +35,10 @@ bool IsNumericType(SlotType type)
     return type == SlotType::kInteger || type == SlotType::kFloat;
 }
 
-/// Matching is done on the ё-folded normalisation of both sides: a user who
-/// types "упадет" and a config that declares "упадёт" are talking about the same
-/// phrase. Anything else (case, whitespace, punctuation) is already folded by
-/// NormalizeUtf8.
+/// Matching is done on the yo-folded (U+0451 -> U+0435) normalisation of both
+/// sides: a user who types the e-spelling and a config that declares the
+/// yo-spelling are talking about the same phrase. Anything else (case,
+/// whitespace, punctuation) is already folded by NormalizeUtf8.
 std::string PhraseKey(std::string_view text)
 {
     return NormalizeUtf8(text, true);
@@ -129,9 +129,9 @@ ExtractionResult ExtractSlots(std::string_view utterance, SlotMap& slots,
             have = true;
         }
 
-        // A numeric slot prefers a captured number over a phrase: "5 лет" is
-        // more precise than a phrase table could be. Every other type keeps the
-        // phrase and only falls back to a regex rule.
+        // A numeric slot prefers a captured number over a phrase: a "5 years"
+        // phrase is more precise than a phrase table could be. Every other type
+        // keeps the phrase and only falls back to a regex rule.
         if (!slot.regex.empty() && (IsNumericType(slot.type) || !have))
         {
             for (const RegexRule& rule : slot.regex)
@@ -151,7 +151,7 @@ ExtractionResult ExtractSlots(std::string_view utterance, SlotMap& slots,
                 if (group <= 0 || group >= static_cast<int>(match.size()) ||
                     !match[group].matched)
                     continue;
-                // The trace shows what the user said ("7 лет"), the value comes
+                // The trace shows what the user said ("7 years"), the value comes
                 // from the captured number.
                 matched_text = match[0].str();
                 const std::string number_text = match[group].str();

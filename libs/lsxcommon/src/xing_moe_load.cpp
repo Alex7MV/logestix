@@ -38,7 +38,7 @@
 
 namespace lsxcommon::xing {
 namespace {
-// Dedup Ф5: byte upload is the shared lsxcommon::fastload body.
+// Dedup phase 5: byte upload is the shared lsxcommon::fastload body.
 using lsxcommon::fastload::UploadBytes;
 
 namespace fs = std::filesystem;

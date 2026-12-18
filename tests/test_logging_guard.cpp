@@ -361,7 +361,7 @@ const std::vector<AllowedFile> &Allowlist()
              {"fprintf(stderr, \"[flint-debug] step=%d top5=%s\\n\", generated,", 1},
          }},
         {"libs/lsxcommon/src/lsx_moe_inference_pipeline.cu", "env-gated-diagnostic",
-         "LSX_AUDIT_STAGES stage attribution (shared qwen/ornith driver, dedup Ф6)",
+         "LSX_AUDIT_STAGES stage attribution (shared qwen/ornith driver, dedup phase 6)",
          {
              {"fprintf(stderr,", 1},
              {"fprintf(stderr, \"[AUDIT] top%d %s L=%d %.3f ms (%.1f%%)\\n\",", 1},

@@ -14,7 +14,7 @@ NVFP4 tree (361 GB experts, 14 GB dense, 4.6 GB MTP), of which the expert set
 cannot live on the 32 GB card: 61 × top-8 = **488 expert touches per token =
 ~12 GB of H2D**, 389–392 slots resident out of 15 616.
 
-**Measured real-weight gates (AОCC Release tree, one target at a time).**
+**Measured real-weight gates (AOCC Release tree, one target at a time).**
 
 | gate | result |
 |---|---|

@@ -12,7 +12,7 @@
 
 namespace lsxcommon::minimax {
 namespace {
-// Dedup Ф4: BPE append (cap 1<<20, empty fast path) is the shared tools body.
+// Dedup phase 4: BPE append (cap 1<<20, empty fast path) is the shared tools body.
 using lsxcommon::tools::AppendEncodedLarge;
 using lsxcommon::tools::AppendEncodedLarge;
 inline bool AppendEncoded(const ArrowTokenizerDb &tok, std::string_view text,

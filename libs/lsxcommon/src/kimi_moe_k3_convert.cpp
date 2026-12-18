@@ -51,7 +51,7 @@
 
 namespace lsxcommon::kimi_k3 {
 namespace {
-// Dedup Ф5: layer-name splitter is the shared lsxcommon::config body.
+// Dedup phase 5: layer-name splitter is the shared lsxcommon::config body.
 inline bool parse_layer_body(const std::string &name, int &layer, std::string &body)
 {
     return lsxcommon::config::ParseLayerBody(name, layer, body);

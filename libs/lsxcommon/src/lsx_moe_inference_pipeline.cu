@@ -405,7 +405,7 @@ cudaError_t RunMoeGeneration(
     int32_t tok = -1;
     int generated = 0;
     int emitted = 0;
-    // Dedup Ф6: abort_stream is a compile-time policy — qwen keeps the
+    // Dedup phase 6: abort_stream is a compile-time policy — qwen keeps the
     // (diagnostic-only) flag, ornith never had it; the break is identical.
     bool abort_stream = false;
     (void)AbortStream;

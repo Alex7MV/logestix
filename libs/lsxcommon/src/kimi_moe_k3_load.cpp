@@ -20,10 +20,10 @@
 
 namespace lsxcommon::kimi_k3 {
 namespace {
-// Dedup Ф5: BF16→FP16 host conversion is the shared lsxcommon::fastload body.
+// Dedup phase 5: BF16→FP16 host conversion is the shared lsxcommon::fastload body.
 using lsxcommon::fastload::Bf16ToHalf;
 
-// Dedup Ф5: numeric config field reader is the shared lsxcommon::config body.
+// Dedup phase 5: numeric config field reader is the shared lsxcommon::config body.
 using lsxcommon::config::GetDouble;
 inline bool get_d(simdjson::ondemand::object &o, const char *k, double &out)
 {

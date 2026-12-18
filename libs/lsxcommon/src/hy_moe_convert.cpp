@@ -852,7 +852,7 @@ arrow::Status ConvertHyMoeModel(const std::string &input_dir,
     return ConvertHyMoeModelWithSpec(input_dir, output_root, spec);
 }
 
-// Dedup Ф5: one definition, shared with the loader (hy_moe_load.cpp).
+// Dedup phase 5: one definition, shared with the loader (hy_moe_load.cpp).
 HyPassportGeometry HyMemoryPassportGeometry()
 {
     using namespace frozen;

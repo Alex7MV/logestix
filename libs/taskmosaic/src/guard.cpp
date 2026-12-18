@@ -296,7 +296,7 @@ GuardVerdict CheckRenderedReply(std::string_view text,
 
     // ── disclaimer ─────────────────────────────────────────────────────────
     // Both sides are folded the same way as the body; folding only one of them
-    // made a disclaimer containing "ё" unfindable in the reply.
+    // made a disclaimer containing U+0451 unfindable in the reply.
     const std::string disclaimer = NormalizeUtf8(cfg.guard.required_disclaimer, true);
     if (!disclaimer.empty() && folded.find(disclaimer) == std::string::npos)
         Add(verdict.violations, GuardCode::kMissingDisclaimer, disclaimer,
