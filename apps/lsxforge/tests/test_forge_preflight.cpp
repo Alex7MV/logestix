@@ -416,6 +416,18 @@ TEST_CASE("preflight: a Mistral consolidated checkpoint is admitted",
     CHECK_FALSE(HasCode(plan, "config-missing"));
     CHECK_FALSE(HasCode(plan, "tokenizer-missing"));
     CHECK(plan.verdict == PreflightVerdict::kOk);
+
+    // The Flash sibling ships the same consolidated params.json + tekken.json
+    // layout through its own pipeline flag.
+    PreflightRequest freq;
+    freq.input = t.src().string();
+    freq.output = t.out().string();
+    freq.pipeline = lsxforge::Pipeline::kMistralFlash;
+    freq.allow_unregistered = true;
+    const auto fplan = RunPreflight(freq);
+    CHECK_FALSE(HasCode(fplan, "config-missing"));
+    CHECK_FALSE(HasCode(fplan, "tokenizer-missing"));
+    CHECK(fplan.verdict == PreflightVerdict::kOk);
 }
 
 TEST_CASE("preflight: an undeclared source class is a warning, not a pass",

@@ -89,11 +89,11 @@ because it fails when a registered target is missing.
      do not edit. `--check --strict` fails on drift; regenerate with
      `python3 tools/gen_model_manifest.py --matrix docs/SELFCHECK_MATRIX.md --root .`. -->
 
-60 models: 59 generative_llm, 1 decision_scorer.
+61 models: 60 generative_llm, 1 decision_scorer.
 
 | verification_class | required gates | models |
 |---|---|---|
-| generative_llm | selfcheck, fsi, code, det, mcp | 59 |
+| generative_llm | selfcheck, fsi, code, det, mcp | 60 |
 | decision_scorer | dec | 1 |
 
 | model | verification_class | SelfCheck | FSI | CODE | DET | MCP | DEC | preferred profile gates |
@@ -138,6 +138,7 @@ because it fails when a registered target is missing.
 | mimo-v2.6-flash-rl | generative_llm | declared | debt | debt | debt | debt | — | — |
 | minimax-m3 | generative_llm | declared | declared | declared | declared | debt | — | — |
 | minimax-m3.1-flash | generative_llm | declared | declared | declared | declared | declared | — | — |
+| mistral-5-flash-422b | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
 | mistral-5-nano-95b | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
 | mistral-large-4-1t | generative_llm | declared | declared | declared | declared | debt | — | — |
 | mistral-small-4-119b | generative_llm | declared | debt | debt | debt | declared | — | — |
@@ -237,6 +238,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | xing4.0-29b-a4b | PASS | 3/3 | 3/3 | 3/3 | — |
 | **mistral-large-4-1t** | PASS (x3, `747bf131f1ac557f`) | 3/3 (template) | 3/3 (template) | 3/3 | **debt** (§2) |
 | **mistral-5-nano-95b** (NemoChonk-Nano-95B) | PASS (x3, `67606aa9053d8a11`, framed) | 3/3 (template) | 3/3 (template) | 3/3 (deterministic=true) | 3/3 (exact) |
+| **mistral-5-flash-422b** (NemoChonk-Flash-422B) | PASS (x3, `500927802e8c4401`, framed) | 3/3 (template) | 3/3 (template) | 3/3 (deterministic=true) | 3/3 (exact) |
 | deepseek-v4-pro-0813 | PASS | **2/3** (FSI-02) | 3/3 | 3/3 | — |
 | **deepseek-v4.1-flash** | PASS (x3, `b759bc84b820b4de`) ‡ | **1/3** | **1/3** | **2/3** (DET-03) | — |
 | **deepseek-v4.1-flash-1017** | PASS (x3, `94974df500455a90`, framed) § | 3/3 | **2/3** (CODE-03) § | 3/3 (deterministic=true) | — |

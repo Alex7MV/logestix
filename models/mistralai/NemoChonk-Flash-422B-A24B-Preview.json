@@ -1,0 +1,171 @@
+{
+  "model_type": "mistral-5-flash-422b",
+  "display_name": "NemoChonk-Flash-422B-A24B-Preview",
+  "family": "mistral",
+  "variant": "flash",
+  "model_class": "Mistral5FlashMoeModel",
+  "verification_class": "generative_llm",
+  "model_header": "mistral_moe_flash_model.h",
+  "passport": "libs/lsxcommon/src/mistral_moe_flash_constants.h",
+  "namespace": "lsxcommon::mistral_flash::frozen",
+  "format_tag": "",
+  "forge_flag": "--mistral_flash",
+  "tokenizer_kind": 15,
+  "vault": {
+    "org": "mistralai",
+    "dir": "NemoChonk-Flash-422B-A24B-Preview",
+    "env": "LSX_TEST_MISTRAL_5_FLASH_422B_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "built",
+      "artifact": {
+        "sha256": "bfb6d663e50b3d6cc0750808d14f049b6820dd5d40fc453a4146b350a160eb4f",
+        "bytes": 2444904,
+        "tree_bytes": 253706859286,
+        "planes": 18527,
+        "store": "mistralai/NemoChonk-Flash-422B-A24B-Preview/nvfp4"
+      },
+      "codecs": [
+        "f32",
+        "bf16",
+        "nvfp4"
+      ],
+      "codec_mask": 35,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 34,
+          "text": "I need respond to user \"The capital of France is\". Should complete sentence: Paris. Should consider identity irrelevant. Should be concise. Could say \"Paris.\" Perhaps \"The capital of France is Paris.\" Should have no extra. Ensure no trick? User likely completion. Respond.The capital of France is **Paris**.",
+          "logits_hash": "500927802e8c4401",
+          "date": "2026-12-18"
+        },
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-18"
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-18"
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-18"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-18"
+        }
+      },
+      "notes": "Converted 2026-12-18 on RTX 5090 (sm_120): 52 blocks (40 GDP, 12 full DSA; 36 latent MoE, 4 dense), 18432 routed experts, 1356 pinned tensors, 276 vision + 2072 MTP tensors stripped; 253.7 GB tree from the 258.3 GB source (13 shards, 77432 tensors). SelfCheck Paris x3 bit-exact (500927802e8c4401); tool round-trip get_weather {\"city\":\"Paris\"}; FSI/CODE/DET/MCP 3/3 on template-derived goldens (the 258 GB MXFP4 consolidated source has no local runner). Flash deltas from Nano: logit-space router bias and GDP decay lower bound -20."
+    }
+  },
+  "lifecycle_tu": [
+    "mistral_moe_flash_model.cpp",
+    "mistral_moe_flash_inference_pipeline.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_mistral_moe_flash_convert"
+    ],
+    "load": [
+      "test_mistral_moe_flash_loader",
+      "test_mistral_moe_flash_tokenizer"
+    ],
+    "model": [
+      "test_mistral_moe_flash_model",
+      "test_mistral_moe_flash_tool_framing"
+    ],
+    "kernels": [
+      "test_mistral_moe_flash_kernels"
+    ],
+    "selfcheck": [
+      "test_mistral_moe_flash_selfcheck"
+    ],
+    "fsi": [
+      "test_mistral_moe_flash_fsi_selfcheck"
+    ],
+    "code": [
+      "test_mistral_moe_flash_code_selfcheck"
+    ],
+    "det": [
+      "test_mistral_moe_flash_det_selfcheck"
+    ],
+    "mcp": [
+      "test_mistral_moe_flash_mcp_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_mistral_flash"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_mistral_flash",
+    "timeout": 14400
+  },
+  "target_overrides": {
+    "test_mistral_moe_flash_convert": {
+      "timeout": 300
+    },
+    "test_mistral_moe_flash_loader": {
+      "timeout": 300
+    },
+    "test_mistral_moe_flash_tokenizer": {
+      "label": "fast",
+      "timeout": 300,
+      "env": []
+    },
+    "test_mistral_moe_flash_model": {
+      "timeout": 600
+    },
+    "test_mistral_moe_flash_tool_framing": {
+      "label": "fast",
+      "env": []
+    },
+    "test_mistral_moe_flash_kernels": {
+      "timeout": 300
+    },
+    "test_mistral_moe_flash_selfcheck": {
+      "timeout": 7200,
+      "form": "selfcheck"
+    },
+    "test_mistral_moe_flash_fsi_selfcheck": {
+      "timeout": 10800,
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_mistral_moe_flash_code_selfcheck": {
+      "timeout": 10800,
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_mistral_moe_flash_det_selfcheck": {
+      "timeout": 14400,
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_mistral_moe_flash_mcp_selfcheck": {
+      "timeout": 10800,
+      "form": "parity",
+      "kind": "mcp"
+    }
+  },
+  "tool_roundtrip": true,
+  "auto_path_determinism": false,
+  "aliases": [
+    "nemochonk-flash-422b-a24b-preview"
+  ],
+  "notes": "422B-A24B Mistral 5 Flash: GDP linear attention + DSA sparse MQA (52 blocks), 3-stream wide residual, 512-expert latent MoE top-10 with logit-space bias, tekken v15",
+  "selfcheck_max_gen": 128,
+  "selfcheck_bit_exact": true,
+  "selfcheck_frame_prompt": true,
+  "report": "docs/model-reports/2026-12-18-NemoChonk-Flash-422B-A24B-Preview.md"
+}

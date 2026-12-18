@@ -335,6 +335,7 @@ TEST_CASE("every consumer model asserts its own fast-math policy per Infer",
         "mistral_moe_model.cpp",       // mistral-small-4-119b (MLA + MoE)
         "mistral_moe_large4_model.cpp", // mistral-large-4-1t (MLA + DSA + MoE)
         "mistral_moe_nano_model.cpp",  // mistral-5-nano-95b (GDP + DSA + latent MoE)
+        "mistral_moe_flash_model.cpp", // mistral-5-flash-422b (GDP + DSA + latent MoE)
         "minimax_moe_model.cpp",       // minimax-m3 (GQA + MSA indexer + MoE)
         "minimax_moe_flash_model.cpp", // minimax-m3.1-flash (MSA throughout)
         "hy_moe_model.cpp",            // hy-memory-30b-a3b (GQA + sigmoid router MoE)

@@ -249,6 +249,11 @@ const PerfModel kMistralLarge4 = {
 const PerfModel kMistralNano = {
     "mistral-5-nano-95b",
     "The capital of France is", 2048};
+// NemoChonk-Flash-422B (Mistral 5 Flash): the 52-block / 24B-active sibling
+// of Nano (same tower, logit-space router bias, GDP decay lower bound -20).
+const PerfModel kMistralFlash = {
+    "mistral-5-flash-422b",
+    "The capital of France is", 2048};
 const PerfModel kKimiK3 = {
     "kimi-k3", "The capital of France is", 2048};
 const PerfModel kKimiPro = {
@@ -979,6 +984,11 @@ TEST_CASE("perf baseline: mistral-large-4-1t", "[perf]")
 TEST_CASE("perf baseline: mistral-5-nano-95b", "[perf]")
 {
     RunPerfModel(kMistralNano);
+}
+
+TEST_CASE("perf baseline: mistral-5-flash-422b", "[perf]")
+{
+    RunPerfModel(kMistralFlash);
 }
 
 TEST_CASE("perf baseline: kimi-k3", "[perf]")

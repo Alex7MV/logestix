@@ -877,6 +877,10 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         // wire format with tekken v15 special tokens; the host target
         // proves render+parse round-trip on the nano checkpoint tokens.
         {"mistral-5-nano-95b", {"test_mistral_moe_nano_tool_framing"}},
+        // Mistral 5 Flash is the Nano sibling (same tekken v15 frame and
+        // [MODEL_SETTINGS]/[TOOL_CALLS] wire format); the host target proves
+        // render+parse round-trip through its own model class.
+        {"mistral-5-flash-422b", {"test_mistral_moe_flash_tool_framing"}},
         {"minimax-m3", {"test_minimax_moe_tool_framing"}},
         {"minimax-m3.1-flash", {"test_minimax_moe_flash_tool_framing"}},
         {"hy-memory-30b-a3b", {"test_hy_moe_tool_framing"}},

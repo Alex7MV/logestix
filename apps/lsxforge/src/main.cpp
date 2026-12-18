@@ -36,6 +36,7 @@
 #include "lsxcommon/mistral_moe_convert.h"
 #include "lsxcommon/mistral_moe_large4_convert.h"
 #include "lsxcommon/mistral_moe_nano_convert.h"
+#include "lsxcommon/mistral_moe_flash_convert.h"
 #include "lsxcommon/ergo_moe_convert.h"
 #include "lsxcommon/hy_moe_convert.h"
 #include "lsxcommon/hy_moe_flash_convert.h"
@@ -239,6 +240,10 @@ ABSL_FLAG(bool, mistral_nano, false,
           "NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano: GDP linear "
           "attention + DSA sparse MQA + 512-expert latent MoE, nvfp4) "
           "conversion pipeline");
+ABSL_FLAG(bool, mistral_flash, false,
+          "NemoChonk-Flash-422B-A24B-Preview (Mistral 5 Flash: GDP linear "
+          "attention + DSA sparse MQA + 512-expert latent MoE, nvfp4) "
+          "conversion pipeline");
 // The historical generic safetensors converter. No manifest row declares it, so
 // it is opt-in: a flagless run is a usage error rather than a silent fallback
 // to a code path the operator never asked for.
@@ -337,6 +342,7 @@ int main(int argc, char* argv[]) {
     bool mistral = absl::GetFlag(FLAGS_mistral);
     bool mistral_large4 = absl::GetFlag(FLAGS_mistral_large4);
     bool mistral_nano = absl::GetFlag(FLAGS_mistral_nano);
+    bool mistral_flash = absl::GetFlag(FLAGS_mistral_flash);
     bool minimax = absl::GetFlag(FLAGS_minimax);
     bool minimax_flash = absl::GetFlag(FLAGS_minimax_flash);
     bool hy = absl::GetFlag(FLAGS_hy);
@@ -471,6 +477,7 @@ int main(int argc, char* argv[]) {
     flags.mistral = mistral;
     flags.mistral_large4 = mistral_large4;
     flags.mistral_nano = mistral_nano;
+    flags.mistral_flash = mistral_flash;
     flags.minimax = minimax;
     flags.minimax_flash = minimax_flash;
     flags.hy = hy;
@@ -1547,6 +1554,21 @@ int main(int argc, char* argv[]) {
             return finish(1);
         }
         lsxcommon::log::info("Mistral 5 Nano conversion complete");
+        return finish(0);
+    }
+
+    case lsxforge::Pipeline::kMistralFlash: {
+        lsxcommon::log::info(
+            "NemoChonk-Flash-422B-A24B-Preview (Mistral 5 Flash) pipeline "
+            "(logestix-mistral5-flash-nvfp4 layout)");
+        auto st = lsxcommon::mistral_flash::ConvertMistralFlashModel(
+            input_path, output_path);
+        if (!st.ok()) {
+            lsxcommon::log::error(absl::StrFormat(
+                "Mistral 5 Flash conversion failed: %s", st.ToString()));
+            return finish(1);
+        }
+        lsxcommon::log::info("Mistral 5 Flash conversion complete");
         return finish(0);
     }
 

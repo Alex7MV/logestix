@@ -141,4 +141,5 @@ only thing the row could tell you.
 | NVIDIA-Nemotron-3.5-Decision-8B-BF16 | `2026-12-17-NVIDIA-Nemotron-3.5-Decision-8B-BF16.md` |
 | NVIDIA-Nemotron-3.5-Decision-8B-BF16 (RTX 5090, `int8-w8a16`) | `2026-12-17-NVIDIA-Nemotron-3.5-Decision-8B-BF16-int8-w8a16.md` |
 | NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano) | `2026-12-17-NemoChonk-Nano-95B-A7B-Preview.md` |
+| NemoChonk-Flash-422B-A24B-Preview (Mistral 5 Flash) | `2026-12-18-NemoChonk-Flash-422B-A24B-Preview.md` |
 

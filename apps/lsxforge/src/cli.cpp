@@ -34,6 +34,8 @@ Resolution ResolvePipeline(const Flags &flags)
              {Pipeline::kMistralLarge4, flags.mistral_large4}},
             {"--mistral_nano",
              {Pipeline::kMistralNano, flags.mistral_nano}},
+            {"--mistral_flash",
+             {Pipeline::kMistralFlash, flags.mistral_flash}},
             {"--minimax", {Pipeline::kMinimax, flags.minimax}},
             {"--minimax_flash",
              {Pipeline::kMinimaxFlash, flags.minimax_flash}},

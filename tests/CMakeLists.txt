@@ -2360,6 +2360,55 @@ target_link_libraries(test_mistral_moe_large4_loader PRIVATE lsxcommon
 # ── Mistral-Large-4 selfcheck + FSI/CODE/DET gates (SKIP 4 without vault) ──
 
 
+add_executable(test_mistral_moe_flash_loader test_mistral_moe_flash_loader.cpp)
+target_include_directories(test_mistral_moe_flash_loader PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_link_libraries(test_mistral_moe_flash_loader PRIVATE lsxstorage lsxcommon
+    Catch2::Catch2WithMain arrow_shared)
+
+add_executable(test_mistral_moe_flash_tokenizer test_mistral_moe_flash_tokenizer.cpp)
+target_include_directories(test_mistral_moe_flash_tokenizer PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_link_libraries(test_mistral_moe_flash_tokenizer PRIVATE lsxstorage lsxcommon
+    Catch2::Catch2WithMain arrow_shared)
+
+add_executable(test_mistral_moe_flash_tool_framing
+    test_mistral_moe_flash_tool_framing.cpp)
+target_include_directories(test_mistral_moe_flash_tool_framing PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_mistral_moe_flash_tool_framing PRIVATE
+    "LSX_LARGE4_TOK_FIXTURE=\"${CMAKE_CURRENT_SOURCE_DIR}/data/synthetic_mistral_large4_tok.json\"")
+target_link_libraries(test_mistral_moe_flash_tool_framing PRIVATE lsxcommon
+    Catch2::Catch2WithMain arrow_shared)
+
+add_executable(test_mistral_moe_flash_kernels test_mistral_moe_flash_kernels.cu)
+target_include_directories(test_mistral_moe_flash_kernels PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+set_target_properties(test_mistral_moe_flash_kernels PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+target_link_libraries(test_mistral_moe_flash_kernels PRIVATE lsxstorage lsxcommon
+    Catch2::Catch2WithMain arrow_shared)
+target_compile_definitions(test_mistral_moe_flash_kernels PRIVATE
+    LSX_KERNEL_BUDGETS_FILE="${LSX_KERNEL_BUDGETS}")
+
+add_executable(test_mistral_moe_flash_model test_mistral_moe_flash_model.cpp)
+target_include_directories(test_mistral_moe_flash_model PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_link_libraries(test_mistral_moe_flash_model PRIVATE lsxstorage lsxcommon
+    Catch2::Catch2WithMain arrow_shared)
+
+# ── Mistral 5 Flash (NemoChonk) synthetic-converter fixtures (stages 1-2) ──
+add_executable(test_mistral_moe_flash_convert test_mistral_moe_flash_convert.cpp)
+target_include_directories(test_mistral_moe_flash_convert PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_link_libraries(test_mistral_moe_flash_convert PRIVATE lsxstorage lsxcommon
+    Catch2::Catch2WithMain arrow_shared)
+
 # ── Mistral 5 Nano (NemoChonk) synthetic-converter fixtures (stages 1-2) ──
 add_executable(test_mistral_moe_nano_tool_framing
     test_mistral_moe_nano_tool_framing.cpp)
@@ -5802,6 +5851,10 @@ lsx_add_parity_gate(NAME test_mistral_moe_nano_fsi_selfcheck MODEL mistral-5-nan
 lsx_add_parity_gate(NAME test_mistral_moe_nano_code_selfcheck MODEL mistral-5-nano-95b KIND code)
 lsx_add_parity_gate(NAME test_mistral_moe_nano_det_selfcheck MODEL mistral-5-nano-95b KIND det)
 lsx_add_parity_gate(NAME test_mistral_moe_nano_mcp_selfcheck MODEL mistral-5-nano-95b KIND mcp)
+lsx_add_parity_gate(NAME test_mistral_moe_flash_fsi_selfcheck MODEL mistral-5-flash-422b KIND fsi)
+lsx_add_parity_gate(NAME test_mistral_moe_flash_code_selfcheck MODEL mistral-5-flash-422b KIND code)
+lsx_add_parity_gate(NAME test_mistral_moe_flash_det_selfcheck MODEL mistral-5-flash-422b KIND det)
+lsx_add_parity_gate(NAME test_mistral_moe_flash_mcp_selfcheck MODEL mistral-5-flash-422b KIND mcp)
 lsx_add_parity_gate(NAME test_mistral_moe_mcp_selfcheck MODEL mistral-small-4-119b KIND mcp)
 lsx_add_parity_gate(NAME test_kimi_moe_mcp_selfcheck MODEL kimi-k2.7-code KIND mcp)
 lsx_add_parity_gate(NAME test_kimi_pro_mcp_selfcheck MODEL kimi-k3.1-pro KIND mcp)
@@ -7534,6 +7587,10 @@ add_executable(test_mistral_moe_nano_selfcheck test_selfcheck_driver.cpp)
 target_include_directories(test_mistral_moe_nano_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_mistral_moe_nano_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
 target_compile_definitions(test_mistral_moe_nano_selfcheck PRIVATE "LSX_SELFCHECK_MODEL=\"mistral-5-nano-95b\"")
+add_executable(test_mistral_moe_flash_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_mistral_moe_flash_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_mistral_moe_flash_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_mistral_moe_flash_selfcheck PRIVATE "LSX_SELFCHECK_MODEL=\"mistral-5-flash-422b\"")
 add_executable(test_mistral_moe_selfcheck test_selfcheck_driver.cpp)
 target_include_directories(test_mistral_moe_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_mistral_moe_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
