@@ -1332,17 +1332,22 @@ cudaError_t RunMoERoutedTcBatchStreamed(
 // Device-table variant consumed by the no-handshake decode path. Requires
 // the table to already live in device memory (built by the host in the
 // handshake flow or by moe_gemv_gather_table_kernel otherwise).
-cudaError_t RunMoERoutedGemmVBatchCore(
+// Stages 1-3 of the batched routed chain (w13 GEMV batch -> batched swiglu ->
+// down GEMV batch): leaves each slot's f16 down row in ypart[k_slots * H].
+// The ordered join (a hybrid placement computes some slots on the host and
+// reduces all K rows in router order on the device) and the full chain below
+// share this body, so a slot's row is the same bits either way.
+static cudaError_t RunMoERoutedGemmVBatchRowsImpl(
     cudaStream_t stream,
     const uint8_t *d_pack_base, const uint8_t *d_scale_base,
     int64_t pack_stride, int64_t scale_stride,
     const MoEGvSlotDev *slots_dev, int k_slots,
     int64_t w13_bytes, int64_t s13_bytes,
     int H, int I, const __half *d_x,
-    __half *ygu, __half *hbuf, __half *ypart, float *acc)
+    __half *ygu, __half *hbuf, __half *ypart)
 {
     if (!d_pack_base || !d_scale_base || !slots_dev || !d_x || !ygu ||
-        !hbuf || !ypart || !acc || k_slots <= 0 || k_slots > 16 ||
+        !hbuf || !ypart || k_slots <= 0 || k_slots > 16 ||
         H <= 0 || I <= 0 || w13_bytes <= 0 || s13_bytes <= 0 ||
         (H & 31) != 0 || (I & 31) != 0)
         return cudaErrorInvalidValue;
@@ -1396,8 +1401,37 @@ cudaError_t RunMoERoutedGemmVBatchCore(
         default: e = launch(std::integral_constant<int, 1>{}); break;
         }
     }
-    if (e != cudaSuccess) return e;
+    return e;
+}
 
+cudaError_t RunMoERoutedGemmVBatchRows(
+    cudaStream_t stream,
+    const uint8_t *d_pack_base, const uint8_t *d_scale_base,
+    int64_t pack_stride, int64_t scale_stride,
+    const MoEGvSlotDev *slots_dev, int k_slots,
+    int64_t w13_bytes, int64_t s13_bytes,
+    int H, int I, const __half *d_x,
+    __half *ygu, __half *hbuf, __half *ypart)
+{
+    return RunMoERoutedGemmVBatchRowsImpl(
+        stream, d_pack_base, d_scale_base, pack_stride, scale_stride,
+        slots_dev, k_slots, w13_bytes, s13_bytes, H, I, d_x, ygu, hbuf, ypart);
+}
+
+cudaError_t RunMoERoutedGemmVBatchCore(
+    cudaStream_t stream,
+    const uint8_t *d_pack_base, const uint8_t *d_scale_base,
+    int64_t pack_stride, int64_t scale_stride,
+    const MoEGvSlotDev *slots_dev, int k_slots,
+    int64_t w13_bytes, int64_t s13_bytes,
+    int H, int I, const __half *d_x,
+    __half *ygu, __half *hbuf, __half *ypart, float *acc)
+{
+    if (acc == nullptr) return cudaErrorInvalidValue;
+    cudaError_t e = RunMoERoutedGemmVBatchRowsImpl(
+        stream, d_pack_base, d_scale_base, pack_stride, scale_stride,
+        slots_dev, k_slots, w13_bytes, s13_bytes, H, I, d_x, ygu, hbuf, ypart);
+    if (e != cudaSuccess) return e;
     // LSX_GEMV_EXPERTS path: fp16 activations with no quantized prescale, so
     // no per-slot fold (slot_prescale == nullptr == scale 1).
     moe_gemv_reduce_batch_kernel<<<(H + 255) / 256, 256, 0, stream>>>(
@@ -2146,18 +2180,16 @@ bool AllocateMoEExpertCache(MoEExpertStore &store, int slots,
     cache.d_pack = cache.d_base;
     cache.d_scale = cache.d_base +
                     static_cast<int64_t>(slots) * cache.pack_stride;
-    // Host LRU bookkeeping owned by the cache allocation.
+    // Host LRU bookkeeping owned by the cache allocation: O(1) linked-list
+    // recency and a free-slot stack (Lookup is called once per routed expert
+    // per layer on the hybrid path; the legacy slot-array shift is O(slots)).
     cache.h_slot_of = new int32_t[static_cast<size_t>(cache.total_experts)];
     cache.h_slot_owner = new int32_t[static_cast<size_t>(slots)];
     cache.h_lru = new int32_t[static_cast<size_t>(slots)];
-    for (int i = 0; i < cache.total_experts; ++i)
-        cache.h_slot_of[i] = -1;
-    for (int i = 0; i < slots; ++i) {
-        cache.h_slot_owner[i] = -1;
-        cache.h_lru[i] = i;
-    }
-    cache.hits = 0;
-    cache.misses = 0;
+    cache.h_prev = new int32_t[static_cast<size_t>(slots)];
+    cache.h_next = new int32_t[static_cast<size_t>(slots)];
+    cache.h_free = new int32_t[static_cast<size_t>(slots)];
+    cache.Reset();
     return true;
 }
 
@@ -2170,9 +2202,18 @@ void FreeMoEExpertCache(gpu::ExpertDeviceCache &cache)
     delete[] cache.h_slot_of;
     delete[] cache.h_slot_owner;
     delete[] cache.h_lru;
+    delete[] cache.h_prev;
+    delete[] cache.h_next;
+    delete[] cache.h_free;
     cache.h_slot_of = nullptr;
     cache.h_slot_owner = nullptr;
     cache.h_lru = nullptr;
+    cache.h_prev = nullptr;
+    cache.h_next = nullptr;
+    cache.h_free = nullptr;
+    cache.h_free_top = 0;
+    cache.h_lru_front = -1;
+    cache.h_lru_back = -1;
     cache.d_pack = nullptr;
     cache.d_scale = nullptr;
     cache.slots = 0;

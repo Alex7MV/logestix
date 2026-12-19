@@ -109,15 +109,48 @@ const float *E4M3ScaleTable();  // [256], index 0..127 meaningful; 128..255 = sa
 // mismatch. `x_len` must equal p.cols.
 bool RowDot(const Proj &p, const float *x, int x_len, int row, float *out);
 
+// Exact replication of the shared batched routed-GEMV device kernel
+// (moe_gemv_w13_batch_kernel / moe_gemv_down_batch_kernel, whose per-row math
+// is nvfp4_gemv_math.cuh::GemvDotRow with a KP-way split of the K axis):
+//   * the columns are split into `kp` equal K-slices (the warp%KP split);
+//   * within a slice, lane l owns 32-element chunks l, l+32, ... and sums
+//     each chunk's 32 elements SEQUENTIALLY in order (x*e2m1)*scale, then
+//     combines the 32 lanes with a shuffle-down tree (offsets 16,8,4,2,1);
+//   * each slice partial is multiplied by the global scale, and the `kp`
+//     slice partials are added sequentially.
+// This is the order the device path runs when every routed expert is on the
+// GPU. A host caller that also reproduces the family's activation bit-exactly
+// (GLM's device-expf silu table) is then BIT-IDENTICAL to the device path, not
+// merely R1 (measured on Feynman-0-Flash: rel-L2 = 0 on the 2-token parity
+// probe and the SelfCheck hash equals the device hash). With the built-in
+// std::exp activation the remaining difference is the expf rounding.
+// Deterministic per host and across pool sizes (a row is owned by one thread).
+// Requires cols % (kp * 32) == 0.
+bool RowDotShuffle(const Proj &p, const float *x, int x_len, int row, int kp,
+                   float *out);
+
+// The device's KP selection rule for the batched routed GEMV
+// (MoeGemvPickKp in lsx_moe_inference.cu): the largest of {8,4,2} with
+// cols/kp >= 1024 and rows*kp >= 1024, else 1. Exposed so a host caller with
+// the same projection can ask for the slice count the device would have used.
+int BatchGemvKp(int cols, std::int64_t rows);
+
 // Tolerance-class fast row dot (numeric-contract §1.2, class R1).
 //
 // Same value as RowDot, reduced with vector accumulator lanes instead of the
 // device's 32-lane chunk order: deterministic per host and across pool sizes
 // (a row is still owned by one thread), NOT bit-identical to RowDot. Measured
-// ~2x the device-order AVX-512 path on this host; callers opt in through
-// MoeShape::fast_dot. A shape the vector walk cannot take (cols % 32 != 0) or
-// a host without AVX-512 defers to RowDot, bit-for-bit.
+// faster than the lane-exact path at the cost of that different tree; callers
+// opt in through MoeShape::fast_dot. A shape the vector walk cannot take
+// (cols % 32 != 0) or a host without AVX-512 defers to RowDot, bit-for-bit.
 bool RowDotFast(const Proj &p, const float *x, int x_len, int row, float *out);
+
+// One f32 multiply with NO contraction into a following add (round-to-nearest,
+// exact single rounding). The host seam accumulates `acc = acc + coeff * d` the
+// way the device's -fmad=false kernels do; a host compiler left alone contracts
+// that into an FMA and the sum drifts by 1 ulp per expert (measured on
+// Feynman-0-Flash: the routed sum differed on a third of the rows at layer 3).
+float MulNoContract(float a, float b);
 
 // The scalar implementation, exposed only so a test can check the fallback path
 // independently of the vector one.
@@ -144,10 +177,16 @@ bool UsingAvx512Path();
 // of them moves logits far more than the parity bound allows.
 float RoundF16(float v);
 
+// The f16 bit pattern of `v` (round-to-nearest-even), the inverse of the
+// widening RoundF16 performs. Exposed so a caller can index a precomputed
+// table by an already-f16-rounded activation value.
+std::uint16_t HalfBitsFromFloat(float v);
+
 // gigachat_moe_device_math.h::SwigluLimitElement, host side: clamp the gate from
 // above and the up branch symmetrically, then silu(g) * u. limit <= 0 disables
 // the clamp (DeepSeek/Mistral pass 0; GigaChat passes 10).
 float SwigluLimitElement(float g, float u, float limit);
+
 
 // relu(x)^2, the Nemotron activation.
 float Relu2(float v);
@@ -176,10 +215,39 @@ struct MoeShape {
     // output) instead of rounding it to f16 before the coefficient weighting.
     bool down_f32_rows = false;
     // Tolerance-class vector dot (RowDotFast) instead of the device-order dot.
-    // Selected by the hybrid R1 class; also unlocks the batched CPU dispatch in
-    // the seam (one pool Run for all top-k up rows, one for all output rows).
+    // Deterministic per host and across pool sizes, but its vector-lane tree
+    // can flip f16 rounding boundaries (measured on Feynman-0-Flash: a
+    // different FSI answer), so a family that requires bit-exact host
+    // placement selects shuffle_dot instead. Also unlocks the batched CPU
+    // dispatch in the seam (one pool Run for all top-k up rows, one for all
+    // output rows).
     bool fast_dot = false;
+    // Optional family override for the host-side gated activation (both inputs
+    // already f16-rounded; returns f32, the caller rounds to f16). Null =
+    // SwigluLimitElement, silu written g * (1/(1+exp(-g))) — GigaChat's device
+    // form. Families whose device kernels use a different silu form must pass
+    // theirs here: GLM-MoE's batched chain computes g / (1 + exp(-g)) (one
+    // f32 ulp apart, but that flips f16 rounding boundaries), and the hybrid
+    // contract is to reproduce the family's own device arithmetic. GLM passes a
+    // table of silu values computed with the DEVICE expf (GlmFlashEnsureSiluTable)
+    // because the hardware MUFU.EX2 is not reproducible bit-for-bit by std::exp.
+    float (*gated_act_host)(float g, float u, float limit) = nullptr;
+    // Use RowDotShuffle (the device batched-GEMV reduction order) for the host
+    // dot, with these KP slice counts for the up/gate and down projections
+    // (BatchGemvKp over the shape). Takes precedence over fast_dot.
+    bool shuffle_dot = false;
+    int shuffle_kp_up = 1;
+    int shuffle_kp_down = 1;
 };
+
+// The host gated-activation value for a shape: the family hook when one is
+// set (MoeShape::gated_act_host), the built-in SwigluLimitElement otherwise.
+inline float GatedActValue(const MoeShape &shape, float g, float u)
+{
+    return shape.gated_act_host != nullptr
+               ? shape.gated_act_host(g, u, shape.swiglu_limit)
+               : SwigluLimitElement(g, u, shape.swiglu_limit);
+}
 
 // Per-expert workspace, owned by the caller and reused across tokens: the
 // post-activation vector of each of the layer's top-k experts.

@@ -14,6 +14,8 @@
 #include <vector>
 
 #include "lsxcommon/glm_moe_flash_load.h"
+#include "lsxcommon/cpu_moe_hybrid.h"
+#include "lsxcommon/lsx_kernels_moe_act.h"
 #include "lsxcommon/qwen_dense_inference_pipeline.h"
 #include "lsxcommon/lsx_attn_inference.h"     // lsx_nvfp4::LsxNvfp4Weight, GenerationResult
 #include "lsxcommon/lsx_moe_inference.h"  // MoERoutedSlot
@@ -197,6 +199,15 @@ cudaError_t RunFlashMlaAttnTest(cudaStream_t stream, const __half *d_q,
                                 __half *d_out, int heads, int dim,
                                 float scale, size_t smem);
 
+// Test wrapper for the dense MLA decode path at an arbitrary context length
+// (cap >= total): bit-parity against the reference schedule and the latency
+// budget both drive this entry.
+cudaError_t RunFlashMlaAttnSeqTest(cudaStream_t stream, const __half *d_q,
+                                   const __half *d_k, const __half *d_v,
+                                   __half *d_out, int heads, int dim,
+                                   int total, int cap, float scale,
+                                   size_t smem);
+
 // ── Fused decode test twins (FP16 bit-parity harness) ────────────────────
 // Depthwise causal conv decode with optional fused post-conv SiLU (the
 // production decode path). hist [K-1, channels], x [channels], w [channels,
@@ -253,6 +264,133 @@ cudaError_t RunFlashSharedFFN(cudaStream_t stream,
                               __half *d_yg, __half *d_yu, __half *d_y2,
                               __half *d_out);
 
+// ── Host-CPU routed-expert backend (neutral hybrid seam) ─────────────────
+//
+// The GLM flash routed FFN (gated SwiGLU w1=gate/w3=up/w2=down, top-8 of 288,
+// 42 MoE layers) is ~4.7 GB of NVFP4 weights per token. On a 32 GB card the
+// device cache holds ~1 550 of 12 096 experts, so the canonical path streams
+// the misses over PCIe at ~56 GB/s — while the whole 164 GB expert set already
+// lives in pinned host slabs. The hybrid seam computes the experts where their
+// bytes are: the top-8 FFN runs on the host's AVX-512 path out of DDR5 while
+// the GPU runs the shared expert. Numeric class R1 (numeric-contract §1.2):
+// deterministic per host and across pool sizes; LSX_CPU_MOE=off keeps the
+// canonical device path bit-exact.
+
+struct GlmFlashPlacementCtx {
+    const moe::MoEExpertStore *store = nullptr;
+    int hidden = 0;
+    int moe_inter = 0;
+    int num_experts = 0;
+    // Device expert cache (borrowed). When non-null, an expert already in a
+    // device slot resolves as a GPU hit with the slot's device views; the rest
+    // stay cold and run on the host. Null = every expert resolves to the host.
+    gpu::ExpertDeviceCache *cache = nullptr;
+};
+
+// Seam placement resolver: reports the pinned host-slab view of the expert
+// (layer is the 0-based MoE store layer: layer - kMoeFirstLayer). Keeps the
+// id/coeff the seam already filled; returns false for an id outside the layer
+// or a record whose byte sizes disagree with the geometry.
+bool GlmFlashResolvePlacement(void *user, int layer, int id,
+                              cpu::moe::Placement *out);
+
+// Builds the host-side silu lookup table once per process: for each of the
+// 65 536 f16 bit patterns, silu(g) = g / (1 + expf(-g)) computed by the DEVICE
+// expf (hardware MUFU.EX2). The device path activates f16 gate values with that
+// hardware exponential; the host's std::exp differs by 1 ulp on ~30 % of
+// inputs, which flips an f16 rounding tie now and then (measured on
+// Feynman-0-Flash: one layer-5 slot in the first prompt, growing into a
+// different FSI answer over 42 layers). Indexing a table precomputed on the
+// device makes the host activation bit-identical without any per-layer GPU
+// round trip. Returns false (with *error set) if the device build fails.
+bool GlmFlashEnsureSiluTable(std::string *error = nullptr);
+
+// The host-side gated activation matching GLM's device batched chain:
+// f16-rounded inputs, silu from the device-expf table (g / (1 + exp(-g))) * u,
+// no clamp when limit <= 0 (moe_gemv_swiglu_batch_kernel / SwigluKernel<Glibc>).
+// Passed to the seam as MoeShape::gated_act_host. A positive limit falls back
+// to the arithmetic form (not used by this family); a call before
+// GlmFlashEnsureSiluTable also falls back (tolerance class, not bit-exact).
+float GlmFlashHostSwiGLU(float g, float u, float limit);
+
+// The seam spec for the GLM flash routed chain (topology geometry, gated SwiGLU
+// with the production batched chain's no-clamp math, tolerance-class fast dot).
+// Public so the kernel tests pin the adapters and resolver without real weights.
+cpu::moe::RoutedMoeSpec GlmFlashHybridSpec(const FlashTopology &top);
+
+// Staging policy for the hybrid GPU-hit half. The device cache holds ~1 550 of
+// 12 096 experts; instead of evicting continuously (every copy costs host DDR5
+// bandwidth and a stall when the compute stream meets an in-flight copy), the
+// cache is FILLED once with the most-routed experts and then frozen: a repeat
+// miss (routed at least twice) is the popularity signal, the most-routed cold
+// id wins (ties to the lower k), and nothing is staged once the cache is full.
+// Simulated on the model's own routing trace: one staged expert per MoE layer
+// fills 1 547 slots in ~40 tokens and then holds a ~57% device hit rate with
+// zero further PCIe traffic.
+//
+// Records this layer's K router ids in the per-expert route counter and returns
+// the flat id of the one cold expert worth copying into a device slot, or -1.
+// `resident[k]` is non-zero when ids[k] already sits in a device slot;
+// `cache_full` tells the picker that no free slot remains (it still counts the
+// routes, then returns -1).
+int GlmFlashPickStageExpert(const int *ids, const int *resident, int K,
+                            int layer, int num_experts, bool cache_full,
+                            std::uint32_t *seen, std::size_t seen_size);
+
+// Owned by the model (Load creates / Unload frees). Holds the seam context and
+// the pinned router/activation handoff buffers staged on a side stream.
+struct GlmFlashHybrid {
+    cpu::moe::HybridContext *ctx = nullptr;
+    cpu::moe::RoutedMoeSpec spec;
+    GlmFlashPlacementCtx placement;
+    moe::MoERoutedSlot *h_slots = nullptr;  // pinned [top_k] router output
+    __half *h_x = nullptr;                  // pinned [hidden] f16 activation
+    int h_ids[16] = {};
+    float h_coeff[16] = {};
+    cudaStream_t copy_stream = nullptr;     // router/activation D2H handoff
+    cudaEvent_t router_done = nullptr;
+    cudaEvent_t copy_done = nullptr;
+    // Selective device-slot staging (hybrid GPU-hit half).
+    gpu::ExpertDeviceCache *cache = nullptr;  // borrowed from the model
+    cudaStream_t stage_stream = nullptr;      // H2D copies of staged experts
+    cudaEvent_t stage_ev = nullptr;           // fences every staged copy so far
+    bool stage_pending = false;               // a copy is in flight on stage_stream
+    bool all_cpu = false;                     // LSX_CPU_MOE=all-cpu: no staging
+    std::vector<std::uint32_t> seen;  // [num_layers*num_experts] route counts
+    // Family-native ordered join (neutral seam's GpuOrderedJoinFn): the
+    // device-resident hits run through the SAME batched stages as the
+    // device-only path (RunMoERoutedGemmVBatchRows: w13 GEMV batch -> batched
+    // swiglu with the hardware expf -> down GEMV batch), the host-computed
+    // rows are placed at their router positions, and ONE ordered reduce over
+    // all K router slots produces the routed sum. The host activation indexes
+    // a table of silu values precomputed with the device expf (the hardware
+    // MUFU.EX2 is not reproducible bit-for-bit by std::exp), so every
+    // arithmetic step is the device-only chain's and the hybrid placement is
+    // BIT-IDENTICAL to it.
+    moe::MoEGvSlotDev *h_gv_tbl = nullptr;  // pinned [top_k]
+    moe::MoEGvSlotDev *d_gv_tbl = nullptr;
+    __half *d_rows_all = nullptr;           // [top_k * hidden] f16 down rows
+    __half *d_sub_ygu = nullptr;            // [top_k * 2 * moe_inter]
+    __half *d_sub_hbuf = nullptr;           // [top_k * moe_inter]
+    __half *d_sub_ypart = nullptr;          // [top_k * hidden]
+    float *h_coeff_all = nullptr;           // pinned [top_k] router coeffs
+    float *d_coeff_all = nullptr;           // [top_k]
+    int hidden = 0;
+    int moe_inter = 0;
+};
+
+// Builds the host routed-expert context when the placement policy allows it
+// (AVX-512 host expert path, LSX_CPU_MOE auto/all-cpu, pinned slab-backed
+// store). `cache` (borrowed, may be null) is the device expert-slot cache the
+// GPU hit half reads from; staging fills it selectively. Returns nullptr when
+// the canonical device path stays in charge and writes the reason into *why
+// for the operator log.
+GlmFlashHybrid *CreateGlmFlashHybrid(const FlashPinnedWeights &pw,
+                                     const moe::MoEExpertStore &store,
+                                     gpu::ExpertDeviceCache *cache,
+                                     std::string *why);
+void FreeGlmFlashHybrid(GlmFlashHybrid *h);
+
 // ── Generation driver ─────────────────────────────────────────────────────
 // Single-stream incremental decode over the GLM-5.3-Flash layer stack:
 // hc GatedResidual (cached) -> KDA/DSA attention branch -> hc inject scatter
@@ -264,7 +402,8 @@ cudaError_t RunGlmFlashGeneration(
     const std::vector<int32_t> &prompt, int max_new,
     const std::vector<int> &eos_ids, qwen::GenerationResult &result,
     sample::ISampler &sampler,
-    const lsxcommon::GenerationStream *gs = nullptr);
+    const lsxcommon::GenerationStream *gs = nullptr,
+    GlmFlashHybrid *hybrid = nullptr);
 
 
 // ── Session scratch budget ───────────────────────────────────────────────

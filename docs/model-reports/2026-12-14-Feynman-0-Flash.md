@@ -89,10 +89,32 @@ authors** — one:
 | CODE parity | **3/3** |
 | DET parity (3 runs each) | **3/3**, deterministic |
 | artifact verify | **PASS** — 12 479/12 479 files, `declared_mask == actual_mask = 35` (f32/bf16/nvfp4), deep 254 MiB payload audit, 0 problems |
-| decode throughput | **13.15 t/s** auto / **12.65 t/s** bit-exact at the canonical 2048-token protocol (TTFT 1068.7/1099.81 ms, 190.2/187.79 W avg, 7 758/8 071 power samples) |
+| decode throughput | **28.81 t/s** exact host-CPU placement (28.794 repeat) / **16.19 t/s** device `perf` / **15.42 t/s** `r3` at the canonical 2048-token protocol (TTFT 730.6/1050.34/1084.14 ms, 207.39/198.67/195.83 W avg) |
 
-Throughput matches the parent's measured 12.79 t/s (identical geometry, same
-expert-streaming bound), as expected for a fine-tune of the same tower.
+The device path matches the parent's measured 12.79 t/s (identical geometry,
+same expert-streaming bound), as expected for a fine-tune of the same tower.
+The host-CPU placement is the throughput lever, and on this family it is
+**bit-exact**, not a tolerance-class shortcut.
+
+**Decode throughput pass (2026-12-19, branch
+`perf/feynman-flash-decode-throughput`).** The 13.15 t/s baseline was
+expert-streaming bound (2.28 GB/step of routed-expert H2D at the 56.6 GB/s Gen5
+ceiling). The work moved the routed FFN to the 80-thread host pool over the
+neutral hybrid seam, added a fill-once device cache of the most-routed repeat
+misses (1 547 slots, ~28–33 % of placements stay on the GPU), made the seam join
+stream-ordered, pinned one worker per physical core from sysfs topology, and
+rewrote the dense MLA score/softmax and HC Sinkhorn kernels bit-exactly (MLA
+462 -> 33 us, HC finalize 12.4 -> 4.9 us). Host arithmetic is the device's:
+`RowDotShuffle` reproduces `GemvDotRow` at the device KP split, the host SwiGLU
+indexes a 65 536-entry table computed once by the device `expf`, and the ordered
+join reproduces the batched weighted sum. Result: `relL2 = 0` on the 2-token
+device-vs-`all-cpu` and device-vs-auto probes, the `all-cpu` SelfCheck hash
+equals the device hash `489da843260a38aa`, and all 11 model targets pass.
+
+The faster tolerance-class `RowDotFast` was measured at 40.5 t/s at 2048 tokens
+and **rejected**: its all-cpu final-logits rel-L2 is 0.166 and FSI fails under
+automatic placement. The production row is the exact 28.81 t/s (28.794 on the
+repeat, 0.06 % apart).
 
 **One harness defect found and fixed on the way (shared CODE gate).** The first
 CODE run read 2/3: CODE-TEST-01 had the model emit the correct minified JSON
@@ -176,12 +198,14 @@ time:
 | `test_glm_moe_feynman_model` | pass — factory, synthetic convert→load lifecycle, both-directions card refusal, byte-exact tool frames on the Feynman class |
 | `test_glm_flash_tool_framing` | pass (inherited; shared native codec) |
 | `test_glm_moe_flash_kernels` | pass (inherited) |
-| `test_glm_moe_feynman_selfcheck` | **pass** — Paris ×3, `489da843260a38aa`, top-1 785, tool round-trip, streaming/abort (541 s) |
-| `test_glm_moe_feynman_mcp_selfcheck` | **3/3**, `exact=true` (309 s) |
-| `test_glm_moe_feynman_code_selfcheck` | **3/3** after the echo-cut fix (304 s) |
-| `test_glm_moe_feynman_fsi_selfcheck` | **3/3** (305 s) |
-| `test_glm_moe_feynman_det_selfcheck` | **3/3** deterministic (526 s) |
-| `test_perf_baseline_feynman_0_flash` | **pass** — seeded `perf` 13.15 t/s and `r3` 12.65 t/s (665 s; the final label run re-seeded `r3` to 12.65) |
+| `test_glm_moe_feynman_selfcheck` | **pass** — Paris ×3, `489da843260a38aa`, top-1 785, tool round-trip, streaming/abort (549.5 s) |
+| `test_glm_moe_feynman_selfcheck_hybrid` | **pass** — `LSX_CPU_MOE=all-cpu`, Paris ×3, the **same** `489da843260a38aa`, `bit_exact=true` (531.8 s) |
+| `test_glm_moe_feynman_mcp_selfcheck` | **3/3**, `exact=true` (260.7 s) |
+| `test_glm_moe_feynman_code_selfcheck` | **3/3** after the echo-cut fix (261.7 s) |
+| `test_glm_moe_feynman_fsi_selfcheck` | **3/3** (261.1 s) |
+| `test_glm_moe_feynman_det_selfcheck` | **3/3** deterministic (377.5 s) |
+| `test_perf_baseline_feynman_0_flash` | **pass** — `perf` 16.19 t/s, `r3` 15.42 t/s (615.6 s) |
+| `test_perf_baseline_feynman_0_flash_cpu_moe` | **pass** — exact host placement 28.81 t/s; repeat 28.794 t/s (0.06 % apart) |
 
 Debug-scoped run: `ctest --test-dir build/linux-debug -L "^model-feynman-0-flash$" -j 1`
 → convert / load / tool framing / model / kernels pass; the five real-weight

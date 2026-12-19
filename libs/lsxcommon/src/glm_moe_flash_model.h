@@ -155,6 +155,7 @@ private:
     glm_moe_flash::FlashPinnedWeights pw_;
     moe::MoEExpertStore experts_;
     gpu::ExpertDeviceCache cache_{};
+    glm_moe_flash::GlmFlashHybrid *hybrid_ = nullptr;
 };
 
 // The parent checkpoint (registry "glm-5.3-flash").

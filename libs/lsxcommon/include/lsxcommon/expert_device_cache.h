@@ -116,6 +116,40 @@ struct ExpertDeviceCache {
         return slot;
     }
 
+    // Non-mutating residency query: no recency update, no counters. Used by
+    // callers that only ask "is it in a slot?" (staging decisions) without
+    // disturbing the LRU order or the hit statistics.
+    int Peek(int flat) const
+    {
+        if (!h_slot_of || flat < 0 || flat >= total_experts) return -1;
+        return h_slot_of[flat];
+    }
+
+    // Full bookkeeping reset: every slot free, no flat mapped, counters zero.
+    // Host-only (device bytes are untouched; a caller that reuses the cache
+    // across a fresh session treats the old payload as garbage). Restores the
+    // exact post-allocation state, which is what makes a per-call reset
+    // deterministic regardless of what the previous call staged.
+    void Reset()
+    {
+        if (!h_slot_of) return;
+        for (int i = 0; i < total_experts; ++i) h_slot_of[i] = -1;
+        for (int s = 0; s < slots; ++s) {
+            h_slot_owner[s] = -1;
+            h_lru[s] = s;
+            if (h_prev) {
+                h_prev[s] = -1;
+                h_next[s] = -1;
+            }
+            if (h_free) h_free[s] = slots - 1 - s;  // pop() hands out 0 first
+        }
+        h_free_top = slots;
+        h_lru_front = -1;
+        h_lru_back = -1;
+        hits = 0;
+        misses = 0;
+    }
+
     // Claims a slot for a flat expert id: lowest free slot first, LRU tail
     // victim when full. Commits the mapping both ways, refreshes recency and
     // counts one miss. Returns the slot index. When non-null, *evicted_slot

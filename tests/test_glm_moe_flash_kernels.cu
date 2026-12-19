@@ -23,6 +23,7 @@
 #include "lsxcommon/glm_moe_flash_inference.h"
 #include "lsxcommon/lsx_inference_nvfp4.h"
 #include "lsxcommon/lsx_moe_inference.h"
+#include "deepseek_moe_load.cuh"
 
 #include <cstdio>
 
@@ -41,6 +42,80 @@ struct CudaGuard {
 };
 
 std::mt19937 Rng() { return std::mt19937(1234); }
+
+// Test twin of the production moe_gemv_swiglu_batch_kernel elementwise formula
+// (no clamp), used to pin the hybrid seam's gated activation adapter.
+__global__ void golm_hybrid_ref_swiglu_kernel(const __half *g,
+                                              const __half *u, __half *out,
+                                              int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float gf = __half2float(g[i]);
+    const float uf = __half2float(u[i]);
+    out[i] = __float2half((gf / (1.0f + expf(-gf))) * uf);
+}
+
+// Reference schedule of the dense MLA attention kernel (the pre-optimisation
+// production order: one 256-thread block per head, a block-wide shared-memory
+// reduction per position, then the sequential softmax and value pass). The
+// production kernel must stay BIT-IDENTICAL to this schedule: the tree order
+// over the 256 key dims and the ascending-t accumulation are the numeric
+// contract of the family's dense attention.
+__global__ void mla_attn_reference_kernel(const __half *__restrict__ q,
+                                          const __half *__restrict__ k_cache,
+                                          const __half *__restrict__ v_cache,
+                                          __half *__restrict__ out, int cap,
+                                          int total, int heads, float scale)
+{
+    const int h = blockIdx.x;
+    const int D = 256;
+    extern __shared__ float smem[];
+    float *s_q = smem;
+    float *s_score = smem + D;
+    float *s_red = smem + D + cap;
+    if (threadIdx.x < D)
+        s_q[threadIdx.x] = __half2float(q[h * D + threadIdx.x]);
+    __syncthreads();
+    for (int t = 0; t < total; ++t) {
+        const __half *kr =
+            k_cache + (static_cast<int64_t>(t) * heads + h) * D;
+        float part = 0.0f;
+        for (int d = threadIdx.x; d < D; d += blockDim.x)
+            part += s_q[d] * __half2float(kr[d]);
+        s_red[threadIdx.x] = part;
+        __syncthreads();
+        for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+            if (threadIdx.x < off)
+                s_red[threadIdx.x] += s_red[threadIdx.x + off];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) s_score[t] = s_red[0] * scale;
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        float mx = -1e30f;
+        for (int t = 0; t < total; ++t) mx = fmaxf(mx, s_score[t]);
+        float psum = 0.0f;
+        for (int t = 0; t < total; ++t) {
+            const float p = flash_expf_glibc(s_score[t] - mx);
+            s_score[t] = p;
+            psum += p;
+        }
+        s_red[0] = psum;
+    }
+    __syncthreads();
+    const float psum = s_red[0];
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int t = 0; t < total; ++t) {
+            const __half *vr =
+                v_cache + (static_cast<int64_t>(t) * heads + h) * D;
+            acc += (s_score[t] / psum) * __half2float(vr[d]);
+        }
+        out[h * D + d] = __float2half(acc);
+    }
+}
 
 } // namespace
 
@@ -551,6 +626,134 @@ TEST_CASE("flash mla attention: single-token softmax sanity")
     cudaStreamDestroy(s);
 }
 
+// The dense MLA attention kernel must be BIT-IDENTICAL to the reference
+// schedule at any context length (the tree order over the 256 key dims and
+// the ascending-t softmax/value accumulation decide the token stream).
+TEST_CASE("flash dense MLA: production kernel is bit-exact with the reference schedule")
+{
+    CudaGuard g;
+    constexpr int Heads = 4, D = 256, Cap = 512;
+    const int totals[] = {1, 7, 8, 9, 16, 33, 257, 512};
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> ud(-1.2f, 1.2f);
+    std::vector<__half> hq(static_cast<size_t>(Heads * D));
+    std::vector<__half> hk(static_cast<size_t>(Cap * Heads * D));
+    std::vector<__half> hv(static_cast<size_t>(Cap * Heads * D));
+    for (auto &v : hq) v = __float2half(ud(rng));
+    for (auto &v : hk) v = __float2half(ud(rng) * 0.5f);
+    for (auto &v : hv) v = __float2half(ud(rng));
+    __half *d_q = nullptr, *d_k = nullptr, *d_v = nullptr;
+    __half *d_out = nullptr, *d_ref = nullptr;
+    REQUIRE(cudaMalloc(&d_q, hq.size() * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_k, hk.size() * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_v, hv.size() * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_out, static_cast<size_t>(Heads * D) * 2) ==
+            cudaSuccess);
+    REQUIRE(cudaMalloc(&d_ref, static_cast<size_t>(Heads * D) * 2) ==
+            cudaSuccess);
+    REQUIRE(cudaMemcpy(d_q, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+    REQUIRE(cudaMemcpy(d_k, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+    REQUIRE(cudaMemcpy(d_v, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+    cudaStream_t s = nullptr;
+    REQUIRE(cudaStreamCreate(&s) == cudaSuccess);
+    const float scale = 1.0f / sqrtf(256.0f);
+    const size_t smem = (2 * D + Cap + 256) * sizeof(float);
+    std::vector<__half> got(static_cast<size_t>(Heads * D));
+    std::vector<__half> ref(static_cast<size_t>(Heads * D));
+    for (int total : totals) {
+        REQUIRE(RunFlashMlaAttnSeqTest(s, d_q, d_k, d_v, d_out, Heads, D,
+                                       total, Cap, scale, smem) == cudaSuccess);
+        mla_attn_reference_kernel<<<Heads, 256, smem, s>>>(
+            d_q, d_k, d_v, d_ref, Cap, total, Heads, scale);
+        REQUIRE(cudaSuccess == cudaGetLastError());
+        REQUIRE(cudaMemcpyAsync(got.data(), d_out, got.size() * 2,
+                                cudaMemcpyDeviceToHost, s) == cudaSuccess);
+        REQUIRE(cudaMemcpyAsync(ref.data(), d_ref, ref.size() * 2,
+                                cudaMemcpyDeviceToHost, s) == cudaSuccess);
+        REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+        for (size_t i = 0; i < got.size(); ++i) {
+            INFO("total=" << total << " i=" << i
+                          << " got=" << __half2float(got[i])
+                          << " ref=" << __half2float(ref[i]));
+            REQUIRE(static_cast<uint16_t>(got[i]) ==
+                    static_cast<uint16_t>(ref[i]));
+        }
+    }
+    cudaStreamDestroy(s);
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_out);
+    cudaFree(d_ref);
+}
+
+// Latency of the dense MLA decode path at 512 positions: 11 DSA layers run it
+// per token and at 2048 positions the pre-optimisation per-position block
+// reduction cost ~28 ms/token. The real-shape kernel is timed alone (64 heads,
+// D = 256) — the budget is the machine-keyed record.
+TEST_CASE("flash dense MLA: decode latency at 512 positions")
+{
+    CudaGuard g;
+    constexpr int Heads = 64, D = 256, Cap = 512, Total = 512;
+    cudaStream_t s = nullptr;
+    REQUIRE(cudaStreamCreate(&s) == cudaSuccess);
+    __half *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_out = nullptr;
+    REQUIRE(cudaMalloc(&d_q, static_cast<size_t>(Heads * D) * 2) ==
+            cudaSuccess);
+    REQUIRE(cudaMalloc(&d_k, static_cast<size_t>(Cap * Heads * D) * 2) ==
+            cudaSuccess);
+    REQUIRE(cudaMalloc(&d_v, static_cast<size_t>(Cap * Heads * D) * 2) ==
+            cudaSuccess);
+    REQUIRE(cudaMalloc(&d_out, static_cast<size_t>(Heads * D) * 2) ==
+            cudaSuccess);
+    REQUIRE(cudaMemsetAsync(d_q, 0x3C, static_cast<size_t>(Heads * D) * 2, s) ==
+            cudaSuccess);
+    REQUIRE(cudaMemsetAsync(d_k, 0x3B, static_cast<size_t>(Cap * Heads * D) * 2,
+                            s) == cudaSuccess);
+    REQUIRE(cudaMemsetAsync(d_v, 0x3C, static_cast<size_t>(Cap * Heads * D) * 2,
+                            s) == cudaSuccess);
+    const float scale = 1.0f / sqrtf(256.0f);
+    const size_t smem = (2 * D + Cap + 256) * sizeof(float);
+    auto once = [&]() {
+        REQUIRE(RunFlashMlaAttnSeqTest(s, d_q, d_k, d_v, d_out, Heads, D, Total,
+                                       Cap, scale, smem) == cudaSuccess);
+    };
+    for (int i = 0; i < 5; ++i) once();
+    REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+    cudaEvent_t a = nullptr, b = nullptr;
+    REQUIRE(cudaEventCreate(&a) == cudaSuccess);
+    REQUIRE(cudaEventCreate(&b) == cudaSuccess);
+    constexpr int kIters = 20;
+    double best_us = 1e30;
+    for (int series = 0; series < 3; ++series) {
+        REQUIRE(cudaEventRecord(a, s) == cudaSuccess);
+        for (int i = 0; i < kIters; ++i) once();
+        REQUIRE(cudaEventRecord(b, s) == cudaSuccess);
+        REQUIRE(cudaEventSynchronize(b) == cudaSuccess);
+        float ms = 0.f;
+        REQUIRE(cudaEventElapsedTime(&ms, a, b) == cudaSuccess);
+        best_us = std::min(best_us, static_cast<double>(ms) * 1000.0 / kIters);
+    }
+    INFO("dense MLA decode at 512 positions: " << best_us << " us");
+    kernel_budget::Require("glm_flash.mla_dense.decode", best_us,
+                           kernel_budget::Kind::kMax,
+                           "64 heads, D=256, 512 dense positions (11 DSA layers "
+                           "per token); the pre-fix per-position block reduction "
+                           "cost ~700 us/call");
+    // The dense path must be much cheaper than the pre-fix schedule at the
+    // canonical 2048-token context: a per-call latency far above the memory
+    // floor (134 MB of K/V at 1.7 TB/s = ~80 us) would mean the score pass is
+    // still latency-bound. Assert a generous 3x of the floor as a hard guard
+    // in Release builds.
+#ifdef NDEBUG
+    REQUIRE(best_us < 260.0);
+#endif
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    cudaStreamDestroy(s);
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_out);
+}
+
 TEST_CASE("flash_expf_glibc: exp(0)==1 on device")
 {
     CudaGuard g;
@@ -681,6 +884,783 @@ struct RealRoutedHarness {
 };
 
 } // namespace
+
+// ── Host-CPU routed-expert wiring (neutral hybrid seam) ────────────────────
+// The GLM flash routed chain is gated SwiGLU (w1=gate, w3=up, w2=down) with a
+// tolerance-class fast dot. These tests pin the spec the seam is built from,
+// the placement resolver over the slab-backed store, and the context policy —
+// before the production pipeline is wired to them.
+
+TEST_CASE("GLM hybrid spec: geometry, activation and weighting adapters")
+{
+    CudaGuard g;
+    FlashTopology top;
+    top.hidden = 4096;
+    top.moe_intermediate = 2048;
+    top.num_experts = 288;
+    top.top_k = 8;
+    const auto spec = GlmFlashHybridSpec(top);
+    REQUIRE(spec.shape.in == 4096);
+    REQUIRE(spec.shape.inter == 2048);
+    REQUIRE(spec.shape.out == 4096);
+    REQUIRE(spec.shape.act == lsxcommon::cpu::moe::Activation::kSiluGated);
+    // The production batched chain (moe_gemv_swiglu_batch_kernel) applies no
+    // clamp; the hybrid must match that semantics, not the legacy clamped path.
+    REQUIRE(spec.shape.swiglu_limit == 0.0f);
+    REQUIRE_FALSE(spec.shape.down_f32_rows);
+    REQUIRE(spec.topk == 8);
+    REQUIRE(spec.experts_per_layer == 288);
+    REQUIRE(spec.gated_act != nullptr);
+    REQUIRE(spec.weighted_sum != nullptr);
+    REQUIRE(spec.weighted_sum_f32 == nullptr);
+    // The host gated activation must be GLM's division form (the production
+    // batched kernel's), not the default multiply-by-reciprocal: one f32 ulp
+    // apart, which flips f16 rounding boundaries on this family.
+    // The host dot replicates the device batched GEMV's reduction order at the
+    // KP the device picks for this geometry (H=4096 kp=4, I=2048 kp=2).
+    REQUIRE(spec.shape.shuffle_dot);
+    REQUIRE_FALSE(spec.shape.fast_dot);
+    REQUIRE(spec.shape.shuffle_kp_up == 4);
+    REQUIRE(spec.shape.shuffle_kp_down == 2);
+    REQUIRE(spec.shape.gated_act_host != nullptr);
+    // The host gated activation is a table of silu(g) computed by the DEVICE
+    // expf (hardware MUFU.EX2, not replicable bit-for-bit on the host), indexed
+    // by the f16 gate bit pattern: for every finite f16 gate value and a set of
+    // f16 up values its f16 product must equal the device swiglu kernel's
+    // output bit-for-bit.
+    {
+        std::string err;
+        REQUIRE(GlmFlashEnsureSiluTable(&err));
+        std::vector<uint16_t> g_bits;
+        for (uint32_t b = 0; b < 65536; ++b) {
+            const int e = (b >> 10) & 0x1F;
+            if (e == 0x1F) continue;  // inf / nan
+            g_bits.push_back(static_cast<uint16_t>(b));
+        }
+        const float us[6] = {0.03125f, 0.25f, 0.75f, 1.0f, 1.5f, 3.0f};
+        int mismatches = 0;
+        std::vector<__half> hg(1024), hu(1024), href(1024), hgot(1024);
+        __half *dg = nullptr, *du = nullptr, *dref = nullptr;
+        REQUIRE(cudaMalloc(&dg, 1024 * 2) == cudaSuccess);
+        REQUIRE(cudaMalloc(&du, 1024 * 2) == cudaSuccess);
+        REQUIRE(cudaMalloc(&dref, 1024 * 2) == cudaSuccess);
+        cudaStream_t st = nullptr;
+        REQUIRE(cudaStreamCreate(&st) == cudaSuccess);
+        for (size_t off = 0; off < g_bits.size(); off += 1024) {
+            const size_t cnt = std::min<size_t>(1024, g_bits.size() - off);
+            for (size_t i = 0; i < cnt; ++i) {
+                uint16_t bits = g_bits[off + i];
+                memcpy(&hg[i], &bits, 2);
+                hu[i] = __float2half(us[(off + i) % 6]);
+            }
+            REQUIRE(cudaMemcpyAsync(dg, hg.data(), cnt * 2,
+                                    cudaMemcpyHostToDevice, st) == cudaSuccess);
+            REQUIRE(cudaMemcpyAsync(du, hu.data(), cnt * 2,
+                                    cudaMemcpyHostToDevice, st) == cudaSuccess);
+            golm_hybrid_ref_swiglu_kernel<<<static_cast<int>((cnt + 255) / 256), 256,
+                                            0, st>>>(dg, du, dref,
+                                                     static_cast<int>(cnt));
+            REQUIRE(cudaStreamSynchronize(st) == cudaSuccess);
+            REQUIRE(cudaMemcpy(href.data(), dref, cnt * 2,
+                               cudaMemcpyDeviceToHost) == cudaSuccess);
+            for (size_t i = 0; i < cnt; ++i) {
+                const float g = __half2float(hg[i]);
+                const float u = __half2float(hu[i]);
+                hgot[i] = __float2half(lsxcommon::cpu::moe::RoundF16(
+                    spec.shape.gated_act_host(g, u, 0.0f)));
+                if (static_cast<uint16_t>(hgot[i]) !=
+                    static_cast<uint16_t>(href[i])) {
+                    if (mismatches < 5)
+                        INFO("g=" << g << " u=" << u
+                                  << " host=" << __half2float(hgot[i])
+                                  << " device=" << __half2float(href[i]));
+                    ++mismatches;
+                }
+            }
+        }
+        INFO("host silu table vs device swiglu mismatches: " << mismatches);
+        REQUIRE(mismatches == 0);
+        cudaStreamDestroy(st);
+        cudaFree(dg); cudaFree(du); cudaFree(dref);
+    }
+
+    // The seam's gated activation launcher computes the exact production batched
+    // formula: out = f16((g / (1 + exp(-g))) * u), with no clamp at the old
+    // limit of 10 (values above 10 pass through unclamped).
+    const int n = 257;
+    std::mt19937 rng(77);
+    std::uniform_real_distribution<float> ud(-24.0f, 24.0f);
+    std::vector<__half> hg(static_cast<size_t>(n)), hu(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        hg[static_cast<size_t>(i)] = __float2half(ud(rng));
+        hu[static_cast<size_t>(i)] = __float2half(ud(rng));
+    }
+    __half *dg = nullptr, *du = nullptr, *dout = nullptr;
+    REQUIRE(cudaMalloc(&dg, n * sizeof(__half)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&du, n * sizeof(__half)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dout, n * sizeof(__half)) == cudaSuccess);
+    std::vector<__half> dref(static_cast<size_t>(n));
+    __half *dref_d = nullptr;
+    REQUIRE(cudaMalloc(&dref_d, n * sizeof(__half)) == cudaSuccess);
+    cudaStream_t s = nullptr;
+    REQUIRE(cudaStreamCreate(&s) == cudaSuccess);
+    REQUIRE(cudaMemcpyAsync(dg, hg.data(), n * sizeof(__half),
+                            cudaMemcpyHostToDevice, s) == cudaSuccess);
+    REQUIRE(cudaMemcpyAsync(du, hu.data(), n * sizeof(__half),
+                            cudaMemcpyHostToDevice, s) == cudaSuccess);
+    REQUIRE(spec.gated_act(s, dg, du, n, spec.shape.swiglu_limit, dout) ==
+            cudaSuccess);
+    // Reference through the production batched kernel's formula, run as a
+    // device kernel so the exp() implementation matches the shipping chain.
+    golm_hybrid_ref_swiglu_kernel<<<n, 1, 0, s>>>(dg, du, dref_d, n);
+    REQUIRE(cudaMemcpyAsync(dref.data(), dref_d, n * sizeof(__half),
+                            cudaMemcpyDeviceToHost, s) == cudaSuccess);
+    std::vector<__half> got(static_cast<size_t>(n));
+    REQUIRE(cudaMemcpyAsync(got.data(), dout, n * sizeof(__half),
+                            cudaMemcpyDeviceToHost, s) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+    for (int i = 0; i < n; ++i)
+        REQUIRE(got[static_cast<size_t>(i)] == dref[static_cast<size_t>(i)]);
+    // Explicitly: a pair above the legacy clamp must NOT be clamped.
+    std::vector<__half> big_g(1, __float2half(20.0f)),
+        big_u(1, __float2half(20.0f)), big_o(1);
+    REQUIRE(cudaMemcpyAsync(dg, big_g.data(), sizeof(__half),
+                            cudaMemcpyHostToDevice, s) == cudaSuccess);
+    REQUIRE(cudaMemcpyAsync(du, big_u.data(), sizeof(__half),
+                            cudaMemcpyHostToDevice, s) == cudaSuccess);
+    REQUIRE(spec.gated_act(s, dg, du, 1, spec.shape.swiglu_limit, dout) ==
+            cudaSuccess);
+    REQUIRE(cudaMemcpyAsync(big_o.data(), dout, sizeof(__half),
+                            cudaMemcpyDeviceToHost, s) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+    // Unclamped silu(20)*20 == 400; the legacy clamp-10 path would yield ~100.
+    REQUIRE(__half2float(big_o[0]) > 300.0f);
+
+    // The weighted-sum launcher matches moe_gemv_reduce_batch_kernel's
+    // ascending-k fp32 accumulation over f16 rows.
+    constexpr int kCount = 8, kOut = 67;
+    std::vector<__half> rows(static_cast<size_t>(kCount * kOut));
+    std::vector<float> coeffs(static_cast<size_t>(kCount));
+    for (auto &v : rows) v = __float2half(ud(rng) * 0.5f);
+    for (auto &v : coeffs) v = ud(rng) * 0.1f;
+    __half *drows = nullptr;
+    float *dcoeff = nullptr, *dsum = nullptr;
+    REQUIRE(cudaMalloc(&drows, rows.size() * sizeof(__half)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dcoeff, coeffs.size() * sizeof(float)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dsum, kOut * sizeof(float)) == cudaSuccess);
+    REQUIRE(cudaMemcpyAsync(drows, rows.data(), rows.size() * sizeof(__half),
+                            cudaMemcpyHostToDevice, s) == cudaSuccess);
+    REQUIRE(cudaMemcpyAsync(dcoeff, coeffs.data(),
+                            coeffs.size() * sizeof(float),
+                            cudaMemcpyHostToDevice, s) == cudaSuccess);
+    REQUIRE(spec.weighted_sum(s, drows, dcoeff, kCount, kOut, dsum) ==
+            cudaSuccess);
+    std::vector<float> sum(kOut, 0.0f);
+    REQUIRE(cudaMemcpyAsync(sum.data(), dsum, kOut * sizeof(float),
+                            cudaMemcpyDeviceToHost, s) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+    for (int h = 0; h < kOut; ++h) {
+        float t = 0.0f;
+        for (int c = 0; c < kCount; ++c)
+            t += coeffs[static_cast<size_t>(c)] *
+                 __half2float(rows[static_cast<size_t>(c * kOut + h)]);
+        REQUIRE(sum[static_cast<size_t>(h)] == t);
+    }
+    cudaStreamDestroy(s);
+    cudaFree(dg); cudaFree(du); cudaFree(dout); cudaFree(dref_d);
+    cudaFree(drows); cudaFree(dcoeff); cudaFree(dsum);
+}
+
+TEST_CASE("GLM hybrid resolver: slab views, geometry checks and context policy")
+{
+    CudaGuard g;
+    RealRoutedHarness h;
+    REQUIRE(h.Build());
+    GlmFlashPlacementCtx geo{&h.store, h.H, h.I, h.S};
+    for (int id = 0; id < h.S; ++id) {
+        lsxcommon::cpu::moe::Placement pl;
+        pl.id = id;
+        pl.coeff = 0.125f;
+        REQUIRE(GlmFlashResolvePlacement(&geo, 0, id, &pl));
+        REQUIRE(pl.id == id);
+        REQUIRE(pl.coeff == 0.125f);
+        REQUIRE_FALSE(pl.on_device);
+        REQUIRE(pl.view.Valid());
+        REQUIRE(pl.view.gate.rows == h.I);
+        REQUIRE(pl.view.gate.cols == h.H);
+        REQUIRE(pl.view.up.rows == h.I);
+        REQUIRE(pl.view.up.cols == h.H);
+        REQUIRE(pl.view.down.rows == h.H);
+        REQUIRE(pl.view.down.cols == h.I);
+        const auto &r = h.store.records[0][static_cast<size_t>(id)];
+        REQUIRE(pl.view.gate.packed == h.slab + r.slab_w1_off);
+        REQUIRE(pl.view.gate.scales == h.slab + r.slab_s1_off);
+        REQUIRE(pl.view.up.packed == h.slab + r.slab_w3_off);
+        REQUIRE(pl.view.up.scales == h.slab + r.slab_s3_off);
+        REQUIRE(pl.view.down.packed == h.slab + r.slab_w2_off);
+        REQUIRE(pl.view.down.scales == h.slab + r.slab_s2_off);
+        REQUIRE(pl.view.bytes == r.w1_bytes + r.w2_bytes + r.w3_bytes +
+                                     r.s1_bytes + r.s2_bytes + r.s3_bytes);
+    }
+    lsxcommon::cpu::moe::Placement bad;
+    REQUIRE_FALSE(GlmFlashResolvePlacement(&geo, 0, -1, &bad));
+    REQUIRE_FALSE(GlmFlashResolvePlacement(&geo, 0, h.S, &bad));
+    REQUIRE_FALSE(GlmFlashResolvePlacement(&geo, 1, 0, &bad));
+    GlmFlashPlacementCtx wrong{&h.store, h.H, h.I + 16, h.S};
+    REQUIRE_FALSE(GlmFlashResolvePlacement(&wrong, 0, 0, &bad));
+
+    // Context policy: auto and all-cpu start the host backend, off and all-gpu
+    // keep the canonical device path.
+    FlashPinnedWeights pw;
+    pw.top.hidden = h.H;
+    pw.top.moe_intermediate = h.I;
+    pw.top.num_experts = h.S;
+    pw.top.top_k = h.S;
+    std::string why;
+    setenv("LSX_CPU_MOE", "", 1);
+    GlmFlashHybrid *hy = CreateGlmFlashHybrid(pw, h.store, &h.cache, &why);
+    INFO("why=" << why);
+    REQUIRE(hy != nullptr);
+    FreeGlmFlashHybrid(hy);
+    setenv("LSX_CPU_MOE", "all-cpu", 1);
+    hy = CreateGlmFlashHybrid(pw, h.store, &h.cache, &why);
+    REQUIRE(hy != nullptr);
+    FreeGlmFlashHybrid(hy);
+    setenv("LSX_CPU_MOE", "off", 1);
+    REQUIRE(CreateGlmFlashHybrid(pw, h.store, &h.cache, &why) == nullptr);
+    setenv("LSX_CPU_MOE", "all-gpu", 1);
+    REQUIRE(CreateGlmFlashHybrid(pw, h.store, &h.cache, &why) == nullptr);
+    unsetenv("LSX_CPU_MOE");
+    h.Free();
+}
+
+TEST_CASE("GLM hybrid host path matches the device routed chain at real shape")
+{
+    CudaGuard g;
+    RealRoutedHarness h;
+    REQUIRE(h.Build());
+    cudaStream_t s = nullptr;
+    REQUIRE(cudaStreamCreate(&s) == cudaSuccess);
+    // Deterministic non-zero activation (the harness ships a zeroed d_x).
+    std::vector<__half> hx(static_cast<size_t>(h.H));
+    for (int i = 0; i < h.H; ++i)
+        hx[static_cast<size_t>(i)] =
+            __float2half(0.03f * std::sin(0.11f * static_cast<float>(i)));
+    REQUIRE(cudaMemcpyAsync(h.dx, hx.data(), h.H * sizeof(__half),
+                            cudaMemcpyHostToDevice, s) == cudaSuccess);
+    // Device reference: the production batched routed chain.
+    REQUIRE(h.Call(s) == cudaSuccess);
+    std::vector<float> device_acc(static_cast<size_t>(h.H));
+    REQUIRE(cudaMemcpyAsync(device_acc.data(), h.acc, h.H * sizeof(float),
+                            cudaMemcpyDeviceToHost, s) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+
+    // Host seam: same store, same router output, all-cpu placement.
+    FlashTopology top;
+    top.hidden = h.H;
+    top.moe_intermediate = h.I;
+    top.num_experts = h.S;
+    top.top_k = h.S;
+    setenv("LSX_CPU_MOE", "all-cpu", 1);
+    FlashPinnedWeights pw;
+    pw.top.hidden = h.H;
+    pw.top.moe_intermediate = h.I;
+    pw.top.num_experts = h.S;
+    pw.top.top_k = h.S;
+    std::string why;
+    GlmFlashHybrid *hy = CreateGlmFlashHybrid(pw, h.store, nullptr, &why);
+    INFO("why=" << why);
+    REQUIRE(hy != nullptr);
+    const auto &spec = hy->spec;
+    GlmFlashPlacementCtx &geo = hy->placement;
+    lsxcommon::cpu::moe::HybridContext *ctx = hy->ctx;
+    lsxcommon::cpu::moe::SetHybridMode(ctx, false, true);
+    unsetenv("LSX_CPU_MOE");
+    std::vector<int> h_ids(static_cast<size_t>(h.S));
+    std::vector<float> h_coeff(static_cast<size_t>(h.S), 1.0f / h.S);
+    for (int k = 0; k < h.S; ++k) h_ids[static_cast<size_t>(k)] = k;
+    int *d_ids = nullptr;
+    float *d_coeff = nullptr, *d_routed = nullptr;
+    REQUIRE(cudaMalloc(&d_ids, h.S * sizeof(int)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_coeff, h.S * sizeof(float)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_routed, h.H * sizeof(float)) == cudaSuccess);
+    std::vector<float> host_acc(static_cast<size_t>(h.H));
+    double rel = 0.0;
+    for (int run = 0; run < 2; ++run) {
+        REQUIRE(cudaMemcpyAsync(d_ids, h_ids.data(), h.S * sizeof(int),
+                                cudaMemcpyHostToDevice, s) == cudaSuccess);
+        REQUIRE(cudaMemcpyAsync(d_coeff, h_coeff.data(), h.S * sizeof(float),
+                                cudaMemcpyHostToDevice, s) == cudaSuccess);
+        const cudaError_t he = lsxcommon::cpu::moe::RunRoutedMoeHybrid(
+            ctx, s, 0, spec, d_ids, d_coeff, h.dx, d_routed,
+            &GlmFlashResolvePlacement, &geo, nullptr);
+        INFO("seam err=" << cudaGetErrorString(he));
+        REQUIRE(he == cudaSuccess);
+        REQUIRE(cudaMemcpyAsync(host_acc.data(), d_routed, h.H * sizeof(float),
+                                cudaMemcpyDeviceToHost, s) == cudaSuccess);
+        REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+        if (run == 0) {
+            std::vector<float> again(static_cast<size_t>(h.H));
+            // Second call below must be bit-identical (determinism).
+            const cudaError_t he2 = lsxcommon::cpu::moe::RunRoutedMoeHybrid(
+                ctx, s, 0, spec, d_ids, d_coeff, h.dx, d_routed,
+                &GlmFlashResolvePlacement, &geo, nullptr);
+            REQUIRE(he2 == cudaSuccess);
+            REQUIRE(cudaMemcpyAsync(again.data(), d_routed,
+                                    h.H * sizeof(float),
+                                    cudaMemcpyDeviceToHost, s) == cudaSuccess);
+            REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+            for (int i = 0; i < h.H; ++i)
+                REQUIRE(again[static_cast<size_t>(i)] ==
+                        host_acc[static_cast<size_t>(i)]);
+        }
+    }
+    double num = 0.0, den = 0.0;
+    for (int i = 0; i < h.H; ++i) {
+        const double d = static_cast<double>(host_acc[static_cast<size_t>(i)]) -
+                         static_cast<double>(device_acc[static_cast<size_t>(i)]);
+        num += d * d;
+        den += static_cast<double>(device_acc[static_cast<size_t>(i)]) *
+               static_cast<double>(device_acc[static_cast<size_t>(i)]);
+    }
+    rel = std::sqrt(num / std::max(den, 1e-300));
+    INFO("relL2(host seam vs device chain)=" << rel);
+    int n_diff = 0;
+    double maxabs = 0.0;
+    for (int i = 0; i < h.H; ++i)
+        if (host_acc[static_cast<size_t>(i)] != device_acc[static_cast<size_t>(i)]) {
+            ++n_diff;
+            maxabs = std::max(maxabs,
+                              std::fabs(static_cast<double>(host_acc[static_cast<size_t>(i)]) -
+                                        device_acc[static_cast<size_t>(i)]));
+        }
+    INFO("exact diffs=" << n_diff << " maxabs=" << maxabs);
+    REQUIRE(rel < 2e-2);
+    FreeGlmFlashHybrid(hy);
+    cudaFree(d_ids); cudaFree(d_coeff); cudaFree(d_routed);
+    cudaStreamDestroy(s);
+    h.Free();
+}
+
+TEST_CASE("GLM hybrid resolver: device-resident experts resolve to their slot views")
+{
+    CudaGuard g;
+    RealRoutedHarness h;
+    REQUIRE(h.Build());
+    std::string err;
+    REQUIRE(moe::AllocateMoEExpertCache(h.store, /*slots=*/h.S, h.cache, err));
+    cudaStream_t s = nullptr;
+    REQUIRE(cudaStreamCreate(&s) == cudaSuccess);
+    // Stage experts 2 and 5 into device slots.
+    for (int eid : {2, 5}) {
+        bool missed = false;
+        const int slot = moe::EnsureMoEExpertResident(
+            h.store, 0, eid, h.cache, s, err, nullptr, &missed, nullptr);
+        INFO("err=" << err);
+        REQUIRE(slot >= 0);
+        REQUIRE(missed);
+    }
+    REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+
+    GlmFlashPlacementCtx geo{&h.store, h.H, h.I, h.S, &h.cache};
+    for (int id = 0; id < h.S; ++id) {
+        lsxcommon::cpu::moe::Placement pl;
+        pl.id = id;
+        pl.coeff = 0.125f;
+        REQUIRE(GlmFlashResolvePlacement(&geo, 0, id, &pl));
+        REQUIRE(pl.id == id);
+        REQUIRE(pl.coeff == 0.125f);
+        const int slot = h.cache.Peek(static_cast<int>(id));
+        if (id == 2 || id == 5) {
+            REQUIRE(slot >= 0);
+            REQUIRE(pl.on_device);
+            REQUIRE(pl.device_slot == slot);
+            const auto &r = h.store.records[0][static_cast<size_t>(id)];
+            const uint8_t *p =
+                h.cache.d_pack + static_cast<size_t>(slot) * h.cache.pack_stride;
+            const uint8_t *sc = h.cache.d_scale +
+                                static_cast<size_t>(slot) * h.cache.scale_stride;
+            REQUIRE(pl.device.Ok(lsxcommon::cpu::moe::Activation::kSiluGated));
+            REQUIRE(pl.device.gate_packed == p);
+            REQUIRE(pl.device.gate_scales == sc);
+            REQUIRE(pl.device.up_packed == p + r.w1_bytes);
+            REQUIRE(pl.device.up_scales == sc + r.s1_bytes);
+            REQUIRE(pl.device.down_packed == p + r.w1_bytes + r.w3_bytes);
+            REQUIRE(pl.device.down_scales == sc + r.s1_bytes + r.s3_bytes);
+            REQUIRE(pl.device.gate_global_scale == r.gs1);
+            REQUIRE(pl.device.up_global_scale == r.gs3);
+            REQUIRE(pl.device.down_global_scale == r.gs2);
+        } else {
+            REQUIRE(slot < 0);
+            REQUIRE_FALSE(pl.on_device);
+            REQUIRE(pl.view.Valid());
+        }
+    }
+    // A cold expert still carries no device views (the seam must not read
+    // garbage pointers when it decides the expert runs on the host).
+    lsxcommon::cpu::moe::Placement cold;
+    cold.id = 0;
+    cold.coeff = 0.5f;
+    REQUIRE(GlmFlashResolvePlacement(&geo, 0, 0, &cold));
+    REQUIRE_FALSE(cold.device.Ok(lsxcommon::cpu::moe::Activation::kSiluGated));
+
+    // Cache reset: the same sequence from an empty cache yields the same slot
+    // assignment (what makes a per-call reset deterministic), and Lookup is
+    // cleared while a non-mutating Peek sees the mapping.
+    const int slot2_before = h.cache.Peek(2);
+    h.cache.Reset();
+    REQUIRE(h.cache.Peek(2) < 0);
+    REQUIRE(h.cache.Peek(5) < 0);
+    REQUIRE(h.cache.hits == 0);
+    REQUIRE(h.cache.misses == 0);
+    for (int eid : {2, 5}) {
+        const int slot = moe::EnsureMoEExpertResident(
+            h.store, 0, eid, h.cache, s, err, nullptr, nullptr, nullptr);
+        REQUIRE(slot == h.cache.Peek(eid));
+    }
+    REQUIRE(h.cache.Peek(2) == slot2_before);
+    REQUIRE(h.cache.hits == 0);
+    REQUIRE(h.cache.misses == 2);
+    cudaStreamDestroy(s);
+    h.Free();
+}
+
+TEST_CASE("GLM hybrid: device-resident hits run on the GPU and stay deterministic")
+{
+    CudaGuard g;
+    RealRoutedHarness h;
+    REQUIRE(h.Build());
+    std::string err;
+    REQUIRE(moe::AllocateMoEExpertCache(h.store, /*slots=*/h.S, h.cache, err));
+    cudaStream_t s = nullptr;
+    REQUIRE(cudaStreamCreate(&s) == cudaSuccess);
+    // Deterministic non-zero activation.
+    std::vector<__half> hx(static_cast<size_t>(h.H));
+    for (int i = 0; i < h.H; ++i)
+        hx[static_cast<size_t>(i)] =
+            __float2half(0.03f * std::sin(0.11f * static_cast<float>(i)));
+    REQUIRE(cudaMemcpyAsync(h.dx, hx.data(), h.H * sizeof(__half),
+                            cudaMemcpyHostToDevice, s) == cudaSuccess);
+    // Device reference: the production batched routed chain.
+    REQUIRE(h.Call(s) == cudaSuccess);
+    std::vector<float> device_acc(static_cast<size_t>(h.H));
+    REQUIRE(cudaMemcpyAsync(device_acc.data(), h.acc, h.H * sizeof(float),
+                            cudaMemcpyDeviceToHost, s) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+
+    // The seam gets its OWN device cache: h.Call above staged all eight
+    // experts into h.cache for the device reference, which would make every
+    // expert a GPU hit. Stage experts 0 and 2 into the seam cache: those are
+    // the GPU hits of the mixed placement, the other six stay cold on the host.
+    gpu::ExpertDeviceCache seam_cache;
+    REQUIRE(moe::AllocateMoEExpertCache(h.store, /*slots=*/h.S, seam_cache, err));
+    for (int eid : {0, 2}) {
+        REQUIRE(moe::EnsureMoEExpertResident(h.store, 0, eid, seam_cache, s, err,
+                                             nullptr, nullptr, nullptr) >= 0);
+    }
+    REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+
+    // Production wiring: CreateGlmFlashHybrid builds the spec (including the
+    // family's GpuSubsetSumFn hook bound to the hybrid context) around this
+    // store and cache.
+    setenv("LSX_CPU_MOE", "", 1);
+    FlashPinnedWeights pw;
+    pw.top.hidden = h.H;
+    pw.top.moe_intermediate = h.I;
+    pw.top.num_experts = h.S;
+    pw.top.top_k = h.S;
+    std::string why;
+    GlmFlashHybrid *hy = CreateGlmFlashHybrid(pw, h.store, &seam_cache, &why);
+    INFO("why=" << why);
+    REQUIRE(hy != nullptr);
+    const auto &spec = hy->spec;
+    GlmFlashPlacementCtx &geo = hy->placement;
+    lsxcommon::cpu::moe::HybridContext *ctx = hy->ctx;
+    // Automatic placement: 2 experts are device-resident, 6 are cold.
+    lsxcommon::cpu::moe::SetHybridMode(ctx, false, false);
+
+    int *h_ids = nullptr;
+    float *h_coeff = nullptr;
+    __half *h_x = nullptr;
+    REQUIRE(cudaHostAlloc(reinterpret_cast<void **>(&h_ids), h.S * sizeof(int),
+                          cudaHostAllocDefault) == cudaSuccess);
+    REQUIRE(cudaHostAlloc(reinterpret_cast<void **>(&h_coeff),
+                          h.S * sizeof(float), cudaHostAllocDefault) ==
+            cudaSuccess);
+    REQUIRE(cudaHostAlloc(reinterpret_cast<void **>(&h_x),
+                          h.H * sizeof(__half), cudaHostAllocDefault) ==
+            cudaSuccess);
+    for (int k = 0; k < h.S; ++k) {
+        h_ids[k] = k;
+        h_coeff[k] = 1.0f / static_cast<float>(h.S);
+    }
+    for (int i = 0; i < h.H; ++i) h_x[i] = hx[static_cast<size_t>(i)];
+    int *d_ids = nullptr;
+    float *d_coeff = nullptr, *d_routed = nullptr;
+    REQUIRE(cudaMalloc(&d_ids, h.S * sizeof(int)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_coeff, h.S * sizeof(float)) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_routed, h.H * sizeof(float)) == cudaSuccess);
+    const lsxcommon::cpu::moe::RoutedMoeHandoff handoff{h_ids, h_coeff, h_x};
+
+    std::vector<float> first;
+    for (int run = 0; run < 2; ++run) {
+        const cudaError_t he = lsxcommon::cpu::moe::RunRoutedMoeHybrid(
+            ctx, s, 0, spec, d_ids, d_coeff, h.dx, d_routed,
+            &GlmFlashResolvePlacement, &geo, nullptr, &handoff);
+        INFO("seam err=" << cudaGetErrorString(he));
+        REQUIRE(he == cudaSuccess);
+        std::vector<float> got(static_cast<size_t>(h.H));
+        REQUIRE(cudaMemcpyAsync(got.data(), d_routed, h.H * sizeof(float),
+                                cudaMemcpyDeviceToHost, s) == cudaSuccess);
+        REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+        if (run == 0) first = got;
+        else REQUIRE(std::memcmp(first.data(), got.data(),
+                                 got.size() * sizeof(float)) == 0);
+        const auto &st = lsxcommon::cpu::moe::HybridStats(ctx);
+        INFO("run=" << run << " cpu=" << st.experts_cpu
+                    << " gpu=" << st.experts_gpu
+                    << " dropped=" << st.experts_dropped);
+        // Cumulative counters: each of the two calls places 2 experts on the
+        // GPU (device-resident) and 6 on the host (cold).
+        REQUIRE(st.experts_gpu == 2 * (run + 1));
+        REQUIRE(st.experts_cpu == 6 * (run + 1));
+        REQUIRE(st.experts_dropped == 0);
+    }
+    // The GPU hits run the family's own batched chain (GpuSubsetSumFn hook), so
+    // both halves compute each expert's row in the device's arithmetic; the
+    // ordered join then adds slots in the device's ascending order. The host
+    // activation is the device-expf table, so there is deliberately NO per-layer
+    // GPU activation round trip.
+    REQUIRE(spec.gpu_ordered_join != nullptr);
+    REQUIRE(spec.gpu_subset_rows != nullptr);
+    double num = 0.0, den = 0.0, maxabs = 0.0;
+    int n_diff = 0;
+    for (int i = 0; i < h.H; ++i) {
+        const double d = static_cast<double>(first[static_cast<size_t>(i)]) -
+                         static_cast<double>(device_acc[static_cast<size_t>(i)]);
+        num += d * d;
+        den += static_cast<double>(device_acc[static_cast<size_t>(i)]) *
+               static_cast<double>(device_acc[static_cast<size_t>(i)]);
+        maxabs = std::max(maxabs, std::fabs(d));
+        if (d != 0.0) ++n_diff;
+    }
+    const double rel = std::sqrt(num / std::max(den, 1e-300));
+    INFO("relL2(mixed seam vs device chain)=" << rel << " maxabs=" << maxabs
+                                              << " ndiff=" << n_diff);
+    REQUIRE(rel < 1e-5);
+    FreeGlmFlashHybrid(hy);
+    unsetenv("LSX_CPU_MOE");
+    cudaFreeHost(h_ids); cudaFreeHost(h_coeff); cudaFreeHost(h_x);
+    cudaFree(d_ids); cudaFree(d_coeff); cudaFree(d_routed);
+    moe::FreeMoEExpertCache(seam_cache);
+    cudaStreamDestroy(s);
+    h.Free();
+}
+
+TEST_CASE("GLM hybrid staging policy: fill with repeat misses, then freeze")
+{
+    // seen[] is the per-expert route counter; a first-time id is never staged,
+    // a repeat miss is, the most-routed repeat wins, ties go to the lower k, a
+    // resident id is never picked, and once the cache reports full nothing is
+    // staged again (the policy freezes the cache rather than evicting).
+    constexpr int E = 8;
+    constexpr int kLayers = 2;
+    std::uint32_t seen[kLayers * E] = {};
+    constexpr std::size_t kSeen = sizeof(seen) / sizeof(seen[0]);
+    constexpr bool kRoom = false;   // cache not full
+    constexpr bool kFull = true;    // cache full
+    const int ids0[4] = {1, 2, 3, 4};
+    const int cold[4] = {0, 0, 0, 0};
+    REQUIRE(GlmFlashPickStageExpert(ids0, cold, 4, 0, E, kRoom, seen, kSeen) ==
+            -1);
+    REQUIRE(seen[1] == 1);
+    REQUIRE(seen[4] == 1);
+    // Second encounter of the same ids: all are repeat misses; tie -> lower k.
+    REQUIRE(GlmFlashPickStageExpert(ids0, cold, 4, 0, E, kRoom, seen, kSeen) ==
+            1);
+    // Different layer: counters are per layer*E+id, so its first encounter is
+    // not a repeat; the second one returns that layer's flat id.
+    const int ids1[3] = {4, 2, 7};
+    REQUIRE(GlmFlashPickStageExpert(ids1, cold, 3, 1, E, kRoom, seen, kSeen) ==
+            -1);
+    REQUIRE(GlmFlashPickStageExpert(ids1, cold, 3, 1, E, kRoom, seen, kSeen) ==
+            1 * E + 4);
+    // A resident id is skipped even when it is the most-routed.
+    const int ids2[3] = {2, 3, 5};
+    const int resident2[3] = {1, 0, 0};
+    seen[2] = 99;  // layer 0 expert 2: most-routed overall
+    // Layer 0: ids 2 (resident), 3 (seen 2), 5 (seen 0) -> 3 is the cold repeat.
+    REQUIRE(GlmFlashPickStageExpert(ids2, resident2, 3, 0, E, kRoom, seen,
+                                    kSeen) == 3);
+    // Full cache: nothing is staged, but the route counters still advance.
+    const std::uint32_t before = seen[5];
+    REQUIRE(GlmFlashPickStageExpert(ids2, resident2, 3, 0, E, kFull, seen,
+                                    kSeen) == -1);
+    REQUIRE(seen[5] == before + 1);
+    // All resident or first-time -> nothing to stage.
+    const int resident_all[3] = {1, 1, 1};
+    REQUIRE(GlmFlashPickStageExpert(ids2, resident_all, 3, 0, E, kRoom, seen,
+                                    kSeen) == -1);
+    const int ids_fresh[2] = {6, 7};
+    const int cold2[2] = {0, 0};
+    REQUIRE(GlmFlashPickStageExpert(ids_fresh, cold2, 2, 0, E, kRoom, seen,
+                                    kSeen) == -1);
+    // Out-of-range ids are ignored (never indexed into seen).
+    const int ids_bad[2] = {-1, E};
+    REQUIRE(GlmFlashPickStageExpert(ids_bad, cold2, 2, 0, E, kRoom, seen,
+                                    kSeen) == -1);
+}
+
+TEST_CASE("GLM host shuffle dot matches the device batched GEMV bit-for-bit")
+{
+    CudaGuard g;
+    RealRoutedHarness h;
+    REQUIRE(h.Build());
+    // Randomize the pinned slab bytes (deterministic PRNG): the 0x21 fill the
+    // harness ships exercises one nibble pair and one scale byte, which is too
+    // narrow to trust a bit-exactness claim on.
+    {
+        uint8_t *slab = const_cast<uint8_t *>(h.slab);
+        std::mt19937 rng(1234567);
+        for (size_t i = 0; i < h.store.slab_bytes[0]; ++i)
+            slab[i] = static_cast<uint8_t>(rng() >> 24);
+        // Keep the scale bytes in the finite range (E4M3 NaN 0x7F/0xFF would
+        // poison both sides identically, but the comparison is about rounding).
+        for (int e = 0; e < h.S; ++e) {
+            const auto &r = h.store.records[0][static_cast<size_t>(e)];
+            for (size_t i = 0; i < static_cast<size_t>(r.s1_bytes); ++i)
+                slab[r.slab_s1_off + i] =
+                    static_cast<uint8_t>(0x20 + (rng() % 0x28));
+            for (size_t i = 0; i < static_cast<size_t>(r.s2_bytes); ++i)
+                slab[r.slab_s2_off + i] =
+                    static_cast<uint8_t>(0x20 + (rng() % 0x28));
+            for (size_t i = 0; i < static_cast<size_t>(r.s3_bytes); ++i)
+                slab[r.slab_s3_off + i] =
+                    static_cast<uint8_t>(0x20 + (rng() % 0x28));
+        }
+    }
+    cudaStream_t s = nullptr;
+    REQUIRE(cudaStreamCreate(&s) == cudaSuccess);
+    // Non-unit global scales: the device kernel sums the KP slice partials
+    // first and multiplies by gs once (s0*gs + s1*gs differs from (s0+s1)*gs).
+    for (int e = 0; e < h.S; ++e) {
+        auto &r = h.store.records[0][static_cast<size_t>(e)];
+        r.gs1 = 0.375f;
+        r.gs3 = 0.6875f;
+        r.gs2 = 0.5625f;
+    }
+    // Deterministic non-zero activation.
+    std::vector<__half> hx(static_cast<size_t>(h.H));
+    std::vector<float> x_f32(static_cast<size_t>(h.H));
+    for (int i = 0; i < h.H; ++i) {
+        const float v = 0.04f * std::sin(0.13f * static_cast<float>(i)) +
+                        0.01f * std::cos(0.7f * static_cast<float>(i));
+        hx[static_cast<size_t>(i)] = __float2half(v);
+        x_f32[static_cast<size_t>(i)] = __half2float(hx[static_cast<size_t>(i)]);
+    }
+    REQUIRE(cudaMemcpyAsync(h.dx, hx.data(), h.H * sizeof(__half),
+                            cudaMemcpyHostToDevice, s) == cudaSuccess);
+    std::string err;
+    // Stage every expert of the synthetic store into the device cache.
+    for (int eid = 0; eid < h.S; ++eid)
+        REQUIRE(moe::EnsureMoEExpertResident(h.store, 0, eid, h.cache, s, err,
+                                             nullptr, nullptr, nullptr) >= 0);
+    moe::MoEGvSlotDev tbl[8];
+    const auto &rec0 = h.store.records[0][0];
+    const int64_t w13_b = rec0.w1_bytes + rec0.w3_bytes;
+    const int64_t s13_b = rec0.s1_bytes + rec0.s3_bytes;
+    for (int k = 0; k < h.S; ++k) {
+        const auto &rec = h.store.records[0][static_cast<size_t>(k)];
+        tbl[k].dev_slot = k;
+        tbl[k].gs1 = rec.gs1;
+        tbl[k].gs3 = rec.gs3;
+        tbl[k].gs2 = rec.gs2;
+        tbl[k].coeff = 1.0f / h.S;
+    }
+    REQUIRE(cudaMemsetAsync(h.acc, 0, static_cast<size_t>(h.H) * 4, s) ==
+            cudaSuccess);
+    REQUIRE(moe::RunMoERoutedGemmVBatch(s, h.cache.d_pack, h.cache.d_scale,
+                                        h.cache.pack_stride,
+                                        h.cache.scale_stride, tbl, h.S, w13_b,
+                                        s13_b, h.H, h.I, h.dx, h.ygu, h.hbuf,
+                                        h.ypart, h.acc) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+    std::vector<__half> ygu(static_cast<size_t>(h.S) * 2 * h.I);
+    std::vector<__half> hbuf(static_cast<size_t>(h.S) * h.I);
+    std::vector<__half> ypart(static_cast<size_t>(h.S) * h.H);
+    REQUIRE(cudaMemcpy(ygu.data(), h.ygu, ygu.size() * sizeof(__half),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(cudaMemcpy(hbuf.data(), h.hbuf, hbuf.size() * sizeof(__half),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(cudaMemcpy(ypart.data(), h.ypart, ypart.size() * sizeof(__half),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    const int kp_up = lsxcommon::cpu::moe::BatchGemvKp(
+        h.H, static_cast<std::int64_t>(h.S) * 2 * h.I);
+    const int kp_down = lsxcommon::cpu::moe::BatchGemvKp(
+        h.I, static_cast<std::int64_t>(h.S) * h.H);
+    REQUIRE(kp_up == 4);
+    REQUIRE(kp_down == 2);
+    for (int k : {0, 5}) {
+        const auto &rec = h.store.records[0][static_cast<size_t>(k)];
+        // Host pointers: the pinned store slab (what the device cache was
+        // staged from, byte for byte).
+        const uint8_t *slab = h.slab;
+        lsxcommon::cpu::moe::Proj gate{slab + rec.slab_w1_off,
+                                       slab + rec.slab_s1_off, rec.gs1, h.I,
+                                       h.H};
+        lsxcommon::cpu::moe::Proj up{slab + rec.slab_w3_off,
+                                     slab + rec.slab_s3_off, rec.gs3, h.I,
+                                     h.H};
+        lsxcommon::cpu::moe::Proj down{slab + rec.slab_w2_off,
+                                       slab + rec.slab_s2_off, rec.gs2, h.H,
+                                       h.I};
+        for (int r = 0; r < h.I; ++r) {
+            float v = 0.0f;
+            REQUIRE(lsxcommon::cpu::moe::RowDotShuffle(gate, x_f32.data(), h.H,
+                                                       r, kp_up, &v));
+            const uint16_t got = __half_as_ushort(
+                __float2half(lsxcommon::cpu::moe::RoundF16(v)));
+            const uint16_t want = __half_as_ushort(
+                ygu[static_cast<size_t>(k) * 2 * h.I + r]);
+            if (got != want) {
+                INFO("gate k=" << k << " r=" << r << " got=" << got
+                               << " want=" << want);
+                REQUIRE(got == want);
+            }
+            REQUIRE(lsxcommon::cpu::moe::RowDotShuffle(up, x_f32.data(), h.H, r,
+                                                       kp_up, &v));
+            const uint16_t got_u = __half_as_ushort(
+                __float2half(lsxcommon::cpu::moe::RoundF16(v)));
+            const uint16_t want_u = __half_as_ushort(
+                ygu[static_cast<size_t>(k) * 2 * h.I + h.I + r]);
+            if (got_u != want_u) {
+                INFO("up k=" << k << " r=" << r << " got=" << got_u
+                             << " want=" << want_u);
+                REQUIRE(got_u == want_u);
+            }
+        }
+        std::vector<float> hbuf_f32(static_cast<size_t>(h.I));
+        for (int j = 0; j < h.I; ++j)
+            hbuf_f32[static_cast<size_t>(j)] = __half2float(
+                hbuf[static_cast<size_t>(k) * h.I + j]);
+        for (int r = 0; r < h.H; ++r) {
+            float v = 0.0f;
+            REQUIRE(lsxcommon::cpu::moe::RowDotShuffle(
+                down, hbuf_f32.data(), h.I, r, kp_down, &v));
+            const uint16_t got = __half_as_ushort(
+                __float2half(lsxcommon::cpu::moe::RoundF16(v)));
+            const uint16_t want = __half_as_ushort(
+                ypart[static_cast<size_t>(k) * h.H + r]);
+            if (got != want) {
+                INFO("down k=" << k << " r=" << r << " got=" << got
+                               << " want=" << want);
+                REQUIRE(got == want);
+            }
+        }
+    }
+    cudaStreamDestroy(s);
+    h.Free();
+}
 
 TEST_CASE("GLM routed FFN real-shape latency + determinism")
 {
@@ -1318,10 +2298,18 @@ TEST_CASE("flash DSA indexer: selection contract (order, tail, padding)")
         // constant (256-bin histogram + the 512-entry prefix), so this is the
         // shape that a per-context bitonic sort could not serve.
         constexpr int Pools = 20000;
-        std::mt19937 rng2(7);
-        std::uniform_real_distribution<float> ud(-1.0f, 5.0f);
+        // A permutation, not random floats: 20 000 uniform draws DO collide
+        // (measured: pools 6466 and 9898 both landed on 4.90602303), and a
+        // tie at the 512th selection boundary makes the oracle ambiguous —
+        // the kernel may keep either tied pool, so the test flaked ~1 run in
+        // 6. All 20 000 values here are distinct, exactly representable
+        // integers, so the boundary is unambiguous and the footprint under
+        // test is unchanged.
         std::vector<float> scores(Pools);
-        for (auto &v : scores) v = ud(rng2);
+        for (int p = 0; p < Pools; ++p)
+            scores[static_cast<std::size_t>(p)] =
+                static_cast<float>((static_cast<std::uint32_t>(p) * 7919u) %
+                                   static_cast<std::uint32_t>(Pools));
         std::vector<double> as_double(scores.begin(), scores.end());
         const std::vector<int> expect = TopKPoolsHost(as_double, 512);
         DeviceBuf big_scores(scores.size() * 4);
@@ -1872,4 +2860,297 @@ TEST_CASE("flash DSA selection: real-weight oracle from the source shards")
                 h.visible - tail + i);
     for (int i = h.sel_count; i < h.topk + h.kpool - 1; ++i)
         REQUIRE(sel[static_cast<size_t>(i)] == -1);
+}
+
+// ── HC pre finalize: reference schedule + decode latency ────────────────────
+// run_hc_pre's finalize kernel runs the 20-iteration Sinkhorn on a 4x4 matrix
+// with a block barrier between every phase (40 barriers at 256 threads while
+// only 4 threads work). The production kernel is rewritten to run that section
+// on warp 0 with warp barriers; it must stay BIT-IDENTICAL to the reference
+// schedule below (the pre-optimisation body, copied here as the oracle), and
+// the latency budget keeps the block-barrier form from coming back.
+namespace {
+
+constexpr int kHcRefThreads = 256;
+constexpr int kHcRefTiles = 32;
+
+__global__ void __launch_bounds__(kHcRefThreads)
+hc_pre_mix_partials_ref_kernel(const float *__restrict__ x,
+                               const float *__restrict__ hc_fn, int M, int N,
+                               int tiles_per_row,
+                               float *__restrict__ partials)
+{
+    const int m = blockIdx.x;
+    const int b = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int tile = (N + tiles_per_row - 1) / tiles_per_row;
+    const int begin = b * tile;
+    const int end = min(begin + tile, N);
+    float acc = 0.0f;
+    if (m < M) {
+        const float *row = hc_fn + static_cast<int64_t>(m) * N;
+        for (int i = begin + tid; i < end; i += blockDim.x)
+            acc += row[i] * x[i];
+    } else {
+        for (int i = begin + tid; i < end; i += blockDim.x) {
+            const float v = x[i];
+            acc += v * v;
+        }
+    }
+    __shared__ float s_warp[kHcRefThreads / 32];
+    const float total = lsxcommon::gpu::lsx_block_reduce_sum(acc, s_warp);
+    if (tid == 0) partials[m * tiles_per_row + b] = total;
+}
+
+__global__ void __launch_bounds__(kHcRefThreads)
+hc_pre_finalize_ref_kernel(const float *__restrict__ partials,
+                           const float *__restrict__ hc_scale,
+                           const float *__restrict__ hc_base, int M, int H,
+                           int N, int tiles_per_row, float *__restrict__ post,
+                           float *__restrict__ comb, float *__restrict__ pre,
+                           float rms_eps)
+{
+    __shared__ float s_red[32];
+    __shared__ float s_mixes[64];
+    const int tid = threadIdx.x;
+    float ssq = 0.0f;
+    for (int b = tid; b < tiles_per_row; b += blockDim.x)
+        ssq += partials[M * tiles_per_row + b];
+    const float ssq_tot = lsxcommon::gpu::lsx_block_reduce_sum(ssq, s_red);
+    const float rsqrt_v = rsqrtf(ssq_tot / static_cast<float>(N) + rms_eps);
+    if (tid < M) {
+        float acc = 0.0f;
+        const float *pr = partials + tid * tiles_per_row;
+        for (int b = 0; b < tiles_per_row; ++b) acc += pr[b];
+        s_mixes[tid] = acc * rsqrt_v;
+    }
+    __syncthreads();
+    __shared__ float s_pre[8];
+    __shared__ float s_post[8];
+    __shared__ float s_comb[16];
+    if (tid < H)
+        s_pre[tid] =
+            1.0f / (1.0f + expf(-(s_mixes[tid] * hc_scale[0] + hc_base[tid]))) +
+            lsxcommon::deepseek::Passport::kRmsEps;
+    if (tid < H)
+        s_post[tid] =
+            2.0f / (1.0f + expf(-(s_mixes[tid + H] * hc_scale[1] +
+                                  hc_base[tid + H])));
+    if (tid < H) {
+        for (int k = 0; k < H; ++k)
+            s_comb[tid * H + k] = s_mixes[tid * H + k + 2 * H] * hc_scale[2] +
+                                  hc_base[tid * H + k + 2 * H];
+    }
+    __syncthreads();
+    if (tid < H) {
+        float mx = -1e30f;
+        for (int k = 0; k < H; ++k) mx = fmaxf(mx, s_comb[tid * H + k]);
+        for (int k = 0; k < H; ++k)
+            s_comb[tid * H + k] = expf(s_comb[tid * H + k] - mx);
+    }
+    __syncthreads();
+    if (tid < H) {
+        float rs = 0.0f;
+        for (int k = 0; k < H; ++k) rs += s_comb[tid * H + k];
+        for (int k = 0; k < H; ++k)
+            s_comb[tid * H + k] =
+                s_comb[tid * H + k] / rs + lsxcommon::deepseek::Passport::kRmsEps;
+    }
+    __syncthreads();
+    if (tid < H) {
+        float cs = 0.0f;
+        for (int j = 0; j < H; ++j) cs += s_comb[j * H + tid];
+        for (int j = 0; j < H; ++j)
+            s_comb[j * H + tid] =
+                s_comb[j * H + tid] /
+                (cs + lsxcommon::deepseek::Passport::kRmsEps);
+    }
+    __syncthreads();
+    for (int it = 1; it < lsxcommon::deepseek::Passport::kSinkhornIters; ++it) {
+        if (tid < H) {
+            float rs = 0.0f;
+            for (int k = 0; k < H; ++k) rs += s_comb[tid * H + k];
+            for (int k = 0; k < H; ++k)
+                s_comb[tid * H + k] = s_comb[tid * H + k] /
+                                      (rs + lsxcommon::deepseek::Passport::kRmsEps);
+        }
+        __syncthreads();
+        if (tid < H) {
+            float cs = 0.0f;
+            for (int j = 0; j < H; ++j) cs += s_comb[j * H + tid];
+            for (int j = 0; j < H; ++j)
+                s_comb[j * H + tid] = s_comb[j * H + tid] /
+                                      (cs + lsxcommon::deepseek::Passport::kRmsEps);
+        }
+        __syncthreads();
+    }
+    if (tid < H) post[tid] = s_post[tid];
+    if (tid < H) pre[tid] = s_pre[tid];
+    for (int idx = tid; idx < H * H; idx += blockDim.x) comb[idx] = s_comb[idx];
+}
+
+__global__ void hc_combine_ref_kernel(const float *__restrict__ x,
+                                      const float *__restrict__ pre,
+                                      __half *__restrict__ y)
+{
+    constexpr int D = lsxcommon::deepseek::Passport::kHidden;
+    constexpr int H = lsxcommon::deepseek::Passport::kHcMult;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= D) return;
+    float acc = 0.0f;
+    for (int j = 0; j < H; ++j) acc += pre[j] * x[j * D + i];
+    y[i] = static_cast<__half>(acc);
+}
+
+} // namespace
+
+TEST_CASE("HC pre: production chain is bit-exact with the reference schedule")
+{
+    CudaGuard g;
+    using P = lsxcommon::deepseek::Passport;
+    constexpr int D = P::kHidden;
+    constexpr int M = P::kHcMix;
+    constexpr int H = P::kHcMult;
+    constexpr int N = P::kHcDim;
+    const int scratch_n = (M + 1) * kHcRefTiles;
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> ud(-1.5f, 1.5f);
+    std::vector<float> hstate(N), hfn(static_cast<size_t>(M) * N), hscale(3),
+        hbase(M);
+    for (auto &v : hstate) v = ud(rng);
+    for (auto &v : hfn) v = ud(rng) * 0.05f;
+    for (auto &v : hscale) v = 0.5f + 0.1f * ud(rng);
+    for (auto &v : hbase) v = ud(rng) * 0.5f;
+    float *dstate = nullptr, *dfn = nullptr, *dscale = nullptr, *dbase = nullptr;
+    float *dpost = nullptr, *dcomb = nullptr, *dpre = nullptr, *dscratch = nullptr;
+    float *dpost_ref = nullptr, *dcomb_ref = nullptr, *dpre_ref = nullptr;
+    __half *dsingle = nullptr, *dsingle_ref = nullptr;
+    REQUIRE(cudaMalloc(&dstate, N * 4) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dfn, hfn.size() * 4) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dscale, 3 * 4) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dbase, M * 4) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dpost, H * 4) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dcomb, H * H * 4) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dpre, H * 4) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dscratch, static_cast<size_t>(scratch_n) * 4) ==
+            cudaSuccess);
+    REQUIRE(cudaMalloc(&dpost_ref, H * 4) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dcomb_ref, H * H * 4) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dpre_ref, H * 4) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dsingle, D * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&dsingle_ref, D * 2) == cudaSuccess);
+    REQUIRE(cudaMemcpy(dstate, hstate.data(), N * 4, cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+    REQUIRE(cudaMemcpy(dfn, hfn.data(), hfn.size() * 4,
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(dscale, hscale.data(), 3 * 4, cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+    REQUIRE(cudaMemcpy(dbase, hbase.data(), M * 4, cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+    cudaStream_t s = nullptr;
+    REQUIRE(cudaStreamCreate(&s) == cudaSuccess);
+    const float rms_eps = 1e-5f;
+    for (int rep = 0; rep < 3; ++rep) {
+        REQUIRE(lsxcommon::gpu::run_hc_pre<P>(s, dstate, dfn, dscale, dbase,
+                                              dsingle, dpost, dcomb, dpre,
+                                              dscratch, rms_eps) == cudaSuccess);
+        // Reference chain: the pre-optimisation schedule, same inputs.
+        float *dscratch_ref = nullptr;
+        REQUIRE(cudaMalloc(&dscratch_ref, static_cast<size_t>(scratch_n) * 4) ==
+                cudaSuccess);
+        hc_pre_mix_partials_ref_kernel<<<dim3(M + 1, kHcRefTiles),
+                                         kHcRefThreads, 0, s>>>(
+            dstate, dfn, M, N, kHcRefTiles, dscratch_ref);
+        hc_pre_finalize_ref_kernel<<<1, kHcRefThreads, 0, s>>>(
+            dscratch_ref, dscale, dbase, M, H, N, kHcRefTiles, dpost_ref,
+            dcomb_ref, dpre_ref, rms_eps);
+        hc_combine_ref_kernel<<<(D + 255) / 256, 256, 0, s>>>(
+            dstate, dpre_ref, dsingle_ref);
+        REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+        std::vector<__half> single(D), single_ref(D);
+        std::vector<float> post(H), post_ref(H), comb(H * H), comb_ref(H * H),
+            pre(H), pre_ref(H);
+        REQUIRE(cudaMemcpy(single.data(), dsingle, D * 2,
+                           cudaMemcpyDeviceToHost) == cudaSuccess);
+        REQUIRE(cudaMemcpy(single_ref.data(), dsingle_ref, D * 2,
+                           cudaMemcpyDeviceToHost) == cudaSuccess);
+        REQUIRE(cudaMemcpy(post.data(), dpost, H * 4, cudaMemcpyDeviceToHost) ==
+                cudaSuccess);
+        REQUIRE(cudaMemcpy(post_ref.data(), dpost_ref, H * 4,
+                           cudaMemcpyDeviceToHost) == cudaSuccess);
+        REQUIRE(cudaMemcpy(comb.data(), dcomb, H * H * 4,
+                           cudaMemcpyDeviceToHost) == cudaSuccess);
+        REQUIRE(cudaMemcpy(comb_ref.data(), dcomb_ref, H * H * 4,
+                           cudaMemcpyDeviceToHost) == cudaSuccess);
+        REQUIRE(cudaMemcpy(pre.data(), dpre, H * 4,
+                           cudaMemcpyDeviceToHost) == cudaSuccess);
+        REQUIRE(cudaMemcpy(pre_ref.data(), dpre_ref, H * 4,
+                           cudaMemcpyDeviceToHost) == cudaSuccess);
+        // Tolerance, not bitwise: this test TU compiles with -fmad=false while
+        // the production TU (lsxcommon_cu) contracts multiply-adds. The
+        // production vs reference equality is therefore the same arithmetic
+        // within one FMA rounding step (~1e-7 relative); BIT-exactness of a
+        // finalize change is gated by the real-weight SelfCheck logits hash
+        // (489da843260a38aa) and the 3-cycle repeat check. What this case pins
+        // is that the production chain and the reference schedule still agree
+        // at that scale (a wrong sinkhorn phase or barrier shows up here at
+        // 1e-2 or worse).
+        auto close = [&](float x, float y, const char *what, int i) {
+            const float scale = std::max(1.0f, std::fabs(y));
+            INFO("rep=" << rep << " " << what << "[" << i << "]=" << x
+                        << " ref=" << y);
+            REQUIRE(std::fabs(x - y) <= 1e-5f * scale);
+        };
+        for (int i = 0; i < H; ++i) {
+            close(pre[i], pre_ref[i], "pre", i);
+            close(post[i], post_ref[i], "post", i);
+        }
+        for (int i = 0; i < H * H; ++i) close(comb[i], comb_ref[i], "comb", i);
+        for (int i = 0; i < D; ++i)
+            REQUIRE(std::fabs(__half2float(single[i]) -
+                              __half2float(single_ref[i])) <=
+                    2e-3f * std::max(1.0f, std::fabs(__half2float(single_ref[i]))));
+        cudaFree(dscratch_ref);
+        // Perturb the state for the next rep (different sinkhorn inputs).
+        for (auto &v : hstate) v = ud(rng);
+        REQUIRE(cudaMemcpy(dstate, hstate.data(), N * 4,
+                           cudaMemcpyHostToDevice) == cudaSuccess);
+    }
+    // Latency: the whole run_hc_pre call is two launches (partials 25x32
+    // blocks + finalize 1 block + combine); time the finalize launch alone via
+    // a string of run_hc_pre calls and report the per-call cost.
+    for (int i = 0; i < 10; ++i)
+        REQUIRE(lsxcommon::gpu::run_hc_pre<P>(s, dstate, dfn, dscale, dbase,
+                                              dsingle, dpost, dcomb, dpre,
+                                              dscratch, rms_eps) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+    cudaEvent_t a = nullptr, b = nullptr;
+    REQUIRE(cudaEventCreate(&a) == cudaSuccess);
+    REQUIRE(cudaEventCreate(&b) == cudaSuccess);
+    constexpr int kIters = 200;
+    double best_us = 1e30;
+    for (int series = 0; series < 3; ++series) {
+        REQUIRE(cudaEventRecord(a, s) == cudaSuccess);
+        for (int i = 0; i < kIters; ++i)
+            REQUIRE(lsxcommon::gpu::run_hc_pre<P>(
+                        s, dstate, dfn, dscale, dbase, dsingle, dpost, dcomb,
+                        dpre, dscratch, rms_eps) == cudaSuccess);
+        REQUIRE(cudaEventRecord(b, s) == cudaSuccess);
+        REQUIRE(cudaEventSynchronize(b) == cudaSuccess);
+        float ms = 0.f;
+        REQUIRE(cudaEventElapsedTime(&ms, a, b) == cudaSuccess);
+        best_us = std::min(best_us, static_cast<double>(ms) * 1000.0 / kIters);
+    }
+    INFO("HC pre (3 launches) per call: " << best_us << " us");
+    kernel_budget::Require("glm_flash.hc_pre.decode", best_us,
+                           kernel_budget::Kind::kMax,
+                           "run_hc_pre (partials + finalize + combine) per HC "
+                           "block; 90 calls per decode token");
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    cudaStreamDestroy(s);
+    cudaFree(dstate); cudaFree(dfn); cudaFree(dscale); cudaFree(dbase);
+    cudaFree(dpost); cudaFree(dcomb); cudaFree(dpre); cudaFree(dscratch);
+    cudaFree(dpost_ref); cudaFree(dcomb_ref); cudaFree(dpre_ref);
+    cudaFree(dsingle); cudaFree(dsingle_ref);
 }

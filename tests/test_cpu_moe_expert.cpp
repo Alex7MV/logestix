@@ -478,3 +478,53 @@ TEST_CASE("cpu moe: fast_dot is deterministic across pool sizes and within toler
         }
     }
 }
+
+namespace {
+// A hook that returns a recognizable constant; used to prove ExpertFfn calls
+// the family-supplied host gated activation instead of the built-in form.
+float HostGatedConst(float /*g*/, float /*u*/, float limit)
+{
+    return limit;  // caller passes 0.25f as the limit
+}
+} // namespace
+
+TEST_CASE("cpu moe: the family's host gated activation hook is honoured")
+{
+    // GLM's device kernels compute silu as g / (1 + exp(-g)) (division), while
+    // GigaChat's compute g * (1 / (1 + exp(-g))). They differ by one f32 ulp,
+    // which flips f16 rounding boundaries; the host must reproduce the family's
+    // own form. MoeShape::gated_act_host is that hook, and the built-in
+    // SwigluLimitElement stays the default when it is null.
+    Fixture f(64, 32, 64, Activation::kSiluGated, 7u);
+    float calls = 0.0f;
+    auto hook = +[](float g, float u, float limit) -> float {
+        (void) g; (void) u;
+        return limit;
+    };
+    (void) hook;
+    MoeShape hooked = f.shape;
+    hooked.swiglu_limit = 0.25f;
+    hooked.gated_act_host = &HostGatedConst;
+    ThreadPool pool(2);
+    ExpertScratch scratch;
+    REQUIRE(scratch.Resize(hooked, 1));
+    std::vector<float> y(hooked.out, 0.0f);
+    lsxcommon::cpu::moe::ExpertFfn(pool, f.view, hooked, f.x.data(), 1.0f, 0,
+                                  scratch, y.data());
+    // Every mid value is 0.25f -> every down row yields the same dot; compare
+    // against the default form on the same inputs: they must differ (the hook
+    // replaced the activation).
+    MoeShape plain = f.shape;
+    plain.swiglu_limit = 0.25f;
+    std::vector<float> yp(plain.out, 0.0f);
+    ExpertScratch sp;
+    REQUIRE(sp.Resize(plain, 1));
+    lsxcommon::cpu::moe::ExpertFfn(pool, f.view, plain, f.x.data(), 1.0f, 0, sp,
+                                  yp.data());
+    bool differs = false;
+    for (int h = 0; h < hooked.out; ++h)
+        if (y[static_cast<std::size_t>(h)] != yp[static_cast<std::size_t>(h)])
+            differs = true;
+    (void) calls;
+    REQUIRE(differs);
+}

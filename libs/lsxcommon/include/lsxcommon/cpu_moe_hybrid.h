@@ -143,6 +143,36 @@ using WeightedSumF32Fn = cudaError_t (*)(cudaStream_t, const float *rows,
                                          const float *coeffs, int count, int n,
                                          float *out);
 
+// Optional family-native ORDERED JOIN. Families whose canonical device path
+// has its own batched kernel set (GLM/DeepSeek V4's moe_gemv_*_batch chain)
+// replace the whole GPU-subset + publish sequence with two hooks:
+//
+//   gpu_subset_rows   called in step 4 (before the CPU subset starts), on the
+//                     compute stream: runs the family's device chain stage for
+//                     the device-resident subset (leaving each slot's f16 down
+//                     row in the family's own scratch);
+//   gpu_ordered_join  called in step 6 (after the CPU subset finished): places
+//                     the device-hit rows and the host-computed rows of the
+//                     cold experts (ascending cpu_k order, pinned f16
+//                     [n_cpu][out]) at their router positions and reduces all
+//                     K rows in ascending router order in the family's own
+//                     arithmetic.
+//
+// That is what keeps the hybrid placement bit-exact with the device-only
+// chain instead of adding a second dot order and a different addition
+// association (measured on Feynman-0-Flash: both differences flipped an FSI
+// gate answer). shape.down_f32_rows must be false when the join hook is set.
+using GpuSubsetRowsFn = cudaError_t (*)(cudaStream_t stream, void *user,
+                                        const Placement *placements,
+                                        const int *gpu_k, int n_gpu,
+                                        const __half *d_x);
+using GpuOrderedJoinFn = cudaError_t (*)(cudaStream_t stream, void *user,
+                                         const Placement *placements, int k,
+                                         const int *gpu_k, int n_gpu,
+                                         const int *cpu_k, int n_cpu,
+                                         const __half *h_cpu_rows,
+                                         float *d_routed);
+
 struct RoutedMoeSpec {
     MoeShape shape;
     int topk = 0;
@@ -152,6 +182,13 @@ struct RoutedMoeSpec {
     WeightedSumFn weighted_sum = nullptr;  // required unless shape.down_f32_rows
     // Required instead of weighted_sum when shape.down_f32_rows is set.
     WeightedSumF32Fn weighted_sum_f32 = nullptr;
+    // Optional: replaces the whole GPU-subset + publish sequence with the
+    // family's ordered join. When set, the seam requires neither weighted_sum,
+    // weighted_sum_f32 nor the activations for the GPU half, and
+    // shape.down_f32_rows must be false.
+    GpuSubsetRowsFn gpu_subset_rows = nullptr;
+    GpuOrderedJoinFn gpu_ordered_join = nullptr;
+    void *gpu_ordered_join_user = nullptr;
 };
 
 // Optional pre-staged handoff. When the caller has ALREADY copied this layer's
@@ -181,9 +218,12 @@ struct MoeStats {
     //   cpu_ms         the host FFN threads' own work (the cold experts);
     //   gpu_submit_ms  issuing the GPU hit-subset's launches — asynchronous, so
     //                  this is submission and NOT completion;
-    //   gpu_wait_ms    blocking in the join on work that is already queued;
-    //   merge_ms       the whole join: weighted sum, D2H, the block above, the
-    //                  host-side H add and the H2D back.
+    //   gpu_wait_ms    blocking on the device stream — the seam no longer syncs
+    //                  after the GPU subset (its merge is stream-ordered), so
+    //                  this stays 0 on the current path and is kept for the
+    //                  instruments/log schema;
+    //   merge_ms       the join's submission: weighted sum / CPU-row H2D / the
+    //                  device add, all enqueued on the stream (no host sync).
     double handoff_ms = 0.0;
     double cpu_ms = 0.0, gpu_submit_ms = 0.0, gpu_wait_ms = 0.0, merge_ms = 0.0;
 
@@ -231,7 +271,11 @@ using PlacementResolver =
 // copied back.
 //
 // The GPU hit-subset and the CPU cold-subset run concurrently; the two partial
-// sums are merged on the host (H adds) and one row is copied back.
+// sums are joined ON THE STREAM (device weighted sum + CPU-row H2D + device
+// add) and the complete routed row is ENQUEUED on `stream` — no host sync, no
+// D2H partial. A caller that reuses the seam's pinned handoff buffers across
+// layers must have a device-ordered rendezvous between two calls (every
+// current caller does).
 cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int layer,
                                const RoutedMoeSpec &spec, const int *d_ids,
                                const float *d_coeffs, const __half *d_x,

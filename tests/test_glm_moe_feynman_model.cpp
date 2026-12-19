@@ -193,3 +193,70 @@ TEST_CASE("feynman tool framing: render matches the checkpoint template")
     CHECK(calls[0].name == "get_weather");
     CHECK(calls[0].arguments_json == R"({"city":"Paris","days":3})");
 }
+
+// The host-CPU routed-expert context (neutral hybrid seam) is created at Load
+// under the automatic placement and owns a worker pool; Unload must release it
+// or every Load/Unload cycle leaks a thread pool. LSX_CPU_MOE=off keeps the
+// canonical device path and never creates the pool.
+#if defined(__linux__)
+#include "lsxcommon/exec_dispatch.h"
+#include <filesystem>
+namespace {
+int GlmThreadCount()
+{
+    int n = 0;
+    std::error_code ec;
+    for (auto &e : std::filesystem::directory_iterator("/proc/self/task", ec))
+        if (!ec) ++n;
+    return n;
+}
+} // namespace
+TEST_CASE("Glm5NextFeynmanModel: Load starts the host-expert pool and Unload releases it",
+          "[feynman][model]")
+{
+    if (!lsxcommon::exec::ActiveExecPlan().cpu_avx512_expert_gemv)
+        SKIP("no AVX-512 expert path on this host");
+    glmflash::ConvertedFlashFixture fix;
+    fix.in = fs::temp_directory_path() / "lsx_feynman_hybrid_in";
+    fix.out = fs::temp_directory_path() / "lsx_feynman_hybrid_out";
+    fs::remove_all(fix.in);
+    fs::remove_all(fix.out);
+    REQUIRE(fix.Convert("Feynman-0-Flash").ok());
+
+    ModelInitConfig cfg;
+    cfg.synthetic = true;
+    cfg.model_path = fix.out.string();
+    cfg.model_type = "feynman-0-flash";
+
+    const int baseline = GlmThreadCount();
+    setenv("LSX_CPU_MOE", "", 1);
+    {
+        auto model = LsxModelFactory::Create(cfg);
+        REQUIRE(model != nullptr);
+        REQUIRE(model->Load());
+        const int loaded = GlmThreadCount();
+        INFO("baseline=" << baseline << " loaded=" << loaded);
+        REQUIRE(loaded > baseline);
+        model->Unload();
+    }
+    const int after = GlmThreadCount();
+    INFO("baseline=" << baseline << " after=" << after);
+    REQUIRE(after <= baseline + 2);
+
+    setenv("LSX_CPU_MOE", "off", 1);
+    {
+        auto model = LsxModelFactory::Create(cfg);
+        REQUIRE(model != nullptr);
+        REQUIRE(model->Load());
+        const int loaded = GlmThreadCount();
+        INFO("off: baseline=" << baseline << " loaded=" << loaded);
+        REQUIRE(loaded <= baseline + 2);
+        model->Unload();
+    }
+    unsetenv("LSX_CPU_MOE");
+
+    std::error_code ec;
+    fs::remove_all(fix.in, ec);
+    fs::remove_all(fix.out, ec);
+}
+#endif

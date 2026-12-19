@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -79,6 +80,55 @@ int PhysicalCoresOnce()
 #endif
 }
 
+#if defined(__linux__)
+// One logical CPU per physical core, discovered from the topology files rather
+// than assumed. SMT siblings are NOT adjacent on every x86 part (an EPYC pair
+// is "0,80", not "0,1"), so picking `w * 2` puts half the workers on physical
+// cores and half on the SMT siblings of the first half while the other cores
+// sit idle — measured on the RTX 5090 host as 41 distinct cores for 80 workers
+// and 270 GB/s against the 330 GB/s the same threads reach on distinct cores.
+// Returns the lowest CPU id of each sibling group, ascending; empty when the
+// topology cannot be read (callers then leave affinity alone).
+std::vector<int> PhysicalCoreCpus()
+{
+    std::set<int> reps;
+    const long online = ::sysconf(_SC_NPROCESSORS_ONLN);
+    if (online <= 0 || online > 4096) return {};
+    for (long cpu = 0; cpu < online; ++cpu) {
+        char path[160];
+        std::snprintf(
+            path, sizeof(path),
+            "/sys/devices/system/cpu/cpu%ld/topology/thread_siblings_list",
+            cpu);
+        std::FILE *f = std::fopen(path, "r");
+        if (f == nullptr) return {};
+        char buf[128] = {};
+        const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+        std::fclose(f);
+        if (n == 0) return {};
+        int first = -1;
+        const char *p = buf;
+        while (*p != '\0' && *p != '\n') {
+            char *end = nullptr;
+            const long lo = std::strtol(p, &end, 10);
+            if (end == p) return {};
+            p = end;
+            if (*p == '-') {
+                ++p;
+                (void)std::strtol(p, &end, 10);
+                if (end != p) p = end;
+            }
+            if (first < 0 || lo < first) first = static_cast<int>(lo);
+            if (*p == ',') ++p;
+        }
+        if (first < 0) return {};
+        reps.insert(first);
+    }
+    return std::vector<int>(reps.begin(), reps.end());
+}
+
+#endif
+
 } // namespace
 
 int PhysicalCoreCount()
@@ -101,6 +151,10 @@ int HybridThreadTarget(int physical_cores, double host_stream_gbs)
 struct ThreadPool::Impl {
     int n = 1;                        // participants INCLUDING the caller
     std::vector<std::thread> workers;  // n - 1
+    // One logical CPU per physical core (Linux only; empty elsewhere or when
+    // the topology could not be read). Worker w takes [w % size], and the
+    // caller takes [0] for the duration of a Run.
+    std::vector<int> physical_cores;
 
     // Task publication. The caller writes these, then bumps `gen` with release;
     // a worker's acquire load of `gen` is what makes the writes visible.
@@ -209,17 +263,33 @@ ThreadPool::ThreadPool(int threads) : impl_(std::make_unique<Impl>())
     impl_->n = n;
     if (n <= 1) return;               // inline: no thread is created at all
 
+#if defined(__linux__)
+    // The physical cores, one logical CPU each, from sysfs topology. Cached for
+    // the process: the topology cannot change underneath a running pool.
+    static const std::vector<int> cores = PhysicalCoreCpus();
+    impl_->physical_cores = cores;
+#else
+    impl_->physical_cores.clear();
+#endif
     impl_->workers.reserve(static_cast<size_t>(n) - 1);
     for (int w = 1; w < n; ++w) {
         impl_->workers.emplace_back([this, w] {
 #if defined(__linux__)
-            // One thread per PHYSICAL core: pin to the first SMT lane of core w.
-            // Errors are ignored — a container may forbid the mask, and the pool
-            // is still correct without affinity.
-            cpu_set_t set;
-            CPU_ZERO(&set);
-            CPU_SET(w * 2, &set);
-            (void)::pthread_setaffinity_np(::pthread_self(), sizeof(set), &set);
+            // One thread per PHYSICAL core: pin to the w-th core's first SMT
+            // lane, from the discovered list (not `w * 2` — SMT siblings are
+            // not adjacent on every part; see PhysicalCoreCpus()). Workers
+            // beyond the core count wrap (oversubscription is caller-chosen).
+            // Errors are ignored: a container may forbid the mask, and the
+            // pool is still correct without affinity.
+            if (!impl_->physical_cores.empty()) {
+                const size_t idx =
+                    static_cast<size_t>(w) % impl_->physical_cores.size();
+                cpu_set_t set;
+                CPU_ZERO(&set);
+                CPU_SET(impl_->physical_cores[idx], &set);
+                (void)::pthread_setaffinity_np(::pthread_self(), sizeof(set),
+                                               &set);
+            }
 #endif
             impl_->WorkerLoop(w);
         });
@@ -265,16 +335,38 @@ bool ThreadPool::Run(std::int64_t begin, std::int64_t end,
         return !impl_->aborted.load(std::memory_order_relaxed);
     }
 
+    // The caller participates as worker 0 — one fewer context switch and one
+    // fewer thread than a headless pool would need. Pin it to core 0 for the
+    // duration of the Run (saved and restored around the barrier) so it does
+    // not land on a worker's core or SMT sibling on a busy box.
+#if defined(__linux__)
+    cpu_set_t saved_mask;
+    bool pinned_caller = false;
+    if (!impl_->physical_cores.empty() &&
+        ::pthread_getaffinity_np(::pthread_self(), sizeof(saved_mask),
+                                 &saved_mask) == 0) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(impl_->physical_cores[0], &set);
+        if (::pthread_setaffinity_np(::pthread_self(), sizeof(set), &set) == 0)
+            pinned_caller = true;
+    }
+#endif
+
     // Publish the task and wake the workers. The release store is what makes
     // every field above visible to a worker's acquire load.
     impl_->Publish();
 
-    // The caller participates as worker 0 — one fewer context switch and one
-    // fewer thread than a headless pool would need.
     impl_->RunSlice(0, chunk);
 
     while (impl_->arrived.load(std::memory_order_acquire) < impl_->n - 1)
         std::this_thread::yield();
+
+#if defined(__linux__)
+    if (pinned_caller)
+        (void)::pthread_setaffinity_np(::pthread_self(), sizeof(saved_mask),
+                                       &saved_mask);
+#endif
 
     return !impl_->aborted.load(std::memory_order_relaxed);
 }

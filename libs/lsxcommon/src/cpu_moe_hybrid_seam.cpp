@@ -20,6 +20,7 @@
 #include "lsxcommon/cpu_moe_hybrid.h"
 
 #include "lsxcommon/cpu_thread_pool.h"
+#include "lsxcommon/lsx_kernels_moe_act.h"
 #include "lsxcommon/lsx_inference_nvfp4.h"
 #include "lsxcommon/log.h"
 
@@ -65,8 +66,6 @@ struct HybridContext {
     __half *h_x = nullptr;
     float *h_x_f32 = nullptr;       // the same activation, expanded once
     int *d_ids_stage = nullptr;     // unused placeholder kept for symmetry
-    float *h_partial = nullptr;     // the GPU batch's partial sum
-    float *h_merged = nullptr;      // the merged routed row
     float *h_cpu_out = nullptr;     // the CPU subset's partial sum
 
     // Device scratch.
@@ -76,6 +75,9 @@ struct HybridContext {
     __half *d_row = nullptr;        // [topk * out] down-projection rows (f16 path)
     float *d_row_f32 = nullptr;     // [topk * out] down-projection rows (down_f32_rows)
     float *d_partial = nullptr;     // [out]
+    float *d_cpu_f32 = nullptr;     // [out] the CPU subset's row, H2D'd for the device join
+    // Ordered-join scratch (allocated when that hook is set).
+    __half *h_cpu_rows = nullptr;   // pinned [topk * out] f16 rows, cpu_k order
     float *d_gpu_coeff = nullptr;   // [topk] the GPU subset's coefficients
 
     // Per-layer working state.
@@ -109,7 +111,21 @@ bool InitHybridContext(HybridContext **out, int threads, int max_topk,
         spec.shape.down_f32_rows ? nullptr : spec.weighted_sum;
     const WeightedSumF32Fn wsum_f32 =
         spec.shape.down_f32_rows ? spec.weighted_sum_f32 : nullptr;
-    if (spec.shape.down_f32_rows ? wsum_f32 == nullptr : wsum == nullptr) {
+    if (spec.gpu_ordered_join != nullptr &&
+        (!spec.shape.fast_dot && !spec.shape.shuffle_dot)) {
+        // The ordered join consumes the per-slot host rows, which the batched
+        // host dispatch produces (fast_dot / shuffle_dot).
+        if (error != nullptr)
+            *error = "hybrid context: ordered join needs the batched CPU dispatch";
+        return false;
+    }
+    if (spec.gpu_ordered_join != nullptr && spec.shape.down_f32_rows) {
+        if (error != nullptr)
+            *error = "hybrid context: ordered join needs f16 down rows";
+        return false;
+    }
+    if (spec.gpu_ordered_join == nullptr &&
+        (spec.shape.down_f32_rows ? wsum_f32 == nullptr : wsum == nullptr)) {
         // The GPU subset's coefficient weighting is the family's own kernel; the
         // seam must not re-derive the arithmetic that defines the pre-hybrid
         // result, or the parity gate would compare a path against itself.
@@ -138,8 +154,6 @@ bool InitHybridContext(HybridContext **out, int threads, int max_topk,
               pin(reinterpret_cast<void **>(&ctx->h_coeff), k * sizeof(float)) &&
               pin(reinterpret_cast<void **>(&ctx->h_x), width_in * sizeof(__half)) &&
               pin(reinterpret_cast<void **>(&ctx->h_x_f32), width_in * sizeof(float)) &&
-              pin(reinterpret_cast<void **>(&ctx->h_partial), width_out * sizeof(float)) &&
-              pin(reinterpret_cast<void **>(&ctx->h_merged), width_out * sizeof(float)) &&
               pin(reinterpret_cast<void **>(&ctx->h_cpu_out), width_out * sizeof(float));
     ok = ok && cudaMalloc(reinterpret_cast<void **>(&ctx->d_ff0), xi * sizeof(__half)) == cudaSuccess;
     ok = ok && cudaMalloc(reinterpret_cast<void **>(&ctx->d_ff1), xi * sizeof(__half)) == cudaSuccess;
@@ -149,6 +163,10 @@ bool InitHybridContext(HybridContext **out, int threads, int max_topk,
         ok = ok && cudaMalloc(reinterpret_cast<void **>(&ctx->d_row_f32),
                               k * width_out * sizeof(float)) == cudaSuccess;
     ok = ok && cudaMalloc(reinterpret_cast<void **>(&ctx->d_partial), width_out * sizeof(float)) == cudaSuccess;
+    ok = ok && cudaMalloc(reinterpret_cast<void **>(&ctx->d_cpu_f32), width_out * sizeof(float)) == cudaSuccess;
+    if (spec.gpu_ordered_join != nullptr)
+        ok = ok && pin(reinterpret_cast<void **>(&ctx->h_cpu_rows),
+                       k * width_out * sizeof(__half));
     ok = ok && cudaMalloc(reinterpret_cast<void **>(&ctx->d_gpu_coeff), k * sizeof(float)) == cudaSuccess;
 
     ctx->gpu_up_p.reserve(k);
@@ -183,8 +201,6 @@ void FreeHybridContext(HybridContext *ctx)
     if (ctx->h_coeff) cudaFreeHost(ctx->h_coeff);
     if (ctx->h_x) cudaFreeHost(ctx->h_x);
     if (ctx->h_x_f32) cudaFreeHost(ctx->h_x_f32);
-    if (ctx->h_partial) cudaFreeHost(ctx->h_partial);
-    if (ctx->h_merged) cudaFreeHost(ctx->h_merged);
     if (ctx->h_cpu_out) cudaFreeHost(ctx->h_cpu_out);
     if (ctx->d_ff0) cudaFree(ctx->d_ff0);
     if (ctx->d_ff1) cudaFree(ctx->d_ff1);
@@ -192,6 +208,8 @@ void FreeHybridContext(HybridContext *ctx)
     if (ctx->d_row) cudaFree(ctx->d_row);
     if (ctx->d_row_f32) cudaFree(ctx->d_row_f32);
     if (ctx->d_partial) cudaFree(ctx->d_partial);
+    if (ctx->d_cpu_f32) cudaFree(ctx->d_cpu_f32);
+    if (ctx->h_cpu_rows) cudaFreeHost(ctx->h_cpu_rows);
     if (ctx->d_gpu_coeff) cudaFree(ctx->d_gpu_coeff);
     delete ctx->pool;
     delete ctx;
@@ -227,6 +245,9 @@ cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int laye
                           handoff->h_coeff != nullptr && handoff->h_x != nullptr;
     if (!prepared && (d_ids == nullptr || d_coeffs == nullptr ||
                       d_x == nullptr))
+        return cudaErrorInvalidValue;
+    if ((spec.gpu_ordered_join != nullptr || spec.gpu_subset_rows != nullptr) &&
+        d_x == nullptr)
         return cudaErrorInvalidValue;
 
     // An abort must not publish a partially computed layer.
@@ -318,7 +339,16 @@ cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int laye
     const int n_cpu = static_cast<int>(ctx->plan.cpu_k.size());
 
     // ── 4. the GPU hit-subset batch ───────────────────────────────────────
-    if (n_gpu > 0) {
+    if (n_gpu > 0 && spec.gpu_subset_rows != nullptr) {
+        // Family-native device stages for the hit subset, enqueued on the
+        // compute stream BEFORE the CPU subset starts so they overlap it.
+        const auto t_gpu = std::chrono::steady_clock::now();
+        e = spec.gpu_subset_rows(stream, spec.gpu_ordered_join_user,
+                                 ctx->placements.data(), ctx->plan.gpu_k.data(),
+                                 n_gpu, d_x);
+        ctx->stats.gpu_submit_ms += MsSince(t_gpu);
+        if (e != cudaSuccess) return e;
+    } else if (n_gpu > 0 && spec.gpu_ordered_join == nullptr) {
         ctx->gpu_up_p.clear(); ctx->gpu_up_s.clear(); ctx->gpu_up_g.clear();
         ctx->gpu_dn_p.clear(); ctx->gpu_dn_s.clear(); ctx->gpu_dn_g.clear();
         ctx->gpu_gate_p.clear(); ctx->gpu_gate_s.clear(); ctx->gpu_gate_g.clear();
@@ -411,18 +441,30 @@ cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int laye
     if (n_cpu > 0) {
         const auto t_cpu = std::chrono::steady_clock::now();
         std::memset(ctx->h_cpu_out, 0, out * sizeof(float));
-        if (spec.shape.fast_dot) {
-            // Batched tolerance-class dispatch: ONE pool Run for all top-k up
-            // rows and ONE for all output rows, instead of 2*topk per-expert
-            // dispatches whose barriers dominate at Flash geometry. Every row is
-            // still owned by one thread and the k accumulation is ascending, so
-            // the result is bit-identical to the per-expert path with the same
-            // fast dot, and identical for every pool size.
+        if (spec.shape.fast_dot || spec.shape.shuffle_dot) {
+            // Batched dispatch: ONE pool Run for all top-k up rows and ONE for
+            // all output rows, instead of 2*topk per-expert dispatches whose
+            // barriers dominate at Flash geometry. Every row is still owned by
+            // one thread and the k accumulation is ascending, so the result is
+            // bit-identical to the per-expert path with the same dot, and
+            // identical for every pool size. The dot itself is RowDotShuffle
+            // (the device batched-GEMV reduction order) when the shape asks for
+            // it, RowDotFast (tolerance-class vector order) otherwise.
             if (!ctx->scratch.Resize(spec.shape, n_cpu))
                 return cudaErrorInvalidValue;
             float *mid = ctx->scratch.mid.data();
             const bool gated = spec.shape.act == Activation::kSiluGated;
             const bool f32_rows = spec.shape.down_f32_rows;
+            const bool shuffle = spec.shape.shuffle_dot;
+            const bool ordered = spec.gpu_ordered_join != nullptr;
+            auto dot_up = [&](const Proj &p, int row, float *v) {
+                return shuffle ? RowDotShuffle(p, ctx->h_x_f32,
+                                               static_cast<int>(in), row,
+                                               spec.shape.shuffle_kp_up, v)
+                               : RowDotFast(p, ctx->h_x_f32, static_cast<int>(in),
+                                            row, v);
+            };
+            __half *cpu_rows = ordered ? ctx->h_cpu_rows : nullptr;
             const bool ok_a = ctx->pool->Run(
                 0, static_cast<std::int64_t>(n_cpu) * static_cast<std::int64_t>(inter),
                 abort, [&](std::int64_t idx) {
@@ -431,17 +473,15 @@ cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int laye
                     const Placement &pl = ctx->placements[static_cast<std::size_t>(
                         ctx->plan.cpu_k[static_cast<std::size_t>(j)])];
                     float u = 0.0f;
-                    if (!RowDotFast(pl.view.up, ctx->h_x_f32, static_cast<int>(in),
-                                    row, &u))
+                    if (!dot_up(pl.view.up, row, &u))
                         return;
                     float acc;
                     if (gated) {
                         float g = 0.0f;
-                        if (!RowDotFast(pl.view.gate, ctx->h_x_f32,
-                                        static_cast<int>(in), row, &g))
+                        if (!dot_up(pl.view.gate, row, &g))
                             return;
-                        acc = SwigluLimitElement(RoundF16(g), RoundF16(u),
-                                                 spec.shape.swiglu_limit);
+                        acc = GatedActValue(spec.shape, RoundF16(g),
+                                            RoundF16(u));
                     } else if (spec.shape.relu2_clamp > 0.0f) {
                         const float v = RoundF16(u);
                         const float c = spec.shape.relu2_clamp *
@@ -459,20 +499,30 @@ cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int laye
                 0, static_cast<std::int64_t>(out), abort,
                 [&](std::int64_t h64) {
                     const int h = static_cast<int>(h64);
-                    float acc = ctx->h_cpu_out[h];
+                    float acc = ordered ? 0.0f : ctx->h_cpu_out[h];
                     for (int j = 0; j < n_cpu; ++j) {
                         const std::size_t pos = static_cast<std::size_t>(
                             ctx->plan.cpu_k[static_cast<std::size_t>(j)]);
                         const Placement &pl = ctx->placements[pos];
                         float d = 0.0f;
-                        if (!RowDotFast(
-                                pl.view.down,
-                                mid + static_cast<std::size_t>(j) * inter,
-                                static_cast<int>(inter), h, &d))
+                        const float *mid_j =
+                            mid + static_cast<std::size_t>(j) * inter;
+                        if (!(shuffle ? RowDotShuffle(
+                                            pl.view.down, mid_j,
+                                            static_cast<int>(inter), h,
+                                            spec.shape.shuffle_kp_down, &d)
+                                      : RowDotFast(pl.view.down, mid_j,
+                                                   static_cast<int>(inter), h,
+                                                   &d)))
                             return;
-                        acc += pl.coeff * (f32_rows ? d : RoundF16(d));
+                        if (ordered) {
+                            cpu_rows[static_cast<std::size_t>(j) * out + h] =
+                                __float2half(f32_rows ? d : RoundF16(d));
+                        } else {
+                            acc += pl.coeff * (f32_rows ? d : RoundF16(d));
+                        }
                     }
-                    ctx->h_cpu_out[h] = acc;
+                    if (!ordered) ctx->h_cpu_out[h] = acc;
                 });
             if (!ok_b) return cudaErrorInvalidValue;
             for (int j = 0; j < n_cpu; ++j)
@@ -497,11 +547,32 @@ cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int laye
     }
     ctx->stats.experts_gpu += n_gpu;
 
-    // ── 6. weight the GPU rows, merge, publish ────────────────────────────
+    // ── 6. weight the GPU rows, join with the CPU half, publish ────────────
+    // Everything below is ENQUEUED on `stream`, in stream order after the GPU
+    // hit-subset and the activation kernels: no D2H of a partial sum, no host
+    // sync, no host-side add. The old join was a D2H + cudaStreamSynchronize +
+    // host add + H2D round trip (~55 us of serial off-GPU latency per layer on
+    // the RTX 5090; 2.4 ms/token on a 42-layer model) that blocked the host
+    // between the CPU pool's work and the next layer's kernel launches. The
+    // CPU row is already in pinned memory (h_cpu_out), so it is copied H2D and
+    // added to the GPU partial by a 1-launch device add — bit-identical to the
+    // host add it replaces (f32 a + b is commutative, and the halves are
+    // disjoint expert sets).
+    //
+    // Contract: the routed row is complete when the stream reaches the queued
+    // work. Callers must order any reuse of the seam's host buffers after that
+    // point — every current caller already does (the per-layer rendezvous, or
+    // the prepared handoff's event wait, sits behind these kernels on `stream`).
     const auto t_merge = std::chrono::steady_clock::now();
-    if (n_gpu > 0) {
-        // The coefficients go down as a contiguous device array so the family's
-        // weighted-sum kernel can consume them directly.
+    if (spec.gpu_ordered_join != nullptr) {
+        // Family-native ordered join: covers every placement (n_gpu may be 0)
+        // and writes the complete routed row in the family's own arithmetic.
+        e = spec.gpu_ordered_join(
+            stream, spec.gpu_ordered_join_user, ctx->placements.data(),
+            spec.topk, ctx->plan.gpu_k.data(), n_gpu, ctx->plan.cpu_k.data(),
+            n_cpu, n_cpu > 0 ? ctx->h_cpu_rows : nullptr, d_routed);
+        if (e != cudaSuccess) return e;
+    } else if (n_gpu > 0 && n_cpu > 0) {
         e = cudaMemcpyAsync(ctx->d_gpu_coeff, ctx->plan.gpu_coeff.data(),
                             static_cast<std::size_t>(n_gpu) * sizeof(float),
                             cudaMemcpyHostToDevice, stream);
@@ -513,31 +584,33 @@ cudaError_t RunRoutedMoeHybrid(HybridContext *ctx, cudaStream_t stream, int laye
                 : spec.weighted_sum(stream, ctx->d_row, ctx->d_gpu_coeff, n_gpu,
                                     static_cast<int>(out), ctx->d_partial);
         if (e != cudaSuccess) return e;
-        e = cudaMemcpyAsync(ctx->h_partial, ctx->d_partial,
-                            out * sizeof(float), cudaMemcpyDeviceToHost,
-                            stream);
+        e = cudaMemcpyAsync(ctx->d_cpu_f32, ctx->h_cpu_out, out * sizeof(float),
+                            cudaMemcpyHostToDevice, stream);
         if (e != cudaSuccess) return e;
-        // The one place this layer blocks on the device. Timed separately from
-        // the submission above: `gpu_submit_ms + gpu_wait_ms` is what the split
-        // costs the host thread, and the ratio is what says whether a hit is
-        // worth having.
-        const auto t_wait = std::chrono::steady_clock::now();
-        e = cudaStreamSynchronize(stream);
-        ctx->stats.gpu_wait_ms += MsSince(t_wait);
+        e = lsxcommon::moe::kernels::RunMoeAddF32(stream, ctx->d_cpu_f32,
+                                                  ctx->d_partial,
+                                                  static_cast<int>(out),
+                                                  d_routed);
+        if (e != cudaSuccess) return e;
+    } else if (n_gpu > 0) {
+        // All-GPU layer: the weighted sum writes the routed row directly.
+        e = cudaMemcpyAsync(ctx->d_gpu_coeff, ctx->plan.gpu_coeff.data(),
+                            static_cast<std::size_t>(n_gpu) * sizeof(float),
+                            cudaMemcpyHostToDevice, stream);
+        if (e != cudaSuccess) return e;
+        e = spec.shape.down_f32_rows
+                ? spec.weighted_sum_f32(stream, ctx->d_row_f32,
+                                        ctx->d_gpu_coeff, n_gpu,
+                                        static_cast<int>(out), d_routed)
+                : spec.weighted_sum(stream, ctx->d_row, ctx->d_gpu_coeff, n_gpu,
+                                    static_cast<int>(out), d_routed);
+        if (e != cudaSuccess) return e;
+    } else {
+        // All-CPU layer: publish the host row as-is.
+        e = cudaMemcpyAsync(d_routed, ctx->h_cpu_out, out * sizeof(float),
+                            cudaMemcpyHostToDevice, stream);
         if (e != cudaSuccess) return e;
     }
-
-    // Merge: H adds on the host. The CPU subset already holds its own weighted
-    // sum, so this is one pass and no ordering subtlety — the two halves cover
-    // disjoint expert sets.
-    for (std::size_t h = 0; h < out; ++h) {
-        float acc = n_cpu > 0 ? ctx->h_cpu_out[h] : 0.0f;
-        if (n_gpu > 0) acc += ctx->h_partial[h];
-        ctx->h_merged[h] = acc;
-    }
-    e = cudaMemcpyAsync(d_routed, ctx->h_merged, out * sizeof(float),
-                        cudaMemcpyHostToDevice, stream);
-    if (e != cudaSuccess) return e;
     ctx->stats.merge_ms += MsSince(t_merge);
 
     // Per-layer diagnostic (LSX_CPU_MOE_TRACE=1): the placement decision and the

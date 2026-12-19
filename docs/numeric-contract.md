@@ -153,6 +153,25 @@ probe, and at the Flash framed SelfCheck window 2.6e-2 with top-1/top-5 and the
 generated text identical**. The mandatory criterion — top-k parity and unchanged
 gate verdicts — holds for both.
 
+**Feynman-0-Flash (`feynman-0-flash`, 2026-12-19) — the bit-exact instance.**
+The GLM-5.3-Flash sibling reproduces the device batched GEMV on the host instead
+of approximating it: `RowDotShuffle` walks `nvfp4_gemv_math.cuh::GemvDotRow` in
+the device's own order (one accumulator per lane, even-then-odd elements, plain
+non-contracted multiplies, the shuffle-down tree, then the ascending KP sum), and
+the host SwiGLU indexes a 65 536-entry `g/(1+expf(-g))` table computed once by
+the device `expf` (hardware MUFU.EX2, which `std::exp` cannot reproduce
+bit-for-bit). With the ordered device join, the host placement is therefore
+**bit-identical** to the `nvfp4` chain, not merely R1: the 2-token device-vs-
+`all-cpu` and device-vs-auto probes are `relL2 = 0`, `maxabs = 0`, and the
+`all-cpu` SelfCheck hash equals the device hash `489da843260a38aa` across three
+cycles. FSI/CODE/DET/MCP are 3/3 under automatic placement and all 11 model
+targets pass on the 2026-12-19 tree. The tolerance-class `RowDotFast` is
+explicitly rejected for this family: at 2048 tokens it reaches 40.5 t/s but its
+all-cpu final-logits rel-L2 is 0.166 and FSI fails under automatic placement
+(the fast path is the R1 class above; the exact path is the production one).
+The measured exact throughput is 28.81 t/s (28.794 on the repeat) at the
+canonical 2048-token protocol.
+
 Any kernel that cannot meet the rules of §1.1 is C-fast by definition.
 
 ## 2. Numeric classes

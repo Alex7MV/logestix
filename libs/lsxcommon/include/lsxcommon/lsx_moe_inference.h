@@ -253,6 +253,20 @@ cudaError_t RunMoERoutedGemmVBatch(
     int H, int I, const __half *d_x,
     __half *ygu, __half *hbuf, __half *ypart, float *acc);
 
+// Stages 1-3 of the batched chain only (w13 GEMV batch -> batched swiglu ->
+// down GEMV batch): leaves each slot's f16 down row in ypart[k_slots * H]
+// without the reduce. RunMoERoutedGemmVBatchCore is this + the ordered reduce;
+// the hybrid seam's ordered join uses it to place each slot's row by router
+// position and reduce all K rows in router order on the device.
+cudaError_t RunMoERoutedGemmVBatchRows(
+    cudaStream_t stream,
+    const uint8_t *d_pack_base, const uint8_t *d_scale_base,
+    int64_t pack_stride, int64_t scale_stride,
+    const MoEGvSlotDev *slots_dev, int k_slots,
+    int64_t w13_bytes, int64_t s13_bytes,
+    int H, int I, const __half *d_x,
+    __half *ygu, __half *hbuf, __half *ypart);
+
 // Device-table variant of the batched chain (round-20c/20e): launches the
 // four GEMV-batch kernels directly against an already-resident device slot
 // table. External linkage so the graph-capture transparency test can pin

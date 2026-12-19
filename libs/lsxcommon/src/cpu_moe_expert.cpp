@@ -24,9 +24,13 @@
 namespace {
 // The row dot ExpertFfn uses: the device-order form by default, the
 // tolerance-class vector form when the caller selected it (MoeShape::fast_dot).
-inline bool ShapeRowDot(bool fast, const lsxcommon::cpu::moe::Proj &p,
-                        const float *x, int x_len, int row, float *out)
+inline bool ShapeRowDot(bool fast, int shuffle_kp,
+                        const lsxcommon::cpu::moe::Proj &p, const float *x,
+                        int x_len, int row, float *out)
 {
+    if (shuffle_kp > 0)
+        return lsxcommon::cpu::moe::RowDotShuffle(p, x, x_len, row, shuffle_kp,
+                                                  out);
     return fast ? lsxcommon::cpu::moe::RowDotFast(p, x, x_len, row, out)
                 : lsxcommon::cpu::moe::RowDot(p, x, x_len, row, out);
 }
@@ -71,16 +75,18 @@ void ExpertFfn(ThreadPool &pool, const ExpertView &e, const MoeShape &shape,
     // parallel-for with no cross-row communication.
     const bool gated = shape.act == Activation::kSiluGated;
     const bool fast = shape.fast_dot;
+    const int kp_up = shape.shuffle_dot ? shape.shuffle_kp_up : 0;
+    const int kp_down = shape.shuffle_dot ? shape.shuffle_kp_down : 0;
     const bool ok_a = pool.Run(0, shape.inter, abort, [&](std::int64_t i) {
         const int row = static_cast<int>(i);
         float u = 0.0f;
-        if (!ShapeRowDot(fast, e.up, x, shape.in, row, &u)) return;
+        if (!ShapeRowDot(fast, kp_up, e.up, x, shape.in, row, &u)) return;
         float acc = 0.0f;
         if (gated) {
             float g = 0.0f;
-            if (!ShapeRowDot(fast, e.gate, x, shape.in, row, &g)) return;
+            if (!ShapeRowDot(fast, kp_up, e.gate, x, shape.in, row, &g)) return;
             // Boundary 1 and 2: the device's GEMV writes __half for gate and up.
-            acc = SwigluLimitElement(RoundF16(g), RoundF16(u), shape.swiglu_limit);
+            acc = GatedActValue(shape, RoundF16(g), RoundF16(u));
         } else if (shape.relu2_clamp > 0.0f) {
             // The device's ClampedRelu2Half kernel reads the f16 up output,
             // clamps, relus and squares, then stores __half.
@@ -100,11 +106,12 @@ void ExpertFfn(ThreadPool &pool, const ExpertView &e, const MoeShape &shape,
     pool.Run(0, shape.out, abort, [&](std::int64_t i) {
         const int h = static_cast<int>(i);
         float d = 0.0f;
-        if (!ShapeRowDot(fast, e.down, mid, shape.inter, h, &d)) return;
+        if (!ShapeRowDot(fast, kp_down, e.down, mid, shape.inter, h, &d))
+            return;
         // Boundary 4: the device GEMV writes __half unless the family's down
         // batch is the F32 variant (down_f32_rows), then the weighted sum
         // accumulates in f32 over ascending k.
-        y[h] += coeff * (f32_rows ? d : RoundF16(d));
+        y[h] = y[h] + MulNoContract(coeff, f32_rows ? d : RoundF16(d));
     });
 }
 

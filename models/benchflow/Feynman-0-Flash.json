@@ -41,33 +41,34 @@
           "top1_token": 785,
           "logits_hash": "489da843260a38aa",
           "text": "The user is asking a simple factual question: what is the capital of France. This is a straightforward answer: Paris.",
-          "date": "2026-12-14"
+          "date": "2026-12-19",
+          "logits_hash_hybrid": "489da843260a38aa"
         },
         "mcp": {
           "result": "pass",
           "cases": "3/3",
           "exact": true,
-          "date": "2026-12-14"
+          "date": "2026-12-19"
         },
         "code": {
           "result": "pass",
           "cases": "3/3",
-          "date": "2026-12-14"
+          "date": "2026-12-19"
         },
         "det": {
           "result": "pass",
           "cases": "3/3",
           "deterministic": true,
           "runs": "3",
-          "date": "2026-12-14"
+          "date": "2026-12-19"
         },
         "fsi": {
           "result": "pass",
           "cases": "3/3",
-          "date": "2026-12-14"
+          "date": "2026-12-19"
         }
       },
-      "notes": "Measured 2026-12-14 on RTX 5090 (linux-release-znver4-aocc, canonical 2048-token protocol): 13.15 t/s auto / 12.65 t/s bit-exact, TTFT 1068.7/1099.81 ms, 190.2/187.79 W avg, 7758/8071 power samples; 7591196920 B pinned + ~20 GiB expert cache (1548 slots). Goldens are template-derived (glm5_next has no class in transformers 5.15.1)."
+      "notes": "Re-measured 2026-12-19 on RTX 5090 (linux-release-znver4-aocc, canonical 2048-token protocol): 28.81 t/s with the exact host-CPU routed-expert placement (cpu-moe row; two runs 28.81/28.794), 16.19 t/s device perf / 15.42 t/s r3; TTFT 730.6/1050.34/1084.14 ms, 207.39/198.67/195.83 W avg. Host placement is bit-identical to the device chain (all-cpu and auto final logits relL2=0, SelfCheck hash 489da843260a38aa). Goldens are template-derived (glm5_next has no class in transformers 5.15.1)."
     }
   },
   "lifecycle_tu": [
@@ -89,7 +90,8 @@
       "test_glm_moe_flash_kernels"
     ],
     "selfcheck": [
-      "test_glm_moe_feynman_selfcheck"
+      "test_glm_moe_feynman_selfcheck",
+      "test_glm_moe_feynman_selfcheck_hybrid"
     ],
     "fsi": [
       "test_glm_moe_feynman_fsi_selfcheck"
@@ -104,7 +106,8 @@
       "test_glm_moe_feynman_mcp_selfcheck"
     ],
     "perf": [
-      "test_perf_baseline_feynman_0_flash"
+      "test_perf_baseline_feynman_0_flash",
+      "test_perf_baseline_feynman_0_flash_cpu_moe"
     ]
   },
   "perf": {
@@ -151,6 +154,23 @@
     "test_glm_moe_feynman_mcp_selfcheck": {
       "form": "parity",
       "kind": "mcp"
+    },
+    "test_glm_moe_feynman_selfcheck_hybrid": {
+      "form": "selfcheck",
+      "command": "test_glm_moe_feynman_selfcheck",
+      "timeout": 7200
+    },
+    "test_perf_baseline_feynman_0_flash_cpu_moe": {
+      "filter": "perf baseline: feynman-0-flash-cpu-moe",
+      "env": [
+        "LSX_CPU_MOE="
+      ],
+      "timeout": 3600
+    },
+    "test_perf_baseline_feynman_0_flash": {
+      "env": [
+        "LSX_CPU_MOE=off"
+      ]
     }
   },
   "tool_roundtrip": true,

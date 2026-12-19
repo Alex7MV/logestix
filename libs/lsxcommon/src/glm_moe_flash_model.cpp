@@ -2,6 +2,8 @@
 // ModelBase pattern).
 #include <lsxnetwork/json_escape.h>
 #include "lsxcommon/gpu_perf.h"
+#include "lsxcommon/exec_dispatch.h"
+#include "lsxcommon/hybrid_policy.h"
 #include "glm_moe_flash_model.h"
 
 #include "glm_moe_feynman_constants.h"
@@ -173,6 +175,23 @@ bool Glm5NextBackboneModel::Load()
 
     if (!AcquirePermanentWeights(pw_.resident_bytes)) return AbortLoad();
 
+    // Host-CPU routed-expert backend (neutral hybrid seam, R1 class): the 164 GB
+    // routed set already sits in the pinned slab store, so the automatic
+    // placement computes the top-8 FFN on the host pool instead of streaming
+    // 4.7 GB/token over PCIe. LSX_CPU_MOE=off keeps the canonical device path.
+    {
+        std::string why;
+        hybrid_ = glm_moe_flash::CreateGlmFlashHybrid(pw_, experts_, &cache_, &why);
+        if (hybrid_ != nullptr)
+            log::info("[glm-flash-model] host routed-expert backend on: " +
+                      std::to_string(exec::ActiveExecPlan().cpu_threads_default) +
+                      " threads, mode " +
+                      hybrid::ModeName(hybrid::ParseMode(std::getenv("LSX_CPU_MOE"))));
+        else
+            log::info("[glm-flash-model] host routed-expert backend off (" + why +
+                      ")");
+    }
+
     resident_bytes_ = pw_.resident_bytes;
     // Conversion-time profile (IModel::VramRequirements / lsxcli --info). Empty
     // on trees converted before the block existed; the session reserves its own
@@ -210,7 +229,7 @@ gpu::InferenceResult Glm5NextBackboneModel::Infer(const ModelRequest &req)
             req.ignore_eos ? std::vector<int>{lsxcommon::kIgnoreEosTokenId} : pw_.top.eos_ids;
         return glm_moe_flash::RunGlmFlashGeneration(
             stream(), pw_, experts_, cache_, req.input_ids, req.max_gen_tokens,
-            eos_ids, gen, sample::SamplerFor(req.sampling), &gs);
+            eos_ids, gen, sample::SamplerFor(req.sampling), &gs, hybrid_);
     });
     if (err != cudaSuccess || !gen.ok) {
         r.error_msg = runtime::CombineGenError(err, gen.error_msg);
@@ -260,6 +279,8 @@ gpu::InferenceResult Glm5NextBackboneModel::SelfCheckGenerative(const ModelReque
 
 void Glm5NextBackboneModel::TeardownWeights()
 {
+    glm_moe_flash::FreeGlmFlashHybrid(hybrid_);
+    hybrid_ = nullptr;
     pw_.Free();
     experts_.Free();
     moe::FreeMoEExpertCache(cache_);

@@ -78,6 +78,48 @@ __global__ void weighted_sum_kernel(const __half *__restrict__ y,
     out[i] = acc;
 }
 
+__global__ void add_f32_kernel(const float *__restrict__ a,
+                               const float *__restrict__ b, int n,
+                               float *__restrict__ out)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = a[i] + b[i];
+}
+
+// Slot-major division-form SwiGLU (moe_gemv_swiglu_batch_kernel's body).
+__global__ void swiglu_slot_major_div_kernel(const __half *__restrict__ ygu,
+                                             int n_half, int I,
+                                             __half *__restrict__ hbuf)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_half) return;
+    const int s = i / I;
+    const int j = i - s * I;
+    const __half g = ygu[static_cast<int64_t>(s) * 2 * I + j];
+    const __half u = ygu[static_cast<int64_t>(s) * 2 * I + I + j];
+    const float gf = __half2float(g);
+    const float uf = __half2float(u);
+    hbuf[i] = __float2half((gf / (1.0f + expf(-gf))) * uf);
+}
+
+// Ordered weighted sum (moe_gemv_reduce_batch_kernel's body, acc = 0,
+// scale = 1): ascending s, f32 accumulate.
+__global__ void ordered_weighted_sum_kernel(const __half *__restrict__ rows,
+                                            const float *__restrict__ coeffs,
+                                            int count, int n,
+                                            float *__restrict__ out)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float t = 0.0f;
+    for (int s = 0; s < count; ++s) {
+        const float scale = 1.0f;
+        t += coeffs[s] * scale *
+             __half2float(rows[static_cast<int64_t>(s) * n + i]);
+    }
+    out[i] = t;
+}
+
 } // namespace
 
 cudaError_t RunMoeSwigluHalf(cudaStream_t stream, const __half *gate,
@@ -113,12 +155,47 @@ cudaError_t RunMoeWeightedSum(cudaStream_t stream, const __half *rows,
     return cudaGetLastError();
 }
 
+cudaError_t RunMoeAddF32(cudaStream_t stream, const float *a, const float *b,
+                         int n, float *out)
+{
+    if (a == nullptr || b == nullptr || out == nullptr || n <= 0)
+        return cudaErrorInvalidValue;
+    const int threads = 256;
+    add_f32_kernel<<<(n + threads - 1) / threads, threads, 0, stream>>>(a, b, n,
+                                                                        out);
+    return cudaGetLastError();
+}
+
 // Shims with the seam's function-pointer signatures, so a caller passes the
 // neutral kernel without writing a lambda that would have to match by hand.
 cudaError_t SeamGatedAct(cudaStream_t s, const __half *gate, const __half *up,
                          int n, float limit, __half *out)
 {
     return RunMoeSwigluHalf(s, gate, up, n, limit, out);
+}
+
+cudaError_t RunMoeSwigluSlotMajorDivHalf(cudaStream_t stream,
+                                         const __half *ygu, int n, int inter,
+                                         __half *hbuf)
+{
+    if (ygu == nullptr || hbuf == nullptr || n <= 0 || inter <= 0)
+        return cudaErrorInvalidValue;
+    const int n_half = n * inter;
+    swiglu_slot_major_div_kernel<<<(n_half + 255) / 256, 256, 0, stream>>>(
+        ygu, n_half, inter, hbuf);
+    return cudaGetLastError();
+}
+
+cudaError_t RunMoeOrderedWeightedSum(cudaStream_t stream, const __half *rows,
+                                     const float *coeffs, int count, int n,
+                                     float *out)
+{
+    if (rows == nullptr || coeffs == nullptr || out == nullptr || count <= 0 ||
+        n <= 0)
+        return cudaErrorInvalidValue;
+    ordered_weighted_sum_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+        rows, coeffs, count, n, out);
+    return cudaGetLastError();
 }
 
 cudaError_t SeamUngatedAct(cudaStream_t s, const __half *in, int n, __half *out)

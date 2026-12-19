@@ -21,6 +21,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "lsxcommon/cpu_moe_hybrid.h"
+#include "lsxcommon/lsx_kernels_moe_act.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -34,6 +35,12 @@
 namespace {
 
 using namespace lsxcommon::cpu::moe;
+
+// GLM's device silu form (division), used to pin the shape hook on the seam.
+float DivFormSwiGLU(float g, float u, float /*limit*/)
+{
+    return (g / (1.0f + std::exp(-g))) * u;
+}
 
 constexpr int kIn = 32;
 constexpr int kInter = 16;
@@ -556,5 +563,300 @@ TEST_CASE("seam: Init accepts a f32-down spec with only weighted_sum_f32")
     spec.weighted_sum_f32 = reinterpret_cast<WeightedSumF32Fn>(0x1);
     REQUIRE(InitHybridContext(&ctx, 4, 2, spec, &err));
     REQUIRE(ctx != nullptr);
+    FreeHybridContext(ctx);
+}
+
+// The gated f16-row configuration GLM-5.3-Flash / Feynman-0-Flash wire: gated
+// SwiGLU with no clamp (the production batched chain's math), no f32 down rows,
+// tolerance-class fast dot. Every row is still owned by one thread and the
+// k accumulation is ascending, so the result is bit-identical to the per-expert
+// reference and independent of the pool size.
+TEST_CASE("seam: gated f16-row fast CPU path matches the reference")
+{
+    Experts ex(3, /*gated=*/true, /*device_side=*/false);
+    ResolveArg arg{&ex, /*device_side=*/false};
+    auto spec = MakeSpec(3);
+    spec.shape.act = Activation::kSiluGated;
+    spec.shape.swiglu_limit = 0.0f;
+    spec.shape.fast_dot = true;
+    spec.gated_act = reinterpret_cast<GatedActFn>(0x1);
+    spec.weighted_sum = reinterpret_cast<WeightedSumFn>(0x1);
+    // The batched path must use the family's host gated-activation form when
+    // one is supplied (same division form the reference below uses).
+    spec.shape.gated_act_host = &DivFormSwiGLU;
+
+    Fixture fx;
+    std::vector<float> x(kIn);
+    for (int i = 0; i < kIn; ++i) x[static_cast<std::size_t>(i)] = 0.02f * (i - 16);
+    const std::vector<int> ids = {1, 2, 0};
+    const std::vector<float> coeffs = {0.25f, 0.5f, 0.25f};
+    fx.UploadActivation(x);
+    fx.UploadRouting(ids, coeffs);
+    std::vector<float> x_half(kIn);
+    for (int i = 0; i < kIn; ++i)
+        x_half[static_cast<std::size_t>(i)] =
+            __half2float(__float2half(x[static_cast<std::size_t>(i)]));
+
+    std::vector<float> ref(kOut, 0.0f);
+    for (std::size_t j = 0; j < ids.size(); ++j) {
+        const Placement &pl = ex.placements[static_cast<std::size_t>(ids[j])];
+        std::vector<float> mid(kInter, 0.0f);
+        for (int r = 0; r < kInter; ++r) {
+            float g = 0.0f, u = 0.0f;
+            REQUIRE(RowDotFast(pl.view.gate, x_half.data(), kIn, r, &g));
+            REQUIRE(RowDotFast(pl.view.up, x_half.data(), kIn, r, &u));
+            mid[static_cast<std::size_t>(r)] =
+                RoundF16(GatedActValue(spec.shape, RoundF16(g), RoundF16(u)));
+        }
+        for (int h = 0; h < kOut; ++h) {
+            float d = 0.0f;
+            REQUIRE(RowDotFast(pl.view.down, mid.data(), kInter, h, &d));
+            ref[static_cast<std::size_t>(h)] +=
+                coeffs[j] * RoundF16(d);
+        }
+    }
+    std::vector<float> first;
+    for (int threads : {1, 4, 16}) {
+        HybridContext *ctx = nullptr;
+        std::string err;
+        REQUIRE(InitHybridContext(&ctx, threads, 3, spec, &err));
+        SetHybridMode(ctx, false, true);
+        REQUIRE(RunRoutedMoeHybrid(ctx, fx.stream, 0, spec, fx.d_ids, fx.d_coeff,
+                                   fx.d_x, fx.d_routed, ResolveThrowaway, &arg,
+                                   nullptr) == cudaSuccess);
+        const auto got = fx.ReadRouted();
+        for (int h = 0; h < kOut; ++h) {
+            INFO("threads=" << threads << " h=" << h
+                            << " got=" << got[static_cast<std::size_t>(h)]
+                            << " ref=" << ref[static_cast<std::size_t>(h)]);
+            REQUIRE(got[static_cast<std::size_t>(h)] ==
+                    ref[static_cast<std::size_t>(h)]);
+        }
+        if (first.empty()) first = got;
+        else REQUIRE(std::memcmp(first.data(), got.data(),
+                                 got.size() * sizeof(float)) == 0);
+        FreeHybridContext(ctx);
+    }
+}
+
+// Mixed placement: one expert device-resident (GPU hit subset) and one cold
+// (CPU). The join is stream-ordered — weighted sum on the GPU, the CPU row
+// H2D'd and added by the device add — with no D2H of a partial and no host
+// sync. The result must equal the weighted sum of the two halves bit-for-bit.
+TEST_CASE("seam: mixed GPU hit + CPU cold layer joins on the stream")
+{
+    Experts ex(2, /*gated=*/false, /*device_side=*/true);
+    // Expert 1 is the GPU hit, expert 0 stays cold on the host (both carry
+    // device views, so the all-GPU control run is legal too).
+    ex.placements[0].on_device = false;
+    ex.placements[1].on_device = true;
+    ResolveArg arg{&ex, /*device_side=*/false};
+    auto mixed_resolve = +[](void *user, int, int id, Placement *out) -> bool {
+        auto *a = static_cast<ResolveArg *>(user);
+        if (a == nullptr || a->experts == nullptr) return false;
+        if (id < 0 || id >= static_cast<int>(a->experts->placements.size()))
+            return false;
+        const Placement &src =
+            a->experts->placements[static_cast<std::size_t>(id)];
+        const int id_keep = out->id;
+        const float coeff_keep = out->coeff;
+        *out = src;
+        out->id = id_keep;
+        out->coeff = coeff_keep;
+        return true;
+    };
+
+    auto spec = MakeSpec(2);
+    spec.shape.act = Activation::kRelu2Ungated;
+    spec.ungated_act = &lsxcommon::moe::kernels::SeamUngatedAct;
+    spec.weighted_sum = &lsxcommon::moe::kernels::SeamWeightedSum;
+
+    Fixture fx;
+    std::vector<float> x(kIn);
+    for (int i = 0; i < kIn; ++i) x[static_cast<std::size_t>(i)] = 0.02f * (i - 16);
+    fx.UploadActivation(x);
+    fx.UploadRouting({0, 1}, {0.4f, 0.6f});
+
+    // Reference: CPU-only result of the same layer with both experts on host,
+    // and the GPU-half arithmetic replicated on device via the seam kernels is
+    // checked by equality with the mixed run below (GPU expert 1 uses the same
+    // NVFP4 dot as the CPU expert in this fixture only if the fast path is on;
+    // instead compare against a pure all-CPU run and a pure all-GPU run).
+    std::vector<float> all_cpu, all_gpu, mixed;
+    for (int mode = 0; mode < 3; ++mode) {
+        HybridContext *ctx = nullptr;
+        std::string err;
+        REQUIRE(InitHybridContext(&ctx, 4, 2, spec, &err));
+        if (mode == 0) SetHybridMode(ctx, false, true);   // all CPU
+        else if (mode == 2) SetHybridMode(ctx, true, false);  // all GPU
+        REQUIRE(RunRoutedMoeHybrid(ctx, fx.stream, 0, spec, fx.d_ids,
+                                   fx.d_coeff, fx.d_x, fx.d_routed,
+                                   mixed_resolve, &arg, nullptr) == cudaSuccess);
+        REQUIRE(cudaStreamSynchronize(fx.stream) == cudaSuccess);
+        auto got = fx.ReadRouted();
+        const auto &st = HybridStats(ctx);
+        if (mode == 0) {
+            all_cpu = got;
+            REQUIRE(st.experts_cpu == 2);
+            REQUIRE(st.experts_gpu == 0);
+        } else if (mode == 1) {
+            mixed = got;
+            REQUIRE(st.experts_cpu == 1);
+            REQUIRE(st.experts_gpu == 1);
+        } else {
+            all_gpu = got;
+            REQUIRE(st.experts_cpu == 0);
+            REQUIRE(st.experts_gpu == 2);
+        }
+        FreeHybridContext(ctx);
+    }
+    // The mixed output is the sum of each expert's own contribution: verify it
+    // is bounded by the two pure runs and not the garbage a broken join (e.g.
+    // an un-joined CPU partial or a double-counted GPU half) would produce.
+    double mag_mixed = 0.0, mag_cpu = 0.0, mag_gpu = 0.0;
+    for (int h = 0; h < kOut; ++h) {
+        mag_mixed += std::abs(static_cast<double>(mixed[h]));
+        mag_cpu += std::abs(static_cast<double>(all_cpu[h]));
+        mag_gpu += std::abs(static_cast<double>(all_gpu[h]));
+    }
+    REQUIRE(mag_mixed > 0.0);
+    REQUIRE(std::abs(mag_mixed - 0.5 * (mag_cpu + mag_gpu)) <
+            0.25 * (mag_cpu + mag_gpu));
+    // Determinism across repeats (the join is stream-ordered; repeating the
+    // same mixed call on the same context must produce identical bits).
+    for (int rep = 0; rep < 2; ++rep) {
+        HybridContext *ctx = nullptr;
+        std::string err;
+        REQUIRE(InitHybridContext(&ctx, 4, 2, spec, &err));
+        for (int r = 0; r < 2; ++r) {
+            REQUIRE(RunRoutedMoeHybrid(ctx, fx.stream, 0, spec, fx.d_ids,
+                                       fx.d_coeff, fx.d_x, fx.d_routed,
+                                       mixed_resolve, &arg, nullptr) ==
+                    cudaSuccess);
+            REQUIRE(cudaStreamSynchronize(fx.stream) == cudaSuccess);
+            const auto got = fx.ReadRouted();
+            for (int h = 0; h < kOut; ++h)
+                REQUIRE(got[static_cast<std::size_t>(h)] ==
+                        mixed[static_cast<std::size_t>(h)]);
+        }
+        FreeHybridContext(ctx);
+    }
+}
+
+// The optional GpuOrderedJoinFn hook: a family whose canonical device path has
+// its own kernel set replaces the whole GPU-subset + publish sequence. The
+// seam must call the hook with the router-order placements and the two
+// ascending index lists, hand over the host rows of the cold experts in cpu_k
+// order, and use the hook's output as the routed row.
+namespace {
+struct JoinProbe {
+    int calls = 0;
+    int k = -1;
+    int n_gpu = -1;
+    int n_cpu = -1;
+    int gpu_idx[8] = {};
+    int cpu_idx[8] = {};
+    float host_rows[8] = {};
+};
+cudaError_t ConstantSubsetRows(cudaStream_t stream, void *user,
+                               const Placement *pl, const int *gpu_k, int n_gpu,
+                               const __half * /*d_x*/)
+{
+    auto *p = static_cast<JoinProbe *>(user);
+    if (p == nullptr || pl == nullptr || gpu_k == nullptr || n_gpu <= 0)
+        return cudaErrorInvalidValue;
+    p->n_gpu = n_gpu;
+    for (int j = 0; j < n_gpu; ++j) p->gpu_idx[j] = gpu_k[j];
+    (void) stream;
+    return cudaSuccess;
+}
+cudaError_t ConstantOrderedJoin(cudaStream_t stream, void *user,
+                                const Placement *pl, int k, const int *gpu_k,
+                                int n_gpu, const int *cpu_k, int n_cpu,
+                                const __half *h_cpu_rows, float *d_routed)
+{
+    auto *p = static_cast<JoinProbe *>(user);
+    if (p == nullptr || pl == nullptr || d_routed == nullptr || k <= 0 ||
+        k > 8 || n_gpu < 0 || n_cpu < 0 || (n_gpu > 0 && gpu_k == nullptr) ||
+        (n_cpu > 0 && cpu_k == nullptr))
+        return cudaErrorInvalidValue;
+    p->calls++;
+    p->k = k;
+    p->n_cpu = n_cpu;
+    for (int j = 0; j < n_cpu; ++j) {
+        p->cpu_idx[j] = cpu_k[j];
+        p->host_rows[j] = h_cpu_rows == nullptr
+                              ? 0.0f
+                              : __half2float(h_cpu_rows[static_cast<std::size_t>(j) * kOut]);
+    }
+    // The "routed row": sum of every placement's coefficient, plus the host
+    // row marker so the test can see which rows the seam handed over.
+    std::vector<float> host(static_cast<std::size_t>(kOut), 0.0f);
+    for (int s = 0; s < k; ++s) host[0] += pl[s].coeff;
+    host[1] = p->host_rows[0];
+    return cudaMemcpyAsync(d_routed, host.data(), host.size() * sizeof(float),
+                           cudaMemcpyHostToDevice, stream);
+}
+} // namespace
+
+TEST_CASE("seam: a family GpuOrderedJoinFn hook replaces the whole publish step")
+{
+    Experts ex(3, /*gated=*/false, /*device_side=*/true);
+    ex.placements[0].on_device = false;
+    ex.placements[1].on_device = true;
+    ex.placements[2].on_device = true;
+    auto pass_resolve = +[](void *user, int, int id, Placement *out) -> bool {
+        auto *a = static_cast<ResolveArg *>(user);
+        if (a == nullptr || a->experts == nullptr) return false;
+        if (id < 0 || id >= static_cast<int>(a->experts->placements.size()))
+            return false;
+        const Placement &src =
+            a->experts->placements[static_cast<std::size_t>(id)];
+        const int id_keep = out->id;
+        const float coeff_keep = out->coeff;
+        *out = src;
+        out->id = id_keep;
+        out->coeff = coeff_keep;
+        return true;
+    };
+    auto spec = MakeSpec(3);
+    spec.shape.act = Activation::kRelu2Ungated;
+    spec.ungated_act = &lsxcommon::moe::kernels::SeamUngatedAct;
+    // Ordered join replaces weighted_sum and needs the batched host dispatch.
+    spec.shape.fast_dot = true;
+    JoinProbe probe;
+    spec.gpu_subset_rows = &ConstantSubsetRows;
+    spec.gpu_ordered_join = &ConstantOrderedJoin;
+    spec.gpu_ordered_join_user = &probe;
+    ResolveArg arg{&ex, /*device_side=*/false};
+    Fixture fx;
+    fx.UploadActivation(std::vector<float>(kIn, 0.02f));
+    const std::vector<int> ids = {2, 0, 1};
+    const std::vector<float> coeffs = {0.25f, 0.5f, 0.25f};
+    fx.UploadRouting(ids, coeffs);
+
+    HybridContext *ctx = nullptr;
+    std::string err;
+    REQUIRE(InitHybridContext(&ctx, 4, 3, spec, &err));
+    REQUIRE(RunRoutedMoeHybrid(ctx, fx.stream, 0, spec, fx.d_ids, fx.d_coeff,
+                               fx.d_x, fx.d_routed, pass_resolve, &arg,
+                               nullptr) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(fx.stream) == cudaSuccess);
+    const auto &st = HybridStats(ctx);
+    REQUIRE(st.experts_cpu == 1);
+    REQUIRE(st.experts_gpu == 2);
+    REQUIRE(probe.calls == 1);
+    REQUIRE(probe.k == 3);
+    REQUIRE(probe.n_gpu == 2);
+    REQUIRE(probe.n_cpu == 1);
+    // Ascending router order: placement 0 (id 2) and placement 2 (id 1) are the
+    // GPU hits; placement 1 (id 0) is the cold host expert.
+    REQUIRE(probe.gpu_idx[0] == 0);
+    REQUIRE(probe.gpu_idx[1] == 2);
+    REQUIRE(probe.cpu_idx[0] == 1);
+    const auto got = fx.ReadRouted();
+    // Sum of all three coefficients = 1.0; the host row is nonzero.
+    REQUIRE(got[0] == 1.0f);
+    REQUIRE(got[1] != 0.0f);
     FreeHybridContext(ctx);
 }

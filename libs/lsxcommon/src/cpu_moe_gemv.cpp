@@ -363,6 +363,8 @@ bool UsingAvx512Path()
 
 float RoundF16(float v) { return HalfBitsToFloat(FloatToHalfBits(v)); }
 
+std::uint16_t HalfBitsFromFloat(float v) { return FloatToHalfBits(v); }
+
 float SwigluLimitElement(float g, float u, float limit)
 {
     // gigachat_moe_device_math.h:82, verbatim: the gate is clamped from ABOVE
@@ -445,6 +447,213 @@ bool RowDot(const Proj &p, const float *x, int x_len, int row, float *out)
     }
 #endif
     *out = DotDeviceOrder(p.packed + rb, p.scales + rs, p.global_scale, x, p.cols);
+    return true;
+}
+
+float MulNoContract(float a, float b)
+{
+#if defined(LSX_CPU_MOE_X86)
+    return _mm_cvtss_f32(_mm_mul_ss(_mm_set_ss(a), _mm_set_ss(b)));
+#else
+    volatile float r = a * b;
+    return r;
+#endif
+}
+
+int BatchGemvKp(int cols, std::int64_t rows)
+{
+    for (int cand : {8, 4, 2}) {
+        if (cols / cand >= 1024 && rows * cand >= 1024) return cand;
+    }
+    return 1;
+}
+
+// The device batched GEMV is compiled -fmad=false. Keep the exact replica
+// below from being contracted into FMAs; the rest of this file keeps the
+// toolchain's default contraction (the explicit FMA intrinsics in RowDotFast
+// are unaffected either way). Scoped so no other dot changes codegen.
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+namespace {
+
+// ── the batched routed-GEMV reduction, host form ──────────────────────────
+//
+// RowDot (above) replicates LsxExpertRowGemv, the legacy per-slot kernel. The
+// routed expert path now runs nvfp4_gemv_math.cuh::GemvDotRow, whose reduction
+// is DIFFERENT: one accumulator per lane walking its 32-element chunks, two
+// plain multiplies and two plain adds per element pair, then a shuffle-down
+// tree. lsxcommon_moe_cu is compiled -fmad=false, so contracting these
+// multiplies into FMAs would move the last bit of an f16 rounding boundary.
+//
+// The vector form below decodes eight chunks (eight device lanes) at a time
+// with AVX-512 and keeps eight independent scalar accumulator chains, so every
+// lane keeps the exact dependency order the silicon executes while the chains
+// hide the add latency. It handles whole groups of eight chunks; anything else
+// takes the scalar replica, which is the same operation order.
+inline float MulRound(float a, float b)
+{
+#if defined(LSX_CPU_MOE_X86)
+    return _mm_cvtss_f32(_mm_mul_ss(_mm_set_ss(a), _mm_set_ss(b)));
+#else
+    volatile float r = a * b;
+    return r;
+#endif
+}
+
+float DotGemvRowScalar(const std::uint8_t *packed, const std::uint8_t *scales,
+                       float global_scale, const float *x, int cols)
+{
+    const float *e2 = T().e2m1;
+    const float *e4 = T().e4m3;
+    const int chunks = cols >> 5;
+    alignas(64) float lane_acc[32];
+    for (int lane = 0; lane < 32; ++lane) {
+        float acc = 0.0f;
+        for (int c = lane; c < chunks; c += 32) {
+            const int base = c * 32;
+            const int sb = c * 2;
+            const float sc0 = e4[scales[sb]];
+            const float sc1 = e4[scales[sb + 1]];
+            const std::uint8_t *pr = packed + (base >> 1);
+            for (int b = 0; b < 16; ++b) {
+                const float scl = (b < 8) ? sc0 : sc1;
+                const std::uint8_t byte = pr[b];
+                float p = MulRound(x[base + 2 * b], e2[byte & 0xF]);
+                p = MulRound(p, scl);
+                acc = acc + p;
+                p = MulRound(x[base + 2 * b + 1], e2[byte >> 4]);
+                p = MulRound(p, scl);
+                acc = acc + p;
+            }
+        }
+        lane_acc[lane] = acc;
+    }
+    for (int off = 16; off > 0; off >>= 1)
+        for (int i = 0; i < off; ++i)
+            lane_acc[i] = lane_acc[i] + lane_acc[i + off];
+    return MulRound(lane_acc[0], global_scale);
+}
+
+#if defined(LSX_CPU_MOE_X86)
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float
+DotGemvRowAvx512(const std::uint8_t *packed, const std::uint8_t *scales,
+                 float global_scale, const float *x, int cols)
+{
+    const __m512 lut = _mm512_loadu_ps(T().e2m1);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const int chunks = cols >> 5;
+    // One accumulator per device lane, kept across the whole chunk walk so a
+    // lane that owns chunks l, l+32, ... sees them in the device's order.
+    alignas(64) float acc[32] = {0};
+    alignas(64) float prod[8][32];
+    // Eight chunks (= eight device lanes) per step: eight independent scalar
+    // accumulator chains hide the add latency while every lane still sees its
+    // elements in the device's even-then-odd order. The decode is the same
+    // vector code as DotAvx512 with the device TU's two rounded multiplies
+    // (no FMA contraction).
+    for (int c = 0; c < chunks; c += 8) {
+        for (int j = 0; j < 8; ++j) {
+            const int base = (c + j) * 32;
+            const __m128i raw = _mm_loadu_si128(
+                reinterpret_cast<const __m128i *>(packed + (base >> 1)));
+            const __m128i lo = _mm_and_si128(raw, mask0f);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask0f);
+            const __m128i nib_lo = _mm_unpacklo_epi8(lo, hi);
+            const __m128i nib_hi = _mm_unpackhi_epi8(lo, hi);
+            const int sb = base >> 4;
+            for (int half = 0; half < 2; ++half) {
+                const __m128i idx = (half == 0) ? nib_lo : nib_hi;
+                const __m512 w =
+                    _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(idx), lut);
+                const __m512 xv = _mm512_loadu_ps(x + base + half * 16);
+                const __m512 sc = _mm512_set1_ps(T().e4m3[scales[sb + half]]);
+                _mm512_store_ps(prod[j] + half * 16,
+                                _mm512_mul_ps(_mm512_mul_ps(w, xv), sc));
+            }
+        }
+        const int l0 = (c + 0) & 31, l1 = (c + 1) & 31;
+        const int l2 = (c + 2) & 31, l3 = (c + 3) & 31;
+        const int l4 = (c + 4) & 31, l5 = (c + 5) & 31;
+        const int l6 = (c + 6) & 31, l7 = (c + 7) & 31;
+        float a0 = acc[l0], a1 = acc[l1], a2 = acc[l2], a3 = acc[l3];
+        float a4 = acc[l4], a5 = acc[l5], a6 = acc[l6], a7 = acc[l7];
+#pragma unroll
+        for (int b = 0; b < 16; ++b) {
+            a0 = a0 + prod[0][2 * b];
+            a0 = a0 + prod[0][2 * b + 1];
+            a1 = a1 + prod[1][2 * b];
+            a1 = a1 + prod[1][2 * b + 1];
+            a2 = a2 + prod[2][2 * b];
+            a2 = a2 + prod[2][2 * b + 1];
+            a3 = a3 + prod[3][2 * b];
+            a3 = a3 + prod[3][2 * b + 1];
+            a4 = a4 + prod[4][2 * b];
+            a4 = a4 + prod[4][2 * b + 1];
+            a5 = a5 + prod[5][2 * b];
+            a5 = a5 + prod[5][2 * b + 1];
+            a6 = a6 + prod[6][2 * b];
+            a6 = a6 + prod[6][2 * b + 1];
+            a7 = a7 + prod[7][2 * b];
+            a7 = a7 + prod[7][2 * b + 1];
+        }
+        acc[l0] = a0;
+        acc[l1] = a1;
+        acc[l2] = a2;
+        acc[l3] = a3;
+        acc[l4] = a4;
+        acc[l5] = a5;
+        acc[l6] = a6;
+        acc[l7] = a7;
+    }
+    for (int off = 16; off > 0; off >>= 1)
+        for (int i = 0; i < off; ++i) acc[i] = acc[i] + acc[i + off];
+    return MulRound(acc[0], global_scale);
+}
+#endif
+
+} // namespace
+#if defined(__clang__)
+#pragma clang fp contract(on)
+#endif
+
+bool RowDotShuffle(const Proj &p, const float *x, int x_len, int row, int kp,
+                   float *out)
+{
+    if (out == nullptr) return false;
+    if (!Validate(p, x, x_len, row)) return false;
+    if (kp < 1) return false;
+    if ((p.cols % (kp * 32)) != 0) {
+        // Outside the device batched kernel's contract: the device would not
+        // run this shape through the shuffle path (small fixtures included).
+        if (kp != 1) return false;
+        return RowDotFast(p, x, x_len, row, out);
+    }
+    const std::size_t rb =
+        static_cast<std::size_t>(row) * static_cast<std::size_t>(p.cols) / 2;
+    const std::size_t rs =
+        static_cast<std::size_t>(row) * static_cast<std::size_t>(p.cols) / 16;
+    const std::uint8_t *pk = p.packed + rb;
+    const std::uint8_t *sc = p.scales + rs;
+    const int slice = p.cols / kp;
+    // One GemvDotRow per KP slice at the device's exact reduction order, each
+    // scaled by gs (the warp writes dot*gs), then the KP slice values summed in
+    // ascending slice order starting from +0.0f (the leader warp's loop).
+    float total = 0.0f;
+    for (int j = 0; j < kp; ++j) {
+        const int kb = j * slice;
+        const std::uint8_t *sp = pk + (kb >> 1);
+        const std::uint8_t *ss = sc + (kb >> 4);
+        const float *sx = x + kb;
+#if defined(LSX_CPU_MOE_X86)
+        if (Avx512Available() && (slice % (8 * 32)) == 0) {
+            total = total + DotGemvRowAvx512(sp, ss, p.global_scale, sx, slice);
+            continue;
+        }
+#endif
+        total = total + DotGemvRowScalar(sp, ss, p.global_scale, sx, slice);
+    }
+    *out = total;
     return true;
 }
 

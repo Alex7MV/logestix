@@ -161,6 +161,8 @@ because it fails when a registered target is missing.
 | zaya1.5-8b-diffusion | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
 <!-- END GENERATED verification-summary -->
 
+
+
 ## What the five gates mean
 
 | gate | oracle | cases |

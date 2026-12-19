@@ -1998,32 +1998,32 @@
       "gpu_key": "rtx 5090",
       "os": "linux",
       "mode": "perf",
-      "tokens_per_sec": 13.15,
+      "tokens_per_sec": 16.19,
       "max_gen": 2048,
       "prompt": "The capital of France is",
-      "date": "2026-12-14",
+      "date": "2026-12-19",
       "commit": "-",
       "gen_tokens": 2048,
-      "ttft_ms": 1068.70,
-      "avg_power_w": 190.20,
-      "peak_power_w": 213.79,
-      "power_samples": 7758
+      "ttft_ms": 1050.34,
+      "avg_power_w": 198.67,
+      "peak_power_w": 214.46,
+      "power_samples": 6302
     },
     {
       "model_type": "feynman-0-flash",
       "gpu_key": "rtx 5090",
       "os": "linux",
       "mode": "r3",
-      "tokens_per_sec": 12.65,
+      "tokens_per_sec": 15.42,
       "max_gen": 2048,
       "prompt": "The capital of France is",
-      "date": "2026-12-14",
+      "date": "2026-12-19",
       "commit": "-",
       "gen_tokens": 2048,
-      "ttft_ms": 1099.81,
-      "avg_power_w": 187.79,
-      "peak_power_w": 209.46,
-      "power_samples": 8071
+      "ttft_ms": 1084.14,
+      "avg_power_w": 195.83,
+      "peak_power_w": 210.13,
+      "power_samples": 6618
     },
     {
       "model_type": "deepseek-v4.1-flash-1214",
@@ -2141,6 +2141,22 @@
       "peak_power_w": 317.21,
       "power_samples": 2633,
       "expert_cache_slots": 480
+    },
+    {
+      "model_type": "feynman-0-flash",
+      "gpu_key": "rtx 5090",
+      "os": "linux",
+      "mode": "cpu-moe",
+      "tokens_per_sec": 28.81,
+      "max_gen": 2048,
+      "prompt": "The capital of France is",
+      "date": "2026-12-19",
+      "commit": "-",
+      "gen_tokens": 2048,
+      "ttft_ms": 730.60,
+      "avg_power_w": 207.39,
+      "peak_power_w": 245.16,
+      "power_samples": 3543
     }
   ]
 }

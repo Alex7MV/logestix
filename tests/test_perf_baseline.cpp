@@ -731,6 +731,23 @@ TEST_CASE("perf baseline: feynman-0-flash", "[perf]")
     RunPerfModel(kFeynman);
 }
 
+// The host-expert placement of Feynman-0-Flash (the same shape as its Mistral
+// 5 Flash sibling): automatic placement computes every routed expert on the
+// host out of the pinned slab store instead of streaming 4.7 GB/token over
+// PCIe. Its own row, never the canonical one.
+TEST_CASE("perf baseline: feynman-0-flash-cpu-moe", "[perf]")
+{
+    if (!lsxcommon::exec::ActiveExecPlan().cpu_avx512_expert_gemv)
+        SKIP("no AVX-512 expert path on this host");
+#ifdef _WIN32
+    _putenv_s("LSX_CPU_MOE", "");
+#else
+    setenv("LSX_CPU_MOE", "", 1);
+#endif
+    RunPerfModel({kFeynman.model_type, kFeynman.prompt, kFeynman.max_gen},
+                 {"cpu-moe"});
+}
+
 TEST_CASE("perf baseline: inkling-2-small", "[perf]")
 {
     RunPerfModel(kInkling);

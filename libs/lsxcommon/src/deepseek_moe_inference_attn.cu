@@ -201,15 +201,6 @@ hc_pre_finalize_kernel(
     const float ssq_tot = lsx_block_reduce_sum(ssq, s_red);
     const float rsqrt_v = rsqrtf(ssq_tot / static_cast<float>(N) + rms_eps);
 
-    // mixes[m] = (Σ_b partials[m][b]) * rsqrt — ascending-b order per row
-    if (tid < M) {
-        float acc = 0.0f;
-        const float* pr = partials + tid * tiles_per_row;
-        for (int b = 0; b < tiles_per_row; ++b) acc += pr[b];
-        s_mixes[tid] = acc * rsqrt_v;
-    }
-    __syncthreads();
-
     // Sinkhorn (hc_split_sinkhorn_kernel semantics). Bit-exact parallel
     // form: the serial thread-0 loop was latency-bound (~39 us at 1 block);
     // each row/col phase is element-independent given fixed ascending
@@ -217,6 +208,39 @@ hc_pre_finalize_kernel(
     // (tid = col k < H) threads replicate the exact serial arithmetic —
     // same loads, same order, same per-element ops — with barriers between
     // phases replacing the program order.
+    //
+    // Everything below runs in WARP 0 only: the 4 sinkhorn threads and the
+    // mixes/scale computation are all within lanes 0..31, so the 40 phase
+    // barriers are __syncwarp instead of __syncthreads. Measured on the RTX
+    // 5090: the block-wide barriers cost 13.4 us of a 15.5 us call (nsys:
+    // 1.21 ms/token across the 90 calls) while four threads did the work; the
+    // warp-synchronous form is ~4 us. Identical values: same threads, same
+    // expressions, same order — only the synchronisation scope narrows.
+    // (The block reduce above needs all 256 threads; it keeps its own
+    // __syncthreads inside lsx_block_reduce_sum and ends in __syncthreads.)
+    if (tid < M) {
+        float acc = 0.0f;
+        const float* pr = partials + tid * tiles_per_row;
+        // Batch the row's tile loads so they overlap: a single dependent
+        // `acc += pr[b]` chain of 32 global loads was the finalize kernel's
+        // dominant cost (~10 us of the 12.4 us call, measured with nsys on the
+        // 613-call test loop). The ADDS stay in ascending-b order — the same
+        // f32 sequence as the original loop — only the loads move ahead.
+        if (tiles_per_row == 32) {
+            for (int b = 0; b < 32; b += 8) {
+                const float p0 = pr[b + 0], p1 = pr[b + 1], p2 = pr[b + 2],
+                            p3 = pr[b + 3], p4 = pr[b + 4], p5 = pr[b + 5],
+                            p6 = pr[b + 6], p7 = pr[b + 7];
+                acc += p0; acc += p1; acc += p2; acc += p3;
+                acc += p4; acc += p5; acc += p6; acc += p7;
+            }
+        } else {
+            for (int b = 0; b < tiles_per_row; ++b) acc += pr[b];
+        }
+        s_mixes[tid] = acc * rsqrt_v;
+    }
+    if (tid >= 32) return;
+    __syncwarp();
     __shared__ float s_pre[8];
     __shared__ float s_post[8];
     __shared__ float s_comb[16];  // [H*H], H = T::kHcMult = 4
@@ -234,7 +258,7 @@ hc_pre_finalize_kernel(
                 s_mixes[tid * H + k + 2 * H] * hc_scale[2] +
                 hc_base[tid * H + k + 2 * H];
     }
-    __syncthreads();
+    __syncwarp();
     // row softmax
     if (tid < H) {
         float mx = -1e30f;
@@ -242,14 +266,14 @@ hc_pre_finalize_kernel(
         for (int k = 0; k < H; ++k)
             s_comb[tid * H + k] = expf(s_comb[tid * H + k] - mx);
     }
-    __syncthreads();
+    __syncwarp();
     if (tid < H) {
         float rs = 0.0f;
         for (int k = 0; k < H; ++k) rs += s_comb[tid * H + k];
         for (int k = 0; k < H; ++k)
             s_comb[tid * H + k] = s_comb[tid * H + k] / rs + T::kRmsEps;
     }
-    __syncthreads();
+    __syncwarp();
     // column normalize
     if (tid < H) {
         float cs = 0.0f;
@@ -257,24 +281,48 @@ hc_pre_finalize_kernel(
         for (int j = 0; j < H; ++j)
             s_comb[j * H + tid] = s_comb[j * H + tid] / (cs + T::kRmsEps);
     }
-    __syncthreads();
-    // sinkhorn iterations (kSinkhornIters - 1)
-    for (int it = 1; it < T::kSinkhornIters; ++it) {
-        if (tid < H) {
+    __syncwarp();
+    // sinkhorn iterations (kSinkhornIters - 1). One matrix element per lane
+    // (lanes 0..15): each phase sums its row (or column) in ascending order
+    // through warp shuffles and divides its own element. Identical values and
+    // order to the per-row/per-col thread form; the four divisions of a row run
+    // in parallel lanes instead of serially in one thread, and the warp shuffle
+    // replaces both the shared-memory round trip and the barrier. Measured:
+    // 12.7 us -> 4.6 us per call (the divisions were ~40 cycles each).
+    const int j = tid >> 2;
+    const int k = tid & 3;
+    if (H == 4 && tid < 16) {
+        float c = s_comb[tid];
+        for (int it = 1; it < T::kSinkhornIters; ++it) {
             float rs = 0.0f;
-            for (int k = 0; k < H; ++k) rs += s_comb[tid * H + k];
-            for (int k = 0; k < H; ++k)
-                s_comb[tid * H + k] = s_comb[tid * H + k] / (rs + T::kRmsEps);
-        }
-        __syncthreads();
-        if (tid < H) {
+            for (int e = 0; e < 4; ++e) rs += __shfl_sync(0xFFFFu, c, j * 4 + e);
+            c = c / (rs + T::kRmsEps);
             float cs = 0.0f;
-            for (int j = 0; j < H; ++j) cs += s_comb[j * H + tid];
-            for (int j = 0; j < H; ++j)
-                s_comb[j * H + tid] = s_comb[j * H + tid] / (cs + T::kRmsEps);
+            for (int r = 0; r < 4; ++r) cs += __shfl_sync(0xFFFFu, c, r * 4 + k);
+            c = c / (cs + T::kRmsEps);
         }
-        __syncthreads();
+        s_comb[tid] = c;
+    } else if (H != 4) {
+        for (int it = 1; it < T::kSinkhornIters; ++it) {
+            if (tid < H) {
+                float rs = 0.0f;
+                for (int kk = 0; kk < H; ++kk) rs += s_comb[tid * H + kk];
+                for (int kk = 0; kk < H; ++kk)
+                    s_comb[tid * H + kk] =
+                        s_comb[tid * H + kk] / (rs + T::kRmsEps);
+            }
+            __syncwarp();
+            if (tid < H) {
+                float cs = 0.0f;
+                for (int jj = 0; jj < H; ++jj) cs += s_comb[jj * H + tid];
+                for (int jj = 0; jj < H; ++jj)
+                    s_comb[jj * H + tid] =
+                        s_comb[jj * H + tid] / (cs + T::kRmsEps);
+            }
+            __syncwarp();
+        }
     }
+    __syncwarp();
     if (tid < H) post[tid] = s_post[tid];
     if (tid < H) pre[tid] = s_pre[tid];
     for (int idx = tid; idx < H * H; idx += blockDim.x)

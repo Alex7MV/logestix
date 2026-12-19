@@ -389,3 +389,82 @@ TEST_CASE("cpu moe: the fast tolerance-class dot matches the reference within bo
     REQUIRE_FALSE(lsxcommon::cpu::moe::RowDotFast(odd, x48.data(), 48, 5, &out));
     REQUIRE_FALSE(lsxcommon::cpu::moe::RowDotFast(odd, x48.data(), 48, 0, nullptr));
 }
+
+namespace {
+
+// The routed batched GEMV's reduction (nvfp4_gemv_math.cuh::GemvDotRow), in
+// scalar form: one accumulator per lane, even then odd element per byte, plain
+// rounded multiplies (the device TU is -fmad=false), then the shuffle-down
+// tree. KP slices are scaled before the ascending leader-warp sum.
+float RefGemvRowDot(const Proj &p, const std::vector<float> &x, int row, int kp)
+{
+    const std::size_t rb =
+        static_cast<std::size_t>(row) * static_cast<std::size_t>(p.cols) / 2;
+    const std::size_t rs =
+        static_cast<std::size_t>(row) * static_cast<std::size_t>(p.cols) / 16;
+    const int slice = p.cols / kp;
+    float total = 0.0f;
+    for (int j = 0; j < kp; ++j) {
+        const int kb = j * slice;
+        const std::uint8_t *pr = p.packed + rb + (kb >> 1);
+        const std::uint8_t *sr = p.scales + rs + (kb >> 4);
+        alignas(64) float lane_acc[32];
+        const int chunks = slice >> 5;
+        for (int lane = 0; lane < 32; ++lane) {
+            float acc = 0.0f;
+            for (int c = lane; c < chunks; c += 32) {
+                const int base = c * 32;
+                const float sc0 = RefE4M3(sr[2 * c]);
+                const float sc1 = RefE4M3(sr[2 * c + 1]);
+                for (int b = 0; b < 16; ++b) {
+                    const float scl = b < 8 ? sc0 : sc1;
+                    const std::uint8_t byte = pr[(base >> 1) + b];
+                    float v = lsxcommon::cpu::moe::MulNoContract(
+                        x[static_cast<std::size_t>(kb + base + 2 * b)],
+                        RefE2M1(byte & 0xF));
+                    v = lsxcommon::cpu::moe::MulNoContract(v, scl);
+                    acc = acc + v;
+                    v = lsxcommon::cpu::moe::MulNoContract(
+                        x[static_cast<std::size_t>(kb + base + 2 * b + 1)],
+                        RefE2M1(byte >> 4));
+                    v = lsxcommon::cpu::moe::MulNoContract(v, scl);
+                    acc = acc + v;
+                }
+            }
+            lane_acc[lane] = acc;
+        }
+        for (int off = 16; off > 0; off >>= 1)
+            for (int i = 0; i < off; ++i)
+                lane_acc[i] = lane_acc[i] + lane_acc[i + off];
+        total = total + lsxcommon::cpu::moe::MulNoContract(lane_acc[0],
+                                                           p.global_scale);
+    }
+    return total;
+}
+
+} // namespace
+
+TEST_CASE("cpu moe: the KP shuffle dot is the device batched-GEMV reduction")
+{
+    // cols=4096 with kp=1/2/4/8 exercises the AVX-512 lane-vector path at
+    // several slice widths and the multi-slice leader-warp sum; kp=64 leaves a
+    // 64-element slice that is not a 4-chunk group and therefore takes the
+    // scalar replica. All must be BIT identical to that replica.
+    for (int kp : {1, 2, 4, 8, 64}) {
+        std::vector<uint8_t> pk, sc;
+        const auto p = MakeProj(3, 4096, 991u + static_cast<std::uint32_t>(kp), pk, sc);
+        std::vector<float> x(4096);
+        for (int k = 0; k < 4096; ++k)
+            x[static_cast<std::size_t>(k)] = __half2float(__float2half(
+                0.03f * static_cast<float>((k * 17) % 23) - 0.3f));
+        for (int r = 0; r < 3; ++r) {
+            float got = 0.0f;
+            REQUIRE(lsxcommon::cpu::moe::RowDotShuffle(p, x.data(), 4096, r, kp,
+                                                       &got));
+            const float want = RefGemvRowDot(p, x, r, kp);
+            INFO("kp=" << kp << " row=" << r << " got=" << got
+                        << " want=" << want);
+            REQUIRE(got == want);
+        }
+    }
+}
