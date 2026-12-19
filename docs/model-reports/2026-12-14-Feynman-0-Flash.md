@@ -10,6 +10,8 @@ vendor-neutral NVFP4 profile on an RTX 5090 (32 GB, sm_120, CUDA 13.5).
 
 ## Publish-ready post
 
+### Notes from a LogestiX NVFP4 port of Feynman-0-Flash on a single RTX 5090
+
 **What was converted.** The 613 GB BF16 checkpoint — BenchFlow's agentic-RL
 fine-tune of GLM-5.3-Flash, shipped as 62 shards plus a redundant 14.6 GB rank-32
 LoRA `adapter/` — was ingested into a **171 GB** NVFP4 text artifact (183.07 GB on

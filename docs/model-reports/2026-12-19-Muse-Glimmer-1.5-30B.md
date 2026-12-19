@@ -27,7 +27,7 @@ template replaced `reasoning_strength` with a numeric `reasoning_effort` map.
 
 ## Publish-ready post
 
-### Notes from an independent NVFP4 port of Muse Glimmer 1.5
+### Notes from a LogestiX NVFP4 port of Muse Glimmer 1.5 on a single RTX 5090
 
 We integrated Muse Glimmer 1.5 30B into a C++/CUDA inference engine (no PyTorch
 at runtime) and converted the BF16 release into an NVFP4 artifact for a consumer

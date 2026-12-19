@@ -448,7 +448,12 @@ It must be written in the **canonical shape** defined in
 3. a `**Verdict at a glance:**` paragraph, then `---`;
 4. **`## Publish-ready post`** — English, no repository-internal path prefixes
    (`/mnt/`, `libs/`, `tests/`, `docs/`, `tools/`, `apps/`, `src/`) or
-   codenames. State what was converted and on what hardware; what the
+   codenames. Its first non-empty line is the unified heading
+   `### Notes from a LogestiX <CODEC> port of <Model Name> on a single <Hardware>`
+   (`<CODEC>` = `NVFP4` / `INT8` / `BF16`; an embedded board carries its power
+   budget instead of `single`, e.g.
+   `### Notes from a LogestiX INT8 port of ZAYA1.5-8B-Diffusion on a 15 W Jetson Orin NX`).
+   State what was converted and on what hardware; what the
    checkpoint forced into the engine (the semantics that are easy to get
    wrong) and which reference was used; the artifact-level defects/traps found
    in the checkpoint (config/tokenizer/generation-config), each with the

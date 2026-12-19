@@ -49,13 +49,42 @@ hand-edit:
    a horizontal rule.
 4. **`## Publish-ready post`** — English, publishable as-is, no
    repository-internal path prefixes (`/mnt/`, `libs/`, `tests/`, `docs/`,
-   `tools/`, `apps/`, `src/`); it must state what was **not** measured
-   ("not measured" / "did not measure") and carry the checkpoint notes for the
-   authors.
+   `tools/`, `apps/`, `src/`); its first non-empty line is the unified post
+   heading below; it must state what was **not** measured ("not measured" /
+   "did not measure") and carry the checkpoint notes for the authors.
 5. **`## Evidence`** — after the post: Stage 0 triage, Registry, Code, Tests,
    Convert (command, digest), artifact structure, Gates (with timings), golden
    provenance, perf rows, Open items. Internal paths and codenames live here.
 6. The filename appears in the index table at the bottom of this file.
+
+### Unified post heading
+
+The publishable post opens with one heading template, enforced by the guard:
+
+```markdown
+### Notes from a LogestiX <CODEC> port of <Model Name> on a single <Hardware>
+```
+
+- `<CODEC>` is the uppercase codec name: `NVFP4`, `INT8` (the `int8-w8a16`
+  profile), `BF16`.
+- `<Model Name>` is the human-readable model name, not the vault directory name.
+- A single discrete GPU reads `on a single <Hardware>`; an embedded board
+  carries its power budget instead of `single` (`on a 15 W Jetson Orin NX`).
+
+In practice:
+
+- Mistral 5 Flash (422B):
+  `### Notes from a LogestiX NVFP4 port of Mistral 5 Flash on a single RTX 5090`
+- Feynman-0-Flash (321B):
+  `### Notes from a LogestiX NVFP4 port of Feynman-0-Flash on a single RTX 5090`
+- Qwen4-35B-A3B (RTX 3090, `int8-w8a16`):
+  `### Notes from a LogestiX INT8 port of Qwen4-35B-A3B on a single RTX 3090`
+- ZAYA1.5-8B-Diffusion (Jetson Orin NX, `int8-w8a16`):
+  `### Notes from a LogestiX INT8 port of ZAYA1.5-8B-Diffusion on a 15 W Jetson Orin NX`
+- Mistral 5 Nano (95B):
+  `### Notes from a LogestiX NVFP4 port of Mistral 5 Nano on a single RTX 5090`
+- Muse-Glimmer-1.5-30B:
+  `### Notes from a LogestiX NVFP4 port of Muse Glimmer 1.5 on a single RTX 5090`
 
 The report for `mistral-5-nano-95b`
 (`docs/model-reports/2026-12-17-NemoChonk-Nano-95B-A7B-Preview.md`) is the

@@ -14,10 +14,14 @@
 //      section;
 //   3. `## Publish-ready post` exists, followed by `## Evidence` (in that
 //      order), both non-empty (>= 400 chars);
-//   4. the publishable section contains NO repository-internal path prefix
+//   4. the first non-empty line after `## Publish-ready post` is the unified
+//      post heading
+//      `### Notes from a LogestiX <CODEC> port of <Model Name> on a single <Hardware>`
+//      (embedded boards carry their power budget: `on a 15 W Jetson Orin NX`);
+//   5. the publishable section contains NO repository-internal path prefix
 //      (/mnt/, libs/, tests/, docs/, tools/, apps/, src/) — those belong in
 //      Evidence;
-//   5. the publishable section states what was not measured ("not measured"
+//   6. the publishable section states what was not measured ("not measured"
 //      or "did not measure"), per README's mandatory list.
 //
 // Tree-wide rule: every docs/model-reports/YYYY-MM-DD-*.md file is listed in
@@ -95,6 +99,16 @@ bool IsReportName(const std::string &name)
     return std::regex_match(name, re);
 }
 
+// The unified publishable-post heading (docs/model-reports/README.md
+// § "Canonical shape"): a GPU card reads `on a single <Hardware>`, an embedded
+// board carries its power budget (`on a 15 W Jetson Orin NX`).
+const std::regex &PostHeadingRe()
+{
+    static const std::regex re(
+        R"(^### Notes from a LogestiX [A-Z][A-Z0-9_-]* port of .+ on a (single .+|\d+ W .+)$)");
+    return re;
+}
+
 // Every canonical-shape violation of one report. Exposed so the unit case below
 // can prove the rule bites on a bad document.
 std::vector<std::string> CheckCanonical(const std::string &text)
@@ -157,14 +171,23 @@ std::vector<std::string> CheckCanonical(const std::string &text)
         if (post.size() < 400)
             v.push_back("'## Publish-ready post' is empty or too short");
 
-        // 4. No repository-internal path prefixes in the publishable section.
+        // 4. Unified post heading on the first non-empty line of the post.
+        size_t head = post_at + 1;
+        while (head < post_end && Trim(lines[head]).empty()) ++head;
+        if (head >= post_end ||
+            !std::regex_match(lines[head], PostHeadingRe()))
+            v.push_back("first line under '## Publish-ready post' must be "
+                        "'### Notes from a LogestiX <CODEC> port of <Model "
+                        "Name> on a single <Hardware>'");
+
+        // 5. No repository-internal path prefixes in the publishable section.
         for (const char *tok :
              {"/mnt/", "libs/", "tests/", "docs/", "tools/", "apps/", "src/"})
             if (post.find(tok) != std::string::npos)
                 v.push_back(std::string("publishable section names an "
                                         "internal path prefix '") + tok + "'");
 
-        // 5. What was not measured.
+        // 6. What was not measured.
         std::string low = post;
         std::transform(low.begin(), low.end(), low.begin(),
                        [](unsigned char c) { return std::tolower(c); });
@@ -284,7 +307,8 @@ TEST_CASE("the report shape rule bites", "[reports][guard][unit]")
     std::string good =
         "# Model-X — NVFP4 ingestion report (2026-12-17)\n\n"
         "| | |\n|---|---|\n| Model | `org/Model-X` |\n\n"
-        "## Publish-ready post\n\n";
+        "## Publish-ready post\n\n"
+        "### Notes from a LogestiX NVFP4 port of Model-X on a single RTX 5090\n\n";
     for (int i = 0; i < 12; ++i)
         good += "Measured on real weights; what was not measured and why is "
                 "stated below without any repository-internal path.\n";
@@ -293,4 +317,22 @@ TEST_CASE("the report shape rule bites", "[reports][guard][unit]")
         good += "tests/test_model_x.cpp and tools/x_capture.py carry the "
                 "evidence for the numbers quoted above.\n";
     CHECK(CheckCanonical(good).empty());
+
+    // The unified heading is mandatory and must name the codec and hardware.
+    std::string old_style = good;
+    const std::string unified =
+        "### Notes from a LogestiX NVFP4 port of Model-X on a single RTX 5090";
+    const std::string legacy = "### Notes from an independent NVFP4 port of Model-X";
+    old_style.replace(old_style.find(unified), unified.size(), legacy);
+    bool flagged = false;
+    for (const auto &m : CheckCanonical(old_style))
+        if (m.find("LogestiX <CODEC>") != std::string::npos) flagged = true;
+    CHECK(flagged);
+
+    // Embedded boards carry their power budget instead of "single".
+    std::string embedded = good;
+    embedded.replace(
+        embedded.find(unified), unified.size(),
+        "### Notes from a LogestiX INT8 port of Model-Y on a 15 W Jetson Orin NX");
+    CHECK(CheckCanonical(embedded).empty());
 }

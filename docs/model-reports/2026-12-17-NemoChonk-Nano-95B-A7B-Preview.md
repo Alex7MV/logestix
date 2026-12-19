@@ -27,7 +27,7 @@ decode-throughput pass (14.81 / 14.80 t/s at ingestion).
 
 ## Publish-ready post
 
-### Notes from an independent NVFP4 port of Mistral 5 Nano
+### Notes from a LogestiX NVFP4 port of Mistral 5 Nano on a single RTX 5090
 
 We integrated Mistral 5 Nano (NemoChonk 95B, preview) into our own C++/CUDA
 inference engine (no PyTorch at runtime) and converted the consolidated MXFP4

@@ -32,7 +32,7 @@ shared-expert work.
 
 ## Publish-ready post
 
-### Notes from an independent NVFP4 port of Mistral 5 Flash
+### Notes from a LogestiX NVFP4 port of Mistral 5 Flash on a single RTX 5090
 
 We integrated Mistral 5 Flash (NemoChonk 422B, preview) into our own C++/CUDA
 inference engine (no PyTorch at runtime) and converted the consolidated MXFP4
