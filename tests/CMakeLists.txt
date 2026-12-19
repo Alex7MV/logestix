@@ -275,6 +275,63 @@ target_include_directories(test_muse_dense_model PRIVATE
 target_link_libraries(test_muse_dense_model PRIVATE lsxcommon
     Catch2::Catch2WithMain)
 
+# ── Muse-Glimmer-1.5-30B (muse dense sibling; models/meta-models/Muse-Glimmer-1.5-30B.json) ──
+add_executable(test_muse_dense_15_constants test_muse_dense_15_constants.cpp)
+target_include_directories(test_muse_dense_15_constants PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/include)
+target_link_libraries(test_muse_dense_15_constants PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+add_executable(test_muse_dense_15_model test_muse_dense_15_model.cpp)
+target_include_directories(test_muse_dense_15_model PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_link_libraries(test_muse_dense_15_model PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+# Lifecycle gates (shared drivers, parameterised by the manifest row).
+add_executable(test_muse_dense_15_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_muse_dense_15_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_muse_dense_15_selfcheck PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+target_compile_definitions(test_muse_dense_15_selfcheck PRIVATE
+    "LSX_SELFCHECK_MODEL=\"muse-glimmer-1.5-30b\"")
+
+add_executable(test_muse_dense_15_fsi_selfcheck test_parity_gate.cpp)
+target_include_directories(test_muse_dense_15_fsi_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_muse_dense_15_fsi_selfcheck PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+target_compile_definitions(test_muse_dense_15_fsi_selfcheck PRIVATE
+    "LSX_GATE_MODEL=\"muse-glimmer-1.5-30b\"" "LSX_GATE_KIND=\"fsi\""
+    "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/fsi\"")
+
+add_executable(test_muse_dense_15_code_selfcheck test_parity_gate.cpp)
+target_include_directories(test_muse_dense_15_code_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_muse_dense_15_code_selfcheck PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+target_compile_definitions(test_muse_dense_15_code_selfcheck PRIVATE
+    "LSX_GATE_MODEL=\"muse-glimmer-1.5-30b\"" "LSX_GATE_KIND=\"code\""
+    "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/code\"")
+
+add_executable(test_muse_dense_15_det_selfcheck test_parity_gate.cpp)
+target_include_directories(test_muse_dense_15_det_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_muse_dense_15_det_selfcheck PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+target_compile_definitions(test_muse_dense_15_det_selfcheck PRIVATE
+    "LSX_GATE_MODEL=\"muse-glimmer-1.5-30b\"" "LSX_GATE_KIND=\"det\""
+    "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/det\"")
+
+add_executable(test_muse_dense_15_tool_framing test_muse_dense_15_tool_framing.cpp)
+target_include_directories(test_muse_dense_15_tool_framing PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_muse_dense_15_tool_framing PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_link_libraries(test_muse_dense_15_tool_framing PRIVATE lsxcommon
+    simdjson::simdjson Catch2::Catch2WithMain)
+
 add_executable(test_muse_dense_tool_framing test_muse_dense_tool_framing.cpp)
 target_include_directories(test_muse_dense_tool_framing PRIVATE
     ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
@@ -5846,6 +5903,7 @@ lsx_add_parity_gate(NAME test_granite_switch_mcp_selfcheck MODEL granite-switch-
 lsx_add_parity_gate(NAME test_granite_switch_8b_mcp_selfcheck MODEL granite-switch-4.1-8b KIND mcp)
 lsx_add_parity_gate(NAME test_ling_moe_mcp_selfcheck MODEL ling KIND mcp)
 lsx_add_parity_gate(NAME test_muse_dense_mcp_selfcheck MODEL muse-glimmer-30b KIND mcp)
+lsx_add_parity_gate(NAME test_muse_dense_15_mcp_selfcheck MODEL muse-glimmer-1.5-30b KIND mcp)
 lsx_add_parity_gate(NAME test_mistral_moe_large4_mcp_selfcheck MODEL mistral-large-4-1t KIND mcp)
 lsx_add_parity_gate(NAME test_mistral_moe_nano_fsi_selfcheck MODEL mistral-5-nano-95b KIND fsi)
 lsx_add_parity_gate(NAME test_mistral_moe_nano_code_selfcheck MODEL mistral-5-nano-95b KIND code)

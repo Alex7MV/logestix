@@ -40,6 +40,11 @@ OVERRIDES = {
     # Muse-Glimmer-30B: text-tower-only CPU oracle (the 59.5 GB BF16 multimodal
     # tree does not fit the card); reasoning model, ignore_eos for the answer.
     "muse-glimmer-30b": {"loader": "muse_text", "ignore_eos": True},
+    # Muse-Glimmer-1.5-30B: text-tower-only CPU oracle, revised template.
+    "muse-glimmer-1.5-30b": {
+        "loader": "muse_text", "ignore_eos": True,
+        "template_kwargs": {"reasoning_effort": "low", "current_date": None},
+    },
 
     # nemotron-3.5-lightning-30b-a3b: served with `<|im_start|>assistant\n<think>\n`
     # (chat_template.jinja defaults enable_thinking=True and the engine's
@@ -733,6 +738,7 @@ def capture(model, model_type, out, max_new_tokens, device_map=None):
         import muse_golden_oracle
         lm = muse_golden_oracle.load(model, opts.get("device_map"))
         print("device:", next(lm.parameters()).device)
+        opts.update(muse_golden_oracle.capture_opts(model_type))
     elif opts.get("loader") == "inkling_loop":
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import inkling_loop_oracle
@@ -787,21 +793,31 @@ def capture(model, model_type, out, max_new_tokens, device_map=None):
             out_ids = lm.generate(ids, **gen_kwargs)
         gen = out_ids[0][ids.shape[1]:].tolist()
         raw = tok.decode(gen, skip_special_tokens=True)
+        channel = raw
+        if opts.get("answer_channel"):
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import muse_golden_oracle
+            channel = muse_golden_oracle.select_answer_channel(
+                raw, opts["answer_channel"], opts.get("reasoning_channel") or "")
         canonical = extract(p["kind"], p["expected"])
         assert canonical == p["expected"], (p["id"], canonical, p["expected"])
-        got = extract(p["kind"], raw)
+        got = extract(p["kind"], channel)
         if not got:
             print("WARNING %s: source emitted no canonical token (raw=%r); "
                   "using the prompt template" % (p["id"], raw), file=sys.stderr)
         elif got != canonical:
             print("WARNING %s: source answer differs from the prompt template: "
                   "%r != %r" % (p["id"], got, canonical), file=sys.stderr)
-        cases.append({"id": p["id"], "kind": p["kind"],
-                      "input_ids": ids[0].tolist(),
-                      "max_new_tokens": max_new_tokens,
-                      "ignore_eos": bool(opts.get("ignore_eos")),
-                      "stress_runs": _STRESS_RUNS, "body": p["body"],
-                      "expected": canonical, "raw": raw})
+        case = {"id": p["id"], "kind": p["kind"],
+                "input_ids": ids[0].tolist(),
+                "max_new_tokens": max_new_tokens,
+                "ignore_eos": bool(opts.get("ignore_eos")),
+                "stress_runs": _STRESS_RUNS, "body": p["body"],
+                "expected": canonical, "raw": raw}
+        if opts.get("answer_channel"):
+            case["answer_channel"] = opts["answer_channel"]
+            case["reasoning_channel"] = opts.get("reasoning_channel") or ""
+        cases.append(case)
 
     golden = {"format": "logestix-det-golden", "version": 1,
               "model_type": model_type, "source": model,

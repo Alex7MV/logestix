@@ -8,6 +8,7 @@
 #include <simdjson.h>
 
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -487,9 +488,11 @@ bool MusePromptInputIds(const ArrowTokenizerDb &tok, std::string_view raw_prompt
     return RenderMuseConversation(tok, conv, out_ids);
 }
 
-bool ParseMuseToolCalls(const ArrowTokenizerDb &tok,
-                        const std::vector<int32_t> &gen_tokens,
-                        std::vector<ToolCall> &out_calls)
+namespace {
+
+bool ParseMuseToolCallsImpl(const ArrowTokenizerDb &tok,
+                            const std::vector<int32_t> &gen_tokens,
+                            std::vector<ToolCall> &out_calls, bool v15)
 {
     out_calls.clear();
     if (gen_tokens.empty()) return true;
@@ -534,7 +537,8 @@ bool ParseMuseToolCalls(const ArrowTokenizerDb &tok,
             const bool is_tool_channel =
                 hv.rfind(prefix, 0) == 0 &&
                 hv.substr(prefix.size()) != "user" &&
-                hv.substr(prefix.size()) != "self";
+                hv.substr(prefix.size()) != "self" &&
+                !(v15 && hv.substr(prefix.size()) == "commentary");
             // Body runs to the next channel marker / turn end.
             size_t body_begin = j + 1;
             size_t body_end = body_begin;
@@ -586,6 +590,423 @@ bool ParseMuseToolCalls(const ArrowTokenizerDb &tok,
     // A plain answer (no tool call) is a SUCCESSFUL parse with zero calls —
     // the round-trip helper and the serve path both treat false as an error.
     return true;
+}
+
+} // namespace
+
+bool ParseMuseToolCalls(const ArrowTokenizerDb &tok,
+                        const std::vector<int32_t> &gen_tokens,
+                        std::vector<ToolCall> &out_calls)
+{
+    return ParseMuseToolCallsImpl(tok, gen_tokens, out_calls, false);
+}
+
+bool ParseMuseToolCallsV15(const ArrowTokenizerDb &tok,
+                           const std::vector<int32_t> &gen_tokens,
+                           std::vector<ToolCall> &out_calls)
+{
+    return ParseMuseToolCallsImpl(tok, gen_tokens, out_calls, true);
+}
+
+// ── 1.5-30B ATEM renderer ───────────────────────────────────────────────────
+
+namespace {
+
+// esc(value) from the 1.5 chat_template.jinja.
+std::string EscV15(std::string_view in)
+{
+    std::string s(in);
+    auto replace_all = [&](const char *from, const char *to) {
+        const size_t fl = std::strlen(from);
+        const size_t tl = std::strlen(to);
+        size_t pos = 0;
+        while ((pos = s.find(from, pos)) != std::string::npos) {
+            s.replace(pos, fl, to);
+            pos += tl;
+        }
+    };
+    replace_all("<|", "< |");
+    replace_all("<image>", "< image>");
+    replace_all("<video>", "< video>");
+    return s;
+}
+
+// esc_header(value): esc() then newlines collapsed to a space.
+std::string EscHeaderV15(std::string_view in)
+{
+    std::string s = EscV15(in);
+    for (char &c : s)
+        if (c == '\r' || c == '\n') c = ' ';
+    return s;
+}
+
+// esc_attr(value): esc_header() then HTML-attribute escaping.
+std::string EscAttrV15(std::string_view in)
+{
+    std::string s = EscHeaderV15(in);
+    auto replace_all = [&](const char *from, const char *to) {
+        const size_t fl = std::strlen(from);
+        const size_t tl = std::strlen(to);
+        size_t pos = 0;
+        while ((pos = s.find(from, pos)) != std::string::npos) {
+            s.replace(pos, fl, to);
+            pos += tl;
+        }
+    };
+    replace_all("&", "&amp;");
+    replace_all("\"", "&quot;");
+    replace_all("'", "&#39;");
+    replace_all("<", "&lt;");
+    replace_all(">", "&gt;");
+    return s;
+}
+
+// Jinja `x | tojson` for a string, then esc().
+std::string EscJsonStringV15(std::string_view s)
+{
+    std::string j;
+    PyJsonString(s, j);
+    return EscV15(j);
+}
+
+// One ATEM parameter in the 1.5 shape: values go through esc(); strings raw,
+// bool/null literals, lists/objects Python-tojson, numbers Python str().
+void AppendAtemParamV15(std::string_view key, const simdjson::dom::element &v,
+                        std::string &out)
+{
+    out += kParamBegin;
+    out += EscAttrV15(key);
+    out += kParamOpen;
+    if (v.is_string()) {
+        std::string_view s;
+        if (v.get_string().get(s) != simdjson::SUCCESS) s = {};
+        out += EscV15(s);
+    } else if (v.is_bool()) {
+        bool b = false;
+        if (v.get_bool().get(b) != simdjson::SUCCESS) b = false;
+        out += b ? "true" : "false";
+    } else if (v.is_null()) {
+        out += "null";
+    } else if (v.is_object() || v.is_array()) {
+        std::string j;
+        PyJsonValue(v, j);
+        out += EscV15(j);
+    } else {
+        const std::string num = simdjson::to_string(v);
+        out += EscV15(num);
+    }
+    out += kParamEnd;
+    out += '\n';
+}
+
+void AppendToolCallTextV15(const ToolCall &call, std::string &out)
+{
+    out += kCallsBegin;
+    out += '\n';
+    out += kInvokeBegin;
+    out += EscAttrV15(call.name);
+    out += kInvokeOpen;
+    out += '\n';
+    simdjson::dom::parser parser;
+    simdjson::dom::element args;
+    if (!call.arguments_json.empty() &&
+        parser.parse(call.arguments_json).get(args) == simdjson::SUCCESS &&
+        args.is_object()) {
+        for (auto [k, v] : args.get_object()) AppendAtemParamV15(k, v, out);
+    }
+    out += kInvokeEnd;
+    out += '\n';
+    out += kCallsEnd;
+}
+
+constexpr const char *kV15ToolsPrelude =
+    "In this environment you have access to a set of tools you can use to "
+    "answer the user's question.\n\n"
+    "You can invoke a function by writing a \"<atem:function_calls>\" block "
+    "like the following:\n"
+    "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
+    "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE"
+    "</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n"
+    "String and scalar parameters should be specified as is, while lists and "
+    "objects should use JSON format. Note that spaces for string values are "
+    "not stripped. The output is not expected to be valid XML and is parsed "
+    "with regular expressions.\n"
+    "Here are the functions available in JSONSchema format:\n";
+
+// The template's fn_line() macro (non-deferred path).
+void AppendFnLineV15(const ToolSpec &tool, std::string &out)
+{
+    out += "\n{\"name\": ";
+    out += EscJsonStringV15(tool.name);
+    out += ", \"description\": ";
+    out += EscJsonStringV15(tool.description);
+    out += ", \"parameters\": ";
+
+    std::string p;
+    bool have_mapping = false;
+    bool has_additional = false;
+    bool empty_object = false;
+    if (!tool.parameters_json.empty()) {
+        simdjson::dom::parser parser;
+        simdjson::dom::element doc;
+        if (parser.parse(tool.parameters_json).get(doc) ==
+                simdjson::SUCCESS &&
+            doc.is_object()) {
+            have_mapping = true;
+            simdjson::dom::object obj;
+            if (doc.get_object().get(obj) == simdjson::SUCCESS) {
+                bool first = true;
+                for (auto field : obj) {
+                    first = false;
+                    if (field.key == "additionalProperties")
+                        has_additional = true;
+                }
+                empty_object = first;
+            }
+        }
+    }
+    if (!have_mapping || empty_object) {
+        p = "{\"type\": \"object\", \"properties\": {}, "
+            "\"additionalProperties\": false}";
+    } else {
+        p = PyJsonDumps(tool.parameters_json);
+        if (p.empty()) p = tool.parameters_json;
+        if (!has_additional && !p.empty() && p.back() == '}') {
+            p.pop_back();
+            p += ", \"additionalProperties\": false}";
+        }
+    }
+    out += EscV15(p);
+    out += '}';
+}
+
+std::string RenderToolDefsV15(const std::vector<ToolSpec> &tools)
+{
+    std::string text = kV15ToolsPrelude;
+    text += "// Tool metadata\n";
+    // Every ToolSpec is a plain function tool: the template emits the empty
+    // namespace metadata line exactly once (td.loose flips on the first tool).
+    if (!tools.empty()) text += "{\"name\": \"\", \"description\": \"\"}";
+    text += "\n// Function schemas";
+    for (const auto &t : tools) AppendFnLineV15(t, text);
+    text += "\n\n";
+    text += "Here are examples of how to call functions in the tool set. To "
+            "make parallel tool calls, emit each call as its own message (one "
+            "tool call per message) in consecutive messages, as shown below:\n";
+    text += "(If the tool namespace is not specified, invoke the function "
+            "directly as `example_function_name_1` rather than "
+            "`example_tool_name_1.example_function_name_1`)\n\n";
+    text += "to=example_tool_name_1.example_function_name_1\n\n";
+    text += "<atem:function_calls>\n<atem:invoke "
+            "name=\"example_tool_name_1.example_function_name_1\">\n";
+    text += "<atem:parameter name=\"example_parameter_1\">value_1"
+            "</atem:parameter>\n";
+    text += "</atem:invoke>\n</atem:function_calls>\n\n";
+    text += "to=example_tool_name_2.example_function_name_2\n\n";
+    text += "<atem:function_calls>\n<atem:invoke "
+            "name=\"example_tool_name_2.example_function_name_2\">\n";
+    text += "<atem:parameter name=\"example_parameter_2\">This is the value "
+            "for the second parameter\nthat can span\n\"multiple\" lines\n"
+            "</atem:parameter>\n";
+    text += "<atem:parameter name=\"example_parameter_3\">value_3"
+            "</atem:parameter>\n";
+    text += "</atem:invoke>\n</atem:function_calls>\n\n";
+    text += "Tool Use Constraints:\n";
+    text += "You can only invoke one tool call in a single message. To invoke "
+            "multiple tools in parallel, emit them across separate messages in "
+            "the same assistant turn, one per message.";
+    return text;
+}
+
+std::string RenderValidRecipientsV15(const std::vector<ToolSpec> &tools)
+{
+    std::string text =
+        "Use the appropriate recipient for each message:\n\n"
+        "- \"self\": private reasoning and tool planning.\n"
+        "- \"commentary\": user-visible intermediate updates while the "
+        "assistant will continue working, including messages sent to the user "
+        "before or between tool calls.\n";
+    std::vector<std::string> recipients = {"\"self\"", "\"commentary\""};
+    if (!tools.empty()) {
+        std::vector<std::string> names;
+        bool have_first = false;
+        for (const auto &t : tools) {
+            if (!have_first) {
+                names.push_back("[func_name] (e.g., " + t.name + ")");
+                have_first = true;
+            }
+        }
+        std::sort(names.begin(), names.end());
+        names.erase(std::unique(names.begin(), names.end()), names.end());
+        for (const auto &n : names)
+            recipients.push_back("\"" + EscHeaderV15(n) + "\"");
+        text += "- \"tool\" or \"[tool name]\": the name of the tool to "
+                "call.\n";
+    }
+    recipients.push_back("\"user\"");
+    text += "- \"user\": messages that end the assistant turn, such as a "
+            "completed response or clarification question that waits for the "
+            "user's reply; do not use for pre-tool updates or partial "
+            "responses.\n";
+    text += "\n# Valid recipients: ";
+    for (size_t i = 0; i < recipients.size(); ++i) {
+        if (i) text += ", ";
+        text += recipients[i];
+    }
+    text += '.';
+    return text;
+}
+
+std::string LowerAscii(std::string s)
+{
+    for (char &c : s)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+const char *ReasoningEffortNumberV15(const std::string &effort)
+{
+    if (effort == "low") return "8";
+    if (effort == "medium") return "32";
+    if (effort == "high") return "256";
+    if (effort == "xhigh") return "512";
+    return nullptr;
+}
+
+} // namespace
+
+bool RenderMuseConversationV15(const ArrowTokenizerDb &tok,
+                               const ChatConversation &conv,
+                               std::vector<int32_t> &out_ids)
+{
+    return RenderMuseConversationV15(tok, conv, out_ids, MuseRenderPolicyV15{});
+}
+
+bool RenderMuseConversationV15(const ArrowTokenizerDb &tok,
+                               const ChatConversation &conv,
+                               std::vector<int32_t> &out_ids,
+                               const MuseRenderPolicyV15 &policy)
+{
+    out_ids.clear();
+    if (!MuseChatSentinelsPresent(tok)) return false;
+    const std::string effort =
+        policy.reasoning_effort.empty() ? "xhigh" : policy.reasoning_effort;
+    const char *effort_num = ReasoningEffortNumberV15(effort);
+    if (!effort_num) return false;  // template raises on unsupported effort
+
+    const bool has_tools = !conv.tools.empty();
+    const bool first_is_instructions =
+        !conv.messages.empty() &&
+        (conv.messages[0].role == "system" ||
+         conv.messages[0].role == "developer");
+    std::string instructions;
+    if (first_is_instructions) {
+        instructions = EscV15(conv.messages[0].content);
+        instructions = NormalizeReasoningEffort(instructions);
+    }
+
+    std::string text;
+    text += kBos;
+    text += kStart;
+    text += "system";
+    text += kMessage;
+    std::vector<std::string> parts;
+    parts.push_back("You are an open source large language model trained by "
+                    "Meta Superintelligence Labs");
+    parts.push_back("Knowledge cutoff: " + policy.knowledge_cutoff + ".");
+    if (!policy.current_date.empty())
+        parts.push_back("Current date: " + policy.current_date + ".");
+    if (!instructions.empty()) parts.push_back(instructions);
+    if (has_tools) parts.push_back(RenderToolDefsV15(conv.tools));
+    if (LowerAscii(instructions).find("reasoning strength:") ==
+        std::string::npos)
+        parts.push_back(std::string("Reasoning strength: ") + effort_num + ".");
+    parts.push_back(RenderValidRecipientsV15(conv.tools));
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i) text += "\n\n";
+        text += parts[i];
+    }
+    text += kEot;
+
+    const size_t start_index = first_is_instructions ? 1 : 0;
+    for (size_t mi = start_index; mi < conv.messages.size(); ++mi) {
+        const ChatMessage &m = conv.messages[mi];
+        const bool next_same_role =
+            (mi + 1 < conv.messages.size() &&
+             conv.messages[mi + 1].role == m.role);
+        const std::string end_token = next_same_role ? kEom : kEot;
+
+        if (m.role == "system" || m.role == "developer") {
+            text += kStart;
+            text += m.role;
+            text += kMessage;
+            text += EscV15(m.content);
+            text += kEot;
+        } else if (m.role == "user") {
+            text += kStart;
+            text += "user";
+            text += kMessage;
+            text += EscV15(m.content);
+            text += kEot;
+        } else if (m.role == "tool") {
+            std::string tname = m.tool_call_id;
+            for (const auto &prev : conv.messages) {
+                for (const auto &tc : prev.tool_calls) {
+                    if (!m.tool_call_id.empty() && tc.id == m.tool_call_id)
+                        tname = tc.name;
+                }
+            }
+            if (tname.empty()) return false;
+            text += kStart;
+            text += "tool ";
+            text += EscHeaderV15(tname);
+            text += kMessage;
+            text += "<tool_output name=\"";
+            text += EscAttrV15(tname);
+            text += "\">\n";
+            text += EscV15(m.content);
+            text += "\n</tool_output>";
+            text += kEot;
+        } else if (m.role == "assistant") {
+            const std::string body = EscV15(m.content);
+            if (!m.tool_calls.empty()) {
+                if (!body.empty()) {
+                    text += kStart;
+                    text += "assistant to=commentary";
+                    text += kMessage;
+                    text += body;
+                    text += kEom;
+                }
+                for (size_t ci = 0; ci < m.tool_calls.size(); ++ci) {
+                    const auto &tc = m.tool_calls[ci];
+                    text += kStart;
+                    text += "assistant to=";
+                    text += EscHeaderV15(tc.name);
+                    text += kMessage;
+                    AppendToolCallTextV15(tc, text);
+                    text += (ci + 1 == m.tool_calls.size()) ? end_token : kEom;
+                }
+            } else {
+                text += kStart;
+                text += "assistant to=user";
+                text += kMessage;
+                text += body;
+                text += kEot;
+            }
+        }
+    }
+    text += kStart;
+    text += "assistant";
+    return AppendTextWithSentinels(tok, text, out_ids);
+}
+
+bool MusePromptInputIdsV15(const ArrowTokenizerDb &tok,
+                           std::string_view raw_prompt,
+                           std::vector<int32_t> &out_ids)
+{
+    ChatConversation conv;
+    conv.messages.push_back({"user", std::string(raw_prompt), "", {}});
+    return RenderMuseConversationV15(tok, conv, out_ids);
 }
 
 } // namespace lsxcommon::muse

@@ -1,0 +1,190 @@
+{
+  "model_type": "muse-glimmer-1.5-30b",
+  "display_name": "muse-glimmer-1.5-30b",
+  "family": "muse",
+  "variant": "15",
+  "model_class": "MuseGlimmer15_30BModel",
+  "verification_class": "generative_llm",
+  "model_header": "muse_dense_model.h",
+  "passport": "libs/lsxcommon/include/lsxcommon/muse_dense_15_constants.h",
+  "namespace": "lsxcommon::muse_dense_15::frozen",
+  "format_tag": "logestix-muse-nvfp4",
+  "forge_flag": "--muse",
+  "tokenizer_kind": 3,
+  "vault": {
+    "org": "meta-models",
+    "dir": "Muse-Glimmer-1.5-30B",
+    "env": "LSX_TEST_MUSE_GLIMMER_1_5_30B_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "built",
+      "artifact": {
+        "sha256": "241287cc174b208f6476f4e119f412aa2f65096182ba18e69dc46c19f9200c40",
+        "bytes": 7432,
+        "tree_bytes": 19576208636,
+        "planes": 55,
+        "store": "meta-models/Muse-Glimmer-1.5-30B/nvfp4"
+      },
+      "codecs": [
+        "bf16",
+        "nvfp4"
+      ],
+      "codec_mask": 34,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 13796,
+          "logits_hash": "01c0c0637c8444b4",
+          "text": "Paris",
+          "date": "2026-12-19"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-19"
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-19"
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "runs": "3",
+          "date": "2026-12-19"
+        },
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-19"
+        }
+      },
+      "notes": "Converted 2026-12-19 with lsxforge --muse (RTX 5090, sm_120): 52 layers, 1459 pinned records, 809 vision tensors counted and stripped; 19 536 704 512 B resident weights, KV profile at 1M context 72 GiB. Source shards were re-downloaded after all 12 failed their sha256 (716 embedded JSON error payloads); all gates re-run on the clean tree."
+    }
+  },
+  "lifecycle_tu": [
+    "muse_dense_model.cpp",
+    "muse_dense_inference.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_muse_dense_convert"
+    ],
+    "load": [
+      "test_muse_dense_loader"
+    ],
+    "model": [
+      "test_muse_dense_15_constants",
+      "test_muse_dense_15_model",
+      "test_muse_dense_15_tool_framing"
+    ],
+    "kernels": [
+      "test_muse_dense_kernels",
+      "test_muse_dense_pipeline"
+    ],
+    "selfcheck": [
+      "test_muse_dense_15_selfcheck"
+    ],
+    "fsi": [
+      "test_muse_dense_15_fsi_selfcheck"
+    ],
+    "code": [
+      "test_muse_dense_15_code_selfcheck"
+    ],
+    "det": [
+      "test_muse_dense_15_det_selfcheck"
+    ],
+    "mcp": [
+      "test_muse_dense_15_mcp_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_muse_glimmer_1_5_30b"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_muse_glimmer_1_5_30b",
+    "timeout": 1800
+  },
+  "target_overrides": {
+    "test_muse_dense_convert": {
+      "timeout": 300,
+      "skip": true,
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_muse_dense_loader": {
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_muse_dense_15_model": {
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_muse_dense_15_constants": {
+      "label": "fast",
+      "env": []
+    },
+    "test_muse_dense_15_tool_framing": {
+      "label": "fast",
+      "env": []
+    },
+    "test_muse_dense_kernels": {
+      "resource_lock": "gpu"
+    },
+    "test_muse_dense_pipeline": {
+      "resource_lock": "gpu",
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_muse_dense_15_selfcheck": {
+      "form": "selfcheck",
+      "timeout": 3600
+    },
+    "test_muse_dense_15_fsi_selfcheck": {
+      "form": "parity",
+      "kind": "fsi",
+      "timeout": 3600
+    },
+    "test_muse_dense_15_code_selfcheck": {
+      "form": "parity",
+      "kind": "code",
+      "timeout": 3600
+    },
+    "test_muse_dense_15_det_selfcheck": {
+      "form": "parity",
+      "kind": "det",
+      "timeout": 3600
+    },
+    "test_muse_dense_15_mcp_selfcheck": {
+      "form": "parity",
+      "kind": "mcp"
+    }
+  },
+  "tool_roundtrip": true,
+  "auto_path_determinism": false,
+  "cooperative_cancel": true,
+  "selfcheck_frame_prompt": false,
+  "selfcheck_max_gen": 2,
+  "selfcheck_bit_exact": true,
+  "golden_debt": {},
+  "aliases": [
+    "muse-glimmer-1.5-30b"
+  ],
+  "notes": "Sibling of muse-glimmer-30b: same text tower, 1M declared context, revised ATEM chat/tool template (v15 codec). BF16 -> NVFP4.",
+  "source_class": {
+    "model_type": "muse_glimmer",
+    "architectures": "MuseGlimmerForConditionalGeneration"
+  },
+  "report": "docs/model-reports/2026-12-19-Muse-Glimmer-1.5-30B.md"
+}

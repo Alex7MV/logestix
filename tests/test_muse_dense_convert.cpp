@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+
+
 #include "test_manifest_query_root.h"
 #include "lsxcommon/muse_dense_constants.h"
 #include "lsxcommon/muse_dense_convert.h"
@@ -195,17 +197,92 @@ TEST_CASE("muse dense topology parse: missing file errors",
     CHECK_FALSE(top.error_msg.empty());
 }
 
+TEST_CASE("muse dense topology parse: max_position_embeddings round-trips",
+          "[muse_dense][convert]") {
+    namespace fs = std::filesystem;
+    const auto tmp = fs::temp_directory_path() / "muse_dense_topology_ctx";
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+    {
+        std::ofstream f(tmp / "config.json");
+        f << R"({"model_type":"muse_glimmer","text_config":{)"
+          << R"("hidden_size":64,"num_hidden_layers":4,"intermediate_size":32,)"
+          << R"("vocab_size":128,"num_attention_heads":4,"num_key_value_heads":2,)"
+          << R"("head_dim":16,"sliding_window":8,"max_position_embeddings":1048576,)"
+          << R"("layer_types":["sliding_attention","sliding_attention",)"
+          << R"("sliding_attention","full_attention"],)"
+          << R"("bos_token_id":100,"eos_token_id":101,"pad_token_id":118}})";
+    }
+    auto top = lsxcommon::muse_dense::load_muse_dense_topology(
+        (tmp / "config.json").string());
+    REQUIRE(top.error_msg.empty());
+    CHECK(top.max_position_embeddings == 1048576);
+    fs::remove_all(tmp);
+}
+
+TEST_CASE("muse dense converter stamps the input card name and context",
+          "[muse_dense][convert]") {
+    namespace fs = std::filesystem;
+    ::setenv("LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY", "1", 1);
+    const auto base = fs::temp_directory_path() / "muse_dense_card";
+    fs::remove_all(base);
+    // The two store card spellings. detect_model_type normalizes the leaf
+    // (lower-case) into the factory key, so the sibling tree resolves to its
+    // own kType instead of the parent's.
+    for (const char *card : {"Muse-Glimmer-30B", "Muse-Glimmer-1.5-30B"}) {
+        const auto in = base / card;
+        fs::create_directories(in);
+        synthtest::WriteSafetensors(in, "model.safetensors",
+                                    muse_dense_test::BuildSyntheticMuseDenseModel());
+        muse_dense_test::WriteConfig(in);
+        muse_dense_test::WriteTokenizerJson(in);
+        const auto out = base / (std::string("out_") + card);
+        const auto st =
+            lsxcommon::muse_dense::ConvertMuseDenseModel(in.string(), out.string());
+        REQUIRE(st.ok());
+        std::ifstream f(out / "model.index.json");
+        REQUIRE(f.good());
+        const std::string json((std::istreambuf_iterator<char>(f)),
+                               std::istreambuf_iterator<char>());
+        INFO("card " << card);
+        CHECK(json.find(std::string("\"model\": \"") + card + "\"") !=
+              std::string::npos);
+        CHECK(json.find("\"max_position_embeddings\": 131072") !=
+              std::string::npos);
+    }
+    // An unrecognized directory keeps the parent identity so a scratch
+    // conversion of the parent checkpoint under a temp name still names a
+    // real model.
+    {
+        const auto in = base / "scratch_conv";
+        fs::create_directories(in);
+        synthtest::WriteSafetensors(in, "model.safetensors",
+                                    muse_dense_test::BuildSyntheticMuseDenseModel());
+        muse_dense_test::WriteConfig(in);
+        muse_dense_test::WriteTokenizerJson(in);
+        const auto out = base / "out_scratch";
+        const auto st =
+            lsxcommon::muse_dense::ConvertMuseDenseModel(in.string(), out.string());
+        REQUIRE(st.ok());
+        std::ifstream f(out / "model.index.json");
+        const std::string json((std::istreambuf_iterator<char>(f)),
+                               std::istreambuf_iterator<char>());
+        CHECK(json.find("\"model\": \"muse-glimmer-30b\"") != std::string::npos);
+    }
+    // Leave the synthetic override SET: sibling cases in this binary rely on
+    // the ctest environment (Catch2 randomises case order), so clearing it here
+    // would break them.
+    ::setenv("LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY", "1", 1);
+    fs::remove_all(base);
+}
+
 TEST_CASE("muse dense topology parse: real checkpoint config",
           "[muse_dense][convert]") {
     manifest_query::RequireSourceRoot();
     namespace fs = std::filesystem;
-    std::string root;
-    if (const char *env = std::getenv("LSX_TEST_MUSE_GLIMMER_30B_ROOT");
-        env && *env)
-        root = env;
-    else
-        root = manifest_query::SourceDirFor("muse-glimmer-30b").string();
-    if (!fs::exists(fs::path(root) / "config.json"))
+    const std::string root =
+        manifest_query::SourceDirFor("muse-glimmer-30b").string();
+    if (root.empty() || !fs::exists(fs::path(root) / "config.json"))
         SKIP(std::string("Muse-Glimmer-30B source checkpoint not present: ") +
              root);
 
@@ -291,6 +368,29 @@ TEST_CASE("muse dense convert happy path", "[muse_dense][convert]") {
     SECTION("layer: 8 NVFP4 triples + 4 raw norms") {
         const auto names = synthtest::TensorNamesIn(pinned / "layer_0.arrow");
         REQUIRE(names.size() == 8 * 3 + 4);
+        {
+            // Rule D1: the weight plane NAMES its codec; U8 was the pre-D1
+            // ambiguous spelling the artifact scan rejects.
+            auto batch = lsxcommon::ReadRecordBatchFromFile(pinned /
+                                                            "layer_0.arrow");
+            REQUIRE(batch.ok());
+            auto recs = lsxcommon::PinnedSchema::UnpackBatch(*batch);
+            REQUIRE(recs.ok());
+            int packed = 0, scales = 0;
+            for (const auto &r : *recs) {
+                INFO(r.name << " dtype " << r.dtype);
+                CHECK(r.dtype != "U8");
+                if (r.name.find(".packed") != std::string::npos) {
+                    CHECK(r.dtype == "NVFP4");
+                    ++packed;
+                } else if (r.name.find(".scales") != std::string::npos) {
+                    CHECK(r.dtype == "F8_E4M3");
+                    ++scales;
+                }
+            }
+            CHECK(packed == 8);
+            CHECK(scales == 8);
+        }
         for (const char *proj : {"self_attn.q_proj.weight",
                                  "self_attn.k_proj.weight",
                                  "self_attn.v_proj.weight",

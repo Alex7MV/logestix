@@ -58,10 +58,19 @@ bool muse_dense_tensor_is_nvfp4(TensorKind kind);
 // merged for the full eos set and the pad id when present.
 MuseDenseTopology load_muse_dense_topology(const std::string &config_path);
 
-// Writes <output_root>/logestix/model.index.json (kFormatTag + the geometry
-// the loader and the runtime gates read back).
+// Writes <output_root>/model.index.json (the card name + the geometry the
+// loader and the runtime gates read back).
 arrow::Status WriteMuseDenseModelIndex(const std::string &output_root,
-                                       const MuseDenseTopology &top);
+                                       const MuseDenseTopology &top,
+                                       const std::string &card_name);
+
+// The store card name stamped into model.index.json for an input directory.
+// The two ingests (Muse-Glimmer-30B and Muse-Glimmer-1.5-30B) share one layout;
+// `gpu::detect_model_type` lower-cases the stamped card into the factory key,
+// so a hardcoded parent name would make the sibling tree resolve to the
+// parent's kType. A directory whose leaf is neither known card keeps the parent
+// identity (scratch conversions / synthetic fixtures).
+std::string MuseCardNameFor(const std::string &input_path);
 
 // Full conversion pipeline: safetensors -> pinned layout
 //   pinned/global.arrow         raw BF16 (embed, untied lm_head, final norm)

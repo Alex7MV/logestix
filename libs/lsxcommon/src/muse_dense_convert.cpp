@@ -1,6 +1,7 @@
 #include "lsxcommon/muse_dense_convert.h"
 
 #include "lsxcommon/converter.h"
+#include "lsxcommon/muse_dense_15_constants.h"
 #include "lsxcommon/model_integrity.h"
 #include "lsxcommon/safetensors.h"
 #include "lsxcommon/safetensors_gpu.h"
@@ -101,6 +102,8 @@ bool parse_text_config(const std::string &json, MuseDenseTopology &t)
         get_i(src, "num_key_value_heads", t.num_key_value_heads);
     t.head_dim = get_i(src, "head_dim", t.head_dim);
     t.sliding_window = get_i(src, "sliding_window", t.sliding_window);
+    t.max_position_embeddings =
+        get_i(src, "max_position_embeddings", t.max_position_embeddings);
     t.rms_norm_eps = static_cast<float>(get_d(src, "rms_norm_eps", t.rms_norm_eps));
     t.post_norm_eps =
         static_cast<float>(get_d(src, "post_norm_eps", t.post_norm_eps));
@@ -319,13 +322,45 @@ MuseDenseTopology load_muse_dense_topology(const std::string &config_path)
             return failed;
         }
     }
+    // The card name stamped into a converted model.index.json (absent in a
+    // source config.json). Read through the DOM parser so the on-demand field
+    // order of parse_text_config is untouched.
+    {
+        simdjson::dom::parser dp;
+        simdjson::padded_string djson(json.data(), json.size());
+        simdjson::dom::element doc;
+        if (dp.parse(djson).get(doc) == simdjson::SUCCESS) {
+            simdjson::dom::object o;
+            if (doc.get_object().get(o) == simdjson::SUCCESS) {
+                std::string_view mv;
+                if (o["model"].get_string().get(mv) == simdjson::SUCCESS)
+                    top.model = std::string(mv);
+            }
+        }
+    }
     return top;
 }
 
 // ── Index writer ────────────────────────────────────────────────────────────
 
+std::string MuseCardNameFor(const std::string &input_path)
+{
+    namespace fs = std::filesystem;
+    std::string leaf = fs::path(input_path).filename().string();
+    if (leaf.empty() || leaf == "." || leaf == "..")
+        return frozen::kModelType;
+    std::string lower = leaf;
+    for (char &c : lower)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    if (lower == frozen::kModelType ||
+        lower == muse_dense_15::frozen::kModelType)
+        return leaf;
+    return frozen::kModelType;
+}
+
 arrow::Status WriteMuseDenseModelIndex(const std::string &output_root,
-                                       const MuseDenseTopology &top)
+                                       const MuseDenseTopology &top,
+                                       const std::string &card_name)
 {
     namespace fs = std::filesystem;
     const auto dir = fs::path(output_root);
@@ -337,7 +372,7 @@ arrow::Status WriteMuseDenseModelIndex(const std::string &output_root,
     std::ostringstream j;
     j << "{\n"
       << "  \"layout\": 2,\n"
-      << "  \"model\": \"" << frozen::kModelType << "\",\n"
+      << "  \"model\": \"" << card_name << "\",\n"
       // No codec keys (design §2.4.3 rule 5): artifact.fb owns the map.
       << "  \"head_fp16\": true,\n"
       << "  \"num_layers\": " << top.num_layers << ",\n  \"layer_types\": [";
@@ -359,6 +394,7 @@ arrow::Status WriteMuseDenseModelIndex(const std::string &output_root,
       << ",\n  \"num_key_value_heads\": " << top.num_key_value_heads
       << ",\n  \"head_dim\": " << top.head_dim
       << ",\n  \"sliding_window\": " << top.sliding_window
+      << ",\n  \"max_position_embeddings\": " << top.max_position_embeddings
       << ",\n  \"rms_norm_eps\": " << top.rms_norm_eps
       << ",\n  \"post_norm_eps\": " << top.post_norm_eps
       << ",\n  \"rope_theta\": " << top.rope_theta
@@ -438,10 +474,19 @@ arrow::Status CheckNoUnexpectedTensors(
 }
 
 // Frozen-passport gate (protocol step 2): the source config must match the
-// compile-time geometry unless the synthetic-test override is set.
-arrow::Status CheckFrozenGeometry(const MuseDenseTopology &top)
+// compile-time geometry unless the synthetic-test override is set. The card
+// name selects which sibling passport applies: the text geometry is identical,
+// only the declared context length differs (131072 parent / 1048576 sibling).
+arrow::Status CheckFrozenGeometry(const MuseDenseTopology &top,
+                                  const std::string &card_name)
 {
     namespace fz = frozen;
+    std::string lower = card_name;
+    for (char &c : lower)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    const int want_ctx = lower == muse_dense_15::frozen::kModelType
+                             ? muse_dense_15::frozen::kMaxPositionEmbeddings
+                             : fz::kMaxPositionEmbeddings;
     std::vector<std::string> bad;
     auto eq = [&](const char *name, long long want, long long got) {
         if (want != got)
@@ -456,6 +501,7 @@ arrow::Status CheckFrozenGeometry(const MuseDenseTopology &top)
     eq("num_key_value_heads", fz::kNumKVHeads, top.num_key_value_heads);
     eq("head_dim", fz::kHeadDim, top.head_dim);
     eq("sliding_window", fz::kSlidingWindow, top.sliding_window);
+    eq("max_position_embeddings", want_ctx, top.max_position_embeddings);
     if (static_cast<int>(top.layer_types.size()) == top.num_layers) {
         for (int l = 0; l < top.num_layers; ++l) {
             if (top.IsFull(l) != fz::IsFullLayer(l))
@@ -538,8 +584,9 @@ arrow::Status ConvertMuseDenseModel(const std::string &input_path,
                                                          : top.rope_theta);
     }
 
+    const std::string card_name = MuseCardNameFor(input_path);
     if (!SyntheticGeometryAllowed()) {
-        ARROW_RETURN_NOT_OK(CheckFrozenGeometry(top));
+        ARROW_RETURN_NOT_OK(CheckFrozenGeometry(top, card_name));
     }
 
     ARROW_RETURN_NOT_OK(integrity::VerifyTensorDescriptors(input_path, model));
@@ -591,11 +638,15 @@ arrow::Status ConvertMuseDenseModel(const std::string &input_path,
                                    std::vector<TensorRecord> &dst) {
         TensorRecord pk, sc, gs;
         pk.name = base + ".packed";
-        pk.dtype = "U8";
+        // Verifier rule D1: a weight plane must NAME its codec (`U8` is
+        // rejected as the old ambiguous spelling of "NVFP4 nibbles"). The
+        // parent converter predated that rule and shipped U8; fixed here for
+        // both siblings.
+        pk.dtype = "NVFP4";
         pk.shape = shape;
         pk.data = packed;
         sc.name = base + ".scales";
-        sc.dtype = "U8";
+        sc.dtype = "F8_E4M3";
         sc.shape = shape;
         sc.data = scales;
         gs.name = base + ".global_scale";
@@ -732,7 +783,7 @@ arrow::Status ConvertMuseDenseModel(const std::string &input_path,
                      top.vram.context_tokens);
     }
 
-    ARROW_RETURN_NOT_OK(WriteMuseDenseModelIndex(output_root, top));
+    ARROW_RETURN_NOT_OK(WriteMuseDenseModelIndex(output_root, top, card_name));
 
 
     return arrow::Status::OK();

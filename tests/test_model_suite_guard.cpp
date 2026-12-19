@@ -931,6 +931,11 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         // markers <|start|>/<|message|>/<|eot|> + <atem:function_calls> XML,
         // proven byte-identical to the checkpoint's chat_template.jinja render.
         {"muse-glimmer-30b", {"test_muse_dense_tool_framing"}},
+        // The 1.5-30B sibling ships a REVISED ATEM template (always-present
+        // system turn, reasoning_effort map, new tool schema/examples,
+        // commentary recipient, content escaping): its own target pins the
+        // v15 codec render byte-for-byte against HF goldens + parse.
+        {"muse-glimmer-1.5-30b", {"test_muse_dense_15_tool_framing"}},
         // Ergo has a native codec (ergo_tool_format.cpp): the
         // `Label<ctrl0>body<ctrl100>` turn format with
         // `<ctrl3>{"name":...}<ctrl4>` call bodies, rendered from the

@@ -299,6 +299,14 @@ const PerfModel kMuse = {
     "Write a detailed long essay about the history of computing, from "
     "Babbage to modern GPUs.",
     2048};
+// Muse-Glimmer-1.5-30B: the sibling of the 30B with the same text tower and a
+// 1M declared context. Same canonical 2048-token essay protocol as its parent
+// so the two rows compare directly.
+const PerfModel kMuse15 = {
+    "muse-glimmer-1.5-30b",
+    "Write a detailed long essay about the history of computing, from "
+    "Babbage to modern GPUs.",
+    2048};
 
 std::string BaselinePath()
 {
@@ -771,6 +779,11 @@ TEST_CASE("perf baseline: tml-d24-varloop-research", "[perf]")
 TEST_CASE("perf baseline: muse-glimmer-30b", "[perf]")
 {
     RunPerfModel(kMuse);
+}
+
+TEST_CASE("perf baseline: muse-glimmer-1.5-30b", "[perf]")
+{
+    RunPerfModel(kMuse15);
 }
 
 TEST_CASE("perf baseline: deepseek-v4-flash", "[perf]")

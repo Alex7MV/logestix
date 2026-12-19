@@ -44,6 +44,7 @@ struct MuseDenseTestConfig {
     int num_key_value_heads = 2;
     int head_dim = 16;
     int sliding_window = 8;
+    int max_position_embeddings = 131072;
 
     // Special ids in the synthetic added-token range (259..265).
     int bos_id = 259;         // <|begin_of_text|>
@@ -164,6 +165,8 @@ inline void WriteConfig(const std::filesystem::path &dir)
         ",\"num_key_value_heads\":" + std::to_string(c.num_key_value_heads) +
         ",\"head_dim\":" + std::to_string(c.head_dim) +
         ",\"sliding_window\":" + std::to_string(c.sliding_window) +
+        ",\"max_position_embeddings\":" +
+        std::to_string(c.max_position_embeddings) +
         ",\"attention_bias\":false"
         ",\"rms_norm_eps\":1e-05"
         ",\"post_norm_eps\":1e-08"

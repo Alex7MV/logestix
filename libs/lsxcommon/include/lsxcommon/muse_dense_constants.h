@@ -43,6 +43,12 @@ struct MuseDenseTopology {
     int num_key_value_heads = 2;
     int head_dim = 128;
     int sliding_window = 2048;
+    // Declared context length: 131072 (30B) / 1048576 (1.5-30B). Flows from
+    // config.json through model.index.json into Load's frozen-geometry gate.
+    int max_position_embeddings = 131072;
+    // Card name stamped into model.index.json by the converter ("Muse-Glimmer-30B"
+    // / "Muse-Glimmer-1.5-30B"); empty when absent (legacy index).
+    std::string model;
     float rms_norm_eps = 1e-5f;
     float post_norm_eps = 1e-8f;
     float rope_theta = 500000.0f;

@@ -70,4 +70,51 @@ bool ParseMuseToolCalls(const ArrowTokenizerDb &tok,
 std::string RenderMuseToolCallText(const ToolCall &call);
 std::vector<ToolCall> ParseMuseAtemText(const std::string &text);
 
+// ── 1.5-30B ATEM revision (checkpoint Muse-Glimmer-1.5-30B) ────────────────
+//
+// The 1.5 chat_template.jinja is a new revision of the same ATEM protocol:
+//   * the system turn is always emitted, parts joined by "\n\n":
+//       "You are an open source large language model trained by Meta
+//        Superintelligence Labs"
+//       "Knowledge cutoff: 2026-02-28."
+//       ["Current date: <date>."]
+//       [first system/developer instructions, escaped + effort-normalised]
+//       [tool definitions (new fn_line: additionalProperties, new examples)]
+//       "Reasoning strength: <8|32|256|512>."  (low/medium/high/xhigh)
+//       [Use the appropriate recipient for each message... + valid recipients]
+//   * caller text is escaped ('<|' -> '< |', '<image>' -> '< image>',
+//     '<video>' -> '< video>'); tool names/attribute values use header/attr
+//     escaping;
+//   * recipients: self, commentary, tool names, user; a tool call channel
+//     header is "assistant to=<fn>";
+//   * assistant tool-call messages: optional commentary body, then one message
+//     per tool call; a tool result resolves its name via tool_call_id.
+//
+// `reasoning_effort` maps to the template's `reasoning_effort_map`
+// (low=8, medium=32, high=256, xhigh=512; default "xhigh").
+struct MuseRenderPolicyV15 {
+    std::string current_date;               // empty = omit the date line
+    std::string reasoning_effort = "xhigh"; // low|medium|high|xhigh
+    std::string knowledge_cutoff = "2026-02-28";
+};
+
+bool RenderMuseConversationV15(const ArrowTokenizerDb &tok,
+                               const ChatConversation &conv,
+                               std::vector<int32_t> &out_ids);
+bool RenderMuseConversationV15(const ArrowTokenizerDb &tok,
+                               const ChatConversation &conv,
+                               std::vector<int32_t> &out_ids,
+                               const MuseRenderPolicyV15 &policy);
+
+// Frames a raw prompt as one user turn with the 1.5 template.
+bool MusePromptInputIdsV15(const ArrowTokenizerDb &tok,
+                           std::string_view raw_prompt,
+                           std::vector<int32_t> &out_ids);
+
+// Parses native ATEM tool calls from the 1.5 token stream. Same channel scan
+// as v1, but `assistant to=commentary` is NOT a tool channel.
+bool ParseMuseToolCallsV15(const ArrowTokenizerDb &tok,
+                           const std::vector<int32_t> &gen_tokens,
+                           std::vector<ToolCall> &out_calls);
+
 } // namespace lsxcommon::muse

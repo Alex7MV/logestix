@@ -44,12 +44,20 @@ ATEM_REASONING_CHANNEL = "assistant to=self"
 # default is `high`.
 TEMPLATE_KWARGS = {"reasoning_strength": "low"}
 
+# Muse-Glimmer-1.5-30B ships a revised template: the reasoning switch is
+# `reasoning_effort` (low=8/medium=32/high=256/xhigh=512, default xhigh) and
+# the knowledge cutoff is 2026-02-28. `current_date: None` omits the date line
+# so the captured prompt is deterministic and matches the engine's default
+# (MuseRenderPolicyV15::current_date empty).
+TEMPLATE_KWARGS_V15 = {"reasoning_effort": "low", "current_date": None}
 
-def capture_opts():
+
+def capture_opts(model_type=None):
     """Capture overrides contributed by this loader (merged by the capture
     tools after the loader module is imported)."""
+    v15 = model_type == "muse-glimmer-1.5-30b"
     return {
-        "template_kwargs": dict(TEMPLATE_KWARGS),
+        "template_kwargs": dict(TEMPLATE_KWARGS_V15 if v15 else TEMPLATE_KWARGS),
         "answer_channel": ATEM_ANSWER_CHANNEL,
         "reasoning_channel": ATEM_REASONING_CHANNEL,
         # The reasoning model can keep talking past its answer, but the answer

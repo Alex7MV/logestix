@@ -41,6 +41,12 @@ OVERRIDES = {
     # Muse-Glimmer-30B: text-tower-only CPU oracle (the 59.5 GB BF16 multimodal
     # tree does not fit the card); reasoning model, ignore_eos for the answer.
     "muse-glimmer-30b": {"loader": "muse_text", "ignore_eos": True},
+    # Muse-Glimmer-1.5-30B: text-tower-only CPU oracle, revised template
+    # (reasoning_effort: low, no date line), ATEM answer channel.
+    "muse-glimmer-1.5-30b": {
+        "loader": "muse_text", "ignore_eos": True,
+        "template_kwargs": {"reasoning_effort": "low", "current_date": None},
+    },
 
     # nemotron-3.5-lightning-30b-a3b: the engine's frame for this checkpoint
     # opens `<|im_start|>assistant\n<think>\n` (chat_template.jinja defaults
@@ -863,6 +869,7 @@ def capture(model, model_type, out, max_new_tokens, device_map=None):
         import muse_golden_oracle
         lm = muse_golden_oracle.load(model, opts.get("device_map"))
         print("device:", next(lm.parameters()).device)
+        opts.update(muse_golden_oracle.capture_opts(model_type))
     elif opts.get("loader") == "inkling_loop":
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import inkling_loop_oracle
@@ -922,7 +929,16 @@ def capture(model, model_type, out, max_new_tokens, device_map=None):
             out_ids = lm.generate(ids, **gen_kwargs)
         gen = out_ids[0][ids.shape[1]:].tolist()
         raw = tok.decode(gen, skip_special_tokens=True)
-        got = extract(p["kind"], p["anchor"], raw)
+        # ATEM channel rule (the loader's capture_opts supplies the headers):
+        # extract from the FIRST COMPLETE answer channel, same as the C++
+        # harness and fsi_capture.
+        channel = raw
+        if opts.get("answer_channel"):
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import muse_golden_oracle
+            channel = muse_golden_oracle.select_answer_channel(
+                raw, opts["answer_channel"], opts.get("reasoning_channel") or "")
+        got = extract(p["kind"], p["anchor"], channel)
         if not got:
             raise SystemExit("%s: empty extraction (raw=%r)" % (p["id"], raw))
         if p["kind"] == "json":
@@ -934,11 +950,15 @@ def capture(model, model_type, out, max_new_tokens, device_map=None):
         if got != p["expected"]:
             print("WARNING %s: model answer differs from the prompt template: "
                   "%r != %r" % (p["id"], got, p["expected"]), file=sys.stderr)
-        cases.append({"id": p["id"], "kind": p["kind"], "anchor": p["anchor"],
-                      "input_ids": ids[0].tolist(),
-                      "max_new_tokens": max_new_tokens,
-                      "ignore_eos": bool(opts.get("ignore_eos")),
-                      "body": p["body"], "expected": got, "raw": raw})
+        case = {"id": p["id"], "kind": p["kind"], "anchor": p["anchor"],
+                "input_ids": ids[0].tolist(),
+                "max_new_tokens": max_new_tokens,
+                "ignore_eos": bool(opts.get("ignore_eos")),
+                "body": p["body"], "expected": got, "raw": raw}
+        if opts.get("answer_channel"):
+            case["answer_channel"] = opts["answer_channel"]
+            case["reasoning_channel"] = opts.get("reasoning_channel") or ""
+        cases.append(case)
 
     golden = {"format": "logestix-code-golden", "version": 1,
               "model_type": model_type, "source": model,

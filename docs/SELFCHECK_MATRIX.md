@@ -65,6 +65,11 @@ to read a tree with no NVFP4 plane): phi-4 `microsoft/phi-4/bf16` SelfCheck x3
 profile's: the storage encoding moves the hash and not the answer (numeric-contract
 §1.1 item 4). FSI/CODE/DET/MCP for these trees are NOT measured — an absence, not
 a pass. Also
+extended **2026-12-19** (`muse-glimmer-1.5-30b`, the re-trained 30B sibling:
+same text tower, 1M declared context, revised ATEM template; `nvfp4` tree
+converted from sha256-verified shards after the vault download was found
+carrying embedded JSON error payloads — SelfCheck Paris ×3 `01c0c0637c8444b4`,
+FSI/CODE/DET/MCP 3/3, 51.99 t/s at 2048),
 closed **2026-11-19** (Muse-Glimmer-30B: the FSI golden that had been declared
 debt was captured from the source text tower at `reasoning_strength: low` — the
 chat template's own switch, which makes the answer channel the canonical formula
@@ -89,11 +94,11 @@ because it fails when a registered target is missing.
      do not edit. `--check --strict` fails on drift; regenerate with
      `python3 tools/gen_model_manifest.py --matrix docs/SELFCHECK_MATRIX.md --root .`. -->
 
-61 models: 60 generative_llm, 1 decision_scorer.
+62 models: 61 generative_llm, 1 decision_scorer.
 
 | verification_class | required gates | models |
 |---|---|---|
-| generative_llm | selfcheck, fsi, code, det, mcp | 60 |
+| generative_llm | selfcheck, fsi, code, det, mcp | 61 |
 | decision_scorer | dec | 1 |
 
 | model | verification_class | SelfCheck | FSI | CODE | DET | MCP | DEC | preferred profile gates |
@@ -142,6 +147,7 @@ because it fails when a registered target is missing.
 | mistral-5-nano-95b | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
 | mistral-large-4-1t | generative_llm | declared | declared | declared | declared | debt | — | — |
 | mistral-small-4-119b | generative_llm | declared | debt | debt | debt | declared | — | — |
+| muse-glimmer-1.5-30b | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
 | muse-glimmer-30b | generative_llm | declared | declared | declared | declared | declared | — | — |
 | nemotron-3.5-decision-8b | decision_scorer | — | — | — | — | — | pass | dec=pass |
 | nemotron-3.5-lightning-30b-a3b | generative_llm | declared | declared | declared | declared | declared | — | — |
@@ -160,6 +166,8 @@ because it fails when a registered target is missing.
 | xing4.0-29b-a4b | generative_llm | declared | declared | declared | declared | declared | — | — |
 | zaya1.5-8b-diffusion | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
 <!-- END GENERATED verification-summary -->
+
+
 
 
 
@@ -261,6 +269,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | **inkling-2-mini** | PASS (x3, `12e684ecd27e40d7`, framed) | 3/3 (source) | 3/3 (source) | 3/3 | — |
 | **tml-d24-varloop-research** | PASS (x3, `98a2c3c532c9b013`, framed, 3 passes) | 3/3 (source) | 3/3 (source) | **2/3** (DET-02: source AND engine resolve the prompt echo `DET-Validation-Core-02`, so both extract `DET`) | — |
 | **muse-glimmer-30b** | PASS (x3, `3374b7bc94231955`, raw) | 3/3 | 3/3 | 3/3 | — |
+| **muse-glimmer-1.5-30b** | PASS (x3, `01c0c0637c8444b4`, raw) | 3/3 | 3/3 | 3/3 | 3/3 (exact) |
 | **ergo-1.0** | **PASS** (x3, `7838945262dba31e`, 2026-12-10) | **3/3** (template; `answer_start_token_id=9`, FSI-01 budget 2048) | **3/3** (template) | **3/3** (template; `answer_start_token_id=9`, 3 deterministic runs/case) | **3/3** |
 
 - **The MCP column is read like the other three.** `3/3` = the gate ran on that

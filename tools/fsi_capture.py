@@ -52,6 +52,14 @@ OVERRIDES = {
     # the answer is read from. ignore_eos keeps the budget the verifier replays.
     "muse-glimmer-30b": {"loader": "muse_text", "ignore_eos": True},
 
+    # Muse-Glimmer-1.5-30B: the same text-tower CPU oracle and ATEM channel
+    # rule, with the 1.5 template's `reasoning_effort: low` switch (8) and no
+    # date line (deterministic; matches the engine's v15 renderer default).
+    "muse-glimmer-1.5-30b": {
+        "loader": "muse_text", "ignore_eos": True,
+        "template_kwargs": {"reasoning_effort": "low", "current_date": None},
+    },
+
     # nemotron-3.5-lightning-30b-a3b: the engine's frame for this checkpoint
     # opens `<|im_start|>assistant\n<think>\n` (chat_template.jinja defaults
     # enable_thinking=True and NemotronModelBase::RenderNemotronConversation
@@ -955,9 +963,9 @@ def capture(model, model_type, out, max_new_tokens, device_map=None,
         import muse_golden_oracle
         lm = muse_golden_oracle.load(model, opts.get("device_map"))
         # The loader owns its checkpoint's capture facts: the chat-template
-        # `reasoning_strength` switch and the ATEM channel headers the answer
-        # must be read from (see the oracle's module docstring).
-        opts.update(muse_golden_oracle.capture_opts())
+        # effort switch (reasoning_strength for 30B / reasoning_effort for
+        # 1.5) and the ATEM channel headers the answer must be read from.
+        opts.update(muse_golden_oracle.capture_opts(model_type))
         print("device:", next(lm.parameters()).device,
               "template_kwargs:", opts.get("template_kwargs"),
               file=sys.stderr)

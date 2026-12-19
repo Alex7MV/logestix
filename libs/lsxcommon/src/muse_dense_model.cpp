@@ -11,18 +11,71 @@
 #include "lsxcommon/log.h"
 #include "lsxcommon/lsx_inference_nvfp4.h"
 #include "lsxcommon/model_runtime.h"
+#include "lsxcommon/muse_dense_15_constants.h"
 #include "muse_tool_format.h"
 
 namespace lsxcommon {
 
+namespace {
+
+constexpr MuseDenseFrozenExpect MakeMuseExpect(bool v15)
+{
+    return v15 ? MuseDenseFrozenExpect{
+                     muse_dense_15::frozen::kModelType,
+                     muse_dense_15::frozen::kHiddenSize,
+                     muse_dense_15::frozen::kNumLayers,
+                     muse_dense_15::frozen::kNumHeads,
+                     muse_dense_15::frozen::kNumKVHeads,
+                     muse_dense_15::frozen::kHeadDim,
+                     muse_dense_15::frozen::kIntermediateSize,
+                     muse_dense_15::frozen::kVocabSize,
+                     muse_dense_15::frozen::kSlidingWindow,
+                     muse_dense_15::frozen::kMaxPositionEmbeddings,
+                     true}
+               : MuseDenseFrozenExpect{
+                     muse_dense::frozen::kModelType,
+                     muse_dense::frozen::kHiddenSize,
+                     muse_dense::frozen::kNumLayers,
+                     muse_dense::frozen::kNumHeads,
+                     muse_dense::frozen::kNumKVHeads,
+                     muse_dense::frozen::kHeadDim,
+                     muse_dense::frozen::kIntermediateSize,
+                     muse_dense::frozen::kVocabSize,
+                     muse_dense::frozen::kSlidingWindow,
+                     muse_dense::frozen::kMaxPositionEmbeddings,
+                     false};
+}
+
+// Same fold gpu::detect_model_type applies to the index card name.
+std::string NormalizeMuseCardName(std::string s)
+{
+    for (char &c : s) {
+        if (c == ' ')
+            c = '-';
+        else if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+} // namespace
+
 const std::string MuseGlimmer30BModel::kType = "muse-glimmer-30b";
+const std::string MuseGlimmer15_30BModel::kType = "muse-glimmer-1.5-30b";
+
+MuseDenseModelBase::MuseDenseModelBase(ModelInitConfig cfg,
+                                       const MuseDenseFrozenExpect &expect)
+    : ModelBase(std::move(cfg)), type_(expect.model_type), expect_(expect) {}
+
+MuseDenseModelBase::~MuseDenseModelBase() { Unload(); }
 
 MuseGlimmer30BModel::MuseGlimmer30BModel(ModelInitConfig cfg)
-    : ModelBase(std::move(cfg)) {}
+    : MuseDenseModelBase(std::move(cfg), MakeMuseExpect(false)) {}
 
-MuseGlimmer30BModel::~MuseGlimmer30BModel() { Unload(); }
+MuseGlimmer15_30BModel::MuseGlimmer15_30BModel(ModelInitConfig cfg)
+    : MuseDenseModelBase(std::move(cfg), MakeMuseExpect(true)) {}
 
-void MuseGlimmer30BModel::TeardownWeights()
+void MuseDenseModelBase::TeardownWeights()
 {
     pw_.Free();
     weights_loaded_ = false;
@@ -33,23 +86,27 @@ void MuseGlimmer30BModel::TeardownWeights()
     TeardownContext();
 }
 
-bool MuseGlimmer30BModel::ValidateGeometry(
+bool MuseDenseModelBase::ValidateGeometry(
     const muse_dense::MuseDenseTopology &top) const
 {
     if (!top.error_msg.empty()) return false;
-    namespace fz = muse_dense::frozen;
     if (!SyntheticGeometryAllowed()) {
         const GeoFieldCheck fields[] = {
-            {"hidden_size", fz::kHiddenSize, top.hidden_size},
-            {"num_layers", fz::kNumLayers, top.num_layers},
-            {"num_attention_heads", fz::kNumHeads, top.num_attention_heads},
-            {"num_key_value_heads", fz::kNumKVHeads, top.num_key_value_heads},
-            {"head_dim", fz::kHeadDim, top.head_dim},
-            {"intermediate_size", fz::kIntermediateSize, top.intermediate_size},
-            {"vocab_size", fz::kVocabSize, top.vocab_size},
-            {"sliding_window", fz::kSlidingWindow, top.sliding_window},
+            {"hidden_size", expect_.hidden_size, top.hidden_size},
+            {"num_layers", expect_.num_layers, top.num_layers},
+            {"num_attention_heads", expect_.num_attention_heads,
+             top.num_attention_heads},
+            {"num_key_value_heads", expect_.num_key_value_heads,
+             top.num_key_value_heads},
+            {"head_dim", expect_.head_dim, top.head_dim},
+            {"intermediate_size", expect_.intermediate_size,
+             top.intermediate_size},
+            {"vocab_size", expect_.vocab_size, top.vocab_size},
+            {"sliding_window", expect_.sliding_window, top.sliding_window},
+            {"max_position_embeddings", expect_.max_position_embeddings,
+             top.max_position_embeddings},
         };
-        if (!CheckGeometryFields("muse-glimmer-30b", fields, 8)) return false;
+        if (!CheckGeometryFields(expect_.model_type, fields, 9)) return false;
     }
     // The 3:1 sliding/full pattern is checked EVEN under the synthetic
     // bypass: it is the structural invariant the kernels rely on (window +
@@ -60,7 +117,7 @@ bool MuseGlimmer30BModel::ValidateGeometry(
         return false;
     }
     for (int l = 0; l < top.num_layers; ++l) {
-        if (top.IsFull(l) != fz::IsFullLayer(l)) {
+        if (top.IsFull(l) != (l % 4 == 3)) {
             lsxcommon::log::error(absl::StrFormat(
                 "[muse-model] layer_types[%d] contradicts the frozen 3:1 "
                 "sliding/full pattern", l));
@@ -70,7 +127,7 @@ bool MuseGlimmer30BModel::ValidateGeometry(
     return true;
 }
 
-bool MuseGlimmer30BModel::Load()
+bool MuseDenseModelBase::Load()
 {
     Unload();  // idempotent re-load support
     tokenizer_optional_ = true;
@@ -105,6 +162,16 @@ bool MuseGlimmer30BModel::Load()
                               cfg_.model_path);
         return AbortLoad();
     }
+    // Identity gate: the index stamps the CARD name of the checkpoint it was
+    // converted from. A sibling's tree has the same tensor geometry, so without
+    // this check it would load and answer as the wrong model.
+    if (!SyntheticGeometryAllowed() && !pw_.top.model.empty() &&
+        NormalizeMuseCardName(pw_.top.model) != type_) {
+        lsxcommon::log::error("[muse-model] converted tree is '" +
+                              pw_.top.model + "', this model is '" + type_ +
+                              "'");
+        return AbortLoad();
+    }
     FinishLoad();
     lsxcommon::log::info(
         "[muse-model] pinned load " +
@@ -115,7 +182,7 @@ bool MuseGlimmer30BModel::Load()
     return true;
 }
 
-gpu::InferenceResult MuseGlimmer30BModel::Infer(const ModelRequest &req)
+gpu::InferenceResult MuseDenseModelBase::Infer(const ModelRequest &req)
 {
     gpu::InferenceResult r;
     if (!ValidateInferRequest(req, r)) return r;
@@ -197,30 +264,37 @@ gpu::InferenceResult MuseGlimmer30BModel::Infer(const ModelRequest &req)
     });
 }
 
-gpu::InferenceResult MuseGlimmer30BModel::SelfCheckGenerative(const ModelRequest &req)
+gpu::InferenceResult MuseDenseModelBase::SelfCheckGenerative(
+    const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);
 }
 
-bool MuseGlimmer30BModel::BuildPromptInputIds(const ArrowTokenizerDb &tok,
-                                              std::string_view raw_prompt,
-                                              std::vector<int32_t> &out_ids) const
+bool MuseDenseModelBase::BuildPromptInputIds(const ArrowTokenizerDb &tok,
+                                             std::string_view raw_prompt,
+                                             std::vector<int32_t> &out_ids) const
 {
-    return muse::MusePromptInputIds(tok, raw_prompt, out_ids);
+    return expect_.v15_codec
+               ? muse::MusePromptInputIdsV15(tok, raw_prompt, out_ids)
+               : muse::MusePromptInputIds(tok, raw_prompt, out_ids);
 }
 
-bool MuseGlimmer30BModel::BuildConversationInputIds(
+bool MuseDenseModelBase::BuildConversationInputIds(
     const ArrowTokenizerDb &tok, const ChatConversation &conv,
     std::vector<int32_t> &out_ids) const
 {
-    return muse::RenderMuseConversation(tok, conv, out_ids);
+    return expect_.v15_codec
+               ? muse::RenderMuseConversationV15(tok, conv, out_ids)
+               : muse::RenderMuseConversation(tok, conv, out_ids);
 }
 
-bool MuseGlimmer30BModel::ParseToolCalls(const ArrowTokenizerDb &tok,
-                                         const std::vector<int32_t> &gen_tokens,
-                                         std::vector<ToolCall> &out_calls) const
+bool MuseDenseModelBase::ParseToolCalls(
+    const ArrowTokenizerDb &tok, const std::vector<int32_t> &gen_tokens,
+    std::vector<ToolCall> &out_calls) const
 {
-    return muse::ParseMuseToolCalls(tok, gen_tokens, out_calls);
+    return expect_.v15_codec
+               ? muse::ParseMuseToolCallsV15(tok, gen_tokens, out_calls)
+               : muse::ParseMuseToolCalls(tok, gen_tokens, out_calls);
 }
 
 } // namespace lsxcommon
