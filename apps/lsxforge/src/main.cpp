@@ -53,6 +53,7 @@
 #include <simdjson.h>
 #include "lsxcommon/mimo_moe_convert.h"
 #include "lsxcommon/nemotron_moe_convert.h"
+#include "lsxcommon/nemotron_moe_cascade_convert.h"
 #include "lsxcommon/nemotron_moe_nvfp4_convert.h"
 #include "lsxcommon/nemotron_moe_ultra_convert.h"
 #include "lsxcommon/qwen_moe_convert.h"
@@ -132,6 +133,9 @@ ABSL_FLAG(bool, gemma4dense, false,
           "Gemma-4-31B-it (dense) conversion pipeline");
 ABSL_FLAG(bool, nemotron, false,
           "Nemotron-3.5-Lightning-30B-A3B (NemotronH hybrid) conversion pipeline");
+ABSL_FLAG(bool, nemotron_cascade, false,
+          "Nemotron-Labs-Cascade-3-30B-A3B (NemotronH hybrid, native Cascade "
+          "framing/tokenizer) conversion pipeline");
 ABSL_FLAG(std::string, layers, "",
           "Layer window for resumable conversion, \"first:last\" (inclusive). "
           "Only the --nemotron_ultra pipeline uses it.");
@@ -315,6 +319,7 @@ int main(int argc, char* argv[]) {
     bool gemma4 = absl::GetFlag(FLAGS_gemma4);
     bool gemma4dense = absl::GetFlag(FLAGS_gemma4dense);
     bool nemotron = absl::GetFlag(FLAGS_nemotron);
+    bool nemotron_cascade = absl::GetFlag(FLAGS_nemotron_cascade);
     bool nemotron_nvfp4 = absl::GetFlag(FLAGS_nemotron_nvfp4);
     bool nemotron_ultra = absl::GetFlag(FLAGS_nemotron_ultra);
     const std::string layers = absl::GetFlag(FLAGS_layers);
@@ -445,6 +450,7 @@ int main(int argc, char* argv[]) {
     flags.gemma4 = gemma4;
     flags.gemma4dense = gemma4dense;
     flags.nemotron = nemotron;
+    flags.nemotron_cascade = nemotron_cascade;
     flags.nemotron_nvfp4 = nemotron_nvfp4;
     flags.nemotron_ultra = nemotron_ultra;
     if (!layers.empty() && !nemotron_ultra) {
@@ -1104,6 +1110,12 @@ int main(int argc, char* argv[]) {
             tok_policy.pretokenizer = 7;
             tok_policy.bos_id = -1;
         }
+        if (flags.nemotron_cascade) {
+            // Nemotron-Labs-Cascade: same MistralWordStream pre-tokenizer,
+            // but its tokenizer.json post_processor prepends `<s>`.
+            tok_policy.pretokenizer = 7;
+            tok_policy.prepend_bos = 1;
+        }
         if (flags.mistral || flags.nemotron || flags.nemotron_nvfp4 ||
             flags.dory) {
             // Mistral-Small-4 / Nemotron: o200k case runs WITHOUT a
@@ -1704,6 +1716,21 @@ int main(int argc, char* argv[]) {
             return finish(1);
         }
         lsxcommon::log::info("Nemotron conversion complete");
+        return finish(0);
+    }
+
+    case lsxforge::Pipeline::kNemotronCascade: {
+        lsxcommon::log::info(
+            "Nemotron-Labs-Cascade-3-30B-A3B pipeline (unified logestix "
+            "layout; native Cascade framing/tokenizer)");
+        auto st = lsxcommon::nemotron_cascade::ConvertNemotronCascadeModel(
+            input_path, output_path);
+        if (!st.ok()) {
+            lsxcommon::log::error(absl::StrFormat(
+                "Nemotron-Cascade conversion failed: %s", st.ToString()));
+            return finish(1);
+        }
+        lsxcommon::log::info("Nemotron-Cascade conversion complete");
         return finish(0);
     }
 

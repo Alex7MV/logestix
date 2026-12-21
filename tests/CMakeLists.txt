@@ -5366,6 +5366,70 @@ target_include_directories(test_nemotron_moe_convert PRIVATE
 
 lsx_copy_arrow_dlls(test_nemotron_moe_convert)
 
+# Nemotron-Labs-Cascade-3-30B-A3B converter (sibling: hybrid_override_pattern
+# config + generation_config EOS set + tokenizer post-processor BOS).
+add_executable(test_nemotron_moe_cascade_convert
+               test_nemotron_moe_cascade_convert.cpp)
+target_compile_definitions(test_nemotron_moe_cascade_convert PRIVATE
+    LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1)
+target_link_libraries(test_nemotron_moe_cascade_convert PRIVATE
+    lsxcommon lsxstorage Catch2::Catch2WithMain)
+target_include_directories(test_nemotron_moe_cascade_convert PRIVATE
+    ${LSX_MANIFEST_GENERATED_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_nemotron_moe_cascade_convert PRIVATE
+    LSX_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+lsx_copy_arrow_dlls(test_nemotron_moe_cascade_convert)
+
+add_executable(test_nemotron_moe_cascade_loader
+               test_nemotron_moe_cascade_loader.cpp)
+target_link_libraries(test_nemotron_moe_cascade_loader PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+target_include_directories(test_nemotron_moe_cascade_loader PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+lsx_copy_arrow_dlls(test_nemotron_moe_cascade_loader)
+
+add_executable(test_nemotron_moe_cascade_model
+               test_nemotron_moe_cascade_model.cpp)
+target_compile_definitions(test_nemotron_moe_cascade_model PRIVATE
+    LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1)
+target_link_libraries(test_nemotron_moe_cascade_model PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+target_include_directories(test_nemotron_moe_cascade_model PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+lsx_copy_arrow_dlls(test_nemotron_moe_cascade_model)
+
+add_executable(test_nemotron_moe_cascade_tokenizer_parity
+               test_nemotron_moe_cascade_tokenizer_parity.cpp)
+target_compile_definitions(test_nemotron_moe_cascade_tokenizer_parity PRIVATE
+    LSX_CASCADE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/nemotron_cascade"
+    LSX_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(test_nemotron_moe_cascade_tokenizer_parity PRIVATE
+    lsxcommon lsxstorage Catch2::Catch2WithMain)
+target_include_directories(test_nemotron_moe_cascade_tokenizer_parity PRIVATE
+    ${LSX_MANIFEST_GENERATED_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+lsx_copy_arrow_dlls(test_nemotron_moe_cascade_tokenizer_parity)
+
+add_executable(test_nemotron_moe_cascade_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_nemotron_moe_cascade_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_nemotron_moe_cascade_selfcheck PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_nemotron_moe_cascade_selfcheck PRIVATE
+    "LSX_SELFCHECK_MODEL=\"nemotron-labs-cascade-3-30b-a3b\"")
+
+lsx_add_parity_gate(NAME test_nemotron_moe_cascade_fsi_selfcheck
+                    MODEL nemotron-labs-cascade-3-30b-a3b KIND fsi)
+lsx_add_parity_gate(NAME test_nemotron_moe_cascade_code_selfcheck
+                    MODEL nemotron-labs-cascade-3-30b-a3b KIND code)
+lsx_add_parity_gate(NAME test_nemotron_moe_cascade_det_selfcheck
+                    MODEL nemotron-labs-cascade-3-30b-a3b KIND det)
+lsx_add_parity_gate(NAME test_nemotron_moe_cascade_mcp_selfcheck
+                    MODEL nemotron-labs-cascade-3-30b-a3b KIND mcp)
+
 
 # test_nemotron_moe_nvfp4_convert — pre-quantized (ModelOpt) source layout:
 # NVFP4 routed/shared experts + lm_head, per-tensor FP8 mamba in/out_proj,

@@ -59,6 +59,31 @@ struct NemotronIndex {
     VramProfile vram;
 };
 
+// Compile-time expected geometry, supplied by each model's own frozen passport.
+// Keeping it as data lets the sibling variants share the loader while still
+// cross-checking the loaded index against their OWN constants.
+struct NemotronGeometryExpectation {
+    int num_layers = 0;
+    int hidden_size = 0;
+    int vocab_size = 0;
+    int mamba_num_heads = 0;
+    int mamba_head_dim = 0;
+    int ssm_state_size = 0;
+    int n_groups = 0;
+    int conv_kernel = 0;
+    int num_attention_heads = 0;
+    int num_key_value_heads = 0;
+    int head_dim = 0;
+    int num_experts = 0;
+    int num_experts_per_tok = 0;
+    int moe_intermediate_size = 0;
+    int shared_expert_intermediate_size = 0;
+    int mamba_layers = 0;
+    int moe_layers = 0;
+    int attn_layers = 0;
+    const int *attn_layer_idx = nullptr;
+};
+
 // Reads <model_path>/logestix/model.index.json. Returns false and fills
 // `error` on a missing/unparseable index or an unknown format tag.
 bool LoadNemotronIndex(const std::string &model_path, NemotronIndex &out,
@@ -68,6 +93,16 @@ bool LoadNemotronIndex(const std::string &model_path, NemotronIndex &out,
 // LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1 for synthetic fixtures. Returns false and
 // fills `error` on the first mismatch.
 bool ValidateNemotronGeometry(const NemotronIndex &idx, std::string &error);
+
+// Cross-checks `idx` against a caller-supplied passport. Used by sibling
+// variants (Cascade) that share the loader but own their frozen constants.
+bool ValidateNemotronGeometry(const NemotronIndex &idx,
+                              const NemotronGeometryExpectation &expected,
+                              std::string &error);
+
+// True when `token` is one of the model's stop ids. `eos_token_ids` is the
+// full set; the scalar is the legacy single-stop fallback.
+bool NemotronIsEos(const NemotronIndex &idx, int token);
 
 // ── Device weight graph ─────────────────────────────────────────────────────
 

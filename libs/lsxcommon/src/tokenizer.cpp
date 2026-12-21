@@ -145,6 +145,7 @@ arrow::Status load_tokenizer_metadata(
             get_opt_i32("escape_whitespaces", db.escape_whitespaces);
             get_opt_i32("drop_unmapped_bytes", db.drop_unmapped_bytes);
             get_opt_i32("normalize_nfc", db.normalize_nfc);
+            get_opt_i32("prepend_bos", db.prepend_bos);
         }
 
         // kind 0 with base_vocab_size: ids >= base are added tokens matched
@@ -1099,9 +1100,9 @@ int32_t bpe_encode_mellum(const ArrowTokenizerDb &db, const char *text,
 
 } // namespace
 
-int32_t arrow_tokenizer_encode(const ArrowTokenizerDb &db, const char *text,
-                               size_t text_len, int32_t *out_tokens,
-                               size_t *max_out_len)
+int32_t arrow_tokenizer_encode_impl(const ArrowTokenizerDb &db, const char *text,
+                                   size_t text_len, int32_t *out_tokens,
+                                   size_t *max_out_len)
 {
     if (!db.valid()) return -1;
     if (text_len == 0) text = "";
@@ -1183,6 +1184,47 @@ int32_t arrow_tokenizer_encode(const ArrowTokenizerDb &db, const char *text,
     }
     *max_out_len = o;
     return static_cast<int32_t>(o);
+}
+
+int32_t arrow_tokenizer_encode(const ArrowTokenizerDb &db, const char *text,
+                               size_t text_len, int32_t *out_tokens,
+                               size_t *max_out_len)
+{
+    if (!db.prepend_bos) {
+        return arrow_tokenizer_encode_impl(db, text, text_len, out_tokens,
+                                           max_out_len);
+    }
+    if (db.bos_id < 0) return -1;
+    // The legacy kind-0 fallback and the SentencePiece kind-1 encoder already
+    // emit their post-processor BOS; routing them through the reserve-a-slot
+    // path below would either duplicate it or reject an exactly-sized buffer.
+    if (db.tokenizer_kind == 0 || db.tokenizer_kind == 1) {
+        return arrow_tokenizer_encode_impl(db, text, text_len, out_tokens,
+                                           max_out_len);
+    }
+    // Reserve the first slot for the post-processor BOS. The implementation
+    // writes the body immediately after it; AppendEncoded() removes this
+    // per-segment BOS for sentinel-split chat frames, whose renderer adds one
+    // frame-level BOS instead.
+    if (*max_out_len == 0 || out_tokens == nullptr) {
+        int32_t dummy = 0;
+        size_t inner_cap = 0;
+        const int32_t n = arrow_tokenizer_encode_impl(
+            db, text, text_len, &dummy, &inner_cap);
+        if (n == -2) *max_out_len = inner_cap + 1;
+        else if (n >= 0) *max_out_len = static_cast<size_t>(n) + 1;
+        return n < 0 ? n : -2;
+    }
+    size_t inner_cap = *max_out_len - 1;
+    const int32_t n = arrow_tokenizer_encode_impl(
+        db, text, text_len, out_tokens + 1, &inner_cap);
+    if (n < 0) {
+        if (n == -2) *max_out_len = inner_cap + 1;
+        return n;
+    }
+    out_tokens[0] = db.bos_id;
+    *max_out_len = static_cast<size_t>(n) + 1;
+    return n + 1;
 }
 
 int32_t arrow_tokenizer_encode(const char *text, size_t text_len,

@@ -52,6 +52,8 @@ Resolution ResolvePipeline(const Flags &flags)
             {"--gemma4dense", {Pipeline::kGemma4Dense, flags.gemma4dense}},
             {"--nemotron_nvfp4",
              {Pipeline::kNemotronNvfp4, flags.nemotron_nvfp4}},
+            {"--nemotron_cascade",
+             {Pipeline::kNemotronCascade, flags.nemotron_cascade}},
             {"--nemotron", {Pipeline::kNemotron, flags.nemotron}},
             {"--nemotron_ultra",
              {Pipeline::kNemotronUltra, flags.nemotron_ultra}},

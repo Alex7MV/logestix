@@ -203,6 +203,11 @@ struct TokenizerSpecialPolicy {
     // UTF-8-illegal lead bytes (0xC0, 0xC1, 0xF5..0xFF); without this the bridge
     // refuses the checkpoint. Default 0 keeps every other family strict.
     int32_t drop_unmapped_bytes = 0;
+    // 1 = the tokenizer.json post-processor prepends BOS (e.g. a
+    // TemplateProcessing `<s>` prefix). The encoder emits exactly one BOS at
+    // the start of each full encode; sentinel-splitting chat renderers strip
+    // the per-segment BOS and add one at the frame start themselves.
+    int32_t prepend_bos = 0;
 };
 
 arrow::Status BuildTokenizerArrowFiles(

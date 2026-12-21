@@ -170,6 +170,9 @@ const PerfModel kQwen35_9B = {
 const PerfModel kNemotron = {
     "nemotron-3.5-lightning-30b-a3b", "The capital of France is",
     2048};
+const PerfModel kNemotronCascade = {
+    "nemotron-labs-cascade-3-30b-a3b", "The capital of France is",
+    2048};
 const PerfModel kNemotronNvfp4 = {
     "nemotron-3.5-lightning-30b-a3b-nvfp4", "The capital of France is",
     2048};
@@ -839,6 +842,11 @@ TEST_CASE("perf baseline: kimi-k2.7-code", "[perf]")
 TEST_CASE("perf baseline: nemotron-3.5-lightning-30b-a3b", "[perf]")
 {
     RunPerfModel(kNemotron);
+}
+
+TEST_CASE("perf baseline: nemotron-labs-cascade-3-30b-a3b", "[perf]")
+{
+    RunPerfModel(kNemotronCascade);
 }
 
 TEST_CASE("perf baseline: nemotron-3.5-lightning-30b-a3b-nvfp4", "[perf]")

@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <arrow/io/file.h>
+#include <algorithm>
 #include <fstream>
 #include <iterator>
 #include <lsxcommon/tokenizer.h>
@@ -42,6 +43,7 @@ TEST_CASE("TokenizerVocabSchema round-trip", "[tokenizer][schema]")
 
     lsxcommon::TokenizerVocabMeta meta;
     meta.bos_id = 0; meta.eos_id = 1; meta.pad_id = 2; meta.vocab_size = 259;
+    meta.prepend_bos = 1;
     for (int i = 0; i < 256; ++i) meta.byte_to_token_id[i] = i + 3;
 
     auto batch_res = lsxcommon::TokenizerVocabSchema::MakeBatch(rows, meta);
@@ -71,6 +73,9 @@ TEST_CASE("TokenizerVocabSchema round-trip", "[tokenizer][schema]")
     auto btt_res = meta2->Get("byte_to_token_id");
     REQUIRE(btt_res.ok());
     CHECK(btt_res->rfind("3,", 0) == 0);
+    auto prepend_res = meta2->Get("prepend_bos");
+    REQUIRE(prepend_res.ok());
+    CHECK(*prepend_res == "1");
     fs::remove(path);
 }
 
@@ -171,6 +176,98 @@ TEST_CASE("pretokenizer policies map to the documented tokenizer kinds",
         db = lsxcommon::ArrowTokenizerDb{};
         fs::remove_all(pinned);
     }
+}
+
+TEST_CASE("tokenizer post-processor can prepend BOS once", "[tokenizer][convert]")
+{
+    auto pinned = fs::temp_directory_path() / "logestix_tok_prepend_bos";
+    fs::remove_all(pinned);
+    fs::create_directories(pinned);
+    lsxcommon::TokenizerSpecialPolicy policy;
+    policy.pretokenizer = 7;
+    policy.prepend_bos = 1;
+    REQUIRE(lsxcommon::BuildTokenizerArrowFiles(
+                TOKENIZER_TEST_DATA_DIR "/synthetic_tok.json", pinned, policy)
+                .ok());
+    auto v = arrow::io::MemoryMappedFile::Open(
+        (pinned / "tokenizer_vocab.arrow").string(),
+        arrow::io::FileMode::READ);
+    auto m = arrow::io::MemoryMappedFile::Open(
+        (pinned / "tokenizer_merges.arrow").string(),
+        arrow::io::FileMode::READ);
+    REQUIRE(v.ok());
+    REQUIRE(m.ok());
+    lsxcommon::ArrowTokenizerDb db;
+    REQUIRE(lsxcommon::load_tokenizer_metadata(*v, *m, db).ok());
+    REQUIRE(db.bos_id == 0);
+    CHECK(db.prepend_bos == 1);
+
+    auto encode = [&](const char *text) {
+        std::vector<int32_t> ids(64, -7);
+        size_t cap = ids.size();
+        const int32_t n = lsxcommon::arrow_tokenizer_encode(
+            db, text, std::strlen(text), ids.data(), &cap);
+        REQUIRE(n > 1);
+        ids.resize(static_cast<size_t>(n));
+        return ids;
+    };
+    const auto hello = encode("hello");
+    const auto world = encode("world");
+    CHECK(hello.front() == db.bos_id);
+    CHECK(world.front() == db.bos_id);
+    CHECK(std::count(hello.begin(), hello.end(), db.bos_id) == 1);
+    CHECK(std::count(world.begin(), world.end(), db.bos_id) == 1);
+
+    std::vector<int32_t> exact(hello.size(), -7);
+    size_t exact_cap = exact.size();
+    const int32_t exact_n = lsxcommon::arrow_tokenizer_encode(
+        db, "hello", 5, exact.data(), &exact_cap);
+    CHECK(exact_n == static_cast<int32_t>(hello.size()));
+    CHECK(exact_cap == hello.size());
+    CHECK(exact == hello);
+
+    db = lsxcommon::ArrowTokenizerDb{};
+    fs::remove_all(pinned);
+}
+
+TEST_CASE("tokenizer post-processor BOS does not duplicate a legacy BOS",
+          "[tokenizer][convert]")
+{
+    auto pinned = fs::temp_directory_path() / "logestix_tok_prepend_bos_k0";
+    fs::remove_all(pinned);
+    fs::create_directories(pinned);
+    lsxcommon::TokenizerSpecialPolicy policy;
+    policy.pretokenizer = 0;  // legacy encoder already auto-prepends BOS
+    policy.prepend_bos = 1;
+    REQUIRE(lsxcommon::BuildTokenizerArrowFiles(
+                TOKENIZER_TEST_DATA_DIR "/synthetic_tok.json", pinned, policy)
+                .ok());
+    auto v = arrow::io::MemoryMappedFile::Open(
+        (pinned / "tokenizer_vocab.arrow").string(),
+        arrow::io::FileMode::READ);
+    auto m = arrow::io::MemoryMappedFile::Open(
+        (pinned / "tokenizer_merges.arrow").string(),
+        arrow::io::FileMode::READ);
+    REQUIRE(v.ok());
+    REQUIRE(m.ok());
+    lsxcommon::ArrowTokenizerDb db;
+    REQUIRE(lsxcommon::load_tokenizer_metadata(*v, *m, db).ok());
+    std::vector<int32_t> ids(64, -7);
+    size_t cap = ids.size();
+    const int32_t n = lsxcommon::arrow_tokenizer_encode(
+        db, "hello", 5, ids.data(), &cap);
+    REQUIRE(n > 0);
+    ids.resize(static_cast<size_t>(n));
+    CHECK(std::count(ids.begin(), ids.end(), db.bos_id) == 1);
+    std::vector<int32_t> exact(ids.size(), -7);
+    size_t exact_cap = exact.size();
+    const int32_t exact_n = lsxcommon::arrow_tokenizer_encode(
+        db, "hello", 5, exact.data(), &exact_cap);
+    CHECK(exact_n == static_cast<int32_t>(ids.size()));
+    CHECK(exact_cap == ids.size());
+    CHECK(exact == ids);
+    db = lsxcommon::ArrowTokenizerDb{};
+    fs::remove_all(pinned);
 }
 
 TEST_CASE("BuildTokenizerArrowFiles parses array-format merges", "[tokenizer][convert]")

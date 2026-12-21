@@ -69,6 +69,33 @@ OVERRIDES = {
     # served frame" against tests/fixtures/nemotron/fsi01_frame.txt.
     "nemotron-3.5-lightning-30b-a3b": {"enable_thinking": True},
 
+    # Nemotron-Labs-Cascade-3-30B-A3B: same hybrid geometry as Lightning, but
+    # the Cascade chat template opens `<think>` with no trailing newline and
+    # its tokenizer post-processor prepends `<s>`. The native transformers
+    # NemotronH implementation is used (the remote MoE forward loops over all
+    # 128 experts per token); BF16 + device_map auto because the 63 GB tree
+    # does not fit the 32 GB card.
+    "nemotron-labs-cascade-3-30b-a3b": {
+        "trust_remote_code": False,
+        "enable_thinking": True,
+        "dtype": "bfloat16",
+        "device_map": "auto",
+        # Keep enough VRAM headroom for the routed experts the accelerate
+        # hook streams in during decode (the 63 GB tree does not fit).
+        "max_memory": {0: "26GiB", "cpu": "600GiB"},
+        "unrunnable": "63 GB BF16 source needs accelerate CPU offload and the host has no mamba/causal-conv fast path; a single 2048-token source case did not complete in 32 min, so source capture is not practical on this host",
+        "add_special_tokens": True,
+        # Cascade is a reasoning model: the FSI-01 derivation closes its
+        # think block only after ~1.3k tokens on the Lightning sibling, so a
+        # 512-token budget truncates inside the reasoning and the extractor
+        # sees no answer. Give the three prompts measured-enough budgets.
+        "max_new_tokens_by_id": {
+            "FSI-TEST-01": 2048,
+            "FSI-TEST-02": 1536,
+            "FSI-TEST-03": 1024,
+        },
+    },
+
     # Hy-Memory-30B-A3B publishes the per-expert layout (mlp.experts.E.gate_proj
     # etc.) plus a vestigial `moe_intermediate_size`; tools/hy_v3_oracle.py
     # assembles the fused tensors the installed HYV3ForCausalLM expects. The
@@ -606,6 +633,12 @@ def selftest():
                        ["FSI-TEST-01", "FSI-TEST-02", "FSI-TEST-03"]) == [
         {"id": "FSI-TEST-01", "expected": "a"},
         {"id": "FSI-TEST-03", "expected": "c"}], "merge keeps prompt order"
+    assert _case_max_new_tokens(
+        {"max_new_tokens_by_id": {"FSI-TEST-01": 2048}},
+        "FSI-TEST-01", 512) == 2048, "per-case budget override"
+    assert _case_max_new_tokens(
+        {"max_new_tokens_by_id": {"FSI-TEST-01": 2048}},
+        "FSI-TEST-02", 512) == 512, "per-case budget default"
     print("fsi selftest OK: pv=%.6f arb=%.6f" % (v1, v2))
 
 
@@ -1010,6 +1043,8 @@ def capture(model, model_type, out, max_new_tokens, device_map=None,
             load_kwargs["dtype"] = opts["dtype"]
         if opts.get("device_map"):
             load_kwargs["device_map"] = opts["device_map"]
+        if opts.get("max_memory"):
+            load_kwargs["max_memory"] = opts["max_memory"]
         if opts.get("attn_implementation"):
             # The checkpoint JSON pins _attn_implementation on the wrapper AND
             # on the nested text/vision configs; the kwarg alone is not enough
@@ -1057,10 +1092,11 @@ def capture(model, model_type, out, max_new_tokens, device_map=None,
     selected = [p for p in prompts if not only or p["id"] in only]
     failures = 0
     for idx, p in enumerate(selected, 1):
+        budget = _case_max_new_tokens(opts, p["id"], max_new_tokens)
         print("[fsi-capture] %s start (%d/%d) max_new_tokens=%d"
-              % (p["id"], idx, len(selected), max_new_tokens),
+              % (p["id"], idx, len(selected), budget),
               file=sys.stderr, flush=True)
-        case, err = capture_case(tok, lm, opts, p, max_new_tokens, torch)
+        case, err = capture_case(tok, lm, opts, p, budget, torch)
         if case is None:
             failures += 1
             raw_path = "%s.%s.raw.txt" % (out, p["id"])

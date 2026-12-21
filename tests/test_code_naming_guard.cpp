@@ -26,7 +26,7 @@ std::regex SchemeRegex()
 {
     const std::string fam    = "(?:glm|qwen|gemma|kimi|deepseek|nemotron|gigachat|ornith|granite|mimo|phi|dory|alice|xing|mistral|minimax|hy|flint|ling|beam|step|inkling|muse|cosmos|mellum|ergo|zaya)";
     const std::string type   = "(?:moe|dense)";
-    const std::string var    = "(?:27b|15|12b|31b|37b|708b|8b|e4b|med2|flash|feynman|36|v41|pro|nvfp4|switch|simulmt|large4|nano|k3|ultra|base|loop|varloop|1017|1214|v4|omni)";
+    const std::string var    = "(?:27b|15|12b|31b|37b|708b|8b|e4b|med2|flash|feynman|36|v41|pro|nvfp4|switch|simulmt|large4|nano|k3|ultra|base|loop|varloop|1017|1214|v4|omni|cascade)";
     const std::string subsys = "(?:attn|csa|head|moe|pipeline|exp|indexer)";
     const std::string tail   =
         "(?:convert"
@@ -410,6 +410,18 @@ TEST_CASE("naming guard accepts nemotron_moe_nvfp4_* stems", "[naming][guard]")
     CHECK(m("nemotron_moe_nvfp4_load"));
     CHECK(m("nemotron_moe_nvfp4_dequant"));
     CHECK(m("nemotron_moe_nvfp4_model"));
+}
+
+TEST_CASE("naming guard accepts nemotron_moe_cascade_* stems",
+          "[naming][guard]")
+{
+    auto m = [](const std::string &s) {
+        return std::regex_match(s, SchemeRegex());
+    };
+    CHECK(m("nemotron_moe_cascade_constants"));
+    CHECK(m("nemotron_moe_cascade_convert"));
+    CHECK(m("nemotron_moe_cascade_load"));
+    CHECK(m("nemotron_moe_cascade_model"));
 }
 
 TEST_CASE("naming guard accepts gemma_moe_med2_* stems", "[naming][guard]")

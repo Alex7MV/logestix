@@ -1,0 +1,173 @@
+{
+  "model_type": "nemotron-labs-cascade-3-30b-a3b",
+  "display_name": "nemotron-labs-cascade-3-30b-a3b",
+  "family": "nemotron",
+  "variant": "cascade",
+  "model_class": "NemotronCascadeModel",
+  "verification_class": "generative_llm",
+  "model_header": "nemotron_moe_cascade_model.h",
+  "passport": "libs/lsxcommon/src/nemotron_moe_cascade_constants.h",
+  "namespace": "lsxcommon::nemotron_cascade::frozen",
+  "format_tag": "logestix-nemotron-nvfp4",
+  "forge_flag": "--nemotron_cascade",
+  "tokenizer_kind": 9,
+  "vault": {
+    "org": "nvidia",
+    "dir": "Nemotron-Labs-Cascade-3-30B-A3B",
+    "env": "LSX_TEST_NEMOTRON_LABS_CASCADE_3_30B_A3B_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "built",
+      "artifact": {
+        "sha256": "a3ddbdfaf401506e24feafd618ace8759d3c53b42905d67f25b8b60d9f58110e",
+        "bytes": 402224,
+        "tree_bytes": 18819977228,
+        "planes": 3051,
+        "store": "nvidia/Nemotron-Labs-Cascade-3-30B-A3B/nvfp4"
+      },
+      "codecs": [
+        "f32",
+        "bf16",
+        "nvfp4"
+      ],
+      "codec_mask": 35,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 6993,
+          "text": "Paris",
+          "logits_hash": "337fea3375ac1e94",
+          "date": "2026-12-21"
+        },
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "source": "template-derived",
+          "date": "2026-12-21"
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "source": "template-derived",
+          "date": "2026-12-21"
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "source": "template-derived",
+          "date": "2026-12-21"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-21"
+        }
+      }
+    }
+  },
+  "lifecycle_tu": [
+    "nemotron_moe_cascade_model.cpp",
+    "nemotron_moe_model.cpp"
+  ],
+  "stages": {
+    "convert": [
+      "test_nemotron_moe_cascade_convert"
+    ],
+    "load": [
+      "test_nemotron_moe_cascade_loader",
+      "test_nemotron_moe_cascade_tokenizer_parity"
+    ],
+    "model": [
+      "test_nemotron_moe_cascade_model"
+    ],
+    "kernels": [
+      "test_nemotron_moe_kernels",
+      "test_nemotron_moe_math",
+      "test_nemotron_session"
+    ],
+    "selfcheck": [
+      "test_nemotron_moe_cascade_selfcheck"
+    ],
+    "fsi": [
+      "test_nemotron_moe_cascade_fsi_selfcheck"
+    ],
+    "code": [
+      "test_nemotron_moe_cascade_code_selfcheck"
+    ],
+    "det": [
+      "test_nemotron_moe_cascade_det_selfcheck"
+    ],
+    "mcp": [
+      "test_nemotron_moe_cascade_mcp_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_nemotron_cascade"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_nemotron_cascade",
+    "timeout": 2400
+  },
+  "target_overrides": {
+    "test_nemotron_moe_cascade_convert": {
+      "skip": true
+    },
+    "test_nemotron_moe_cascade_loader": {
+      "label": "fast",
+      "skip": false,
+      "env": []
+    },
+    "test_nemotron_moe_cascade_tokenizer_parity": {
+      "label": "fast",
+      "skip": true,
+      "env": [],
+      "resource_lock": ""
+    },
+    "test_nemotron_moe_kernels": {
+      "resource_lock": "gpu"
+    },
+    "test_nemotron_moe_math": {
+      "label": "fast",
+      "skip": false
+    },
+    "test_nemotron_moe_cascade_selfcheck": {
+      "form": "selfcheck"
+    },
+    "test_nemotron_moe_cascade_fsi_selfcheck": {
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_nemotron_moe_cascade_code_selfcheck": {
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_nemotron_moe_cascade_det_selfcheck": {
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_nemotron_moe_cascade_mcp_selfcheck": {
+      "form": "parity",
+      "kind": "mcp"
+    }
+  },
+  "tool_roundtrip": true,
+  "auto_path_determinism": false,
+  "cooperative_cancel": true,
+  "selfcheck_frame_prompt": false,
+  "selfcheck_max_gen": 2,
+  "selfcheck_bit_exact": false,
+  "golden_debt": {},
+  "aliases": [],
+  "source_class": {
+    "model_type": "nemotron_h",
+    "architectures": "NemotronHForCausalLM"
+  },
+  "report": "docs/model-reports/2026-12-21-Nemotron-Labs-Cascade-3-30B-A3B.md",
+  "notes": "Cascade sibling of Nemotron-3.5-Lightning-30B-A3B; distinct chat template and tokenizer post-processor BOS."
+}

@@ -56,6 +56,19 @@ OVERRIDES = {
     # Pinned by tests/test_nemotron_moe_model.cpp "FSI-capture frame equals the
     # served frame".
     "nemotron-3.5-lightning-30b-a3b": {"enable_thinking": True},
+    # Nemotron-Labs-Cascade-3-30B-A3B: native NemotronH, BF16, CPU+GPU
+    # offload; see tools/fsi_capture.py for the tokenizer/framing differences.
+    "nemotron-labs-cascade-3-30b-a3b": {
+        "trust_remote_code": False,
+        "enable_thinking": True,
+        "dtype": "bfloat16",
+        "device_map": "auto",
+        # Keep enough VRAM headroom for the routed experts the accelerate
+        # hook streams in during decode (the 63 GB tree does not fit).
+        "max_memory": {0: "26GiB", "cpu": "600GiB"},
+        "unrunnable": "63 GB BF16 source needs accelerate CPU offload and the host has no mamba/causal-conv fast path; a single 2048-token source case did not complete in 32 min, so source capture is not practical on this host",
+        "add_special_tokens": True,
+    },
 
     # Hy-Memory-30B-A3B publishes the per-expert layout (mlp.experts.E.gate_proj
     # etc.) plus a vestigial `moe_intermediate_size`; tools/hy_v3_oracle.py
@@ -902,6 +915,8 @@ def capture(model, model_type, out, max_new_tokens, device_map=None):
             load_kwargs["dtype"] = opts["dtype"]
         if opts.get("device_map"):
             load_kwargs["device_map"] = opts["device_map"]
+        if opts.get("max_memory"):
+            load_kwargs["max_memory"] = opts["max_memory"]
         lm = AutoModelForCausalLM.from_pretrained(model, **load_kwargs)
         lm.eval()
 

@@ -870,7 +870,7 @@ std::shared_ptr<arrow::Schema> TokenizerVocabSchema::Make(const TokenizerVocabMe
         "bos_id", "eos_id", "pad_id", "vocab_size", "byte_to_token_id",
         "tokenizer_kind", "base_vocab_size", "unk_id", "byte_fallback",
         "add_dummy_prefix", "escape_whitespaces", "drop_unmapped_bytes",
-        "normalize_nfc"
+        "normalize_nfc", "prepend_bos"
     }, {
         absl::StrCat(meta.bos_id),
         absl::StrCat(meta.eos_id),
@@ -884,7 +884,8 @@ std::shared_ptr<arrow::Schema> TokenizerVocabSchema::Make(const TokenizerVocabMe
         absl::StrCat(meta.add_dummy_prefix),
         absl::StrCat(meta.escape_whitespaces),
         absl::StrCat(meta.drop_unmapped_bytes),
-        absl::StrCat(meta.normalize_nfc)
+        absl::StrCat(meta.normalize_nfc),
+        absl::StrCat(meta.prepend_bos)
     });
     return arrow::schema({
         arrow::field("token_id", arrow::int32()),

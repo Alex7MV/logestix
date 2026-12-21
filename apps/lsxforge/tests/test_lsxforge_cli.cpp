@@ -69,6 +69,7 @@ TEST_CASE("forge cli: every family flag maps to its own pipeline",
         {"gemma4", Pipeline::kGemma4},
         {"gemma4dense", Pipeline::kGemma4Dense},
         {"nemotron", Pipeline::kNemotron},
+        {"nemotron_cascade", Pipeline::kNemotronCascade},
         {"nemotron_nvfp4", Pipeline::kNemotronNvfp4},
         {"nemotron_ultra", Pipeline::kNemotronUltra},
         {"gigachat", Pipeline::kGigachat},
@@ -101,6 +102,7 @@ TEST_CASE("forge cli: every family flag maps to its own pipeline",
         else if (std::string(name) == "gemma4") f.gemma4 = true;
         else if (std::string(name) == "gemma4dense") f.gemma4dense = true;
         else if (std::string(name) == "nemotron") f.nemotron = true;
+        else if (std::string(name) == "nemotron_cascade") f.nemotron_cascade = true;
         else if (std::string(name) == "nemotron_nvfp4") f.nemotron_nvfp4 = true;
         else if (std::string(name) == "nemotron_ultra") f.nemotron_ultra = true;
         else if (std::string(name) == "gigachat") f.gigachat = true;

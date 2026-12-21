@@ -115,7 +115,8 @@ bool QwenChatSentinelsPresent(const ArrowTokenizerDb &tok);
 // vocab ids (arrow_tokenizer_encode is pure BPE and never resolves added
 // tokens). Returns false (and clears out_ids) when a sentinel is missing.
 bool AppendQwenChatIds(const ArrowTokenizerDb &tok, const std::string &text,
-                       std::vector<int32_t> &out_ids);
+                       std::vector<int32_t> &out_ids,
+                       bool leading_bos = false);
 
 // Decode generated ids → native XML parse → generic Hermes → bare-JSON
 // fallback. Returns false only when decoding fails.

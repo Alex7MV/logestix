@@ -8,6 +8,18 @@
 
 namespace lsxcommon::nemotron_moe {
 
+struct NemotronGeometryExpectation;
+
+// Per-sibling conversion choices. Defaults reproduce the
+// Nemotron-3.5-Lightning-30B-A3B converter exactly.
+struct NemotronConvertOptions {
+    std::string model_name;  // empty -> the Lightning passport's kModelName
+    int tokenizer_pretokenizer = 7;
+    bool tokenizer_prepend_bos = false;
+    bool eos_from_generation_config = false;
+    const NemotronGeometryExpectation *geometry = nullptr;
+};
+
 // Tensor kinds of the NVIDIA-Nemotron-3.5-Lightning-30B-A3B checkpoint
 // (model_type nemotron_h, NemotronHForCausalLM).
 enum class NemotronTensorKind {
@@ -66,10 +78,18 @@ struct NemotronTopology {
 // Parses <input_dir>/config.json (flat root; model_type nemotron_h).
 NemotronTopology ParseNemotronConfig(const std::string &input_dir);
 
+// Reads generation_config.json's eos_token_id, which may be a scalar or a
+// list. The Cascade checkpoint declares [2, 11]; a converter that only reads
+// config.json's scalar eos would silently drop one stop id.
+std::vector<int32_t> ParseNemotronGenerationEosIds(const std::string &input_dir);
+
 // Converts a Nemotron-3.5-Lightning-30B-A3B directory (safetensors shards +
 // config.json) into the unified <output_root>/logestix arrow layout
 // (`logestix-nemotron-nvfp4`).
 arrow::Status ConvertNemotronModel(const std::string &input_dir,
                                    const std::string &output_root);
+arrow::Status ConvertNemotronModel(const std::string &input_dir,
+                                   const std::string &output_root,
+                                   const NemotronConvertOptions &options);
 
 } // namespace lsxcommon::nemotron_moe

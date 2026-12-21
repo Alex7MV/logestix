@@ -20,6 +20,7 @@
 #include <fstream>
 #include <sstream>
 #include <string_view>
+#include <algorithm>
 
 namespace lsxcommon::nemotron_moe {
 namespace {
@@ -171,47 +172,87 @@ bool LoadNemotronIndex(const std::string &model_path, NemotronIndex &out,
     return true;
 }
 
-bool ValidateNemotronGeometry(const NemotronIndex &idx, std::string &error)
+namespace {
+
+NemotronGeometryExpectation LightningExpectation()
 {
     using namespace frozen;
+    NemotronGeometryExpectation e;
+    e.num_layers = kLayers;
+    e.hidden_size = kHidden;
+    e.vocab_size = kVocab;
+    e.mamba_num_heads = kMambaHeads;
+    e.mamba_head_dim = kMambaHeadDim;
+    e.ssm_state_size = kSsmStateSize;
+    e.n_groups = kSsmGroups;
+    e.conv_kernel = kMambaConvKernel;
+    e.num_attention_heads = kHeads;
+    e.num_key_value_heads = kKVHeads;
+    e.head_dim = kHeadDim;
+    e.num_experts = kNumRouted;
+    e.num_experts_per_tok = kTopK;
+    e.moe_intermediate_size = kMoeIntermediate;
+    e.shared_expert_intermediate_size = kSharedIntermediate;
+    e.mamba_layers = kMambaLayers;
+    e.moe_layers = kMoeLayers;
+    e.attn_layers = kAttnLayers;
+    e.attn_layer_idx = kAttnLayerIdx;
+    return e;
+}
+
+}  // namespace
+
+bool ValidateNemotronGeometry(const NemotronIndex &idx, std::string &error)
+{
+    return ValidateNemotronGeometry(idx, LightningExpectation(), error);
+}
+
+bool ValidateNemotronGeometry(const NemotronIndex &idx,
+                              const NemotronGeometryExpectation &e,
+                              std::string &error)
+{
     auto bad = [&error](const char *field, long long got, long long want) {
         error = absl::StrFormat("%s: got %lld, want %lld", field, got, want);
         return false;
     };
     if (SyntheticGeometryAllowed()) return true;
 
-    if (idx.num_layers != kLayers)
-        return bad("num_layers", idx.num_layers, kLayers);
-    if (idx.hidden_size != kHidden)
-        return bad("hidden_size", idx.hidden_size, kHidden);
-    if (idx.vocab_size != kVocab)
-        return bad("vocab_size", idx.vocab_size, kVocab);
-    if (idx.mamba_num_heads != kMambaHeads)
-        return bad("mamba_num_heads", idx.mamba_num_heads, kMambaHeads);
-    if (idx.mamba_head_dim != kMambaHeadDim)
-        return bad("mamba_head_dim", idx.mamba_head_dim, kMambaHeadDim);
-    if (idx.ssm_state_size != kSsmStateSize)
-        return bad("ssm_state_size", idx.ssm_state_size, kSsmStateSize);
-    if (idx.n_groups != kSsmGroups)
-        return bad("n_groups", idx.n_groups, kSsmGroups);
-    if (idx.conv_kernel != kMambaConvKernel)
-        return bad("conv_kernel", idx.conv_kernel, kMambaConvKernel);
-    if (idx.num_attention_heads != kHeads)
-        return bad("num_attention_heads", idx.num_attention_heads, kHeads);
-    if (idx.num_key_value_heads != kKVHeads)
-        return bad("num_key_value_heads", idx.num_key_value_heads, kKVHeads);
-    if (idx.head_dim != kHeadDim)
-        return bad("head_dim", idx.head_dim, kHeadDim);
-    if (idx.num_experts != kNumRouted)
-        return bad("num_experts", idx.num_experts, kNumRouted);
-    if (idx.num_experts_per_tok != kTopK)
-        return bad("num_experts_per_tok", idx.num_experts_per_tok, kTopK);
-    if (idx.moe_intermediate_size != kMoeIntermediate)
+    if (idx.num_layers != e.num_layers)
+        return bad("num_layers", idx.num_layers, e.num_layers);
+    if (idx.hidden_size != e.hidden_size)
+        return bad("hidden_size", idx.hidden_size, e.hidden_size);
+    if (idx.vocab_size != e.vocab_size)
+        return bad("vocab_size", idx.vocab_size, e.vocab_size);
+    if (idx.mamba_num_heads != e.mamba_num_heads)
+        return bad("mamba_num_heads", idx.mamba_num_heads, e.mamba_num_heads);
+    if (idx.mamba_head_dim != e.mamba_head_dim)
+        return bad("mamba_head_dim", idx.mamba_head_dim, e.mamba_head_dim);
+    if (idx.ssm_state_size != e.ssm_state_size)
+        return bad("ssm_state_size", idx.ssm_state_size, e.ssm_state_size);
+    if (idx.n_groups != e.n_groups)
+        return bad("n_groups", idx.n_groups, e.n_groups);
+    if (idx.conv_kernel != e.conv_kernel)
+        return bad("conv_kernel", idx.conv_kernel, e.conv_kernel);
+    if (idx.num_attention_heads != e.num_attention_heads)
+        return bad("num_attention_heads", idx.num_attention_heads,
+                   e.num_attention_heads);
+    if (idx.num_key_value_heads != e.num_key_value_heads)
+        return bad("num_key_value_heads", idx.num_key_value_heads,
+                   e.num_key_value_heads);
+    if (idx.head_dim != e.head_dim)
+        return bad("head_dim", idx.head_dim, e.head_dim);
+    if (idx.num_experts != e.num_experts)
+        return bad("num_experts", idx.num_experts, e.num_experts);
+    if (idx.num_experts_per_tok != e.num_experts_per_tok)
+        return bad("num_experts_per_tok", idx.num_experts_per_tok,
+                   e.num_experts_per_tok);
+    if (idx.moe_intermediate_size != e.moe_intermediate_size)
         return bad("moe_intermediate_size", idx.moe_intermediate_size,
-                   kMoeIntermediate);
-    if (idx.shared_expert_intermediate_size != kSharedIntermediate)
+                   e.moe_intermediate_size);
+    if (idx.shared_expert_intermediate_size != e.shared_expert_intermediate_size)
         return bad("shared_expert_intermediate_size",
-                   idx.shared_expert_intermediate_size, kSharedIntermediate);
+                   idx.shared_expert_intermediate_size,
+                   e.shared_expert_intermediate_size);
     if (!idx.experts_no_gate)
         return bad("experts_no_gate", 0, 1);
 
@@ -222,18 +263,27 @@ bool ValidateNemotronGeometry(const NemotronIndex &idx, std::string &error)
         else if (t == "attention") ++attn;
         else return bad("layer_types", 0, 0);
     }
-    if (mamba != kMambaLayers || moe != kMoeLayers || attn != kAttnLayers)
+    if (mamba != e.mamba_layers || moe != e.moe_layers ||
+        attn != e.attn_layers) {
         return bad("layer mix", mamba * 10000 + moe * 100 + attn,
-                   kMambaLayers * 10000 + kMoeLayers * 100 + kAttnLayers);
+                   e.mamba_layers * 10000 + e.moe_layers * 100 + e.attn_layers);
+    }
 
-    if (static_cast<int>(idx.attn_layer_idx.size()) != kAttnLayers)
+    if (static_cast<int>(idx.attn_layer_idx.size()) != e.attn_layers)
         return bad("attn_layer_idx size", (long long)idx.attn_layer_idx.size(),
-                   kAttnLayers);
-    for (int i = 0; i < kAttnLayers; ++i)
-        if (idx.attn_layer_idx[i] != kAttnLayerIdx[i])
+                   e.attn_layers);
+    for (int i = 0; i < e.attn_layers; ++i)
+        if (idx.attn_layer_idx[i] != e.attn_layer_idx[i])
             return bad("attn_layer_idx", idx.attn_layer_idx[i],
-                       kAttnLayerIdx[i]);
+                       e.attn_layer_idx[i]);
     return true;
+}
+
+bool NemotronIsEos(const NemotronIndex &idx, int token)
+{
+    if (idx.eos_token_ids.empty()) return token == idx.eos_token_id;
+    return std::find(idx.eos_token_ids.begin(), idx.eos_token_ids.end(),
+                     token) != idx.eos_token_ids.end();
 }
 
 // ── Device weight graph ─────────────────────────────────────────────────────

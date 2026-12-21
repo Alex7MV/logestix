@@ -355,6 +355,9 @@ struct TokenizerVocabMeta {
     // (tokenizer.json declares an NFC normalizer: Qwen3.5/3.6/3.8, Ornith,
     // Ling, MiniMax-M3, Beam).
     int32_t normalize_nfc = 0;
+    // 1 = tokenizer.json's post-processor prepends BOS. Written by the
+    // tokenizer bridge and honoured by arrow_tokenizer_encode.
+    int32_t prepend_bos = 0;
 };
 
 class TokenizerVocabSchema {

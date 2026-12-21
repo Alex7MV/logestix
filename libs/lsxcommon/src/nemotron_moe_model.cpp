@@ -231,7 +231,6 @@ gpu::InferenceResult NemotronModelBase::RunInferShared(const ModelRequest &req)
         }
         cudaEventRecord(ev.first, stream());
 
-        const int eos = idx_.eos_token_id;
         auto &sampler = sample::SamplerFor(req.sampling);
         int generated = 0;
         for (int step = 0; step < req.max_gen_tokens; ++step) {
@@ -263,7 +262,7 @@ gpu::InferenceResult NemotronModelBase::RunInferShared(const ModelRequest &req)
             }
             // Keep the last step's logits row (protocol: determinism check).
             r.final_logits = logits;
-            if (!req.ignore_eos && next == eos) {
+            if (!req.ignore_eos && nemotron_moe::NemotronIsEos(idx_, next)) {
                 r.eos_terminated = true;
                 break;
             }

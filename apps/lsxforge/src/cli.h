@@ -37,6 +37,7 @@ enum class Pipeline {
     kGemma4,
     kGemma4Dense,
     kNemotron,
+    kNemotronCascade,
     kNemotronNvfp4,
     kNemotronUltra,
     kGigachat,
@@ -104,6 +105,7 @@ struct Flags {
     bool gemma4 = false;
     bool gemma4dense = false;
     bool nemotron = false;
+    bool nemotron_cascade = false;
     bool nemotron_nvfp4 = false;
     bool nemotron_ultra = false;
     bool gigachat = false;

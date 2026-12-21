@@ -94,11 +94,11 @@ because it fails when a registered target is missing.
      do not edit. `--check --strict` fails on drift; regenerate with
      `python3 tools/gen_model_manifest.py --matrix docs/SELFCHECK_MATRIX.md --root .`. -->
 
-62 models: 61 generative_llm, 1 decision_scorer.
+63 models: 62 generative_llm, 1 decision_scorer.
 
 | verification_class | required gates | models |
 |---|---|---|
-| generative_llm | selfcheck, fsi, code, det, mcp | 61 |
+| generative_llm | selfcheck, fsi, code, det, mcp | 62 |
 | decision_scorer | dec | 1 |
 
 | model | verification_class | SelfCheck | FSI | CODE | DET | MCP | DEC | preferred profile gates |
@@ -152,6 +152,7 @@ because it fails when a registered target is missing.
 | nemotron-3.5-decision-8b | decision_scorer | — | — | — | — | — | pass | dec=pass |
 | nemotron-3.5-lightning-30b-a3b | generative_llm | declared | declared | declared | declared | declared | — | — |
 | nemotron-3.5-lightning-30b-a3b-nvfp4 | generative_llm | declared | debt | debt | debt | declared | — | — |
+| nemotron-labs-cascade-3-30b-a3b | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
 | nemotron-ultra-550b-a55b | generative_llm | pass | declared | declared | declared | declared | — | selfcheck=pass |
 | ornith-1.5-35b-a3b | generative_llm | declared | declared | declared | declared | declared | — | — |
 | phi-4 | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
@@ -166,6 +167,11 @@ because it fails when a registered target is missing.
 | xing4.0-29b-a4b | generative_llm | declared | declared | declared | declared | declared | — | — |
 | zaya1.5-8b-diffusion | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
 <!-- END GENERATED verification-summary -->
+
+
+
+
+
 
 
 

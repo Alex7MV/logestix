@@ -626,10 +626,14 @@ bool QwenChatSentinelsPresent(const ArrowTokenizerDb &tok)
 }
 
 bool AppendQwenChatIds(const ArrowTokenizerDb &tok, const std::string &text,
-                       std::vector<int32_t> &out_ids)
+                       std::vector<int32_t> &out_ids, bool leading_bos)
 {
     out_ids.clear();
     if (!QwenChatSentinelsPresent(tok)) return false;
+    if (leading_bos) {
+        if (tok.bos_id < 0) return false;
+        out_ids.push_back(tok.bos_id);
+    }
     size_t i = 0;
     size_t run = 0;
     auto flush = [&](size_t end) -> bool {

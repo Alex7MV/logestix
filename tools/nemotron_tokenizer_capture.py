@@ -56,6 +56,13 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--corpus", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument(
+        "--add-special-tokens",
+        action="store_true",
+        help="apply tokenizer.json's post-processor (e.g. Cascade's leading "
+             "TemplateProcessing <s>). Default false preserves the original "
+             "Nemotron-3.5 fixture.",
+    )
     args = ap.parse_args()
     tok = Tokenizer.from_file(os.path.join(args.model, "tokenizer.json"))
 
@@ -69,7 +76,7 @@ def main():
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "wb") as out:
         for text in cases:
-            ids = tok.encode(text, add_special_tokens=False).ids
+            ids = tok.encode(text, add_special_tokens=args.add_special_tokens).ids
             raw = text.encode("utf-8")
             out.write(("CASE %d %d %s\n" % (
                 len(raw), len(ids), " ".join(str(i) for i in ids))).encode())

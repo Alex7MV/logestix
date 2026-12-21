@@ -74,11 +74,14 @@ add_library(lsxcommon STATIC
     src/gemma_dense_12b_model.cpp
     src/gemma_dense_e4b_model.cpp
     src/nemotron_moe_convert.cpp
+    src/nemotron_moe_cascade_convert.cpp
+    src/nemotron_moe_cascade_load.cpp
     src/nemotron_moe_nvfp4_convert.cpp
     src/nemotron_moe_nvfp4_load.cpp
     src/nemotron_moe_load.cpp
     src/nemotron_moe_expert_cache.cpp
     src/nemotron_moe_model.cpp
+    src/nemotron_moe_cascade_model.cpp
     src/nemotron_moe_nvfp4_model.cpp
     src/nemotron_moe_ultra_convert.cpp
     src/nemotron_moe_ultra_load.cpp

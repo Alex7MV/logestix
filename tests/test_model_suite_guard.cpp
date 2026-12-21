@@ -841,6 +841,11 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         // verbatim; its model target carries the same tool case.
         {"nemotron-3.5-lightning-30b-a3b-nvfp4",
          {"test_nemotron_moe_nvfp4_model"}},
+        // Cascade has its own renderer (no newline after the generation
+        // <think>, tool-role tool results, post-processor BOS); its model
+        // target carries the exact-template render/parse cases.
+        {"nemotron-labs-cascade-3-30b-a3b",
+         {"test_nemotron_moe_cascade_model"}},
         // Ultra renders with its OWN codec (its chat template differs from the
         // 30B sibling's): the framing target proves render+parse, and the
         // real-weight round-trip rides the selfcheck target's tool hook.

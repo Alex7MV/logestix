@@ -191,6 +191,7 @@ TEST_CASE("each passport defines its geometry in its own namespace or class",
         {"qwen_moe_v4_constants.h", "namespace frozen {"},
         {"qwen_moe_36_constants.h", "namespace frozen {"},
         {"nemotron_moe_constants.h", "namespace frozen {"},
+        {"nemotron_moe_cascade_constants.h", "namespace frozen {"},
         {"nemotron_moe_nvfp4_constants.h", "namespace frozen {"},
         {"gigachat_moe_constants.h", "namespace frozen {"},
         {"gigachat_moe_37b_constants.h", "namespace frozen {"},
@@ -322,6 +323,7 @@ TEST_CASE("every consumer model asserts its own fast-math policy per Infer",
         "deepseek_moe_pro_model.cpp",  // deepseek-v4-pro-0813
         "deepseek_moe_v41_model.cpp",  // deepseek-v4.1-flash
         "nemotron_moe_model.cpp",      // nemotron-3.5-lightning-30b-a3b
+        "nemotron_moe_cascade_model.cpp",  // nemotron-labs-cascade-3-30b-a3b
         "nemotron_moe_nvfp4_model.cpp",  // nemotron-3.5-lightning-30b-a3b-nvfp4
         "gigachat_moe_model.cpp",      // gigachat3.5-432b-a28b-reasoning
         "ornith_moe_model.cpp",        // ornith-1.5-35b-a3b

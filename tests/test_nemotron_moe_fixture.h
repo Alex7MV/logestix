@@ -165,13 +165,14 @@ inline std::vector<std::string> RealLayerTypes()
 inline void WriteNemotronIndex(
     const std::filesystem::path &model_root, int hidden_override = 2688,
     bool experts_no_gate = true,
-    int64_t layout = lsxcommon::kIndexLayout)
+    int64_t layout = lsxcommon::kIndexLayout,
+    const std::string &model_name = "Nemotron-3.5-Lightning-30B-A3B")
 {
     std::filesystem::create_directories(model_root);
     const auto types = RealLayerTypes();
     std::ofstream f(model_root / "model.index.json");
     f << "{\n  \"layout\": " << layout << ",\n"
-      << "  \"model\": \"Nemotron-3.5-Lightning-30B-A3B\",\n"
+      << "  \"model\": \"" << model_name << "\",\n"
       << "  \"num_layers\": 52,\n  \"layer_types\": [";
     for (size_t i = 0; i < types.size(); ++i) {
         if (i) f << ",";

@@ -71,6 +71,10 @@ struct ArrowTokenizerDb {
     // 1 = the checkpoint's tokenizer.json declares an NFC normalizer; encode
     // normalizes the text before the pre-tokenizer (reference pipeline order).
     int32_t normalize_nfc = 0;
+    // 1 = the reference tokenizer's post-processor prepends BOS (e.g. a
+    // TemplateProcessing `<s>` prefix). Default 0 preserves every existing
+    // artifact.
+    int32_t prepend_bos = 0;
     std::string error_msg;
 
     bool valid() const;

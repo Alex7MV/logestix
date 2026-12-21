@@ -429,6 +429,7 @@ arrow::Status BuildTokenizerArrowFiles(const std::string &tokenizer_json_path,
     meta.byte_to_token_id = byte_to_token_id;
     meta.drop_unmapped_bytes = policy.drop_unmapped_bytes;
     meta.normalize_nfc = normalize_nfc ? 1 : 0;
+    meta.prepend_bos = policy.prepend_bos;
     // kind 0 with a known base-vocabulary size: ids at or above it are ADDED
     // tokens, which the reference encoder matches literally before BPE. Without
     // the size the classic path stays pure-BPE (every existing family).

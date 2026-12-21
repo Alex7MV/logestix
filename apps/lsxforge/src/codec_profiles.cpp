@@ -56,6 +56,7 @@ const char *PipelineLabel(Pipeline p)
     case Pipeline::kGemma4: return "gemma4";
     case Pipeline::kGemma4Dense: return "gemma4-dense";
     case Pipeline::kNemotron: return "nemotron";
+    case Pipeline::kNemotronCascade: return "nemotron-cascade";
     case Pipeline::kNemotronNvfp4: return "nemotron-nvfp4";
     case Pipeline::kNemotronUltra: return "nemotron-ultra";
     case Pipeline::kGigachat: return "gigachat";
@@ -120,6 +121,7 @@ PipelineKind PipelineKindOf(Pipeline p)
     case Pipeline::kQwen4Moe:
     case Pipeline::kGemma4:
     case Pipeline::kNemotron:
+    case Pipeline::kNemotronCascade:
     case Pipeline::kNemotronNvfp4:
     case Pipeline::kNemotronUltra:
     case Pipeline::kGigachat:

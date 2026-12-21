@@ -5,6 +5,7 @@
 #include "lsxcommon/converter.h"
 #include "lsxcommon/log.h"
 #include "lsxcommon/model_integrity.h"
+#include "lsxcommon/nemotron_moe_load.h"
 #include "lsxcommon/path_registry.h"
 #include "lsxcommon/safetensors.h"
 #include "lsxcommon/safetensors_gpu.h"
@@ -23,6 +24,7 @@
 #include <iterator>
 #include <sstream>
 #include <string_view>
+#include <algorithm>
 
 namespace lsxcommon::nemotron_moe {
 namespace {
@@ -50,39 +52,78 @@ std::string normalize_block_type(std::string_view tag)
     return std::string(tag);
 }
 
-bool check_frozen_geometry(const NemotronTopology &top, std::string &why)
+NemotronGeometryExpectation LightningTopologyExpectation()
 {
     using namespace frozen;
+    NemotronGeometryExpectation e;
+    e.num_layers = kLayers;
+    e.hidden_size = kHidden;
+    e.vocab_size = kVocab;
+    e.mamba_num_heads = kMambaHeads;
+    e.mamba_head_dim = kMambaHeadDim;
+    e.ssm_state_size = kSsmStateSize;
+    e.n_groups = kSsmGroups;
+    e.conv_kernel = kMambaConvKernel;
+    e.num_attention_heads = kHeads;
+    e.num_key_value_heads = kKVHeads;
+    e.head_dim = kHeadDim;
+    e.num_experts = kNumRouted;
+    e.num_experts_per_tok = kTopK;
+    e.moe_intermediate_size = kMoeIntermediate;
+    e.shared_expert_intermediate_size = kSharedIntermediate;
+    e.mamba_layers = kMambaLayers;
+    e.moe_layers = kMoeLayers;
+    e.attn_layers = kAttnLayers;
+    e.attn_layer_idx = kAttnLayerIdx;
+    return e;
+}
+
+bool check_frozen_geometry(const NemotronTopology &top,
+                           const NemotronGeometryExpectation &e,
+                           std::string &why)
+{
     auto bad = [&why](const char *field, int got, int want) {
         why = absl::StrFormat("%s: got %d, want %d", field, got, want);
         return false;
     };
-    if (top.num_layers != kLayers) return bad("num_hidden_layers", top.num_layers, kLayers);
-    if (top.hidden_size != kHidden) return bad("hidden_size", top.hidden_size, kHidden);
-    if (top.vocab_size != kVocab) return bad("vocab_size", top.vocab_size, kVocab);
-    if (top.mamba_num_heads != kMambaHeads)
-        return bad("mamba_num_heads", top.mamba_num_heads, kMambaHeads);
-    if (top.mamba_head_dim != kMambaHeadDim)
-        return bad("mamba_head_dim", top.mamba_head_dim, kMambaHeadDim);
-    if (top.ssm_state_size != kSsmStateSize)
-        return bad("ssm_state_size", top.ssm_state_size, kSsmStateSize);
-    if (top.n_groups != kSsmGroups) return bad("n_groups", top.n_groups, kSsmGroups);
-    if (top.conv_kernel != kMambaConvKernel)
-        return bad("conv_kernel", top.conv_kernel, kMambaConvKernel);
-    if (top.num_attention_heads != kHeads)
-        return bad("num_attention_heads", top.num_attention_heads, kHeads);
-    if (top.num_key_value_heads != kKVHeads)
-        return bad("num_key_value_heads", top.num_key_value_heads, kKVHeads);
-    if (top.head_dim != kHeadDim) return bad("head_dim", top.head_dim, kHeadDim);
-    if (top.num_experts != kNumRouted)
-        return bad("n_routed_experts", top.num_experts, kNumRouted);
-    if (top.num_experts_per_tok != kTopK)
-        return bad("num_experts_per_tok", top.num_experts_per_tok, kTopK);
-    if (top.moe_intermediate_size != kMoeIntermediate)
-        return bad("moe_intermediate_size", top.moe_intermediate_size, kMoeIntermediate);
-    if (top.shared_expert_intermediate_size != kSharedIntermediate)
+    if (top.num_layers != e.num_layers)
+        return bad("num_hidden_layers", top.num_layers, e.num_layers);
+    if (top.hidden_size != e.hidden_size)
+        return bad("hidden_size", top.hidden_size, e.hidden_size);
+    if (top.vocab_size != e.vocab_size)
+        return bad("vocab_size", top.vocab_size, e.vocab_size);
+    if (top.mamba_num_heads != e.mamba_num_heads)
+        return bad("mamba_num_heads", top.mamba_num_heads, e.mamba_num_heads);
+    if (top.mamba_head_dim != e.mamba_head_dim)
+        return bad("mamba_head_dim", top.mamba_head_dim, e.mamba_head_dim);
+    if (top.ssm_state_size != e.ssm_state_size)
+        return bad("ssm_state_size", top.ssm_state_size, e.ssm_state_size);
+    if (top.n_groups != e.n_groups)
+        return bad("n_groups", top.n_groups, e.n_groups);
+    if (top.conv_kernel != e.conv_kernel)
+        return bad("conv_kernel", top.conv_kernel, e.conv_kernel);
+    if (top.num_attention_heads != e.num_attention_heads)
+        return bad("num_attention_heads", top.num_attention_heads,
+                   e.num_attention_heads);
+    if (top.num_key_value_heads != e.num_key_value_heads)
+        return bad("num_key_value_heads", top.num_key_value_heads,
+                   e.num_key_value_heads);
+    if (top.head_dim != e.head_dim)
+        return bad("head_dim", top.head_dim, e.head_dim);
+    if (top.num_experts != e.num_experts)
+        return bad("n_routed_experts", top.num_experts, e.num_experts);
+    if (top.num_experts_per_tok != e.num_experts_per_tok)
+        return bad("num_experts_per_tok", top.num_experts_per_tok,
+                   e.num_experts_per_tok);
+    if (top.moe_intermediate_size != e.moe_intermediate_size)
+        return bad("moe_intermediate_size", top.moe_intermediate_size,
+                   e.moe_intermediate_size);
+    if (top.shared_expert_intermediate_size !=
+        e.shared_expert_intermediate_size) {
         return bad("shared_expert_intermediate_size",
-                   top.shared_expert_intermediate_size, kSharedIntermediate);
+                   top.shared_expert_intermediate_size,
+                   e.shared_expert_intermediate_size);
+    }
 
     int mamba = 0, moe = 0, attn = 0;
     for (const auto &t : top.layer_types) {
@@ -91,12 +132,19 @@ bool check_frozen_geometry(const NemotronTopology &top, std::string &why)
         else if (t == "attention") ++attn;
         else { why = "unknown layer type: " + t; return false; }
     }
-    if (mamba != kMambaLayers || moe != kMoeLayers || attn != kAttnLayers) {
-        why = absl::StrFormat("layer mix got mamba=%d moe=%d attn=%d, want %d/%d/%d",
-                              mamba, moe, attn, kMambaLayers, kMoeLayers, kAttnLayers);
+    if (mamba != e.mamba_layers || moe != e.moe_layers ||
+        attn != e.attn_layers) {
+        why = absl::StrFormat(
+            "layer mix got mamba=%d moe=%d attn=%d, want %d/%d/%d", mamba, moe,
+            attn, e.mamba_layers, e.moe_layers, e.attn_layers);
         return false;
     }
     return true;
+}
+
+bool check_frozen_geometry(const NemotronTopology &top, std::string &why)
+{
+    return check_frozen_geometry(top, LightningTopologyExpectation(), why);
 }
 
 } // namespace
@@ -263,6 +311,31 @@ NemotronTopology ParseNemotronConfig(const std::string &input_dir)
         }
     }
 
+    // Nemotron-Labs-Cascade ships the compact hybrid_override_pattern instead
+    // of the expanded layers_block_type list. The symbol vocabulary is the
+    // checkpoint's own (configuration_nemotron_h.py): M=mamba, E=moe,
+    // *=full attention, -=dense MLP. The MLP arm is parsed faithfully and
+    // rejected later by the converter's layer-type gate if a checkpoint uses
+    // it; silently treating it as MoE would convert the wrong graph.
+    std::string_view pattern;
+    if (top.layer_types.empty() &&
+        root["hybrid_override_pattern"].get_string().get(pattern) ==
+            simdjson::SUCCESS) {
+        for (char c : pattern) {
+            switch (c) {
+            case 'M': top.layer_types.emplace_back("mamba"); break;
+            case 'E': top.layer_types.emplace_back("moe"); break;
+            case '*': top.layer_types.emplace_back("attention"); break;
+            case '-': top.layer_types.emplace_back("mlp"); break;
+            default:
+                top.error_msg = absl::StrCat(
+                    "hybrid_override_pattern has unknown symbol '",
+                    std::string(1, c), "'");
+                return top;
+            }
+        }
+    }
+
     if (top.hidden_size <= 0 || top.num_layers <= 0 || top.num_experts <= 0 ||
         top.num_experts_per_tok <= 0 || top.moe_intermediate_size <= 0 ||
         top.layer_types.empty()) {
@@ -278,8 +351,48 @@ NemotronTopology ParseNemotronConfig(const std::string &input_dir)
     return top;
 }
 
+std::vector<int32_t> ParseNemotronGenerationEosIds(const std::string &input_dir)
+{
+    namespace fs = std::filesystem;
+    std::vector<int32_t> out;
+    const fs::path path = fs::path(input_dir) / "generation_config.json";
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return out;
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string json = ss.str();
+    simdjson::ondemand::parser parser;
+    simdjson::padded_string pad(json.data(), json.size());
+    simdjson::ondemand::document doc;
+    if (parser.iterate(pad).get(doc) != simdjson::SUCCESS) return out;
+    simdjson::ondemand::object root;
+    if (doc.get_object().get(root) != simdjson::SUCCESS) return out;
+    simdjson::ondemand::value v;
+    if (root["eos_token_id"].get(v) != simdjson::SUCCESS) return out;
+    if (auto arr = v.get_array(); arr.error() == simdjson::SUCCESS) {
+        for (auto e : arr.value()) {
+            int64_t id = -1;
+            if (e.get_int64().get(id) == simdjson::SUCCESS)
+                out.push_back(static_cast<int32_t>(id));
+        }
+        return out;
+    }
+    int64_t id = -1;
+    if (v.get_int64().get(id) == simdjson::SUCCESS)
+        out.push_back(static_cast<int32_t>(id));
+    return out;
+}
+
 arrow::Status ConvertNemotronModel(const std::string &input_dir,
                                    const std::string &output_root)
+{
+    return ConvertNemotronModel(input_dir, output_root,
+                                NemotronConvertOptions{});
+}
+
+arrow::Status ConvertNemotronModel(const std::string &input_dir,
+                                   const std::string &output_root,
+                                   const NemotronConvertOptions &options)
 {
     namespace fs = std::filesystem;
 
@@ -291,7 +404,10 @@ arrow::Status ConvertNemotronModel(const std::string &input_dir,
 
     if (!SyntheticGeometryAllowed()) {
         std::string why;
-        if (!check_frozen_geometry(top, why))
+        const bool ok = options.geometry
+                            ? check_frozen_geometry(top, *options.geometry, why)
+                            : check_frozen_geometry(top, why);
+        if (!ok)
             return arrow::Status::Invalid("Nemotron frozen geometry mismatch: ",
                                           why);
     }
@@ -335,7 +451,8 @@ arrow::Status ConvertNemotronModel(const std::string &input_dir,
     bool tokenizer_ok = false;
     if (fs::exists(tok_path)) {
         TokenizerSpecialPolicy tok_policy;
-        tok_policy.pretokenizer = 7;
+        tok_policy.pretokenizer = options.tokenizer_pretokenizer;
+        tok_policy.prepend_bos = options.tokenizer_prepend_bos ? 1 : 0;
         ARROW_RETURN_NOT_OK(integrity::PrepareTokenizerBeforeWrite(
             input_dir, pinned_dir,
             integrity::TokenizerSpecialIds{.bos_required = false,
@@ -514,11 +631,19 @@ arrow::Status ConvertNemotronModel(const std::string &input_dir,
     }
 
     // Structural manifest (deterministic).
+    const std::string model_name =
+        options.model_name.empty() ? std::string(frozen::kModelName)
+                                   : options.model_name;
+    std::vector<int32_t> eos_ids;
+    if (options.eos_from_generation_config)
+        eos_ids = ParseNemotronGenerationEosIds(input_dir);
+    if (eos_ids.empty() && top.eos_token_id >= 0)
+        eos_ids.push_back(top.eos_token_id);
     {
         std::ostringstream j;
         j << "{\n"
           << "  \"layout\": 2,\n"
-          << "  \"model\": \"" << frozen::kModelName << "\",\n"
+          << "  \"model\": \"" << model_name << "\",\n"
           << "  \"num_layers\": " << top.num_layers << ",\n"
           << "  \"layer_types\": [";
         for (size_t i = 0; i < top.layer_types.size(); ++i) {
@@ -553,8 +678,18 @@ arrow::Status ConvertNemotronModel(const std::string &input_dir,
           << ",\n  \"router_scaling_factor\": " << frozen::kRoutedScale
           << ",\n  \"experts_no_gate\": true"
           << ",\n  \"bos_token_id\": " << top.bos_token_id
-          << ",\n  \"eos_token_id\": " << top.eos_token_id
-          << ",\n  \"pad_token_id\": " << top.pad_token_id
+          << ",\n  \"eos_token_id\": ";
+        if (options.eos_from_generation_config) {
+            j << "[";
+            for (size_t i = 0; i < eos_ids.size(); ++i) {
+                if (i) j << ", ";
+                j << eos_ids[i];
+            }
+            j << "]";
+        } else {
+            j << top.eos_token_id;
+        }
+        j << ",\n  \"pad_token_id\": " << top.pad_token_id
           << ",\n  \"vram\": {\n"
           << "    \"min_bytes\": " << top.vram.min_bytes
           << ",\n    \"optimal_bytes\": " << top.vram.optimal_bytes
@@ -588,8 +723,14 @@ arrow::Status ConvertNemotronModel(const std::string &input_dir,
     lsxcommon::log::info(absl::StrFormat(
         "Nemotron conversion: %d layers (%d mamba/%d moe/%d attn), %d experts, "
         "%d MTP tensors cut, %d pinned tensors",
-        top.num_layers, frozen::kMambaLayers, frozen::kMoeLayers,
-        frozen::kAttnLayers, top.num_experts, mtp_cut, top.total_pinned_tensors));
+        top.num_layers,
+        static_cast<int>(std::count(top.layer_types.begin(),
+                                    top.layer_types.end(), "mamba")),
+        static_cast<int>(std::count(top.layer_types.begin(),
+                                    top.layer_types.end(), "moe")),
+        static_cast<int>(std::count(top.layer_types.begin(),
+                                    top.layer_types.end(), "attention")),
+        top.num_experts, mtp_cut, top.total_pinned_tensors));
     return arrow::Status::OK();
 }
 
