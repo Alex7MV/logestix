@@ -90,7 +90,10 @@ std::vector<float> SourceBf16(const std::vector<ndtest::FakeTensor> &ts,
     return {};
 }
 
-std::filesystem::path BuildConvertedFixture(const std::string &tag)
+std::filesystem::path BuildConvertedFixture(
+    const std::string &tag, lsxcommon::CodecProfile profile =
+                                lsxcommon::CodecProfile::kNvFp4,
+    bool residual_plane = false)
 {
     namespace fs = std::filesystem;
     auto tmp = fs::temp_directory_path() / ("nemotron_decision_conv_" + tag);
@@ -98,7 +101,8 @@ std::filesystem::path BuildConvertedFixture(const std::string &tag)
     fs::create_directories(tmp);
     ndtest::WriteCheckpoint(tmp, TOKENIZER_TEST_DATA_DIR
                                      "/synthetic_nemotron_decision_tok.json");
-    auto st = ConvertNemotronDecisionModel(tmp.string(), tmp.string());
+    auto st = ConvertNemotronDecisionModel(tmp.string(), tmp.string(), profile,
+                                           residual_plane);
     INFO("convert: " << st.ToString());
     REQUIRE(st.ok());
     return tmp;
@@ -151,7 +155,9 @@ TEST_CASE("nemotron decision converter builds the arrow layout and index",
           "[nemotron][convert]")
 {
     namespace fs = std::filesystem;
-    auto tmp = BuildConvertedFixture("layout");
+    auto tmp = BuildConvertedFixture("layout",
+                                   lsxcommon::CodecProfile::kNvFp4,
+                                   /*residual_plane=*/true);
     const auto &c = ndtest::TestCfg();
 
     // Topology parse round-trip.
@@ -197,11 +203,11 @@ TEST_CASE("nemotron decision converter builds the arrow layout and index",
     CHECK(Contains(rnames, "lm_head.weight"));
     CHECK(Contains(rnames, "model.norm.weight"));
 
-    // Seven projections per layer, no residual plane yet.
+    // Seven projections per layer, each with its residual plane.
     for (int l = 0; l < c.num_layers; ++l) {
         const auto names = DenseNamesIn(
             tmp / "pinned" / ("layer_" + std::to_string(l) + "_nvfp4.arrow"));
-        CHECK(names.size() == 7);
+        CHECK(names.size() == 14);
         for (const char *t : {"self_attn.q_proj.weight", "self_attn.k_proj.weight",
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight",
                               "mlp.gate_proj.weight", "mlp.up_proj.weight",
@@ -209,7 +215,7 @@ TEST_CASE("nemotron decision converter builds the arrow layout and index",
             const std::string base =
                 "model.layers." + std::to_string(l) + "." + t;
             CHECK(Contains(names, base));
-            CHECK_FALSE(Contains(names, base + ".res"));
+            CHECK(Contains(names, base + ".res"));
         }
         const auto ln = synthtest::TensorNamesIn(
             tmp / "pinned" / ("layer_" + std::to_string(l) + ".arrow"));
@@ -227,8 +233,11 @@ TEST_CASE("nemotron decision converter builds the arrow layout and index",
     CHECK(index.find("\"labels\"") != std::string::npos);
     CHECK(index.find("decision_template") != std::string::npos);
     CHECK(index.find("SPECIAL_100") != std::string::npos);
+    CHECK(index.find("\"residual\": \"attn+mlp\"") != std::string::npos);
 
-    // NVFP4 reconstruction is in the expected 4-bit range for every projection.
+    // Every base projection carries a residual plane. The residual is not a
+    // second copy: base+res reconstructs the BF16 source substantially better
+    // than base alone.
     const auto tensors = ndtest::BuildSyntheticNemotronDecisionModel();
     auto batch = lsxcommon::ReadRecordBatchFromFile(
         tmp / "pinned" / "layer_0_nvfp4.arrow");
@@ -236,14 +245,29 @@ TEST_CASE("nemotron decision converter builds the arrow layout and index",
     auto recs = lsxcommon::DenseNvfp4Schema::UnpackBatch(*batch);
     REQUIRE(recs.ok());
     for (const auto &r : *recs) {
+        if (r.name.size() >= 4 &&
+            r.name.compare(r.name.size() - 4, 4, ".res") == 0)
+            continue;
         const auto src = SourceBf16(tensors, r.name);
         REQUIRE(!src.empty());
-        const auto dq = DecodeRecord(r);
-        REQUIRE(dq.size() == src.size());
-        const float err = RelL2(dq, src);
-        INFO(r.name << " relL2=" << err);
-        CHECK(err > 0.0f);
-        CHECK(err < 0.30f);
+        const auto base = DecodeRecord(r);
+        REQUIRE(base.size() == src.size());
+        const lsxcommon::DenseNvfp4Record *rr = nullptr;
+        for (const auto &cand : *recs)
+            if (cand.name == r.name + ".res") rr = &cand;
+        REQUIRE(rr != nullptr);
+        const auto res = DecodeRecord(*rr);
+        REQUIRE(res.size() == src.size());
+        std::vector<float> combined(src.size());
+        for (size_t i = 0; i < src.size(); ++i)
+            combined[i] = base[i] + res[i];
+        const float base_err = RelL2(base, src);
+        const float combined_err = RelL2(combined, src);
+        INFO(r.name << " base=" << base_err
+                    << " base+res=" << combined_err);
+        CHECK(base_err > 0.0f);
+        CHECK(base_err < 0.30f);
+        CHECK(combined_err < base_err * 0.5f);
     }
 
     fs::remove_all(tmp);
@@ -290,7 +314,8 @@ TEST_CASE("nemotron decision converter builds an int8-w8a16 tree",
     ndtest::WriteCheckpoint(src, TOKENIZER_TEST_DATA_DIR
                                      "/synthetic_nemotron_decision_tok.json");
     auto st = ConvertNemotronDecisionModel(
-        src.string(), out.string(), lsxcommon::CodecProfile::kInt8W8A16);
+        src.string(), out.string(), lsxcommon::CodecProfile::kInt8W8A16,
+        /*residual_plane=*/true);
     INFO("convert: " << st.ToString());
     REQUIRE(st.ok());
 

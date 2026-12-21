@@ -1,9 +1,10 @@
 # NVIDIA-Nemotron-3.5-Decision-8B — `int8-w8a16` profile report
 
-Date: 2026-12-17
+Date: 2026-12-17 (int8 measurements; NVFP4 follow-up 2026-12-21)
 Hardware: NVIDIA GeForce RTX 5090 (32 GiB, sm_120), CUDA 13.5, 80-core/160-thread
 host, 750 GiB RAM.
-Profile: `int8-w8a16` only (the model's historical `nvfp4` profile is unchanged).
+Profile: `int8-w8a16` only (the `nvfp4` profile is tracked separately in its own
+report).
 Artifact: `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16/int8-w8a16`.
 
 ## Publish-ready post
@@ -99,6 +100,14 @@ own dated sm_120 measurements and artifact. `lsxforge --verify` deep-checked onl
 hardware profile preference still ranks `nvfp4` above `int8-w8a16` on sm_120 when
 a model name resolves over both existing trees; the `int8-w8a16` directory, or the
 registry's `preferred_profile`, selects this artifact explicitly.
+
+**Follow-up (2026-12-21).** The NVFP4 profile has since been re-converted with
+one residual plane on every projection and re-gated; see the NVFP4 report. Its
+new artifact is 10 514 675 478 B, sha256
+`6f755cf1969d308d9981add8aff8ada5fdb26e78f0a105ec42882951f0f3176b`, and its
+DECSelfCheck source-value deltas are at most 0.010070. The INT8 measurements
+above are unchanged; this profile also passes the shared source-value contract
+with a maximum delta of 0.013802 (the contract allows 0.02).
 
 ---
 

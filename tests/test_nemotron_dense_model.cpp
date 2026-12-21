@@ -23,7 +23,8 @@ namespace fs = std::filesystem;
 
 fs::path BuildConvertedFixture(
     const std::string &tag,
-    lsxcommon::CodecProfile profile = lsxcommon::CodecProfile::kNvFp4)
+    lsxcommon::CodecProfile profile = lsxcommon::CodecProfile::kNvFp4,
+    bool residual_plane = false)
 {
     auto tmp = fs::temp_directory_path() / ("nemotron_decision_model_" + tag);
     fs::remove_all(tmp);
@@ -33,9 +34,8 @@ fs::path BuildConvertedFixture(
     fs::create_directories(out);
     ndtest::WriteCheckpoint(src, TOKENIZER_TEST_DATA_DIR
                                      "/synthetic_nemotron_decision_tok.json");
-    auto st = nemotron_decision::ConvertNemotronDecisionModel(src.string(),
-                                                              out.string(),
-                                                              profile);
+    auto st = nemotron_decision::ConvertNemotronDecisionModel(
+        src.string(), out.string(), profile, residual_plane);
     INFO("convert: " << st.ToString());
     REQUIRE(st.ok());
     return out;
@@ -111,6 +111,57 @@ TEST_CASE("nemotron decision model answers a decision request deterministically"
 
     model.Unload();
     fs::remove_all(tree);
+}
+
+TEST_CASE("nemotron decision model accumulates the residual NVFP4 planes",
+          "[nemotron][model]")
+{
+    auto base_tree = BuildConvertedFixture("base_residual_off",
+                                           lsxcommon::CodecProfile::kNvFp4,
+                                           /*residual_plane=*/false);
+    auto res_tree = BuildConvertedFixture("base_residual_on",
+                                          lsxcommon::CodecProfile::kNvFp4,
+                                          /*residual_plane=*/true);
+    NemotronDenseDecisionModel base_model(FixtureConfig(base_tree));
+    NemotronDenseDecisionModel res_model(FixtureConfig(res_tree));
+    REQUIRE(base_model.Load());
+    REQUIRE(res_model.Load());
+
+    ArrowTokenizerDb tok;
+    REQUIRE(LoadTokenizerArrows(res_tree.string(), tok));
+    nemotron_decision::DecisionRequest req;
+    std::string err;
+    REQUIRE(nemotron_decision::ParseDecisionRequestJson(
+        kRequestJson, res_model.DecisionCfg(), req, err));
+    std::vector<nemotron_decision::DecisionPreparedRead> reads;
+    REQUIRE(nemotron_decision::PrepareDecisionReads(
+        tok, res_model.DecisionCfg(), req, "", reads, err));
+    REQUIRE(!reads.empty());
+
+    ModelRequest mreq;
+    mreq.input_ids = reads[0].input_ids;
+    mreq.max_gen_tokens = 1;
+    auto base = base_model.Infer(mreq);
+    auto residual = res_model.Infer(mreq);
+    INFO(base.error_msg);
+    INFO(residual.error_msg);
+    REQUIRE(base.ok);
+    REQUIRE(residual.ok);
+    REQUIRE(base.final_logits.size() == residual.final_logits.size());
+    bool changed = false;
+    for (size_t i = 0; i < base.final_logits.size(); ++i)
+        if (base.final_logits[i] != residual.final_logits[i]) changed = true;
+    CHECK(changed);   // the second plane must reach the readout logits
+
+    auto again = res_model.Infer(mreq);
+    REQUIRE(again.ok);
+    for (size_t i = 0; i < residual.final_logits.size(); ++i)
+        REQUIRE(residual.final_logits[i] == again.final_logits[i]);
+
+    base_model.Unload();
+    res_model.Unload();
+    fs::remove_all(base_tree);
+    fs::remove_all(res_tree);
 }
 
 TEST_CASE("nemotron decision model Infer is a single bidirectional read",

@@ -39,6 +39,17 @@ struct NemotronDecisionLayerWeights {
     lsx_nvfp4::LsxNvfp4Weight up;
     lsx_nvfp4::LsxNvfp4Weight down;
 
+    // Optional second NVFP4 plane per projection: the residual
+    // w - dequant(base). Uploaded from `<name>.res` when present; left null on
+    // a legacy 4-bit-only tree, where the forward skips the accumulate pass.
+    lsx_nvfp4::LsxNvfp4Weight q_res;
+    lsx_nvfp4::LsxNvfp4Weight k_res;
+    lsx_nvfp4::LsxNvfp4Weight v_res;
+    lsx_nvfp4::LsxNvfp4Weight o_res;
+    lsx_nvfp4::LsxNvfp4Weight gate_res;
+    lsx_nvfp4::LsxNvfp4Weight up_res;
+    lsx_nvfp4::LsxNvfp4Weight down_res;
+
     // Stored projections (`int8-w8a16` profile): I8 codes plus one F32 row
     // scale per output row, uploaded together into `d_arena_dense`. Absent on
     // an NVFP4 tree (valid() == false).

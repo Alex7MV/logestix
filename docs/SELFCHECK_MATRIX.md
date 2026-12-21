@@ -738,7 +738,7 @@ and shared-layout invariance — all at `FastMathMode::kOff`.
 
 | model (passport) | DECSelfCheck | evidence |
 |---|---|---|
-| nemotron-3.5-decision-8b | **PASS 3/3** (x3 bit-identical each) | DEC-TEST-01 `true` p=0.9969 hash `86a2879a6da84153`; DEC-TEST-02 level 1 (P(2)=0.00037) hash `a3af975863f8ef88`; DEC-TEST-03 `native_edge_c20_engine` conf=0.9959 hash `910104efee3c1537`, option-swap/rotation/own-vs-shared layouts all pass; NVFP4 6 343 418 525 B, 71 planes, mask 34, `--verify` clean. `int8-w8a16` on RTX 5090: DEC-TEST-01 `true` p=0.9970 hash `f2a5de2244942263`; DEC-TEST-02 level 1 (P(2)=0.00035) hash `3073ad58f0fd2ba8`; DEC-TEST-03 `native_edge_c20_engine` conf=0.9964 hash `3e0e0919b25bb362`; 9 593 519 898 B, 37 planes, mask 10, `--verify` clean |
+| nemotron-3.5-decision-8b | **PASS 3/3** (x3 bit-identical each) | NVFP4 with one residual plane on all 7 projections: DEC-TEST-01 `true` p=0.997006 (BF16 0.996925, delta 0.000081) hash `b809c20dffdc762b`; DEC-TEST-02 level 1 (conf 0.924600 vs BF16 0.914530, delta 0.010070; P(2)=0.000355) hash `a8b070bc63dd6c57`; DEC-TEST-03 `native_edge_c20_engine` conf=0.996468 (BF16 0.996430, delta 0.000039) hash `7cea15833aabc02d`, option-swap/rotation/own-vs-shared layouts all pass; source confidence/probabilities checked with `max_source_delta=0.02`; tree 10 514 675 478 B, 71 planes, mask 34, `--verify` clean. `int8-w8a16` on RTX 5090 (same source-value contract): DEC-TEST-01 `true` p=0.997037 hash `f2a5de2244942263`; DEC-TEST-02 level 1 (conf 0.928332, source delta 0.013802; P(2)=0.000350) hash `3073ad58f0fd2ba8`; DEC-TEST-03 `native_edge_c20_engine` conf=0.996440 hash `3e0e0919b25bb362`; 9 593 519 898 B, 37 planes, mask 10, `--verify` clean |
 
 ## Reproduce
 

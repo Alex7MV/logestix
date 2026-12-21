@@ -10,6 +10,8 @@
 //   * bit-identical logits across >= 3 independent runs (logits_hash),
 //   * the expected verdict (noul true/false, choice option, score level),
 //   * the golden's confidence threshold (>= min_confidence, e.g. 0.95),
+//   * source-codec confidence and every option probability within
+//     max_source_delta (the values captured from the original checkpoint),
 //   * forbidden-option probability bounds (e.g. score level 2 strictly NOT),
 //   * permutation invariance: reversed option order and rotated question order,
 //   * layout invariance: state_sees_own_question vs shared layouts.
@@ -18,6 +20,7 @@
 // weights itself. FastMathMode::kOff is the caller's (gate driver's) contract.
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -42,6 +45,14 @@ struct DecGoldenCase {
     bool check_question_order_rotation = false;
     std::vector<std::string> layouts;   // extra layouts to verify the verdict
     std::string expected_logits_hash;   // optional pinned 16-hex hash
+    // Source-codec values captured by tools/dec_capture.py. When present they
+    // are part of the contract: a codec that changes the answer distribution
+    // (e.g. an over-aggressive NVFP4 quantization) must not pass on the verdict
+    // alone. `max_source_delta` is the absolute tolerance for confidence and
+    // every source probability; 0 means exact.
+    double source_confidence = -1.0;
+    std::map<std::string, double> source_probabilities;
+    double max_source_delta = 0.0;
     std::string raw;                    // source capture diagnostic
 };
 
@@ -62,6 +73,8 @@ struct DecCaseResult {
     bool permutation_ok = true;
     bool layout_ok = true;
     bool rotation_ok = true;
+    bool source_ok = true;
+    double source_delta = 0.0;
     bool passed = false;
     std::string error;
     std::string detail;

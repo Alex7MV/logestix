@@ -70,6 +70,10 @@ struct NemotronDecisionTopology {
     // default when an older index omits the field) or "int8-w8a16" (per-channel
     // symmetric INT8 codes + one F32 scale per output row).
     std::string codec_profile = "nvfp4";
+    // True when this NVFP4 tree carries a second `<name>.res` plane per
+    // projection (the residual w - dequant(base)). Optional: legacy 4-bit-only
+    // trees leave it false and the loader/forward skip the accumulate pass.
+    bool residual_plane = false;
     // Embedded by the converter into model.index.json: the checkpoint's
     // decision.json object text and its decision_template.jinja text.
     std::string decision_json;

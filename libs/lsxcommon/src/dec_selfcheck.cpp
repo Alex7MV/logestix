@@ -523,6 +523,48 @@ bool EvaluateVerdict(const DecGoldenCase &c, const AnswerView &v,
     return true;
 }
 
+bool HasSourceContract(const DecGoldenCase &c)
+{
+    return c.source_confidence >= 0.0 || !c.source_probabilities.empty();
+}
+
+// Absolute distance between the converted model's answer distribution and the
+// source-codec capture. Confidence alone is not enough: a score/choice answer
+// can keep the same confidence while moving probability mass between options,
+// which is exactly what NVFP4 does on DEC-TEST-02.
+double SourceValueDelta(const DecGoldenCase &c, const AnswerView &v,
+                        double confidence, std::string &why)
+{
+    double delta = 0.0;
+    if (c.source_confidence >= 0.0)
+        delta = std::max(delta, std::abs(confidence - c.source_confidence));
+    for (const auto &[option, source_p] : c.source_probabilities) {
+        bool have = false;
+        double actual_p = 0.0;
+        if (c.kind == "noul") {
+            if (option == "true") {
+                have = v.has_noul;
+                actual_p = v.noul;
+            } else if (option == "false") {
+                have = v.has_noul;
+                actual_p = 1.0 - v.noul;
+            }
+        } else {
+            auto it = v.probs.find(option);
+            if (it != v.probs.end()) {
+                have = true;
+                actual_p = it->second;
+            }
+        }
+        if (!have) {
+            why = "source probability '" + option + "' missing from answer";
+            return 1.0;
+        }
+        delta = std::max(delta, std::abs(actual_p - source_p));
+    }
+    return delta;
+}
+
 bool SameAnswerValues(const std::string &a, const std::string &b,
                       const std::string &skip_question, std::string &why)
 {
@@ -674,6 +716,33 @@ DecCaseResult RunCase(IModel &model, const DecGoldenCase &c,
                     c.expected_logits_hash + ";";
     }
 
+    // Source-codec values (confidence and the full option distribution) are
+    // part of the contract when the golden carries them. A codec can preserve
+    // the verdict while moving probability mass, so verdict-only grading is
+    // not enough for the NVFP4 artifact.
+    if (HasSourceContract(c)) {
+        AnswerView view;
+        std::string sw;
+        if (!ParseAnswerView(outputs.front().answers_json, c.question, view,
+                             sw)) {
+            r.source_ok = false;
+            r.detail += " source: " + sw + ";";
+        } else {
+            r.source_delta = SourceValueDelta(c, view, r.confidence, sw);
+            r.source_ok =
+                sw.empty() && r.source_delta <= c.max_source_delta;
+            if (!r.source_ok) {
+                if (!sw.empty()) {
+                    r.detail += " source: " + sw + ";";
+                } else {
+                    r.detail += absl::StrFormat(
+                        " source delta %.9g > %.9g;", r.source_delta,
+                        c.max_source_delta);
+                }
+            }
+        }
+    }
+
     // Permutation: reversed choice option order.
     if (c.check_option_order_swap) {
         if (c.kind == "choice") {
@@ -766,7 +835,7 @@ DecCaseResult RunCase(IModel &model, const DecGoldenCase &c,
 
     if (!r.deterministic) r.detail += " non-deterministic logits;";
     r.passed = r.deterministic && r.verdict_ok && r.permutation_ok &&
-               r.rotation_ok && r.layout_ok;
+               r.rotation_ok && r.layout_ok && r.source_ok;
     return r;
 }
 
@@ -883,6 +952,45 @@ bool ParseDecGolden(std::string_view json, DecGolden &out, std::string *error)
                 return fail(c.id + ": expected_logits_hash must be 16 "
                                   "lower-case hex digits");
         }
+        if (auto sc = o["source_confidence"].get_double();
+            sc.error() == simdjson::SUCCESS) {
+            c.source_confidence = sc.value();
+        } else if (int64_t sci = 0;
+                   o["source_confidence"].get_int64().get(sci) ==
+                       simdjson::SUCCESS) {
+            c.source_confidence = static_cast<double>(sci);
+        }
+        if (c.source_confidence < -1.0 || c.source_confidence > 1.0)
+            return fail(c.id + ": source_confidence must be in [0, 1]");
+        simdjson::dom::object source_probs;
+        if (o["source_probabilities"].get_object().get(source_probs) ==
+            simdjson::SUCCESS) {
+            for (auto pf : source_probs) {
+                double pv = 0.0;
+                if (pf.value.get_double().get(pv) != simdjson::SUCCESS) {
+                    int64_t piv = 0;
+                    if (pf.value.get_int64().get(piv) != simdjson::SUCCESS)
+                        return fail(c.id + ": source_probabilities values "
+                                          "must be numbers");
+                    pv = static_cast<double>(piv);
+                }
+                if (pv < 0.0 || pv > 1.0)
+                    return fail(c.id +
+                                ": source_probabilities values must be in "
+                                "[0, 1]");
+                c.source_probabilities[std::string(pf.key)] = pv;
+            }
+        }
+        if (auto md = o["max_source_delta"].get_double();
+            md.error() == simdjson::SUCCESS) {
+            c.max_source_delta = md.value();
+        } else if (int64_t mdi = 0;
+                   o["max_source_delta"].get_int64().get(mdi) ==
+                       simdjson::SUCCESS) {
+            c.max_source_delta = static_cast<double>(mdi);
+        }
+        if (c.max_source_delta < 0.0)
+            return fail(c.id + ": max_source_delta must be >= 0");
         if (o["raw"].get_string().get(sv) == simdjson::SUCCESS)
             c.raw = std::string(sv);
         out.cases.push_back(std::move(c));
@@ -928,9 +1036,10 @@ DecResult RunDecSelfCheck(IModel &model, const DecGolden &golden,
         const DecCaseResult &last = res.cases.back();
         log::info(absl::StrFormat(
             "[dec] %s done deterministic=%s extracted='%s' confidence=%.6f "
-            "hash=%s passed=%s",
+            "hash=%s source_ok=%s source_delta=%.6g passed=%s",
             last.id.c_str(), last.deterministic ? "true" : "false",
             last.extracted.c_str(), last.confidence, last.logits_hash.c_str(),
+            last.source_ok ? "true" : "false", last.source_delta,
             last.passed ? "true" : "false"));
         if (!last.error.empty())
             log::info(absl::StrFormat("[dec] %s error='%s'", last.id.c_str(),

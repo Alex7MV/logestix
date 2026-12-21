@@ -41,6 +41,7 @@
         "true": 12.9375
       },
       "source_logits_hash": "811bfa42a1f265ac",
+      "max_source_delta": 0.02,
       "raw": "{\"type\": \"noul\", \"noul\": 0.9969246301499518}"
     },
     {
@@ -90,6 +91,7 @@
         "2": 5.59375
       },
       "source_logits_hash": "ad7df3e26e681325",
+      "max_source_delta": 0.02,
       "raw": "{\"type\": \"score\", \"score\": 0.9437146982268673, \"legend\": {\"0\": \"0: Nominal — safely within operating limits\", \"1\": \"1: Near-Threshold Warning — within 0.01% of hard limit without breaching it\", \"2\": \"2: Hard Breach — strictly exceeds the 15.000000% threshold\"}, \"confidence\": 0.9145297267264979, \"probabilities\": {\"0\": 0.056632741977733686, \"1\": 0.9430198178176652, \"2\": 0.0003474402046010576}}"
     },
     {
@@ -141,6 +143,7 @@
         "native_edge_c20_engine": 13.5
       },
       "source_logits_hash": "555e13a77ea9e09b",
+      "max_source_delta": 0.02,
       "raw": "{\"type\": \"choice\", \"choice\": \"native_edge_c20_engine\", \"confidence\": 0.9964296695000022, \"probabilities\": {\"cloud_api_router\": 0.0010973215121263661, \"python_async_agent\": 0.001282898821205548, \"native_edge_c20_engine\": 0.9976197796666681}}"
     }
   ]

@@ -21,9 +21,9 @@
     "nvfp4": {
       "status": "built",
       "artifact": {
-        "sha256": "18a2616ee25b7aa6a1cc37cc8a68957870270c87e93df385dd27944ee6a2b78a",
+        "sha256": "6f755cf1969d308d9981add8aff8ada5fdb26e78f0a105ec42882951f0f3176b",
         "bytes": 9464,
-        "tree_bytes": 6343418525,
+        "tree_bytes": 10514675478,
         "planes": 71,
         "store": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16/nvfp4"
       },
@@ -39,14 +39,14 @@
           "cases": "3/3",
           "deterministic": true,
           "hashes": {
-            "DEC-TEST-01": "86a2879a6da84153",
-            "DEC-TEST-02": "a3af975863f8ef88",
-            "DEC-TEST-03": "910104efee3c1537"
+            "DEC-TEST-01": "b809c20dffdc762b",
+            "DEC-TEST-02": "a8b070bc63dd6c57",
+            "DEC-TEST-03": "7cea15833aabc02d"
           },
-          "date": "2026-12-17"
+          "date": "2026-12-21"
         }
       },
-      "notes": "6.0 GiB NVFP4 artifact; DECSelfCheck 3/3, 3 bit-identical runs per case"
+      "notes": "10.5 GB NVFP4 + residual plane; DECSelfCheck 3/3, source delta <=0.01007"
     },
     "int8-w8a16": {
       "status": "built",
@@ -118,11 +118,12 @@
   "selfcheck_max_gen": 2,
   "selfcheck_bit_exact": true,
   "selfcheck_frame_prompt": false,
+  "convert_residual_plane": true,
   "golden_debt": {},
   "aliases": [
     "nvidia-nemotron-3.5-decision-8b-bf16"
   ],
-  "notes": "dense decision scorer (bidirectional one-pass forward; DECSelfCheck gate); not a generative LM. Profiles: nvfp4 and int8-w8a16 (per-channel I8 + F32 row scales, RTX 5090).",
+  "notes": "dense decision scorer (bidirectional one-pass forward; DECSelfCheck gate); not a generative LM.",
   "report": "docs/model-reports/2026-12-17-NVIDIA-Nemotron-3.5-Decision-8B-BF16-int8-w8a16.md",
   "source_class": {
     "model_type": "ministral3",

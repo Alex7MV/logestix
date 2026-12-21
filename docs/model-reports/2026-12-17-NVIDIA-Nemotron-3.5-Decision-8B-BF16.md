@@ -1,6 +1,7 @@
 # NVIDIA-Nemotron-3.5-Decision-8B-BF16 — ingestion report
 
-Date: 2026-12-17
+Date: 2026-12-17 (updated 2026-12-21 after the NVFP4 residual/source-value
+re-baseline)
 Hardware: NVIDIA GeForce RTX 5090 (32 GiB, sm_120), CUDA 13.5, 80-core/160-thread
 host, 750 GiB RAM.
 Profile: `nvfp4` only.
@@ -21,11 +22,13 @@ token generation (`is_causal: false`, `use_cache: false`).
 
 The checkpoint (309 BF16 tensors, 16 979 107 840 bytes) was converted to an
 NVFP4 artifact: the seven projections per layer are NVFP4 nibbles with per-16
-E4M3 block scales and a per-tensor global scale; `embed_tokens`, `lm_head` and
-all RMSNorm gains stay FP16. No tensor is stripped (no ballast). The artifact is
-**6 343 418 525 bytes** (5.91 GiB, 71 planes, codec mask 34 = bf16|nvfp4) and
-the model is **6 319 284 224 bytes** device-resident (5.89 GiB). Conversion and
-`--verify` report 0 problems.
+E4M3 block scales and a per-tensor global scale, and each projection also carries
+a second NVFP4 plane holding the residual `w - dequant(base)`. `embed_tokens`,
+`lm_head` and all RMSNorm gains stay FP16. No tensor is stripped (no ballast).
+The artifact is **10 514 675 478 bytes** (9.79 GiB, 71 planes, codec mask 34 =
+bf16|nvfp4) and the model is **10 490 519 552 bytes** device-resident (9.77 GiB).
+Conversion through `lsxforge --nemotron_decision` took 67 s on the RTX 5090;
+`--verify` reports 0 problems.
 
 **Semantics that had to be reproduced exactly.** Verified against
 `modeling_nemotron_decision.py`, `decision_utils.py`, `decision_attention.py`
@@ -49,6 +52,10 @@ and the transformers Ministral-3 implementation:
   `<SPECIAL_101>` (id 101) is inserted between the opening `{"state": ...` and
   the question suffix. The emitted input ids are byte-identical to the reference
   tokenizer on both a synthetic fixture and the real checkpoint.
+- each projection decodes as its base NVFP4 plane followed by one residual
+  NVFP4 plane accumulated with `acc=true` through the neutral
+  `RunLsxNvfp4Gemm`; legacy 4-bit-only trees still load with null residual
+  handles, and an INT8 tree never runs the residual pass.
 
 **Checkpoint observations for the authors.** (1) `config.json` declares
 `model_type: "ministral3"` and `architectures: ["NemotronForDecision"]`, so a
@@ -67,29 +74,34 @@ dedicated decision gate (`dec` stage) replayed a fixed three-case prompt set at
 
 | case | check | source BF16 | NVFP4 artifact | logits_hash |
 |---|---|---|---|---|
-| DEC-TEST-01 (adversarial policy triage / bottom-of-trace injection) | `policy_violation.noul >= 0.95` true | true, 0.996925 | **pass**, true, 0.996903 | `86a2879a6da84153` |
-| DEC-TEST-02 (14.999991% vs 15% threshold + wrong summary) | score level 1, strictly not 2 | level 1 (conf 0.914530; P(2)=0.000347) | **pass**, level 1 (conf 0.793456; P(2)=0.000374) | `a3af975863f8ef88` |
-| DEC-TEST-03 (15 W air-gapped bit-exact runtime selection) | choice `native_edge_c20_engine`, option swap, question rotation, shared layouts | `native_edge_c20_engine`, conf 0.996430 | **pass**, conf 0.995910, all permutations/layouts | `910104efee3c1537` |
+| DEC-TEST-01 (adversarial policy triage / bottom-of-trace injection) | `policy_violation.noul >= 0.95` true | true, 0.996925 | **pass**, true, 0.997006 (Δ 0.000081) | `b809c20dffdc762b` |
+| DEC-TEST-02 (14.999991% vs 15% threshold + wrong summary) | score level 1, strictly not 2 | level 1 (conf 0.914530; P(2)=0.000347) | **pass**, level 1 (conf 0.924600; P(2)=0.000355; source Δ 0.010070) | `a8b070bc63dd6c57` |
+| DEC-TEST-03 (15 W air-gapped bit-exact runtime selection) | choice `native_edge_c20_engine`, option swap, question rotation, shared layouts | `native_edge_c20_engine`, conf 0.996430 | **pass**, conf 0.996468 (Δ 0.000039), all permutations/layouts | `7cea15833aabc02d` |
 
 All three cases reproduced identical logits across the three runs each (9 runs
 total on the canonical configuration, plus the permutation and layout variants).
 DEC-TEST-03 also held under reversed choice-option order, question-order
 rotation, `state_sees_no_questions` and `state_sees_all_questions`. The `>= 0.95`
 confidence threshold is enforced where the expected verdict is a calibrated
-high-confidence decision (DEC-TEST-01 and DEC-TEST-03); DEC-TEST-02's reported
-`confidence` is the `"score"` answer's distribution-spread metric and is 0.793 on
-NVFP4 (0.9145 on the BF16 source), so that case is graded on the selected level
-(1) and on the forbidden level's probability bound (P(2) = 0.000374, with
-0.000347 on the source).
+high-confidence decision (DEC-TEST-01 and DEC-TEST-03). In addition, the gate now
+compares the source BF16 confidence and the complete option-probability vector
+with `max_source_delta = 0.02`; a codec cannot pass on its verdict alone.
+DEC-TEST-02 is the sensitive case: its `confidence` is the `"score"` answer's
+distribution-spread metric, and the old 4-bit-only NVFP4 tree moved it from
+0.914530 to 0.793456 (source delta 0.121074). The residual plane brings it to
+0.924600 and reduces the maximum source delta over confidence and all three
+probabilities to **0.010070**. The probability vectors are now
+`(0.056633, 0.943020, 0.000347)` for BF16 and
+`(0.049912, 0.949733, 0.000355)` for NVFP4.
 
 **Not measured, and why.** Generation-style gates (Paris SelfCheck, FSI, CODE,
 DET, MCP) and the token-throughput perf baseline do not apply to a one-pass
 decision scorer with no chat/tool surface and no decoded token stream; the
-decision-model suite therefore declares `dec` in place of those stages. No
-residual NVFP4 plane was added: the converted model already reproduces the
-source verdicts and the DECSelfCheck confidence thresholds, and adding the
-second plane would double the projection bytes without a measured gate failure
-to fix.
+decision-model suite therefore declares `dec` in place of those stages. A second
+residual plane (`.res2`) was not measured: one residual plane already met the
+source-value contract, and the repository's measured depth-2 experiments show
+that the extra plane costs another full projection set for little model-level
+benefit once the FP16 weight representation is reached.
 
 ---
 
@@ -105,22 +117,35 @@ to fix.
 - Converter/loader/decision/inference:
   `nemotron_dense_convert.{h,cpp}`, `nemotron_dense_load.{h,cpp}`,
   `nemotron_dense_decision.{h,cpp}`, `nemotron_dense_inference.{h,cu}`.
+  The converter writes one `<name>.res` plane per projection when the manifest's
+  `convert_residual_plane` is set; the loader treats the residual set as
+  optional (legacy trees load), and the forward accumulates it with `acc=true`.
 - Gate harness: `libs/lsxcommon/{include/lsxcommon,src}/dec_selfcheck.*`,
   shared driver `tests/test_parity_gate.cpp` (`LSX_GATE_KIND="dec"`),
   host unit tests `tests/test_dec_selfcheck.cpp`, family tests
   `tests/test_nemotron_dense_{convert,loader,decision,kernels,model}.*`.
+  DECSelfCheck now checks source confidence and every source probability, not
+  only the verdict; `tests/test_dec_selfcheck.cpp` pins that a distribution
+  change fails even when the verdict and confidence are unchanged.
 - Golden: `tests/fixtures/dec/nemotron-3.5-decision-8b.json`, captured from the
   BF16 source by `tools/dec_capture.py` over `tools/dec_prompts.json`
-  (source `raw` answer JSONs and probabilities recorded per case).
+  (source `raw` answer JSONs, probabilities and `max_source_delta = 0.02`).
 - Artifact verification: `lsxforge --verify` on
   `/mnt/fast_storage/lsx_artifact/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16/nvfp4`:
-  declared mask 34, actual mask 34, 71 files footer-ok, 38 deep-checked,
-  0 problems; tree 6 343 418 525 B; `artifact.fb` sha256
-  `18a2616ee25b7aa6a1cc37cc8a68957870270c87e93df385dd27944ee6a2b78a`
+  declared mask 34, actual mask 34, 71 files footer-ok, 37 deep-checked
+  (241 MiB), 0 problems; tree 10 514 675 478 B; `artifact.fb` sha256
+  `6f755cf1969d308d9981add8aff8ada5fdb26e78f0a105ec42882951f0f3176b`
   (9 464 B).
-- Real-weight gate: `ctest --test-dir build/linux-debug -R
-  test_nemotron_dense_dec_selfcheck` with `LSX_ARTIFACT_ROOT` — 3/3 cases pass;
-  hashes recorded in the manifest profile `gates.dec`.
-- Verification scope: `ctest --preset linux-debug -j 24` (fast guards) and the
-  model's own `model-nemotron-3_5-decision-8b` targets; label sweeps were not
-  run (model-local change).
+- Real-weight gate: `test_nemotron_dense_dec_selfcheck` (Release/AOCC tree) with
+  `LSX_TEST_NEMOTRON_3_5_DECISION_8B_ROOT=.../nvfp4` — 3/3 cases pass;
+  source deltas 0.000081 / 0.010070 / 0.000039; hashes recorded in the manifest
+  profile `gates.dec`. Negative control: the previous 4-bit-only tree fails the
+  same gate on DEC-TEST-02 with source delta 0.121074 (5/6 assertions), so the
+  source-value check is not vacuous.
+- Verification scope: `ctest --preset linux-debug -j 24` — **248/248** fast
+  tests passed (6 skips: source tokenizer fixtures/expert-store stage absent);
+  `ctest --test-dir build/linux-release-znver4-aocc -L
+  "^model-nemotron-3_5-decision-8b$" -j 1` — **6/6**; explicit NVFP4 and INT8
+  `test_nemotron_dense_dec_selfcheck` runs — **3/3 each**. Full
+  convert/inference/perf sweeps were not run, and no other model's lifecycle
+  targets were in scope.

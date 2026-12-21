@@ -15,7 +15,8 @@ with llama_4 query scale, reference RMSNorm rounding).
 Usage:
     python3 tools/dec_capture.py --selftest
     python3 tools/dec_capture.py --model <checkpoint dir> --type <model_type> \
-        --out tests/fixtures/dec/<model_type>.json
+        --out tests/fixtures/dec/<model_type>.json \
+        [--max-source-delta 0.02]
 """
 import argparse
 import json
@@ -263,7 +264,7 @@ def _hash_f32(vals):
     return f"{h:016x}"
 
 
-def capture(ckpt, model_type, out_path):
+def capture(ckpt, model_type, out_path, max_source_delta=0.02):
     import torch
     with open(PROMPTS, encoding="utf-8") as f:
         prompts_doc = json.load(f)
@@ -329,6 +330,7 @@ def capture(ckpt, model_type, out_path):
             "source_probabilities": dict(zip(options, probs)),
             "source_option_scores": dict(zip(options, scores)),
             "source_logits_hash": _hash_f32(scores),
+            "max_source_delta": float(max_source_delta),
             "raw": json.dumps(ans, ensure_ascii=False),
         }
         cases.append(case)
@@ -357,6 +359,12 @@ def main():
     ap.add_argument("--model")
     ap.add_argument("--type")
     ap.add_argument("--out")
+    ap.add_argument(
+        "--max-source-delta",
+        type=float,
+        default=0.02,
+        help="absolute tolerance for source confidence/probabilities recorded "
+             "in the golden (default: 0.02)")
     args = ap.parse_args()
     with open(PROMPTS, encoding="utf-8") as f:
         prompts_doc = json.load(f)
@@ -366,7 +374,10 @@ def main():
     if not args.type or not args.out:
         print("--model requires --type and --out", file=sys.stderr)
         return 2
-    capture(args.model, args.type, args.out)
+    if not 0.0 <= args.max_source_delta <= 1.0:
+        print("--max-source-delta must be in [0, 1]", file=sys.stderr)
+        return 2
+    capture(args.model, args.type, args.out, args.max_source_delta)
     return 0
 
 

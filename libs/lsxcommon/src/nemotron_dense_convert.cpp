@@ -343,7 +343,7 @@ std::string ReadFileText(const std::filesystem::path &p)
 VramProfile EstimateDecisionVram(const SafetensorsModel &model,
                                  const NemotronDecisionTopology &top,
                                  const std::filesystem::path &cfg_path,
-                                 bool int8_weights)
+                                 bool int8_weights, bool residual_plane)
 {
     VramGeometry vg;
     vg.hidden_dim = top.hidden_size;
@@ -369,8 +369,13 @@ VramProfile EstimateDecisionVram(const SafetensorsModel &model,
     // exactly as the converter writes it.
     if (int8_weights)
         policy.is_int8 = is_linear;
-    else
+    else {
         policy.is_nvfp4 = is_linear;
+        if (residual_plane) {
+            policy.has_residual = is_linear;
+            policy.residual_planes = 1;
+        }
+    }
     return EstimateVram(inventory, policy, vg);
 }
 
@@ -448,6 +453,11 @@ NemotronDecisionTopology load_nemotron_decision_topology(
         if (root["codec_profile"].get_string().get(cp) == simdjson::SUCCESS)
             top.codec_profile.assign(cp);
     }
+    {
+        std::string_view res;
+        if (root["residual"].get_string().get(res) == simdjson::SUCCESS)
+            top.residual_plane = (res == "attn+mlp");
+    }
 
     simdjson::ondemand::object rp;
     if (root["rope_parameters"].get_object().get(rp) == simdjson::SUCCESS) {
@@ -506,6 +516,8 @@ arrow::Status WriteNemotronDecisionModelIndex(
       << "  \"layout\": 2,\n"
       << "  \"model\": \"Nemotron-3.5-Decision-8B\",\n"
       << "  \"codec_profile\": \"" << top.codec_profile << "\",\n"
+      << "  \"residual\": \""
+      << (top.residual_plane ? "attn+mlp" : "none") << "\",\n"
       << "  \"edges\": \"fp16\",\n"
       << "  \"num_layers\": " << top.num_layers
       << ",\n  \"hidden_size\": " << top.hidden_size
@@ -549,7 +561,7 @@ arrow::Status WriteNemotronDecisionModelIndex(
 
 arrow::Status ConvertNemotronDecisionModel(
     const std::string &input_path, const std::string &output_root,
-    lsxcommon::CodecProfile profile)
+    lsxcommon::CodecProfile profile, bool residual_plane)
 {
     namespace fs = std::filesystem;
 
@@ -560,10 +572,15 @@ arrow::Status ConvertNemotronDecisionModel(
             "nemotron decision conversion implements the nvfp4 and "
             "int8-w8a16 profiles only (got ",
             lsxcommon::CodecProfileName(profile), ")");
+    // The residual plane is a per-model conversion choice (manifest
+    // `convert_residual_plane`) and only applies to the NVFP4 encoding.
+    const bool residual_nvfp4 = residual_plane && nvfp4_weights;
     log::info(absl::StrFormat(
-        "nemotron decision conversion: codec profile '%s' (%s weights)",
+        "nemotron decision conversion: codec profile '%s' (%s weights, "
+        "residual plane: %s)",
         lsxcommon::CodecProfileName(profile),
-        nvfp4_weights ? "NVFP4-packed" : "INT8 per-channel"));
+        nvfp4_weights ? "NVFP4-packed" : "INT8 per-channel",
+        residual_nvfp4 ? "attn+mlp" : "none"));
 
     auto model = lsxcommon::scan_directory(input_path);
     if (model.shards.empty())
@@ -714,7 +731,26 @@ arrow::Status ConvertNemotronDecisionModel(
                             {}, r.packed, r.scales, r.global_scale))
                         return arrow::Status::IOError(
                             "NVFP4 quantization failed for ", t.name);
-                    nvfp4_by_layer[p.layer].push_back(std::move(r));
+                    if (residual_nvfp4) {
+                        // Second plane: the residual w - dequant(base). The
+                        // decode accumulates it with acc=true, lifting the
+                        // effective weight precision without a new codec.
+                        DenseNvfp4Record rr;
+                        rr.name = t.name + ".res";
+                        rr.shape = t.shape;
+                        rr.dtype = t.dtype;
+                        if (!gpu::quantize_residual_tensor_gpu(
+                                data.data(), t.numel(), t.dtype, t.shape,
+                                r.packed, r.scales, r.global_scale,
+                                rr.packed, rr.scales, rr.global_scale))
+                            return arrow::Status::IOError(
+                                "NVFP4 residual quantization failed for ",
+                                t.name);
+                        nvfp4_by_layer[p.layer].push_back(std::move(r));
+                        nvfp4_by_layer[p.layer].push_back(std::move(rr));
+                    } else {
+                        nvfp4_by_layer[p.layer].push_back(std::move(r));
+                    }
                 }
             } else {
                 // Layer norms are never quantized.
@@ -750,7 +786,9 @@ arrow::Status ConvertNemotronDecisionModel(
     }
 
     top.total_pinned_tensors = static_cast<int>(total_pinned);
-    top.vram = EstimateDecisionVram(model, top, cfg_path, int8_weights);
+    top.residual_plane = residual_nvfp4;
+    top.vram = EstimateDecisionVram(model, top, cfg_path, int8_weights,
+                                    residual_nvfp4);
     top.codec_profile = lsxcommon::CodecProfileName(profile);
 
     const std::string decision_json =
@@ -802,8 +840,8 @@ arrow::Status RecomputeNemotronDecisionVram(const std::string &input_path,
             ? false
             : (existing.codec_profile == "int8-w8a16");
 
-    const VramProfile profile =
-        EstimateDecisionVram(model, top, cfg_path, int8_weights);
+    const VramProfile profile = EstimateDecisionVram(
+        model, top, cfg_path, int8_weights, existing.residual_plane);
     std::ofstream out(idx, std::ios::trunc);
     if (!out) return arrow::Status::IOError("cannot write ", idx.string());
     out << ReplaceVramBlock(json, profile);

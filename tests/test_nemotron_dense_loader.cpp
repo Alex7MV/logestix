@@ -14,7 +14,8 @@ namespace {
 
 std::filesystem::path BuildConvertedFixture(
     const std::string &tag = "",
-    lsxcommon::CodecProfile profile = lsxcommon::CodecProfile::kNvFp4)
+    lsxcommon::CodecProfile profile = lsxcommon::CodecProfile::kNvFp4,
+    bool residual_plane = false)
 {
     using namespace std::filesystem;
     auto tmp = temp_directory_path() /
@@ -24,7 +25,8 @@ std::filesystem::path BuildConvertedFixture(
     create_directories(tmp);
     ndtest::WriteCheckpoint(tmp, TOKENIZER_TEST_DATA_DIR
                                      "/synthetic_nemotron_decision_tok.json");
-    auto st = ConvertNemotronDecisionModel(tmp.string(), tmp.string(), profile);
+    auto st = ConvertNemotronDecisionModel(tmp.string(), tmp.string(), profile,
+                                           residual_plane);
     INFO("convert: " << st.ToString());
     REQUIRE(st.ok());
     return tmp;
@@ -85,6 +87,11 @@ TEST_CASE("nemotron decision loader uploads edges, norms and NVFP4 planes",
         CHECK(lw.down.d_packed != nullptr);
         CHECK((lw.down.rows == c.hidden_size &&
                lw.down.cols == c.intermediate_size));
+        // A legacy 4-bit-only tree leaves every residual handle null; the
+        // loader must stay compatible with it.
+        for (const auto *w : {&lw.q_res, &lw.k_res, &lw.v_res, &lw.o_res,
+                              &lw.gate_res, &lw.up_res, &lw.down_res})
+            CHECK(w->d_packed == nullptr);
     }
 
     pw.Free();
@@ -94,6 +101,56 @@ TEST_CASE("nemotron decision loader uploads edges, norms and NVFP4 planes",
     CHECK(pw.d_final_norm == nullptr);
     CHECK(pw.resident_bytes == 0);
 
+    cudaStreamDestroy(stream);
+    std::filesystem::remove_all(tmp);
+}
+
+TEST_CASE("nemotron decision loader uploads residual NVFP4 planes",
+          "[nemotron][loader]")
+{
+    auto tmp = BuildConvertedFixture("residual",
+                                     lsxcommon::CodecProfile::kNvFp4,
+                                     /*residual_plane=*/true);
+    const auto &c = ndtest::TestCfg();
+
+    cudaStream_t stream = nullptr;
+    REQUIRE(cudaStreamCreate(&stream) == cudaSuccess);
+
+    NemotronDecisionPinnedWeights pw;
+    std::string err;
+    REQUIRE(LoadNemotronDecisionPinnedWeights(tmp.string(), pw, stream, &err));
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    CHECK(pw.top.residual_plane);
+    CHECK(pw.resident_bytes > 0);
+
+    const int Q = ndtest::QSize();
+    const int KV = ndtest::KvSize();
+    for (int l = 0; l < c.num_layers; ++l) {
+        const auto &lw = pw.layers[static_cast<size_t>(l)];
+        INFO("layer " << l);
+        REQUIRE(lw.loaded);
+        for (const auto *w : {&lw.q_res, &lw.k_res, &lw.v_res, &lw.o_res,
+                              &lw.gate_res, &lw.up_res, &lw.down_res}) {
+            REQUIRE(w->d_packed != nullptr);
+            REQUIRE(w->d_scales != nullptr);
+            CHECK(w->packed_bytes > 0);
+            CHECK(w->scale_bytes > 0);
+        }
+        CHECK(lw.q_res.rows == Q);
+        CHECK(lw.q_res.cols == c.hidden_size);
+        CHECK(lw.k_res.rows == KV);
+        CHECK(lw.v_res.rows == KV);
+        CHECK(lw.o_res.rows == c.hidden_size);
+        CHECK(lw.o_res.cols == Q);
+        CHECK(lw.gate_res.rows == c.intermediate_size);
+        CHECK(lw.up_res.rows == c.intermediate_size);
+        CHECK(lw.down_res.rows == c.hidden_size);
+        CHECK(lw.down_res.cols == c.intermediate_size);
+    }
+
+    pw.Free();
+    CHECK(pw.layers.empty());
+    CHECK(pw.resident_bytes == 0);
     cudaStreamDestroy(stream);
     std::filesystem::remove_all(tmp);
 }

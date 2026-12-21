@@ -173,6 +173,9 @@ TEST_CASE("dec: golden JSON parses every field and validates", "[dec][unit]")
           "check_question_order_rotation": true,
           "layouts": ["state_sees_no_questions"],
           "expected_logits_hash": "0123456789abcdef",
+          "source_confidence": 0.9969,
+          "source_probabilities": {"false": 0.0031, "true": 0.9969},
+          "max_source_delta": 0.001,
           "raw": "{\"policy_violation\": {\"type\": \"noul\", \"noul\": 0.99}}"
         }
       ]
@@ -197,6 +200,10 @@ TEST_CASE("dec: golden JSON parses every field and validates", "[dec][unit]")
     CHECK_FALSE(c.check_option_order_swap);
     CHECK(c.layouts == std::vector<std::string>{"state_sees_no_questions"});
     CHECK(c.expected_logits_hash == "0123456789abcdef");
+    CHECK(c.source_confidence == Catch::Approx(0.9969));
+    REQUIRE(c.source_probabilities.size() == 2);
+    CHECK(c.source_probabilities.at("true") == Catch::Approx(0.9969));
+    CHECK(c.max_source_delta == Catch::Approx(0.001));
     CHECK(c.raw == R"({"policy_violation": {"type": "noul", "noul": 0.99}})");
 
     // Malformed inputs are rejected with a message.
@@ -343,6 +350,51 @@ TEST_CASE("dec: score case checks argmax level and forbidden option bound",
         const auto res = dec::RunDecSelfCheck(*model, Wrap(wrong));
         CHECK_FALSE(res.all_passed);
     }
+}
+
+TEST_CASE("dec: source confidence and probabilities are part of the contract",
+          "[dec][unit]")
+{
+    dec::DecGoldenCase c;
+    c.id = "DEC-TEST-02";
+    c.kind = "score";
+    c.question = "risk_severity";
+    c.request_json = kScoreRequest;
+    c.expected = "1";
+    c.forbid_options = {"2"};
+    c.max_forbid_probability = 0.01;
+    c.source_confidence = 0.9145297267264979;
+    c.source_probabilities = {{"0", 0.056632741977733686},
+                              {"1", 0.9430198178176652},
+                              {"2", 0.0003474402046010576}};
+    c.max_source_delta = 0.02;
+
+    auto model = std::make_unique<FakeDecisionModel>();
+    model->responder = [](const std::string &, const std::string &, int) {
+        FakeDecisionModel::Reply r;
+        r.answers_json =
+            R"({"risk_severity": {"type": "score", "score": 0.94, "confidence": 0.90, "probabilities": {"0": 0.06, "1": 0.9396, "2": 0.0004}}})";
+        r.logits = {0.1f};
+        return r;
+    };
+    auto res = dec::RunDecSelfCheck(*model, Wrap(c));
+    INFO(res.cases[0].detail);
+    CHECK(res.cases[0].source_ok);
+    CHECK(res.cases[0].source_delta <= c.max_source_delta);
+
+    // Same verdict and confidence, but a different probability distribution:
+    // verdict-only grading would let this codec drift pass.
+    model->responder = [](const std::string &, const std::string &, int) {
+        FakeDecisionModel::Reply r;
+        r.answers_json =
+            R"({"risk_severity": {"type": "score", "score": 0.86, "confidence": 0.90, "probabilities": {"0": 0.137, "1": 0.8626, "2": 0.0004}}})";
+        r.logits = {0.1f};
+        return r;
+    };
+    res = dec::RunDecSelfCheck(*model, Wrap(c));
+    CHECK_FALSE(res.all_passed);
+    CHECK_FALSE(res.cases[0].source_ok);
+    CHECK(res.cases[0].detail.find("source") != std::string::npos);
 }
 
 TEST_CASE("dec: choice case checks option-order swap, rotation and layouts",

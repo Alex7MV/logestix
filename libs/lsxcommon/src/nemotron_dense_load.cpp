@@ -49,6 +49,13 @@ void NemotronDecisionLayerWeights::Free()
     gate.Free();
     up.Free();
     down.Free();
+    q_res.Free();
+    k_res.Free();
+    v_res.Free();
+    o_res.Free();
+    gate_res.Free();
+    up_res.Free();
+    down_res.Free();
     // Stored (int8-w8a16) projections are slices of one arena; clear the
     // handles first, then release the arena that owns their memory.
     q_dense = gemv::DenseWeight{};
@@ -171,6 +178,54 @@ cudaError_t LoadLayer(const TensorBatchViews &raw,
             return e;
         if ((e = upload("mlp.up_proj.weight", lw.up)) != cudaSuccess) return e;
         if ((e = upload("mlp.down_proj.weight", lw.down)) != cudaSuccess)
+            return e;
+
+        // Residual planes are optional as a set: a tree written before the
+        // residual existed has none and must keep loading, but a tree that
+        // carries some `.res` records must carry all seven — a half-residual
+        // layer would silently change the decision values.
+        bool any_residual = false;
+        for (const auto &r : nv.records) {
+            if (r.name.size() >= 4 &&
+                r.name.compare(r.name.size() - 4, 4, ".res") == 0) {
+                any_residual = true;
+                break;
+            }
+        }
+        auto upload_res = [&](const char *suffix,
+                              lsx_nvfp4::LsxNvfp4Weight &w) -> cudaError_t {
+            const auto *view = fastload::FindNvfp4Suffix(nv, suffix);
+            if (view == nullptr) {
+                if (!any_residual) return cudaSuccess;  // legacy tree
+                if (error)
+                    *error = absl::StrCat(
+                        "layer ", layer,
+                        ": residual plane missing: ", suffix);
+                return cudaErrorInvalidValue;
+            }
+            return fastload::UploadNvfp4Weight(view, w, stream, ring,
+                                               bytes_acc, error);
+        };
+        if ((e = upload_res("self_attn.q_proj.weight.res", lw.q_res)) !=
+            cudaSuccess)
+            return e;
+        if ((e = upload_res("self_attn.k_proj.weight.res", lw.k_res)) !=
+            cudaSuccess)
+            return e;
+        if ((e = upload_res("self_attn.v_proj.weight.res", lw.v_res)) !=
+            cudaSuccess)
+            return e;
+        if ((e = upload_res("self_attn.o_proj.weight.res", lw.o_res)) !=
+            cudaSuccess)
+            return e;
+        if ((e = upload_res("mlp.gate_proj.weight.res", lw.gate_res)) !=
+            cudaSuccess)
+            return e;
+        if ((e = upload_res("mlp.up_proj.weight.res", lw.up_res)) !=
+            cudaSuccess)
+            return e;
+        if ((e = upload_res("mlp.down_proj.weight.res", lw.down_res)) !=
+            cudaSuccess)
             return e;
     }
 

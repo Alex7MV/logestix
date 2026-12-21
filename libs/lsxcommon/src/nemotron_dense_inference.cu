@@ -574,6 +574,23 @@ cudaError_t RunNemotronDecisionForward(
     }
 
     const float eps = static_cast<float>(top.rms_norm_eps);
+    // One projection = base plane plus, when the tree carries it, one residual
+    // plane accumulated into the same output. The residual is `w - dequant(
+    // base)`, so the two dots reconstruct the weight at ~8 effective bits.
+    // Legacy 4-bit-only and int8 trees leave the residual null and skip it.
+    auto project = [&](const __half *x,
+                       const lsx_nvfp4::LsxNvfp4Weight &base,
+                       const lsx_nvfp4::LsxNvfp4Weight &res,
+                       const gemv::DenseWeight &dense, __half *y,
+                       const WeightGemmShape &shape) -> cudaError_t {
+        cudaError_t pe = RunWeightGemm(stream, x, base, dense, y, shape);
+        if (pe != cudaSuccess) return pe;
+        if (base.d_packed == nullptr || res.d_packed == nullptr)
+            return cudaSuccess;
+        return lsx_nvfp4::RunLsxNvfp4Gemm(
+            stream, x, res.d_packed, res.d_scales, res.global_scale, y,
+            shape.seq, shape.k, shape.n, true);
+    };
     for (int l = 0; l < top.num_layers; ++l) {
         const auto &lw = pw.layers[static_cast<size_t>(l)];
         if (!lw.loaded) return free_on_error(cudaErrorInvalidValue,
@@ -583,14 +600,14 @@ cudaError_t RunNemotronDecisionForward(
                                        S, H, eps);
         if (e != cudaSuccess) return free_on_error(e, "input norm");
 
-        e = RunWeightGemm(stream, ws.norm, lw.q, lw.q_dense, ws.q,
-                          {S, H, NH * HD});
+        e = project(ws.norm, lw.q, lw.q_res, lw.q_dense, ws.q,
+                    {S, H, NH * HD});
         if (e != cudaSuccess) return free_on_error(e, "q proj");
-        e = RunWeightGemm(stream, ws.norm, lw.k, lw.k_dense, ws.k,
-                          {S, H, NKV * HD});
+        e = project(ws.norm, lw.k, lw.k_res, lw.k_dense, ws.k,
+                    {S, H, NKV * HD});
         if (e != cudaSuccess) return free_on_error(e, "k proj");
-        e = RunWeightGemm(stream, ws.norm, lw.v, lw.v_dense, ws.v,
-                          {S, H, NKV * HD});
+        e = project(ws.norm, lw.v, lw.v_res, lw.v_dense, ws.v,
+                    {S, H, NKV * HD});
         if (e != cudaSuccess) return free_on_error(e, "v proj");
 
         e = RunNemotronDecisionRopeScale(
@@ -605,8 +622,8 @@ cudaError_t RunNemotronDecisionForward(
             ws.marks, M, read.layout_mode);
         if (e != cudaSuccess) return free_on_error(e, "attention");
 
-        e = RunWeightGemm(stream, ws.attn, lw.o, lw.o_dense, ws.proj,
-                          {S, NH * HD, H});
+        e = project(ws.attn, lw.o, lw.o_res, lw.o_dense, ws.proj,
+                    {S, NH * HD, H});
         if (e != cudaSuccess) return free_on_error(e, "o proj");
         {
             const int64_t total = static_cast<int64_t>(S) * H;
@@ -622,19 +639,19 @@ cudaError_t RunNemotronDecisionForward(
                                        S, H, eps);
         if (e != cudaSuccess) return free_on_error(e, "post norm");
 
-        e = RunWeightGemm(stream, ws.norm, lw.gate, lw.gate_dense, ws.gate,
-                          {S, H, I});
+        e = project(ws.norm, lw.gate, lw.gate_res, lw.gate_dense, ws.gate,
+                    {S, H, I});
         if (e != cudaSuccess) return free_on_error(e, "gate proj");
-        e = RunWeightGemm(stream, ws.norm, lw.up, lw.up_dense, ws.up,
-                          {S, H, I});
+        e = project(ws.norm, lw.up, lw.up_res, lw.up_dense, ws.up,
+                    {S, H, I});
         if (e != cudaSuccess) return free_on_error(e, "up proj");
 
         e = RunNemotronDecisionSwiGLU(stream, ws.gate, ws.up, ws.act,
                                       static_cast<int64_t>(S) * I);
         if (e != cudaSuccess) return free_on_error(e, "swiglu");
 
-        e = RunWeightGemm(stream, ws.act, lw.down, lw.down_dense, ws.down,
-                          {S, I, H});
+        e = project(ws.act, lw.down, lw.down_res, lw.down_dense, ws.down,
+                    {S, I, H});
         if (e != cudaSuccess) return free_on_error(e, "down proj");
         {
             const int64_t total = static_cast<int64_t>(S) * H;

@@ -1297,8 +1297,11 @@ int main(int argc, char* argv[]) {
             "NVIDIA-Nemotron-3.5-Decision-8B pipeline (dense decision "
             "scorer, %s)",
             lsxforge::CodecProfileName(codec_profile)));
+        bool residual_plane = false;
+        if (const auto ident = lsxforge::ModelIdentityFor(input_path))
+            residual_plane = ident->convert_residual_plane;
         auto st = lsxcommon::nemotron_decision::ConvertNemotronDecisionModel(
-            input_path, output_path, codec_profile);
+            input_path, output_path, codec_profile, residual_plane);
         if (!st.ok()) {
             lsxcommon::log::error(absl::StrFormat(
                 "nemotron decision conversion failed: %s", st.ToString()));
