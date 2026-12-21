@@ -292,3 +292,459 @@ TEST_CASE("dequant_shared_nvfp4 accumulates the residual plane over the "
     }
     CHECK(mismatches == 0);
 }
+
+namespace {
+
+template <typename F>
+double MinKernelSeriesUs(F &&fn, cudaStream_t stream, void *flush,
+                         int iterations = 10)
+{
+    double best = 1e30;
+    for (int series = 0; series < 5; ++series) {
+        cudaEvent_t start = nullptr, stop = nullptr;
+        REQUIRE(cudaEventCreate(&start) == cudaSuccess);
+        REQUIRE(cudaEventCreate(&stop) == cudaSuccess);
+        double total_ms = 0.0;
+        for (int i = 0; i < iterations; ++i) {
+            REQUIRE(cudaMemsetAsync(flush, 0, 128ull << 20, stream) ==
+                    cudaSuccess);
+            REQUIRE(cudaEventRecord(start, stream) == cudaSuccess);
+            fn();
+            REQUIRE(cudaEventRecord(stop, stream) == cudaSuccess);
+            REQUIRE(cudaEventSynchronize(stop) == cudaSuccess);
+            float ms = 0.f;
+            REQUIRE(cudaEventElapsedTime(&ms, start, stop) == cudaSuccess);
+            total_ms += ms;
+        }
+        best = std::min(best, total_ms * 1000.0 / iterations);
+        cudaEventDestroy(start);
+        cudaEventDestroy(stop);
+    }
+    return best;
+}
+
+struct HcCacheGuard {
+    q4::ExpHcDequantCache w;
+    ~HcCacheGuard() { w.Free(); }
+};
+
+struct PleStateGuard {
+    q4::ExpPleState st;
+    ~PleStateGuard() { q4::ExpPleStateFree(st); }
+};
+
+} // namespace
+
+TEST_CASE("v4 expert cache sizing can use the measured post-cache floor",
+          "[qwen-v4-kernels][perf]")
+{
+    q4::Qwen4ExpTopology top;
+    top.hidden_size = F::kHidden;
+    top.num_layers = F::kLayers;
+    top.num_attention_heads = F::kHeads;
+    top.num_key_value_heads = F::kKVHeads;
+    top.head_dim = F::kHeadDim;
+    top.partial_rotary_factor = F::kPartialRotaryFactor;
+    top.linear_num_key_heads = F::kLinearNumKeyHeads;
+    top.linear_num_value_heads = F::kLinearNumValueHeads;
+    top.linear_key_head_dim = F::kLinearKeyHeadDim;
+    top.linear_value_head_dim = F::kLinearValueHeadDim;
+    top.num_experts_per_tok = F::kTopK;
+    top.moe_intermediate_size = F::kMoeIntermediate;
+    top.shared_expert_intermediate_size = F::kSharedIntermediate;
+    top.vocab_size = F::kVocab;
+    top.ple_embed_dim = F::kPleEmbedDim;
+    top.hc_count = F::kHcCount;
+    top.layer_types.assign(F::kLayers, "linear_attention");
+    for (int l = F::kFullAttnInterval - 1; l < F::kLayers;
+         l += F::kFullAttnInterval)
+        top.layer_types[static_cast<size_t>(l)] = "full_attention";
+
+    constexpr std::size_t kFree = 27503ull << 20;
+    constexpr std::size_t kPerExpert = 1728ull << 10;
+    constexpr int kTotal = 10240;
+    constexpr int kSizingSeq = 2112;
+    // Preserve the historical default (this is also the sibling's value).
+    REQUIRE(q4::SizeExpertCacheSlots(kFree, kPerExpert, kTotal, kSizingSeq,
+                                     100, 0, &top) < kTotal);
+    // Qwen4's measured floor leaves enough room for every expert.
+    REQUIRE(q4::SizeExpertCacheSlots(kFree, kPerExpert, kTotal, kSizingSeq,
+                                     100, 0, &top, 3584ull << 20) == kTotal);
+}
+
+TEST_CASE("v4 cached HC fast path is bit-exact and faster at real geometry",
+          "[qwen-v4-kernels][perf]")
+{
+    constexpr int H = F::kHidden;
+    constexpr int hc = F::kHcCount;
+    constexpr int lr = F::kHcLowrank;
+    constexpr int n = H * hc;
+
+    HcCacheGuard cache;
+    REQUIRE(cudaMalloc(&cache.w.down,
+                       static_cast<size_t>(lr) * n * sizeof(__half)) ==
+            cudaSuccess);
+    REQUIRE(cudaMalloc(&cache.w.up,
+                       static_cast<size_t>(n) * lr * sizeof(__half)) ==
+            cudaSuccess);
+    REQUIRE(cudaMalloc(&cache.w.inject,
+                       static_cast<size_t>(hc) * n * sizeof(__half)) ==
+            cudaSuccess);
+    cache.w.down_elems = static_cast<int64_t>(lr) * n;
+    cache.w.up_elems = static_cast<int64_t>(n) * lr;
+    cache.w.inject_elems = static_cast<int64_t>(hc) * n;
+    std::vector<__half> w(static_cast<size_t>(lr) * n);
+    for (size_t i = 0; i < w.size(); ++i)
+        w[i] = __float2half(0.01f * std::sin(static_cast<float>(i) * 0.001f));
+    REQUIRE(cudaMemcpy(cache.w.down, w.data(), w.size() * sizeof(__half),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    for (size_t i = 0; i < w.size(); ++i)
+        w[i] = __float2half(0.01f * std::cos(static_cast<float>(i) * 0.001f));
+    REQUIRE(cudaMemcpy(cache.w.up, w.data(), w.size() * sizeof(__half),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    std::vector<__half> inj_w(static_cast<size_t>(hc) * n);
+    for (size_t i = 0; i < inj_w.size(); ++i)
+        inj_w[i] =
+            __float2half(0.01f * std::sin(static_cast<float>(i) * 0.002f));
+    REQUIRE(cudaMemcpy(cache.w.inject, inj_w.data(),
+                       inj_w.size() * sizeof(__half),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+
+    std::vector<__half> x(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i)
+        x[static_cast<size_t>(i)] =
+            __float2half(0.1f * std::sin(static_cast<float>(i) * 0.01f));
+    CudaBuf d_x(x.size() * sizeof(__half));
+    REQUIRE(cudaMemcpy(d_x.p, x.data(), x.size() * sizeof(__half),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    CudaBuf d_mixed_l(H * sizeof(float)), d_inj_l(hc * sizeof(float)),
+        d_mixed_h_l(H * sizeof(__half));
+    CudaBuf d_mixed_f(H * sizeof(float)), d_inj_f(hc * sizeof(float)),
+        d_mixed_h_f(H * sizeof(__half));
+
+    const auto run_legacy = [&] {
+        return q4::RunExpHcGatedResidualCached(
+            nullptr, d_x.as<__half>(), cache.w, nullptr, 1, H, hc, lr,
+            d_mixed_l.as<float>(), d_inj_l.as<float>(),
+            d_mixed_h_l.as<__half>());
+    };
+    const auto run_fast = [&] {
+        return q4::RunExpHcGatedResidualCachedFast(
+            nullptr, d_x.as<__half>(), cache.w, nullptr, 1, H, hc, lr,
+            d_mixed_f.as<float>(), d_inj_f.as<float>(),
+            d_mixed_h_f.as<__half>());
+    };
+    REQUIRE(run_legacy() == cudaSuccess);
+    REQUIRE(run_fast() == cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+
+    std::vector<float> mixed_l(H), mixed_f(H), inj_l(hc), inj_f(hc);
+    std::vector<__half> mixed_h_l(H), mixed_h_f(H);
+    REQUIRE(cudaMemcpy(mixed_l.data(), d_mixed_l.p, H * sizeof(float),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(cudaMemcpy(mixed_f.data(), d_mixed_f.p, H * sizeof(float),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(cudaMemcpy(inj_l.data(), d_inj_l.p, hc * sizeof(float),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(cudaMemcpy(inj_f.data(), d_inj_f.p, hc * sizeof(float),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(cudaMemcpy(mixed_h_l.data(), d_mixed_h_l.p, H * sizeof(__half),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(cudaMemcpy(mixed_h_f.data(), d_mixed_h_f.p, H * sizeof(__half),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(std::memcmp(mixed_l.data(), mixed_f.data(), H * sizeof(float)) ==
+            0);
+    REQUIRE(std::memcmp(inj_l.data(), inj_f.data(), hc * sizeof(float)) == 0);
+    REQUIRE(std::memcmp(mixed_h_l.data(), mixed_h_f.data(),
+                        H * sizeof(__half)) == 0);
+
+    CudaBuf flush(128ull << 20);
+    const double legacy_us =
+        MinKernelSeriesUs([&] { REQUIRE(run_legacy() == cudaSuccess); },
+                          nullptr, flush.p);
+    const double fast_us =
+        MinKernelSeriesUs([&] { REQUIRE(run_fast() == cudaSuccess); }, nullptr,
+                          flush.p);
+    INFO("cached HC legacy=" << legacy_us << " us fast=" << fast_us << " us");
+    REQUIRE(fast_us < legacy_us * 0.75);
+
+    const auto run_split = [&] {
+        return q4::RunExpHcGatedResidualCachedSplit(
+            nullptr, d_x.as<__half>(), cache.w, nullptr, 1, H, hc, lr,
+            d_mixed_f.as<float>(), d_inj_f.as<float>(),
+            d_mixed_h_f.as<__half>());
+    };
+    REQUIRE(run_split() == cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<float> split_mixed_1(H), split_inj_1(hc);
+    REQUIRE(cudaMemcpy(split_mixed_1.data(), d_mixed_f.p, H * sizeof(float),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(cudaMemcpy(split_inj_1.data(), d_inj_f.p, hc * sizeof(float),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(run_split() == cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<float> split_mixed_2(H), split_inj_2(hc);
+    REQUIRE(cudaMemcpy(split_mixed_2.data(), d_mixed_f.p, H * sizeof(float),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(cudaMemcpy(split_inj_2.data(), d_inj_f.p, hc * sizeof(float),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(std::memcmp(split_mixed_1.data(), split_mixed_2.data(),
+                        H * sizeof(float)) == 0);
+    REQUIRE(std::memcmp(split_inj_1.data(), split_inj_2.data(),
+                        hc * sizeof(float)) == 0);
+    const double split_us =
+        MinKernelSeriesUs([&] { REQUIRE(run_split() == cudaSuccess); },
+                          nullptr, flush.p);
+    INFO("cached HC split=" << split_us << " us");
+    REQUIRE(split_us < fast_us * 0.85);
+}
+
+TEST_CASE("v4 PLE inject fast path is bit-exact and faster at real geometry",
+          "[qwen-v4-kernels][perf]")
+{
+    constexpr int H = F::kHidden;
+    constexpr int hc = F::kHcCount;
+    constexpr int E = F::kPleEmbedDim;
+    constexpr int n = H * hc;
+
+    PleStateGuard legacy, fast, f32;
+    REQUIRE(q4::ExpPleStateAlloc(legacy.st, H, hc, F::kPleConvStateLen, E) ==
+            cudaSuccess);
+    REQUIRE(q4::ExpPleStateAlloc(fast.st, H, hc, F::kPleConvStateLen, E) ==
+            cudaSuccess);
+    REQUIRE(q4::ExpPleStateAlloc(f32.st, H, hc, F::kPleConvStateLen, E) ==
+            cudaSuccess);
+
+    const int key_packed = n * E / 2;
+    const int key_scales = n * E / 16;
+    const int val_packed = H * E / 2;
+    const int val_scales = H * E / 16;
+    CudaBuf key_p(key_packed), key_s(key_scales), val_p(val_packed),
+        val_s(val_scales), key_rp(key_packed), key_rs(key_scales),
+        val_rp(val_packed), val_rs(val_scales);
+    // Non-uniform data: every nibble and several safe E4M3 scale exponents.
+    // Uniform buffers made the earlier FP32-vs-exact check trivially pass.
+    const auto packed_bytes = [](size_t count, int seed) {
+        std::vector<uint8_t> v(count);
+        for (size_t i = 0; i < count; ++i)
+            v[i] = static_cast<uint8_t>((i * 37u + seed * 11u) & 0xFFu);
+        return v;
+    };
+    const auto scale_bytes = [](size_t count, int seed) {
+        static constexpr uint8_t kScales[8] = {0x18, 0x20, 0x28, 0x30,
+                                               0x38, 0x40, 0x48, 0x50};
+        std::vector<uint8_t> v(count);
+        for (size_t i = 0; i < count; ++i)
+            v[i] = kScales[(i * 5u + seed) & 7u];
+        return v;
+    };
+    const auto upload = [](CudaBuf &dst, const std::vector<uint8_t> &src) {
+        REQUIRE(cudaMemcpy(dst.p, src.data(), src.size(),
+                           cudaMemcpyHostToDevice) == cudaSuccess);
+    };
+    upload(key_p, packed_bytes(key_packed, 1));
+    upload(key_s, scale_bytes(key_scales, 2));
+    upload(val_p, packed_bytes(val_packed, 3));
+    upload(val_s, scale_bytes(val_scales, 4));
+    upload(key_rp, packed_bytes(key_packed, 5));
+    upload(key_rs, scale_bytes(key_scales, 6));
+    upload(val_rp, packed_bytes(val_packed, 7));
+    upload(val_rs, scale_bytes(val_scales, 8));
+
+    lsxcommon::lsx_nvfp4::LsxNvfp4Weight key{}, value{}, key_res{}, val_res{};
+    key.d_packed = key_p.as<uint8_t>();
+    key.d_scales = key_s.as<uint8_t>();
+    key.global_scale = 0.5f;
+    key.rows = n;
+    key.cols = E;
+    value.d_packed = val_p.as<uint8_t>();
+    value.d_scales = val_s.as<uint8_t>();
+    value.global_scale = 0.5f;
+    value.rows = H;
+    value.cols = E;
+    key_res.d_packed = key_rp.as<uint8_t>();
+    key_res.d_scales = key_rs.as<uint8_t>();
+    key_res.global_scale = 0.25f;
+    key_res.rows = n;
+    key_res.cols = E;
+    val_res.d_packed = val_rp.as<uint8_t>();
+    val_res.d_scales = val_rs.as<uint8_t>();
+    val_res.global_scale = 0.25f;
+    val_res.rows = H;
+    val_res.cols = E;
+
+    CudaBuf norm_key(n * 2), norm_query(n * 2), norm_conv(n * 2),
+        conv_w(n * F::kPleConvKernel * 2);
+    std::vector<uint8_t> norm_bytes(static_cast<size_t>(n) * 2);
+    for (int i = 0; i < n; ++i) {
+        const float w = 0.001f * static_cast<float>((i * 7) % 11);
+        uint32_t bits;
+        std::memcpy(&bits, &w, sizeof(bits));
+        const uint16_t bf = static_cast<uint16_t>(bits >> 16);
+        norm_bytes[static_cast<size_t>(i) * 2] = static_cast<uint8_t>(bf);
+        norm_bytes[static_cast<size_t>(i) * 2 + 1] =
+            static_cast<uint8_t>(bf >> 8);
+    }
+    REQUIRE(cudaMemcpy(norm_key.p, norm_bytes.data(), norm_bytes.size(),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(norm_query.p, norm_bytes.data(), norm_bytes.size(),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(cudaMemcpy(norm_conv.p, norm_bytes.data(), norm_bytes.size(),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    std::vector<uint8_t> conv_bytes(static_cast<size_t>(n) *
+                                    F::kPleConvKernel * 2);
+    for (int i = 0; i < n * F::kPleConvKernel; ++i) {
+        const float w = 0.01f * static_cast<float>((i * 3) % 7 - 3);
+        uint32_t bits;
+        std::memcpy(&bits, &w, sizeof(bits));
+        const uint16_t bf = static_cast<uint16_t>(bits >> 16);
+        conv_bytes[static_cast<size_t>(i) * 2] = static_cast<uint8_t>(bf);
+        conv_bytes[static_cast<size_t>(i) * 2 + 1] =
+            static_cast<uint8_t>(bf >> 8);
+    }
+    REQUIRE(cudaMemcpy(conv_w.p, conv_bytes.data(), conv_bytes.size(),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    std::vector<float> emb(static_cast<size_t>(E));
+    for (int i = 0; i < E; ++i)
+        emb[static_cast<size_t>(i)] = std::sin(static_cast<float>(i) * 0.01f);
+    CudaBuf d_emb(emb.size() * sizeof(float));
+    REQUIRE(cudaMemcpy(d_emb.p, emb.data(), emb.size() * sizeof(float),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    std::vector<__half> hidden(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i)
+        hidden[static_cast<size_t>(i)] =
+            __float2half(0.1f * std::sin(static_cast<float>(i) * 0.01f));
+    CudaBuf d_hidden_l(hidden.size() * sizeof(__half)),
+        d_hidden_f(hidden.size() * sizeof(__half)),
+        d_hidden_f32(hidden.size() * sizeof(__half));
+
+    const auto reset = [&](q4::ExpPleState &st, CudaBuf &d_hidden) {
+        REQUIRE(cudaMemcpy(d_hidden.p, hidden.data(),
+                           hidden.size() * sizeof(__half),
+                           cudaMemcpyHostToDevice) == cudaSuccess);
+        REQUIRE(cudaMemset(st.d_window, 0,
+                           static_cast<size_t>(st.state_len) * n *
+                               sizeof(float)) == cudaSuccess);
+        REQUIRE(cudaMemset(st.d_ctx, 0,
+                           static_cast<size_t>(st.state_len) *
+                               sizeof(int32_t)) == cudaSuccess);
+    };
+    const auto run_legacy = [&] {
+        return q4::RunExpPleInject(
+            nullptr, legacy.st, key, value, norm_key.as<uint8_t>(),
+            norm_query.as<uint8_t>(), norm_conv.as<uint8_t>(),
+            conv_w.as<uint8_t>(), nullptr, d_emb.as<float>(), F::kPleHeads,
+            F::kPleHeadDim, 1e-6f, d_hidden_l.as<__half>(), &key_res,
+            &val_res);
+    };
+    const auto run_fast = [&] {
+        return q4::RunExpPleInjectFast(
+            nullptr, fast.st, key, value, norm_key.as<uint8_t>(),
+            norm_query.as<uint8_t>(), norm_conv.as<uint8_t>(),
+            conv_w.as<uint8_t>(), nullptr, d_emb.as<float>(), F::kPleHeads,
+            F::kPleHeadDim, 1e-6f, d_hidden_f.as<__half>(), &key_res,
+            &val_res);
+    };
+    const auto run_f32 = [&] {
+        return q4::RunExpPleInjectF32(
+            nullptr, f32.st, key, value, norm_key.as<uint8_t>(),
+            norm_query.as<uint8_t>(), norm_conv.as<uint8_t>(),
+            conv_w.as<uint8_t>(), nullptr, d_emb.as<float>(), F::kPleHeads,
+            F::kPleHeadDim, 1e-6f, d_hidden_f32.as<__half>(), &key_res,
+            &val_res);
+    };
+
+    reset(legacy.st, d_hidden_l);
+    REQUIRE(run_legacy() == cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    reset(fast.st, d_hidden_f);
+    REQUIRE(run_fast() == cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<__half> got_l(n), got_f(n);
+    REQUIRE(cudaMemcpy(got_l.data(), d_hidden_l.p, n * sizeof(__half),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(cudaMemcpy(got_f.data(), d_hidden_f.p, n * sizeof(__half),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(std::memcmp(got_l.data(), got_f.data(), n * sizeof(__half)) == 0);
+    std::vector<float> win_l(static_cast<size_t>(F::kPleConvStateLen) * n),
+        win_f(static_cast<size_t>(F::kPleConvStateLen) * n);
+    REQUIRE(cudaMemcpy(win_l.data(), legacy.st.d_window,
+                       win_l.size() * sizeof(float),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(cudaMemcpy(win_f.data(), fast.st.d_window,
+                       win_f.size() * sizeof(float),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(std::memcmp(win_l.data(), win_f.data(),
+                        win_l.size() * sizeof(float)) == 0);
+
+    CudaBuf flush(128ull << 20);
+    const double legacy_us = MinKernelSeriesUs(
+        [&] {
+            reset(legacy.st, d_hidden_l);
+            REQUIRE(run_legacy() == cudaSuccess);
+        },
+        nullptr, flush.p);
+    const double fast_us = MinKernelSeriesUs(
+        [&] {
+            reset(fast.st, d_hidden_f);
+            REQUIRE(run_fast() == cudaSuccess);
+        },
+        nullptr, flush.p);
+    INFO("PLE legacy=" << legacy_us << " us fast=" << fast_us << " us");
+    REQUIRE(fast_us < legacy_us * 0.50);
+
+    // F32 projection path: deterministic and faster still. It is a tolerance
+    // class, so it is not required to match the double-accumulated reference.
+    reset(f32.st, d_hidden_f32);
+    REQUIRE(run_f32() == cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<__half> f32_hidden_1(n);
+    REQUIRE(cudaMemcpy(f32_hidden_1.data(), d_hidden_f32.p,
+                       n * sizeof(__half), cudaMemcpyDeviceToHost) ==
+            cudaSuccess);
+    std::vector<float> f32_win_1(static_cast<size_t>(F::kPleConvStateLen) * n);
+    REQUIRE(cudaMemcpy(f32_win_1.data(), f32.st.d_window,
+                       f32_win_1.size() * sizeof(float),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    reset(f32.st, d_hidden_f32);
+    REQUIRE(run_f32() == cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<__half> f32_hidden_2(n);
+    REQUIRE(cudaMemcpy(f32_hidden_2.data(), d_hidden_f32.p,
+                       n * sizeof(__half), cudaMemcpyDeviceToHost) ==
+            cudaSuccess);
+    std::vector<float> f32_win_2(static_cast<size_t>(F::kPleConvStateLen) * n);
+    REQUIRE(cudaMemcpy(f32_win_2.data(), f32.st.d_window,
+                       f32_win_2.size() * sizeof(float),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(std::memcmp(f32_hidden_1.data(), f32_hidden_2.data(),
+                        n * sizeof(__half)) == 0);
+    REQUIRE(std::memcmp(f32_win_1.data(), f32_win_2.data(),
+                        f32_win_1.size() * sizeof(float)) == 0);
+
+    // The tolerance-class path must stay close to the bit-exact projection, not
+    // merely be self-consistent. Compare against the exact fast path's final
+    // hidden state and rolling window.
+    double se = 0.0, sr = 0.0;
+    float max_abs = 0.f;
+    for (int i = 0; i < n; ++i) {
+        const float a = __half2float(got_f[static_cast<size_t>(i)]);
+        const float b = __half2float(f32_hidden_1[static_cast<size_t>(i)]);
+        const double d = static_cast<double>(a) - b;
+        se += d * d;
+        sr += static_cast<double>(a) * a;
+        max_abs = std::max(max_abs, std::fabs(a - b));
+    }
+    const double rel_l2 = std::sqrt(se / std::max(sr, 1e-30));
+    INFO("PLE f32-vs-exact rel_l2=" << rel_l2 << " max_abs=" << max_abs);
+    REQUIRE(rel_l2 < 1e-3);
+    REQUIRE(max_abs < 6.25e-2f);
+    const double f32_us = MinKernelSeriesUs(
+        [&] {
+            reset(f32.st, d_hidden_f32);
+            REQUIRE(run_f32() == cudaSuccess);
+        },
+        nullptr, flush.p);
+    INFO("PLE f32=" << f32_us << " us");
+    REQUIRE(f32_us < fast_us * 0.90);
+}

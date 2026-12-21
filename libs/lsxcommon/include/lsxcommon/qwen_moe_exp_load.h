@@ -267,6 +267,14 @@ int EnsureQwen4ExpExpertResident(ExpExpertStore &store, int layer, int eid,
                                  cudaStream_t h2d_stream = nullptr,
                                  bool *missed = nullptr);
 
+// Warm a fully resident expert cache (slots == layers * experts) by uploading
+// every expert once, before the first measured generation. This turns the
+// first-token/route-miss H2D stream into load work and leaves decode with a
+// pure-compute working set. No-op (success) when the cache is not full.
+bool WarmQwen4ExpExpertCache(ExpExpertStore &store,
+                             gpu::ExpertDeviceCache &cache,
+                             cudaStream_t stream, std::string &error);
+
 // Memory-maps all ple/shard_<S>.arrow files (S in 0..split_parts-1) under
 // <model_path>/logestix/. `shards` must have room for split_ngram_parts
 // entries (read from pw.exp_top). Strict errors.
@@ -319,7 +327,13 @@ ExpPleArenaPlan PlanExpPleArena(int max_seq, int ple_embed_floats, int vocab);
 int SizeExpertCacheSlots(std::size_t free_bytes, std::size_t per_expert_bytes,
                          int total_experts, int max_seq, int slots_pct,
                          std::size_t already_resident_bytes = 0,
-                         const Qwen4ExpTopology *top = nullptr);
+                         const Qwen4ExpTopology *top = nullptr,
+                         // Post-cache reserve for the process-lifetime embed
+                         // table, fused builds and driver margin. The default
+                         // preserves the historical 4 GiB reservation; a
+                         // caller whose measured footprint is smaller passes
+                         // its own value.
+                         std::size_t post_cache_floor_bytes = 4ull << 30);
 
 // Bytes of the generation-context footprint (arena + fp16 embed table) that are
 // CURRENTLY allocated by this process. 0 before the first decode. Feeds

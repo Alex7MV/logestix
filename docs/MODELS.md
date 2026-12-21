@@ -803,7 +803,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - store `Qwen/Qwen4-35B-A3B` (env `LSX_TEST_QWEN4_35B_A3B_ROOT`); `nvfp4` — built for `nvidia:sm_120`, codecs bf16|nvfp4|f32, sha256 `fe9ae8e7b65d…`, selfcheck pass, fsi fail, code pass, det pass, mcp pass; `int8-w8a16` (preferred) — built for `nvidia:sm_86`, codecs bf16|f32|int8, sha256 `29ab00dd2062…`, selfcheck fail, fsi pass, code pass, det pass, mcp pass
 - lifecycle TUs: `qwen_moe_exp_model.cpp`, `qwen_moe_exp_inference.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes; dec: no
-- perf: 38.86 t/s (r3, 2026-12-13)
+- perf: 59.76 t/s (r3, 2026-12-21)
 - report: `docs/model-reports/2026-12-13-Qwen4-35B-A3B-RTX3090-int8-w8a16.md`
 - notes: qwen4_moe sibling of qwen3.8-flash-next; two profiles: nvfp4 (sm_120) and int8-w8a16 (sm_86, the only one GA10x executes)
 

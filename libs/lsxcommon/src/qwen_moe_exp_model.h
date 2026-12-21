@@ -64,6 +64,17 @@ protected:
 
     void TeardownWeights() override;
 
+    // Post-cache VRAM reserve used by the expert-cache sizer. The default is
+    // the historical 4 GiB; a member whose measured steady-state footprint is
+    // smaller can lower it (the reserve decides whether the whole expert pool
+    // stays resident, which is worth several t/s on a streamed-expert model).
+    virtual std::size_t ExpertCacheFloorBytes() const;
+
+    // Whether this member opts into the split-K HC reduction (deterministic,
+    // tolerance-class). The default keeps the bit-exact fast path; a member
+    // that has validated the split path against its own gates overrides it.
+    virtual bool UseSplitHc() const;
+
     qwen_moe_exp::ExpPinnedWeights pw_;
     qwen_moe_exp::ExpExpertStore experts_;
     std::vector<qwen_moe_exp::ExpPleShardView> ple_shards_;

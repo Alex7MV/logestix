@@ -1616,6 +1616,30 @@ int EnsureQwen4ExpExpertResident(ExpExpertStore &store, int layer, int eid,
     return slot;
 }
 
+bool WarmQwen4ExpExpertCache(ExpExpertStore &store,
+                             gpu::ExpertDeviceCache &cache,
+                             cudaStream_t stream, std::string &error)
+{
+    const int total = store.num_layers * store.num_experts;
+    if (total <= 0 || cache.slots < total) return true;  // not fully resident
+    for (int l = 0; l < store.num_layers; ++l) {
+        for (int e = 0; e < store.num_experts; ++e) {
+            if (EnsureQwen4ExpExpertResident(store, l, e, cache, stream,
+                                             error) < 0)
+                return false;
+        }
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        error = "expert warm-up synchronize failed";
+        return false;
+    }
+    // The warm-up is load work, not decode traffic: keep the diagnostics that
+    // describe the generation that follows.
+    cache.hits = 0;
+    cache.misses = 0;
+    return true;
+}
+
 // ── PLE shard mmap ────────────────────────────────────────────────────────
 
 bool LoadQwen4ExpPleShards(const std::string &model_path, ExpPinnedWeights &pw,
@@ -1806,12 +1830,13 @@ std::size_t GenContextBytes(int max_seq)
 int SizeExpertCacheSlots(std::size_t free_bytes, std::size_t per_expert_bytes,
                          int total_experts, int max_seq, int slots_pct,
                          std::size_t already_resident_bytes,
-                         const Qwen4ExpTopology *top)
+                         const Qwen4ExpTopology *top,
+                         std::size_t post_cache_floor_bytes)
 {
-    // max_seq-independent post-cache floor: persistent fp16 embed table
-    // (V x H x 2B ~ 1.2 GiB), per-layer TC fused builds (~1.6 GiB), driver
-    // margin. Conservative: under-reserving repeats the max-gen-2048 OOM.
-    constexpr std::size_t kPostCacheFloorBytes = 4ull << 30;
+    // Post-cache reserve: the persistent fp16 embed table, per-layer TC fused
+    // builds and the driver margin. The caller passes its measured floor; the
+    // default keeps the historical 4 GiB reservation (qwen4_exp).
+    const std::size_t kPostCacheFloorBytes = post_cache_floor_bytes;
     // The reserve is net of what this process already holds for the same
     // purpose. The arena and the embed table are shared, process-lifetime
     // buffers (RunExpGeneration's "single session per process" etalon), so a

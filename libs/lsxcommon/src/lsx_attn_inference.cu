@@ -421,11 +421,27 @@ __global__ void split_kv_attn_partials_kernel(
     __syncthreads();
 
     // 4. Local-max-weighted value partial: one thread per output dim,
-    //    ascending j inside the chunk.
+    //    ascending j inside the chunk. The 128-row unroll keeps the exact
+    //    ascending accumulation order while issuing enough independent loads
+    //    to hide the strided value-row latency.
     {
         const int d = threadIdx.x;          // blockDim == head_dim (entry)
         float acc = 0.0f;
-        for (int j = 0; j < rows; ++j) {
+        int j = 0;
+        for (; j + 128 <= rows; j += 128) {
+            float vv[128], ee[128];
+#pragma unroll
+            for (int u = 0; u < 128; ++u) {
+                const __half *vrow =
+                    vbase_p + (int64_t)(begin + j + u) * kv_heads * head_dim;
+                vv[u] = __half2float(vrow[d]);
+            }
+#pragma unroll
+            for (int u = 0; u < 128; ++u) ee[u] = __expf(slogits[j + u] - m);
+#pragma unroll
+            for (int u = 0; u < 128; ++u) acc += ee[u] * vv[u];
+        }
+        for (; j < rows; ++j) {
             const __half *vrow =
                 vbase_p + (int64_t)(begin + j) * kv_heads * head_dim;
             acc += __expf(slogits[j] - m) * __half2float(vrow[d]);

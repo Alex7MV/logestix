@@ -20,6 +20,11 @@ QwenV4MoeModel::QwenV4MoeModel(ModelInitConfig cfg)
 
 QwenV4MoeModel::~QwenV4MoeModel() = default;
 
+std::size_t QwenV4MoeModel::ExpertCacheFloorBytes() const
+{
+    return 3584ull << 20;
+}
+
 gpu::InferenceResult QwenV4MoeModel::Infer(const ModelRequest &req)
 {
     // Model independence: this model's own kernel-routing policy for the

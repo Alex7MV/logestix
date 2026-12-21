@@ -43,6 +43,16 @@ Qwen4ModelBase::Qwen4ModelBase(ModelInitConfig cfg)
 
 Qwen4ModelBase::~Qwen4ModelBase() = default;
 
+std::size_t Qwen4ModelBase::ExpertCacheFloorBytes() const
+{
+    return 4ull << 30;
+}
+
+bool Qwen4ModelBase::UseSplitHc() const
+{
+    return false;
+}
+
 Qwen38FlashNextModel::Qwen38FlashNextModel(ModelInitConfig cfg)
     : Qwen4ModelBase(std::move(cfg))
 {
@@ -186,7 +196,7 @@ bool Qwen4ModelBase::Load()
             slots = qwen_moe_exp::SizeExpertCacheSlots(
                 free_bytes, per_expert, total_experts, kSizingMaxSeq,
                 perf::CurrentKnobs().expert_slots_pct, resident,
-                &pw_.exp_top);
+                &pw_.exp_top, ExpertCacheFloorBytes());
             // Always state the sizing inputs. A `slots <= 0` result silently
             // degrades to the 4-slot floor below, and a 4-slot cache then OOMs
             // inside the first decode with a message that names a KV layer and
@@ -253,6 +263,27 @@ bool Qwen4ModelBase::Load()
         return AbortLoad();
     }
 
+    // A full-capacity expert cache is the decode-optimal state for this
+    // family: every route is then a hit. Pay the first-touch H2D here, in
+    // Load, rather than inside the measured generation (and rather than as a
+    // TTFT spike). Capacity-limited members keep the demand-paged path.
+    if (!pw_.is_int8 && cache_.slots == total_experts) {
+        const auto t_warm = std::chrono::steady_clock::now();
+        if (!qwen_moe_exp::WarmQwen4ExpExpertCache(experts_, cache_, stream(),
+                                                   err)) {
+            log::error("[qwen38-model] expert warm-up failed: " + err);
+            return AbortLoad();
+        }
+        log::info(absl::StrCat("[qwen38-model] warmed ", total_experts,
+                               " experts in ", MsSince(t_warm), " ms"));
+        // Publish the per-expert {slot, scales} mirror once, so the first
+        // decode step does not pay the lazy upload inside its timed region.
+        if (!moe::MoEGemvNohandshake(experts_)) {
+            log::error("[qwen38-model] device expert meta upload failed");
+            return AbortLoad();
+        }
+    }
+
     FinishLoad();
     log::info(absl::StrCat("[qwen38-model] loaded, resident ",
                            pw_.resident_bytes >> 20, " MiB, cache slots ",
@@ -314,7 +345,8 @@ gpu::InferenceResult Qwen4ModelBase::RunInferShared(const ModelRequest &req)
         const cudaError_t ge = qwen_moe_exp::RunExpGeneration(
             stream(), pw_, experts_, cache_, ple_state_, qsa_, ple_shards_,
             session.gen_input, req.max_gen_tokens, eos_id, gen,
-            lsxcommon::sample::SamplerFor(req.sampling), kv_.get(), &gs);
+            lsxcommon::sample::SamplerFor(req.sampling), kv_.get(), &gs,
+            UseSplitHc() && !pw_.is_int8);
         if (ge != cudaSuccess || !gen.ok) {
             kv_.reset();
             session_tail_.clear();

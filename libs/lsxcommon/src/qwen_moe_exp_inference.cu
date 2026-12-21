@@ -1134,6 +1134,754 @@ LSX_EXP_NOINLINE cudaError_t RunExpPleInject(cudaStream_t stream, ExpPleState &s
     return cudaGetLastError();
 }
 
+namespace {
+
+template <int U>
+__global__ void ple_row_proj_fast_kernel(Nvfp4RowView w,
+                                         const float *__restrict__ d_emb_row,
+                                         int rows, float *__restrict__ out,
+                                         bool add)
+{
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const uint8_t *packed =
+        w.d_packed + static_cast<int64_t>(r) * (w.cols >> 1);
+    const uint8_t *scales =
+        w.d_scales + static_cast<int64_t>(r) * (w.cols >> 4);
+    double acc = 0.0;
+    int c = 0;
+    for (; c + U <= w.cols; c += U) {
+        float dv[U];
+#pragma unroll
+        for (int j = 0; j < U; ++j) {
+            const int cc = c + j;
+            const uint8_t byte = packed[cc >> 1];
+            const uint8_t nib = (cc & 1) ? static_cast<uint8_t>(byte >> 4)
+                                         : static_cast<uint8_t>(byte & 0xF);
+            const float v = e2m1_value(nib);
+            dv[j] = 0.f;
+            if (v != 0.f) {
+                const uint8_t sb = scales[cc >> 4];
+                const uint32_t e4 = (sb >> 3) & 0x0Fu;
+                const float scale =
+                    e4 == 0
+                        ? static_cast<float>(sb & 0x7u) * 0.001953125f
+                        : __int_as_float(static_cast<int>(
+                              ((e4 + 120u) << 23) | ((sb & 0x7u) << 20)));
+                dv[j] = v * scale * w.global_scale;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < U; ++j)
+            acc += static_cast<double>(dv[j]) * d_emb_row[c + j];
+    }
+    for (; c < w.cols; ++c) {
+        const uint8_t byte = packed[c >> 1];
+        const uint8_t nib = (c & 1) ? static_cast<uint8_t>(byte >> 4)
+                                    : static_cast<uint8_t>(byte & 0xF);
+        const float v = e2m1_value(nib);
+        float dv = 0.f;
+        if (v != 0.f) {
+            const uint8_t sb = scales[c >> 4];
+            const uint32_t e4 = (sb >> 3) & 0x0Fu;
+            const float scale =
+                e4 == 0 ? static_cast<float>(sb & 0x7u) * 0.001953125f
+                        : __int_as_float(static_cast<int>(
+                              ((e4 + 120u) << 23) | ((sb & 0x7u) << 20)));
+            dv = v * scale * w.global_scale;
+        }
+        acc += static_cast<double>(dv) * d_emb_row[c];
+    }
+    out[r] = add ? out[r] + static_cast<float>(acc) : static_cast<float>(acc);
+}
+
+template <int U>
+__global__ void ple_row_proj_dual_fast_kernel(
+    Nvfp4RowView base, Nvfp4RowView res, const float *__restrict__ d_emb_row,
+    int rows, float *__restrict__ out)
+{
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const uint8_t *bp =
+        base.d_packed + static_cast<int64_t>(r) * (base.cols >> 1);
+    const uint8_t *bs =
+        base.d_scales + static_cast<int64_t>(r) * (base.cols >> 4);
+    const uint8_t *rp =
+        res.d_packed + static_cast<int64_t>(r) * (res.cols >> 1);
+    const uint8_t *rs =
+        res.d_scales + static_cast<int64_t>(r) * (res.cols >> 4);
+    double acc_b = 0.0, acc_r = 0.0;
+    int c = 0;
+    for (; c + U <= base.cols; c += U) {
+        float vb[U], vr[U];
+#pragma unroll
+        for (int j = 0; j < U; ++j) {
+            const int cc = c + j;
+            const uint8_t bb = bp[cc >> 1];
+            const uint8_t bn = (cc & 1) ? static_cast<uint8_t>(bb >> 4)
+                                        : static_cast<uint8_t>(bb & 0xF);
+            const float bv = e2m1_value(bn);
+            vb[j] = 0.f;
+            if (bv != 0.f) {
+                const uint8_t sb = bs[cc >> 4];
+                const uint32_t e4 = (sb >> 3) & 0x0Fu;
+                const float scale =
+                    e4 == 0
+                        ? static_cast<float>(sb & 0x7u) * 0.001953125f
+                        : __int_as_float(static_cast<int>(
+                              ((e4 + 120u) << 23) | ((sb & 0x7u) << 20)));
+                vb[j] = bv * scale * base.global_scale;
+            }
+            const uint8_t rb = rp[cc >> 1];
+            const uint8_t rn = (cc & 1) ? static_cast<uint8_t>(rb >> 4)
+                                        : static_cast<uint8_t>(rb & 0xF);
+            const float rv = e2m1_value(rn);
+            vr[j] = 0.f;
+            if (rv != 0.f) {
+                const uint8_t sb = rs[cc >> 4];
+                const uint32_t e4 = (sb >> 3) & 0x0Fu;
+                const float scale =
+                    e4 == 0
+                        ? static_cast<float>(sb & 0x7u) * 0.001953125f
+                        : __int_as_float(static_cast<int>(
+                              ((e4 + 120u) << 23) | ((sb & 0x7u) << 20)));
+                vr[j] = rv * scale * res.global_scale;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < U; ++j) {
+            const float e = d_emb_row[c + j];
+            acc_b += static_cast<double>(vb[j]) * e;
+            acc_r += static_cast<double>(vr[j]) * e;
+        }
+    }
+    for (; c < base.cols; ++c) {
+        const uint8_t bb = bp[c >> 1];
+        const uint8_t bn = (c & 1) ? static_cast<uint8_t>(bb >> 4)
+                                   : static_cast<uint8_t>(bb & 0xF);
+        const float bv = e2m1_value(bn);
+        float vb = 0.f;
+        if (bv != 0.f) {
+            const uint8_t sb = bs[c >> 4];
+            const uint32_t e4 = (sb >> 3) & 0x0Fu;
+            const float scale =
+                e4 == 0 ? static_cast<float>(sb & 0x7u) * 0.001953125f
+                        : __int_as_float(static_cast<int>(
+                              ((e4 + 120u) << 23) | ((sb & 0x7u) << 20)));
+            vb = bv * scale * base.global_scale;
+        }
+        const uint8_t rb = rp[c >> 1];
+        const uint8_t rn = (c & 1) ? static_cast<uint8_t>(rb >> 4)
+                                   : static_cast<uint8_t>(rb & 0xF);
+        const float rv = e2m1_value(rn);
+        float vr = 0.f;
+        if (rv != 0.f) {
+            const uint8_t sb = rs[c >> 4];
+            const uint32_t e4 = (sb >> 3) & 0x0Fu;
+            const float scale =
+                e4 == 0 ? static_cast<float>(sb & 0x7u) * 0.001953125f
+                        : __int_as_float(static_cast<int>(
+                              ((e4 + 120u) << 23) | ((sb & 0x7u) << 20)));
+            vr = rv * scale * res.global_scale;
+        }
+        const float e = d_emb_row[c];
+        acc_b += static_cast<double>(vb) * e;
+        acc_r += static_cast<double>(vr) * e;
+    }
+    out[r] = static_cast<float>(acc_b) + static_cast<float>(acc_r);
+}
+
+// Warp-per-row FP32 projection. Each lane accumulates a strided slice and the
+// warp reduces in a fixed shfl-down order: deterministic, with 32x more
+// parallel rows in flight than the thread-per-row form above.
+__global__ void ple_row_proj_f32_warp_kernel(
+    Nvfp4RowView w, const float *__restrict__ d_emb_row, int rows,
+    float *__restrict__ out, bool add)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (warp >= rows) return;
+    const int r = warp;
+    const uint8_t *packed =
+        w.d_packed + static_cast<int64_t>(r) * (w.cols >> 1);
+    const uint8_t *scales =
+        w.d_scales + static_cast<int64_t>(r) * (w.cols >> 4);
+    float acc = 0.f;
+#pragma unroll 4
+    for (int c = lane; c < w.cols; c += 32) {
+        const uint8_t byte = packed[c >> 1];
+        const uint8_t nib = (c & 1) ? static_cast<uint8_t>(byte >> 4)
+                                    : static_cast<uint8_t>(byte & 0xF);
+        const float v = e2m1_value(nib);
+        if (v != 0.f) {
+            const uint8_t sb = scales[c >> 4];
+            const uint32_t e4 = (sb >> 3) & 0x0Fu;
+            const float scale =
+                e4 == 0 ? static_cast<float>(sb & 0x7u) * 0.001953125f
+                        : __int_as_float(static_cast<int>(
+                              ((e4 + 120u) << 23) | ((sb & 0x7u) << 20)));
+            acc = fmaf(v * scale * w.global_scale, d_emb_row[c], acc);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (lane == 0) out[r] = add ? out[r] + acc : acc;
+}
+
+__global__ void ple_row_proj_dual_f32_warp_kernel(
+    Nvfp4RowView base, Nvfp4RowView res, const float *__restrict__ d_emb_row,
+    int rows, float *__restrict__ out)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (warp >= rows) return;
+    const int r = warp;
+    const uint8_t *bp =
+        base.d_packed + static_cast<int64_t>(r) * (base.cols >> 1);
+    const uint8_t *bs =
+        base.d_scales + static_cast<int64_t>(r) * (base.cols >> 4);
+    const uint8_t *rp =
+        res.d_packed + static_cast<int64_t>(r) * (res.cols >> 1);
+    const uint8_t *rs =
+        res.d_scales + static_cast<int64_t>(r) * (res.cols >> 4);
+    float acc_b = 0.f, acc_r = 0.f;
+#pragma unroll 4
+    for (int c = lane; c < base.cols; c += 32) {
+        const float e = d_emb_row[c];
+        const uint8_t bb = bp[c >> 1];
+        const uint8_t bn = (c & 1) ? static_cast<uint8_t>(bb >> 4)
+                                   : static_cast<uint8_t>(bb & 0xF);
+        const float bv = e2m1_value(bn);
+        if (bv != 0.f) {
+            const uint8_t sb = bs[c >> 4];
+            const uint32_t e4 = (sb >> 3) & 0x0Fu;
+            const float scale =
+                e4 == 0 ? static_cast<float>(sb & 0x7u) * 0.001953125f
+                        : __int_as_float(static_cast<int>(
+                              ((e4 + 120u) << 23) | ((sb & 0x7u) << 20)));
+            acc_b = fmaf(bv * scale * base.global_scale, e, acc_b);
+        }
+        const uint8_t rb = rp[c >> 1];
+        const uint8_t rn = (c & 1) ? static_cast<uint8_t>(rb >> 4)
+                                   : static_cast<uint8_t>(rb & 0xF);
+        const float rv = e2m1_value(rn);
+        if (rv != 0.f) {
+            const uint8_t sb = rs[c >> 4];
+            const uint32_t e4 = (sb >> 3) & 0x0Fu;
+            const float scale =
+                e4 == 0 ? static_cast<float>(sb & 0x7u) * 0.001953125f
+                        : __int_as_float(static_cast<int>(
+                              ((e4 + 120u) << 23) | ((sb & 0x7u) << 20)));
+            acc_r = fmaf(rv * scale * res.global_scale, e, acc_r);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc_b += __shfl_down_sync(0xffffffffu, acc_b, off);
+        acc_r += __shfl_down_sync(0xffffffffu, acc_r, off);
+    }
+    if (lane == 0) out[r] = acc_b + acc_r;
+}
+
+// Same arithmetic as ple_inject_kernel, but the four independent stream
+// reductions run concurrently, and the rolling-window update is fused into
+// the elementwise tail. Bit-exact against the legacy serial order.
+__global__ void ple_inject_fast_kernel(
+    Nvfp4RowView key_proj, Nvfp4RowView value_proj,
+    const uint8_t *__restrict__ d_norm_key,
+    const uint8_t *__restrict__ d_norm_query,
+    const uint8_t *__restrict__ d_norm_conv,
+    const float *__restrict__ d_conv_w,
+    const float *__restrict__ d_emb_row, __half *__restrict__ d_hidden,
+    float *__restrict__ d_window, float *__restrict__ d_scratch,
+    int state_len, int H, int hc, int k_conv, int dilation, float eps)
+{
+    (void)key_proj;
+    (void)value_proj;
+    (void)d_emb_row;
+    const int n = H * hc;
+    float *s_key = d_scratch;
+    float *s_query = s_key + n;
+    float *s_gated = s_query + n;
+    float *s_normed = s_gated + n;
+    float *s_value = s_normed + n;
+    __shared__ float sh_scale[8];
+    __shared__ float sh_sg[8];
+
+    // Group RMS(key) + (1 + norm_key): four independent stream sums.
+    if (threadIdx.x < static_cast<unsigned>(hc)) {
+        const int g = static_cast<int>(threadIdx.x);
+        double acc = 0.0;
+        for (int i = 0; i < H; ++i) {
+            const float v = s_key[g * H + i];
+            acc += v * v;
+        }
+        sh_scale[g] = static_cast<float>(1.0 / sqrt(acc / H + eps));
+    }
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < n; idx += blockDim.x) {
+        const int g = idx / H;
+        s_key[idx] = s_key[idx] * sh_scale[g] *
+                     bf16_one_plus(d_norm_key, idx);
+    }
+    __syncthreads();
+
+    // Group RMS(query) from the current hidden streams.
+    for (int idx = threadIdx.x; idx < n; idx += blockDim.x)
+        s_query[idx] = __half2float(d_hidden[idx]);
+    __syncthreads();
+    if (threadIdx.x < static_cast<unsigned>(hc)) {
+        const int g = static_cast<int>(threadIdx.x);
+        double acc = 0.0;
+        for (int i = 0; i < H; ++i) {
+            const float v = s_query[g * H + i];
+            acc += v * v;
+        }
+        sh_scale[g] = static_cast<float>(1.0 / sqrt(acc / H + eps));
+    }
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < n; idx += blockDim.x) {
+        const int g = idx / H;
+        s_query[idx] = s_query[idx] * sh_scale[g] *
+                       bf16_one_plus(d_norm_query, idx);
+    }
+    __syncthreads();
+
+    // One gate dot per stream, in the same ascending-i order per stream.
+    const double sqrtH = sqrt(static_cast<double>(H));
+    if (threadIdx.x < static_cast<unsigned>(hc)) {
+        const int c = static_cast<int>(threadIdx.x);
+        double acc = 0.0;
+        for (int i = 0; i < H; ++i)
+            acc += static_cast<double>(s_key[c * H + i]) *
+                   s_query[c * H + i];
+        const double s = acc / sqrtH;
+        const double a = fmax(1e-6, fabs(s));
+        const double gate = sqrt(a) * (s < 0 ? -1.0 : 1.0);
+        sh_sg[c] = static_cast<float>(1.0 / (1.0 + exp(-gate)));
+    }
+    __syncthreads();
+
+    for (int idx = threadIdx.x; idx < n; idx += blockDim.x) {
+        const int c = idx / H;
+        s_gated[idx] = sh_sg[c] * s_value[idx - c * H];
+        s_normed[idx] = s_gated[idx];
+    }
+    __syncthreads();
+    if (threadIdx.x < static_cast<unsigned>(hc)) {
+        const int g = static_cast<int>(threadIdx.x);
+        double acc = 0.0;
+        for (int i = 0; i < H; ++i) {
+            const float v = s_normed[g * H + i];
+            acc += v * v;
+        }
+        sh_scale[g] = static_cast<float>(1.0 / sqrt(acc / H + eps));
+    }
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < n; idx += blockDim.x) {
+        const int g = idx / H;
+        s_normed[idx] = s_normed[idx] * sh_scale[g] *
+                        bf16_one_plus(d_norm_conv, idx);
+    }
+    __syncthreads();
+
+    for (int idx = threadIdx.x; idx < n; idx += blockDim.x) {
+        float conv_acc = 0.f;
+        for (int k = 0; k < k_conv; ++k) {
+            const int off = state_len - (k_conv - 1 - k) * dilation;
+            if (off == state_len) {
+                conv_acc = fmaf(d_conv_w[idx * k_conv + k], s_normed[idx],
+                                conv_acc);
+            } else if (off >= 0 && off < state_len) {
+                conv_acc = fmaf(d_conv_w[idx * k_conv + k],
+                                d_window[static_cast<int64_t>(off) * n + idx],
+                                conv_acc);
+            }
+        }
+        const float out_v =
+            s_gated[idx] + conv_acc / (1.0f + expf(-conv_acc));
+        d_hidden[idx] =
+            __float2half(__half2float(d_hidden[idx]) + out_v);
+
+        // Same rolling shift as the legacy loop, but this element's whole
+        // column is owned by this thread, so no barrier is needed between rows.
+        for (int s = 0; s < state_len - 1; ++s)
+            d_window[static_cast<int64_t>(s) * n + idx] =
+                d_window[static_cast<int64_t>(s + 1) * n + idx];
+        d_window[static_cast<int64_t>(state_len - 1) * n + idx] =
+            s_normed[idx];
+    }
+}
+
+// FP32/tolerance twin of ple_inject_fast_kernel. The group reductions use 256
+// threads per group (8 warps) and float accumulators; the exact fast kernel
+// keeps its double-accumulated ascending-i order. All reductions here have a
+// fixed shape and order, so repeated runs are bit-identical.
+__device__ __forceinline__ float ple_warp_sum(float v)
+{
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    return v;
+}
+
+__global__ void ple_inject_f32_kernel(
+    const uint8_t *__restrict__ d_norm_key,
+    const uint8_t *__restrict__ d_norm_query,
+    const uint8_t *__restrict__ d_norm_conv,
+    const float *__restrict__ d_conv_w,
+    const float *__restrict__ d_emb_row, __half *__restrict__ d_hidden,
+    float *__restrict__ d_window, float *__restrict__ d_scratch,
+    int state_len, int H, int hc, int k_conv, int dilation, float eps)
+{
+    (void)d_emb_row;
+    const int n = H * hc;
+    float *s_key = d_scratch;
+    float *s_query = s_key + n;
+    float *s_gated = s_query + n;
+    float *s_normed = s_gated + n;
+    float *s_value = s_normed + n;
+    const int tid = threadIdx.x;
+    const int g = tid >> 8;             // 4 groups, 256 threads each
+    const int tig = tid & 255;          // thread within its group
+    const int wig = (tid >> 5) & 7;     // warp within its group
+    const int lane = tid & 31;
+    __shared__ float sh_part[4][8];
+    __shared__ float sh_scale[4];
+    __shared__ float sh_sg[4];
+
+    // Group RMS(key) + (1 + norm_key).
+    float v = 0.f;
+    for (int i = tig; i < H; i += 256) {
+        const float x = s_key[g * H + i];
+        v = fmaf(x, x, v);
+    }
+    v = ple_warp_sum(v);
+    if (lane == 0) sh_part[g][wig] = v;
+    __syncthreads();
+    if (tid < hc) {
+        float sum = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += sh_part[tid][w];
+        sh_scale[tid] = rsqrtf(sum / H + eps);
+    }
+    __syncthreads();
+    for (int idx = tid; idx < n; idx += blockDim.x) {
+        const int c = idx / H;
+        s_key[idx] = s_key[idx] * sh_scale[c] *
+                     bf16_one_plus(d_norm_key, idx);
+    }
+    __syncthreads();
+
+    // Group RMS(query) from the current hidden streams.
+    for (int idx = tid; idx < n; idx += blockDim.x)
+        s_query[idx] = __half2float(d_hidden[idx]);
+    __syncthreads();
+    v = 0.f;
+    for (int i = tig; i < H; i += 256) {
+        const float x = s_query[g * H + i];
+        v = fmaf(x, x, v);
+    }
+    v = ple_warp_sum(v);
+    if (lane == 0) sh_part[g][wig] = v;
+    __syncthreads();
+    if (tid < hc) {
+        float sum = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += sh_part[tid][w];
+        sh_scale[tid] = rsqrtf(sum / H + eps);
+    }
+    __syncthreads();
+    for (int idx = tid; idx < n; idx += blockDim.x) {
+        const int c = idx / H;
+        s_query[idx] = s_query[idx] * sh_scale[c] *
+                       bf16_one_plus(d_norm_query, idx);
+    }
+    __syncthreads();
+
+    // Gate dot per stream.
+    v = 0.f;
+    for (int i = tig; i < H; i += 256)
+        v = fmaf(s_key[g * H + i], s_query[g * H + i], v);
+    v = ple_warp_sum(v);
+    if (lane == 0) sh_part[g][wig] = v;
+    __syncthreads();
+    if (tid < hc) {
+        float sum = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += sh_part[tid][w];
+        const float s = sum * rsqrtf(static_cast<float>(H));
+        const float a = fmaxf(1e-6f, fabsf(s));
+        const float gate = sqrtf(a) * (s < 0.f ? -1.f : 1.f);
+        sh_sg[tid] = 1.f / (1.f + expf(-gate));
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < n; idx += blockDim.x) {
+        const int c = idx / H;
+        const float gated = sh_sg[c] * s_value[idx - c * H];
+        s_gated[idx] = gated;
+        s_normed[idx] = gated;
+    }
+    __syncthreads();
+
+    // Group RMS(gated) + (1 + norm_conv).
+    v = 0.f;
+    for (int i = tig; i < H; i += 256) {
+        const float x = s_normed[g * H + i];
+        v = fmaf(x, x, v);
+    }
+    v = ple_warp_sum(v);
+    if (lane == 0) sh_part[g][wig] = v;
+    __syncthreads();
+    if (tid < hc) {
+        float sum = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += sh_part[tid][w];
+        sh_scale[tid] = rsqrtf(sum / H + eps);
+    }
+    __syncthreads();
+    for (int idx = tid; idx < n; idx += blockDim.x) {
+        const int c = idx / H;
+        s_normed[idx] = s_normed[idx] * sh_scale[c] *
+                        bf16_one_plus(d_norm_conv, idx);
+    }
+    __syncthreads();
+
+    // Causal conv, SiLU gate, residual add and rolling-window update.
+    for (int idx = tid; idx < n; idx += blockDim.x) {
+        float conv_acc = 0.f;
+        for (int k = 0; k < k_conv; ++k) {
+            const int off = state_len - (k_conv - 1 - k) * dilation;
+            if (off == state_len) {
+                conv_acc = fmaf(d_conv_w[idx * k_conv + k], s_normed[idx],
+                                conv_acc);
+            } else if (off >= 0 && off < state_len) {
+                conv_acc = fmaf(d_conv_w[idx * k_conv + k],
+                                d_window[static_cast<int64_t>(off) * n + idx],
+                                conv_acc);
+            }
+        }
+        const float out_v =
+            s_gated[idx] + conv_acc / (1.0f + expf(-conv_acc));
+        d_hidden[idx] =
+            __float2half(__half2float(d_hidden[idx]) + out_v);
+        for (int s = 0; s < state_len - 1; ++s)
+            d_window[static_cast<int64_t>(s) * n + idx] =
+                d_window[static_cast<int64_t>(s + 1) * n + idx];
+        d_window[static_cast<int64_t>(state_len - 1) * n + idx] =
+            s_normed[idx];
+    }
+}
+
+void LaunchPleInjectKernelF32(const Nvfp4RowView &kv,
+                              const Nvfp4RowView &vv,
+                              const Nvfp4RowView &kv_res,
+                              const Nvfp4RowView &vv_res,
+                              const uint8_t *nk, const uint8_t *nq,
+                              const uint8_t *nc, const float *cw,
+                              const float *emb, __half *hid, float *win,
+                              float *scratch, int state_len, int H, int hc,
+                              int k_conv, int dilation, float eps,
+                              cudaStream_t stream)
+{
+    const int n = H * hc;
+    constexpr int proj_block = 256;  // 8 warps -> 8 rows per block
+    const int key_blocks = (n + (proj_block / 32) - 1) / (proj_block / 32);
+    const int val_blocks = (H + (proj_block / 32) - 1) / (proj_block / 32);
+    if (kv_res.d_packed) {
+        ple_row_proj_dual_f32_warp_kernel<<<key_blocks, proj_block, 0,
+                                           stream>>>(kv, kv_res, emb, n,
+                                                     scratch);
+    } else {
+        ple_row_proj_f32_warp_kernel<<<key_blocks, proj_block, 0, stream>>>(
+            kv, emb, n, scratch, false);
+    }
+    if (vv_res.d_packed) {
+        ple_row_proj_dual_f32_warp_kernel<<<val_blocks, proj_block, 0,
+                                           stream>>>(vv, vv_res, emb, H,
+                                                     scratch + 4 * n);
+    } else {
+        ple_row_proj_f32_warp_kernel<<<val_blocks, proj_block, 0, stream>>>(
+            vv, emb, H, scratch + 4 * n, false);
+    }
+    if (hc == 4 && (H & 255) == 0) {
+        ple_inject_f32_kernel<<<1, 1024, 0, stream>>>(
+            nk, nq, nc, cw, emb, hid, win, scratch, state_len, H, hc,
+            k_conv, dilation, eps);
+    } else {
+        // The parallel f32 reducer is specialized for four 256-lane groups;
+        // any other geometry keeps the generic exact elementwise path.
+        ple_inject_fast_kernel<<<1, 1024, 0, stream>>>(
+            kv, vv, nk, nq, nc, cw, emb, hid, win, scratch, state_len, H,
+            hc, k_conv, dilation, eps);
+    }
+}
+
+void LaunchPleInjectKernelFast(const Nvfp4RowView &kv,
+                               const Nvfp4RowView &vv,
+                               const Nvfp4RowView &kv_res,
+                               const Nvfp4RowView &vv_res,
+                               const uint8_t *nk, const uint8_t *nq,
+                               const uint8_t *nc, const float *cw,
+                               const float *emb, __half *hid, float *win,
+                               float *scratch, int state_len, int H, int hc,
+                               int k_conv, int dilation, float eps,
+                               cudaStream_t stream)
+{
+    const int n = H * hc;
+    constexpr int proj_block = 64;
+    if (kv_res.d_packed) {
+        ple_row_proj_dual_fast_kernel<2>
+            <<<(n + proj_block - 1) / proj_block, proj_block, 0, stream>>>(
+                kv, kv_res, emb, n, scratch);
+    } else {
+        ple_row_proj_fast_kernel<2><<<(n + proj_block - 1) / proj_block,
+                                      proj_block, 0, stream>>>(kv, emb, n,
+                                                               scratch, false);
+    }
+    if (vv_res.d_packed) {
+        ple_row_proj_dual_fast_kernel<2>
+            <<<(H + proj_block - 1) / proj_block, proj_block, 0, stream>>>(
+                vv, vv_res, emb, H, scratch + 4 * n);
+    } else {
+        ple_row_proj_fast_kernel<2><<<(H + proj_block - 1) / proj_block,
+                                      proj_block, 0, stream>>>(vv, emb, H,
+                                                               scratch + 4 * n,
+                                                               false);
+    }
+    ple_inject_fast_kernel<<<1, 1024, 0, stream>>>(
+        kv, vv, nk, nq, nc, cw, emb, hid, win, scratch, state_len, H, hc,
+        k_conv, dilation, eps);
+}
+
+} // namespace
+
+cudaError_t RunExpPleInjectFast(
+    cudaStream_t stream, ExpPleState &st,
+    const lsx_nvfp4::LsxNvfp4Weight &key_proj,
+    const lsx_nvfp4::LsxNvfp4Weight &value_proj,
+    const uint8_t *d_norm_key, const uint8_t *d_norm_query,
+    const uint8_t *d_norm_conv, const uint8_t *d_ple_conv_bf16,
+    const int32_t *d_token, const float *d_emb_row, int heads, int head_dim,
+    float eps, __half *d_hidden,
+    const lsx_nvfp4::LsxNvfp4Weight *key_proj_res,
+    const lsx_nvfp4::LsxNvfp4Weight *value_proj_res)
+{
+    (void)heads;
+    (void)head_dim;
+    (void)d_token;
+    const int H = st.H;
+    const int hc = st.hc;
+    const int n = H * hc;
+    float *d_conv_w = nullptr;
+    {
+        PLEConvScratch &cs = PLEConvScratchInstance();
+        const size_t need = static_cast<size_t>(n) * 4 * sizeof(float);
+        if (cs.bytes < need) {
+            if (cs.d_w) cudaFree(cs.d_w);
+            if (cudaMalloc(reinterpret_cast<void **>(&cs.d_w), need) !=
+                cudaSuccess) {
+                cs.d_w = nullptr;
+                cs.bytes = 0;
+                return cudaGetLastError();
+            }
+            cs.bytes = need;
+        }
+        d_conv_w = cs.d_w;
+        const int total = n * 4;
+        const int block = 256;
+        const int grid = (total + block - 1) / block;
+        bf16_bits_to_float_kernel<<<grid, block, 0, stream>>>(
+            d_ple_conv_bf16, d_conv_w, total);
+        cudaError_t ce = cudaGetLastError();
+        if (ce != cudaSuccess) return ce;
+    }
+    const Nvfp4RowView kv_res =
+        key_proj_res && key_proj_res->d_packed
+            ? Nvfp4RowView{key_proj_res->d_packed, key_proj_res->d_scales,
+                           key_proj_res->global_scale, key_proj_res->cols}
+            : Nvfp4RowView{nullptr, nullptr, 0.f, 0};
+    const Nvfp4RowView vv_res =
+        value_proj_res && value_proj_res->d_packed
+            ? Nvfp4RowView{value_proj_res->d_packed,
+                           value_proj_res->d_scales,
+                           value_proj_res->global_scale, value_proj_res->cols}
+            : Nvfp4RowView{nullptr, nullptr, 0.f, 0};
+    LaunchPleInjectKernelFast(
+        Nvfp4RowView{key_proj.d_packed, key_proj.d_scales,
+                     key_proj.global_scale, key_proj.cols},
+        Nvfp4RowView{value_proj.d_packed, value_proj.d_scales,
+                     value_proj.global_scale, value_proj.cols},
+        kv_res, vv_res, d_norm_key, d_norm_query, d_norm_conv, d_conv_w,
+        d_emb_row, d_hidden, st.d_window, st.d_scratch, st.state_len, H, hc,
+        4, 3, eps, stream);
+    return cudaGetLastError();
+}
+
+cudaError_t RunExpPleInjectF32(
+    cudaStream_t stream, ExpPleState &st,
+    const lsx_nvfp4::LsxNvfp4Weight &key_proj,
+    const lsx_nvfp4::LsxNvfp4Weight &value_proj,
+    const uint8_t *d_norm_key, const uint8_t *d_norm_query,
+    const uint8_t *d_norm_conv, const uint8_t *d_ple_conv_bf16,
+    const int32_t *d_token, const float *d_emb_row, int heads, int head_dim,
+    float eps, __half *d_hidden,
+    const lsx_nvfp4::LsxNvfp4Weight *key_proj_res,
+    const lsx_nvfp4::LsxNvfp4Weight *value_proj_res)
+{
+    (void)heads;
+    (void)head_dim;
+    (void)d_token;
+    const int H = st.H;
+    const int hc = st.hc;
+    const int n = H * hc;
+    float *d_conv_w = nullptr;
+    {
+        PLEConvScratch &cs = PLEConvScratchInstance();
+        const size_t need = static_cast<size_t>(n) * 4 * sizeof(float);
+        if (cs.bytes < need) {
+            if (cs.d_w) cudaFree(cs.d_w);
+            if (cudaMalloc(reinterpret_cast<void **>(&cs.d_w), need) !=
+                cudaSuccess) {
+                cs.d_w = nullptr;
+                cs.bytes = 0;
+                return cudaGetLastError();
+            }
+            cs.bytes = need;
+        }
+        d_conv_w = cs.d_w;
+        const int total = n * 4;
+        const int block = 256;
+        const int grid = (total + block - 1) / block;
+        bf16_bits_to_float_kernel<<<grid, block, 0, stream>>>(
+            d_ple_conv_bf16, d_conv_w, total);
+        cudaError_t ce = cudaGetLastError();
+        if (ce != cudaSuccess) return ce;
+    }
+    const Nvfp4RowView kv_res =
+        key_proj_res && key_proj_res->d_packed
+            ? Nvfp4RowView{key_proj_res->d_packed, key_proj_res->d_scales,
+                           key_proj_res->global_scale, key_proj_res->cols}
+            : Nvfp4RowView{nullptr, nullptr, 0.f, 0};
+    const Nvfp4RowView vv_res =
+        value_proj_res && value_proj_res->d_packed
+            ? Nvfp4RowView{value_proj_res->d_packed,
+                           value_proj_res->d_scales,
+                           value_proj_res->global_scale, value_proj_res->cols}
+            : Nvfp4RowView{nullptr, nullptr, 0.f, 0};
+    LaunchPleInjectKernelF32(
+        Nvfp4RowView{key_proj.d_packed, key_proj.d_scales,
+                     key_proj.global_scale, key_proj.cols},
+        Nvfp4RowView{value_proj.d_packed, value_proj.d_scales,
+                     value_proj.global_scale, value_proj.cols},
+        kv_res, vv_res, d_norm_key, d_norm_query, d_norm_conv, d_conv_w,
+        d_emb_row, d_hidden, st.d_window, st.d_scratch, st.state_len, H, hc,
+        4, 3, eps, stream);
+    return cudaGetLastError();
+}
+
 // int8-w8a16 twin of RunExpPleInject. The inject kernel itself is UNCHANGED
 // (it consumes the projection scratch, not the weights), so the only difference
 // is which projection kernel fills that scratch: the int8 rows are accumulated
@@ -1230,7 +1978,8 @@ struct HcScratch {
     float *d_mixer_mixed = nullptr; // mixer epilogue scratch [H]
     float *d_mixer_inj = nullptr;   // mixer inject scratch [hc] (unused out)
     size_t down_bytes = 0, up_bytes = 0, x_bytes = 0, upout_bytes = 0,
-           inject_bytes = 0, normed_bytes = 0, dn_bytes = 0, mixer_bytes = 0;
+           inject_bytes = 0, normed_bytes = 0, dn_bytes = 0,
+           mixer_bytes = 0;
     ~HcScratch()
     {
         // Tolerates cudaErrorCudartUnloading at process exit (see
@@ -1657,6 +2406,372 @@ cudaError_t RunExpHcGatedResidualCached(
     return cudaGetLastError();
 }
 
+namespace {
+
+// Fast, bit-exact HC phase kernels. The arithmetic order inside every
+// reduction is unchanged; only the issue width and the launch geometry move.
+// Each thread/lane sees the same ascending element sequence as the legacy
+// kernel, so the outputs are bit-identical (pinned by
+// test_qwen_moe_v4_kernels' fast-vs-legacy memcmp).
+template <int U>
+__global__ void hc_down_unroll_kernel(const __half *__restrict__ down,
+                                      const float *__restrict__ x, int n,
+                                      int lowrank, int hc, float *dn)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int warps = blockDim.x >> 5;
+    for (int r = blockIdx.x * warps + warp; r < lowrank;
+         r += gridDim.x * warps) {
+        float part = 0.f;
+        int i = lane;
+        for (; i + U * 32 <= n; i += U * 32) {
+            float v[U];
+#pragma unroll
+            for (int j = 0; j < U; ++j)
+                v[j] = __half2float(down[static_cast<int64_t>(r) * n + i +
+                                          j * 32]);
+#pragma unroll
+            for (int j = 0; j < U; ++j)
+                part = fmaf(v[j], x[i + j * 32], part);
+        }
+        for (; i < n; i += 32)
+            part = fmaf(__half2float(down[static_cast<int64_t>(r) * n + i]),
+                        x[i], part);
+        for (int off = 16; off > 0; off >>= 1)
+            part += __shfl_down_sync(0xffffffffu, part, off);
+        if (lane == 0) {
+            const float v = part / hc;
+            dn[r] = v / (1.f + expf(-v));
+        }
+    }
+}
+
+__global__ void hc_norm_from_half_unroll_kernel(
+    const __half *__restrict__ x, int H, int hc, float eps,
+    const uint8_t *__restrict__ norm_w, float *__restrict__ out)
+{
+    extern __shared__ float sh_x[];
+    __shared__ float sh_scale;
+    for (int g = blockIdx.x; g < hc; g += gridDim.x) {
+        const __half *xg = x + static_cast<int64_t>(g) * H;
+        for (int i = threadIdx.x; i < H; i += blockDim.x)
+            sh_x[i] = __half2float(xg[i]);
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float acc = 0.f;
+            int i = 0;
+            for (; i + 7 < H; i += 8) {
+                const float v0 = sh_x[i], v1 = sh_x[i + 1];
+                const float v2 = sh_x[i + 2], v3 = sh_x[i + 3];
+                const float v4 = sh_x[i + 4], v5 = sh_x[i + 5];
+                const float v6 = sh_x[i + 6], v7 = sh_x[i + 7];
+                acc = fmaf(v0, v0, acc);
+                acc = fmaf(v1, v1, acc);
+                acc = fmaf(v2, v2, acc);
+                acc = fmaf(v3, v3, acc);
+                acc = fmaf(v4, v4, acc);
+                acc = fmaf(v5, v5, acc);
+                acc = fmaf(v6, v6, acc);
+                acc = fmaf(v7, v7, acc);
+            }
+            for (; i < H; ++i) {
+                const float v = sh_x[i];
+                acc = fmaf(v, v, acc);
+            }
+            sh_scale = rsqrtf(acc / H + eps);
+        }
+        __syncthreads();
+        const float scale = sh_scale;
+        for (int i = threadIdx.x; i < H; i += blockDim.x) {
+            float v = sh_x[i] * scale;
+            if (norm_w) {
+                const int idx = g * H + i;
+                const uint16_t b16 =
+                    static_cast<uint16_t>(norm_w[idx * 2]) |
+                    (static_cast<uint16_t>(norm_w[idx * 2 + 1]) << 8);
+                if (b16) {
+                    const uint32_t u = static_cast<uint32_t>(b16) << 16;
+                    v *= 1.f + __uint_as_float(u);
+                }
+            }
+            out[g * H + i] = v;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void hc_epilogue_mixed_kernel(const float *__restrict__ upout,
+                                         const float *__restrict__ normed,
+                                         int H, int hc, float *mixed_out,
+                                         __half *mixed_h)
+{
+    for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < H;
+         h += gridDim.x * blockDim.x) {
+        float acc = 0.f;
+        for (int c = 0; c < hc; ++c)
+            acc = fmaf(upout[c * H + h], normed[c * H + h], acc);
+        mixed_out[h] = acc / hc;
+        if (mixed_h) mixed_h[h] = __float2half(mixed_out[h]);
+    }
+}
+
+template <int U>
+__global__ void hc_injection_unroll_kernel(
+    const float *__restrict__ normed, const __half *__restrict__ inject,
+    int hc, int n, float *inj_out)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int warps = blockDim.x >> 5;
+    for (int c = warp; c < hc; c += warps) {
+        float part = 0.f;
+        int i = lane;
+        for (; i + U * 32 <= n; i += U * 32) {
+            float v[U];
+#pragma unroll
+            for (int j = 0; j < U; ++j)
+                v[j] = __half2float(
+                    inject[static_cast<int64_t>(c) * n + i + j * 32]);
+#pragma unroll
+            for (int j = 0; j < U; ++j)
+                part = fmaf(v[j], normed[i + j * 32], part);
+        }
+        for (; i < n; i += 32)
+            part = fmaf(
+                __half2float(inject[static_cast<int64_t>(c) * n + i]),
+                normed[i], part);
+        for (int off = 16; off > 0; off >>= 1)
+            part += __shfl_down_sync(0xffffffffu, part, off);
+        if (lane == 0) inj_out[c] = 2.0f / (1.0f + expf(-part / hc));
+    }
+}
+
+} // namespace
+
+cudaError_t RunExpHcGatedResidualCachedFast(
+    cudaStream_t stream, const __half *d_hyper_input,
+    const ExpHcDequantCache &w, const uint8_t *d_hc_norm, int seq, int H,
+    int hc, int lowrank, float *d_mixed, float *d_inject_out,
+    __half *d_mixed_h)
+{
+    if (seq != 1) return cudaErrorInvalidValue;
+    const int n = H * hc;
+    if (!w.down || !w.up || w.down_elems < static_cast<int64_t>(lowrank) * n ||
+        w.up_elems < static_cast<int64_t>(n) * lowrank)
+        return cudaErrorInvalidValue;
+    HcScratch &s = HcScratchInstance();
+    cudaError_t e = EnsureScratchScratchOnly(n, lowrank, hc, stream);
+    if (e != cudaSuccess) return e;
+    hc_norm_from_half_unroll_kernel<<<hc, 256, static_cast<size_t>(H) *
+                                                   sizeof(float),
+                                      stream>>>(d_hyper_input, H, hc, 1e-6f,
+                                                d_hc_norm, s.d_normed);
+    hc_down_unroll_kernel<48><<<(lowrank + 7) / 8, 256, 0, stream>>>(
+        w.down, s.d_normed, n, lowrank, hc, s.d_dn);
+    hc_up_gemv_kernel<<<(n + 7) / 8, 256, 0, stream>>>(w.up, s.d_dn, n,
+                                                       lowrank, s.d_upout);
+    hc_epilogue_mixed_kernel<<<(H + 255) / 256, 256, 0, stream>>>(
+        s.d_upout, s.d_normed, H, hc, d_mixed, d_mixed_h);
+    if (w.inject && d_inject_out) {
+        hc_injection_unroll_kernel<48><<<1, 256, 0, stream>>>(
+            s.d_normed, w.inject, hc, n, d_inject_out);
+    }
+    return cudaGetLastError();
+}
+
+namespace {
+
+// Vectorized twins for the tolerance-class split path. Exact fast path keeps
+// the scalar kernels above; these trade a different (still fixed) accumulation
+// order for half the loop iterations and wider memory transactions.
+__global__ void hc_up_split_gemv_kernel(const __half *__restrict__ up,
+                                        const float *__restrict__ dn, int n,
+                                        int lowrank, float *upout)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int warps = blockDim.x >> 5;
+    const int pairs = lowrank >> 1;
+    for (int i = blockIdx.x * warps + warp; i < n;
+         i += gridDim.x * warps) {
+        float acc = 0.f;
+        for (int r = lane; r < pairs; r += 32) {
+            const __half2 w = *reinterpret_cast<const __half2 *>(
+                up + static_cast<int64_t>(i) * lowrank + 2 * r);
+            const float2 d = *reinterpret_cast<const float2 *>(dn + 2 * r);
+            const float2 wf = __half22float2(w);
+            acc = fmaf(wf.x, d.x, acc);
+            acc = fmaf(wf.y, d.y, acc);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) upout[i] = 1.0f / (1.0f + expf(-acc));
+    }
+}
+
+// Parallel group-RMSNorm for the split (tolerance-class) HC path. The
+// reduction tree is fixed and barrier-ordered, so it is deterministic; it is
+// not bit-identical to the serial thread-0 sum used by the bit-exact path.
+__global__ void hc_norm_parallel_kernel(const __half *__restrict__ x, int H,
+                                        int hc, float eps,
+                                        const uint8_t *__restrict__ norm_w,
+                                        float *__restrict__ out)
+{
+    extern __shared__ float sh_x[];
+    __shared__ float sh_part[1024];
+    __shared__ float sh_scale;
+    const int g = blockIdx.x;
+    if (g >= hc) return;
+    const __half *xg = x + static_cast<int64_t>(g) * H;
+    for (int i = threadIdx.x; i < H; i += blockDim.x)
+        sh_x[i] = __half2float(xg[i]);
+    __syncthreads();
+    float acc = 0.f;
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+        const float v = sh_x[i];
+        acc = fmaf(v, v, acc);
+    }
+    sh_part[threadIdx.x] = acc;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride)
+            sh_part[threadIdx.x] += sh_part[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) sh_scale = rsqrtf(sh_part[0] / H + eps);
+    __syncthreads();
+    const float scale = sh_scale;
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+        float v = sh_x[i] * scale;
+        if (norm_w) {
+            const int idx = g * H + i;
+            const uint16_t b16 =
+                static_cast<uint16_t>(norm_w[idx * 2]) |
+                (static_cast<uint16_t>(norm_w[idx * 2 + 1]) << 8);
+            if (b16) {
+                const uint32_t u = static_cast<uint32_t>(b16) << 16;
+                v *= 1.f + __uint_as_float(u);
+            }
+        }
+        out[g * H + i] = v;
+    }
+}
+
+// Fused split + reduction: one block owns a whole output row, one warp per
+// split segment. The partials stay in shared memory, so the separate reduce
+// launch and the global parts round-trip disappear.
+template <int SPLIT>
+__global__ void hc_down_split_fused_kernel(const __half *__restrict__ down,
+                                           const float *__restrict__ x, int n,
+                                           int hc, float *dn)
+{
+    const int lane = threadIdx.x & 31;
+    const int sp = threadIdx.x >> 5;
+    const int r = blockIdx.x;
+    const int len = n / SPLIT;
+    const int begin = sp * len;
+    float part = 0.f;
+    for (int i = lane * 2; i + 1 < len; i += 64) {
+        const __half2 w = *reinterpret_cast<const __half2 *>(
+            down + static_cast<int64_t>(r) * n + begin + i);
+        const float2 xv = *reinterpret_cast<const float2 *>(x + begin + i);
+        const float2 wf = __half22float2(w);
+        part = fmaf(wf.x, xv.x, part);
+        part = fmaf(wf.y, xv.y, part);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        part += __shfl_down_sync(0xffffffffu, part, off);
+    __shared__ float sh_part[SPLIT];
+    if (lane == 0) sh_part[sp] = part;
+    __syncthreads();
+    if (sp == 0) {
+        float sum = (lane < SPLIT) ? sh_part[lane] : 0.f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) {
+            const float v = sum / hc;
+            dn[r] = v / (1.f + expf(-v));
+        }
+    }
+}
+
+template <int SPLIT>
+__global__ void hc_injection_split_fused_kernel(
+    const float *__restrict__ normed, const __half *__restrict__ inject,
+    int hc, int n, float *inj_out)
+{
+    const int lane = threadIdx.x & 31;
+    const int sp = threadIdx.x >> 5;
+    const int c = blockIdx.x;
+    const int len = n / SPLIT;
+    const int begin = sp * len;
+    float part = 0.f;
+    for (int i = lane * 2; i + 1 < len; i += 64) {
+        const __half2 w = *reinterpret_cast<const __half2 *>(
+            inject + static_cast<int64_t>(c) * n + begin + i);
+        const float2 xv =
+            *reinterpret_cast<const float2 *>(normed + begin + i);
+        const float2 wf = __half22float2(w);
+        part = fmaf(wf.x, xv.x, part);
+        part = fmaf(wf.y, xv.y, part);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        part += __shfl_down_sync(0xffffffffu, part, off);
+    __shared__ float sh_part[SPLIT];
+    if (lane == 0) sh_part[sp] = part;
+    __syncthreads();
+    if (sp == 0) {
+        float sum = (lane < SPLIT) ? sh_part[lane] : 0.f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) inj_out[c] = 2.f / (1.f + expf(-sum / hc));
+    }
+}
+
+} // namespace
+
+cudaError_t RunExpHcGatedResidualCachedSplit(
+    cudaStream_t stream, const __half *d_hyper_input,
+    const ExpHcDequantCache &w, const uint8_t *d_hc_norm, int seq, int H,
+    int hc, int lowrank, float *d_mixed, float *d_inject_out,
+    __half *d_mixed_h)
+{
+    if (seq != 1) return cudaErrorInvalidValue;
+    const int n = H * hc;
+    if (!w.down || !w.up || w.down_elems < static_cast<int64_t>(lowrank) * n ||
+        w.up_elems < static_cast<int64_t>(n) * lowrank)
+        return cudaErrorInvalidValue;
+    constexpr int kDownSplit = 16;
+    constexpr int kInjSplit = 32;
+    if (n % kDownSplit != 0 || n % kInjSplit != 0)
+        return cudaErrorInvalidValue;
+    HcScratch &s = HcScratchInstance();
+    cudaError_t e = EnsureScratchScratchOnly(n, lowrank, hc, stream);
+    if (e != cudaSuccess) return e;
+    hc_norm_parallel_kernel<<<hc, 1024, static_cast<size_t>(H) * sizeof(float),
+                              stream>>>(d_hyper_input, H, hc, 1e-6f,
+                                        d_hc_norm, s.d_normed);
+    hc_down_split_fused_kernel<kDownSplit><<<lowrank, kDownSplit * 32, 0,
+                                             stream>>>(
+        w.down, s.d_normed, n, hc, s.d_dn);
+    hc_up_split_gemv_kernel<<<(n + 7) / 8, 256, 0, stream>>>(
+        w.up, s.d_dn, n, lowrank, s.d_upout);
+    hc_epilogue_mixed_kernel<<<(H + 255) / 256, 256, 0, stream>>>(
+        s.d_upout, s.d_normed, H, hc, d_mixed, d_mixed_h);
+    if (w.inject && d_inject_out) {
+        hc_injection_split_fused_kernel<kInjSplit>
+            <<<hc, kInjSplit * 32, 0, stream>>>(s.d_normed, w.inject, hc, n,
+                                                d_inject_out);
+    }
+    return cudaGetLastError();
+}
+
 cudaError_t RunExpHcMixer(cudaStream_t stream, const __half *d_hidden,
                           const lsx_nvfp4::LsxNvfp4Weight &down,
                           const lsx_nvfp4::LsxNvfp4Weight &up,
@@ -1690,7 +2805,8 @@ cudaError_t RunExpHcMixer(cudaStream_t stream, const __half *d_hidden,
 cudaError_t RunExpHcMixerCached(cudaStream_t stream, const __half *d_hidden,
                                 const ExpHcDequantCache &w,
                                 const uint8_t *d_mixer_norm, int seq, int H,
-                                int hc, int lowrank, __half *d_out)
+                                int hc, int lowrank, __half *d_out,
+                                bool split_hc)
 {
     if (seq != 1) return cudaErrorInvalidValue;
     // The mixer's inject tail is sized from this call's `hc`, so any hc_count
@@ -1704,8 +2820,15 @@ cudaError_t RunExpHcMixerCached(cudaStream_t stream, const __half *d_hidden,
     if (e != cudaSuccess) return e;
     float *d_mixed = s.d_mixer_mixed, *d_inj = s.d_mixer_inj;
     if (!d_mixed || !d_inj) return cudaErrorInvalidValue;
-    e = RunExpHcGatedResidualCached(stream, d_hidden, w, d_mixer_norm, seq, H,
-                                    hc, lowrank, d_mixed, d_inj, nullptr);
+    e = split_hc
+            ? RunExpHcGatedResidualCachedSplit(stream, d_hidden, w,
+                                               d_mixer_norm, seq, H, hc,
+                                               lowrank, d_mixed, d_inj,
+                                               nullptr)
+            : RunExpHcGatedResidualCachedFast(stream, d_hidden, w,
+                                              d_mixer_norm, seq, H, hc,
+                                              lowrank, d_mixed, d_inj,
+                                              nullptr);
     if (e == cudaSuccess) {
         lsxcommon::kernels::F32ToF16Kernel<<<(H + 255) / 256, 256, 0, stream>>>(d_mixed,
                                                                   d_out, H);
@@ -1869,9 +2992,17 @@ cudaError_t RunExpGeneration(
     const std::vector<int32_t> &prompt, int max_new, int eos_id,
     qwen::GenerationResult &result, lsxcommon::sample::ISampler &sampler,
     qwen::KvCache *kv,
-    const lsxcommon::GenerationStream *gs)
+    const lsxcommon::GenerationStream *gs,
+    bool split_hc)
 {
     using namespace lsxcommon::qwen_moe_exp;
+    const char *split_env = std::getenv("LSX_QWEN4_HC_SPLIT");
+    // The split reduction is a tolerance-class path. kOff/r3 keeps the
+    // bit-exact fast path unless the operator explicitly forces the split
+    // through the env A/B switch.
+    const bool hc_split =
+        (split_env ? (split_env[0] != '0') : split_hc) &&
+        (split_env != nullptr || !lsx_nvfp4::LsxBitExactMode());
     if (!kv) return cudaErrorInvalidValue;
     const qwen::QwenTopology &top = pw.top;
     const int H = top.hidden_size;
@@ -2218,6 +3349,20 @@ cudaError_t RunExpGeneration(
 
     const int total_steps = prompt_steps + max_new - 1;
 
+    // Full residency + a complete device meta mirror turns the routed FFN
+    // into a device-only operation: the router writes d_slots, the gather
+    // kernel composes the expert table, and no D2H handshake is needed. Keep
+    // the streaming fallback for capacity-limited members.
+    static const bool no_ffn_sbatch =
+        std::getenv("LSX_EXP_FFN_NOSBATCH") != nullptr;
+    const bool tc_batch_ok =
+        !pw.is_int8 && qwen::QwenTcFastMath() && (I % 16) == 0 &&
+        !no_ffn_sbatch;
+    const bool full_residency =
+        !pw.is_int8 && cache.total_experts > 0 &&
+        cache.slots >= cache.total_experts;
+    const bool routes_on_device =
+        tc_batch_ok && full_residency && moe::MoEGemvNohandshake(store);
     int32_t cur = prompt[0];
     int generated = 0;
     const int threads = 256;
@@ -2392,17 +3537,27 @@ cudaError_t RunExpGeneration(
                         trace.Record(stream, "after_ple", l, d_hyper,
                                      static_cast<int64_t>(HCH), /*fp16=*/true);
                 } else {
-                e = RunExpPleInject(stream, ple, lw.ple_key, lw.ple_value,
-                                    lw.d_ple_norm_key, lw.d_ple_norm_query,
-                                    lw.d_ple_norm_conv, lw.d_ple_conv_bf16,
-                                    d_ids, d_emb_rows, pw.ple_meta.num_heads,
-                                    pw.ple_meta.head_dim, (float)eps,
-                                    d_hyper,
-                                    lw.ple_key_res.d_packed ? &lw.ple_key_res
-                                                            : nullptr,
-                                    lw.ple_value_res.d_packed
-                                        ? &lw.ple_value_res
-                                        : nullptr);
+                e = hc_split
+                        ? RunExpPleInjectF32(
+                              stream, ple, lw.ple_key, lw.ple_value,
+                              lw.d_ple_norm_key, lw.d_ple_norm_query,
+                              lw.d_ple_norm_conv, lw.d_ple_conv_bf16,
+                              d_ids, d_emb_rows, pw.ple_meta.num_heads,
+                              pw.ple_meta.head_dim, (float)eps, d_hyper,
+                              lw.ple_key_res.d_packed ? &lw.ple_key_res
+                                                      : nullptr,
+                              lw.ple_value_res.d_packed ? &lw.ple_value_res
+                                                        : nullptr)
+                        : RunExpPleInjectFast(
+                              stream, ple, lw.ple_key, lw.ple_value,
+                              lw.d_ple_norm_key, lw.d_ple_norm_query,
+                              lw.d_ple_norm_conv, lw.d_ple_conv_bf16,
+                              d_ids, d_emb_rows, pw.ple_meta.num_heads,
+                              pw.ple_meta.head_dim, (float)eps, d_hyper,
+                              lw.ple_key_res.d_packed ? &lw.ple_key_res
+                                                      : nullptr,
+                              lw.ple_value_res.d_packed ? &lw.ple_value_res
+                                                        : nullptr);
                 if (e != cudaSuccess) { result.error_msg = "ple"; break; }
                 if (tracing)
                     trace.Record(stream, "after_ple", l, d_hyper,
@@ -2411,10 +3566,17 @@ cudaError_t RunExpGeneration(
             }
             // ── attn hyper-connection: mixed + inject weights ──
             if (lw.attn_hc_cache) {
-                e = RunExpHcGatedResidualCached(
-                    stream, d_hyper, *lw.attn_hc_cache, lw.d_attn_hc_norm, 1,
-                    H, hc, pw.exp_top.hc_lowrank, d_mixed_f, d_inj_f,
-                    d_mixed);
+                e = hc_split
+                        ? RunExpHcGatedResidualCachedSplit(
+                              stream, d_hyper, *lw.attn_hc_cache,
+                              lw.d_attn_hc_norm, 1, H, hc,
+                              pw.exp_top.hc_lowrank, d_mixed_f, d_inj_f,
+                              d_mixed)
+                        : RunExpHcGatedResidualCachedFast(
+                              stream, d_hyper, *lw.attn_hc_cache,
+                              lw.d_attn_hc_norm, 1, H, hc,
+                              pw.exp_top.hc_lowrank, d_mixed_f, d_inj_f,
+                              d_mixed);
             } else {
                 e = RunExpHcGatedResidual(stream, d_hyper, lw.attn_hc_down,
                                           lw.attn_hc_up, lw.attn_hc_inject,
@@ -2469,10 +3631,17 @@ cudaError_t RunExpGeneration(
                              static_cast<int64_t>(HCH), /*fp16=*/true);
             // ── mlp hyper-connection ──
             if (lw.mlp_hc_cache) {
-                e = RunExpHcGatedResidualCached(
-                    stream, d_hyper2, *lw.mlp_hc_cache, lw.d_mlp_hc_norm, 1,
-                    H, hc, pw.exp_top.hc_lowrank, d_mixed_f, d_inj_f,
-                    d_mixed);
+                e = hc_split
+                        ? RunExpHcGatedResidualCachedSplit(
+                              stream, d_hyper2, *lw.mlp_hc_cache,
+                              lw.d_mlp_hc_norm, 1, H, hc,
+                              pw.exp_top.hc_lowrank, d_mixed_f, d_inj_f,
+                              d_mixed)
+                        : RunExpHcGatedResidualCachedFast(
+                              stream, d_hyper2, *lw.mlp_hc_cache,
+                              lw.d_mlp_hc_norm, 1, H, hc,
+                              pw.exp_top.hc_lowrank, d_mixed_f, d_inj_f,
+                              d_mixed);
             } else {
                 e = RunExpHcGatedResidual(stream, d_hyper2, lw.mlp_hc_down,
                                           lw.mlp_hc_up, lw.mlp_hc_inject,
@@ -2485,81 +3654,89 @@ cudaError_t RunExpGeneration(
             e = RunExpRouterTop10(stream, lw.d_router, d_mixed, 1, H, E, K,
                                   d_slots);
             if (e != cudaSuccess) { result.error_msg = "router"; break; }
-            // Host readback of the selected slots. Busy-poll the completion
-            // event instead of the blocking cudaEventSynchronize: at 48
-            // handshakes per token the host wake latency is pure GPU idle
-            // time (qwen_moe driver rule). Residency staging uses the
-            // fused-store fast path (2 contiguous blobs per miss).
-            moe::MoERoutedSlot h_slots[16];
+            // With every expert resident and mirrored on the device, routing
+            // is device-only: no D2H readback, no per-layer host handshake and
+            // no cache-miss staging. The fallback below is the streaming path.
+            moe::MoERoutedSlot h_slots[16] = {};
             int dev_slots[16] = {0};
             bool missed[16] = {};
-            cudaMemcpyAsync(h_slots, d_slots, sizeof(moe::MoERoutedSlot) * K,
-                            cudaMemcpyDeviceToHost, stream);
-            cudaEventRecord(tok_ready_ev, stream);
-            {
+            bool stage_on_copy = false;
+            int n_miss = 0;  // this layer's cache misses, drives stage depth
+            if (!routes_on_device) {
+                // Host readback of the selected slots. Busy-poll the completion
+                // event instead of the blocking cudaEventSynchronize: at 48
+                // handshakes per token the host wake latency is pure GPU idle
+                // time (qwen_moe driver rule). Residency staging uses the
+                // fused-store fast path (2 contiguous blobs per miss).
+                cudaMemcpyAsync(h_slots, d_slots,
+                                sizeof(moe::MoERoutedSlot) * K,
+                                cudaMemcpyDeviceToHost, stream);
+                cudaEventRecord(tok_ready_ev, stream);
                 const cudaError_t q =
                     lsxcommon::cuda::WaitEventChecked(tok_ready_ev);
                 if (q != cudaSuccess) {
                     result.error_msg = "router handshake failed";
                     return q;
                 }
-            }
-            // Cache-miss staging rides the copy engine: nsys over the
-            // 2048-token protocol showed the H2D uploads fully serialized in
-            // front of the layer's kernels, because residency for all K slots
-            // was staged on the compute stream before any FFN compute.
-            // ev_front fences slot reuse (a recycled slot may still have a
-            // reader queued on `stream`); ev_uploads[k] fences the individual
-            // upload so the consumer — the chunked TC chain, or the fused
-            // fallback below — waits only for the slots it is about to read.
-            const bool stage_on_copy = copy_stream != nullptr;
-            if (stage_on_copy) {
-                cudaError_t fe = cudaEventRecord(ev_front, stream);
-                if (fe == cudaSuccess)
-                    fe = cudaStreamWaitEvent(copy_stream, ev_front, 0);
-                if (fe != cudaSuccess) {
-                    result.error_msg = "expert stage fence";
-                    e = fe;
-                    break;
-                }
-            }
-            int n_miss = 0;  // this layer's cache misses, drives the stage depth
-            for (int k = 0; k < K && k < 16; ++k) {
-                if (h_slots[k].eid < 0 || h_slots[k].eid >= E) {
-                    result.error_msg = "router returned out-of-range expert";
-                    e = cudaErrorInvalidValue;
-                    break;
-                }
-                std::string ensure_err;
-                missed[k] = false;
-                const int slot = EnsureQwen4ExpExpertResident(
-                    store, l, h_slots[k].eid, cache, stream, ensure_err,
-                    stage_on_copy ? copy_stream : nullptr,
-                    stage_on_copy ? &missed[k] : nullptr);
-                if (slot < 0) {
-                    result.error_msg = "ensure l" + std::to_string(l) +
-                                       " k" + std::to_string(k) + " slot" +
-                                       std::to_string(slot) + ": " +
-                                       ensure_err;
-                    e = cudaGetLastError();
-                    if (e == cudaSuccess) e = cudaErrorUnknown;
-                    break;
-                }
-                dev_slots[k] = slot;
-                if (stage_on_copy && missed[k]) {
-                    ++n_miss;
-                    const cudaError_t ce =
-                        cudaEventRecord(ev_uploads[k], copy_stream);
-                    if (ce != cudaSuccess) {
-                        result.error_msg = "expert upload event l" +
-                                           std::to_string(l) + " k" +
-                                           std::to_string(k);
-                        e = ce;
+                // Cache-miss staging rides the copy engine: nsys over the
+                // 2048-token protocol showed the H2D uploads fully serialized
+                // in front of the layer's kernels, because residency for all K
+                // slots was staged on the compute stream before any FFN
+                // compute. ev_front fences slot reuse (a recycled slot may
+                // still have a reader queued on `stream`); ev_uploads[k]
+                // fences the individual upload so the consumer — the chunked
+                // TC chain, or the fused fallback below — waits only for the
+                // slots it is about to read.
+                stage_on_copy = copy_stream != nullptr;
+                if (stage_on_copy) {
+                    cudaError_t fe = cudaEventRecord(ev_front, stream);
+                    if (fe == cudaSuccess)
+                        fe = cudaStreamWaitEvent(copy_stream, ev_front, 0);
+                    if (fe != cudaSuccess) {
+                        result.error_msg = "expert stage fence";
+                        e = fe;
                         break;
                     }
                 }
+                for (int k = 0; k < K && k < 16; ++k) {
+                    if (h_slots[k].eid < 0 || h_slots[k].eid >= E) {
+                        result.error_msg =
+                            "router returned out-of-range expert";
+                        e = cudaErrorInvalidValue;
+                        break;
+                    }
+                    std::string ensure_err;
+                    missed[k] = false;
+                    const int slot = EnsureQwen4ExpExpertResident(
+                        store, l, h_slots[k].eid, cache, stream, ensure_err,
+                        stage_on_copy ? copy_stream : nullptr,
+                        stage_on_copy ? &missed[k] : nullptr);
+                    if (slot < 0) {
+                        result.error_msg = "ensure l" +
+                                           std::to_string(l) + " k" +
+                                           std::to_string(k) + " slot" +
+                                           std::to_string(slot) + ": " +
+                                           ensure_err;
+                        e = cudaGetLastError();
+                        if (e == cudaSuccess) e = cudaErrorUnknown;
+                        break;
+                    }
+                    dev_slots[k] = slot;
+                    if (stage_on_copy && missed[k]) {
+                        ++n_miss;
+                        const cudaError_t ce =
+                            cudaEventRecord(ev_uploads[k], copy_stream);
+                        if (ce != cudaSuccess) {
+                            result.error_msg = "expert upload event l" +
+                                               std::to_string(l) + " k" +
+                                               std::to_string(k);
+                            e = ce;
+                            break;
+                        }
+                    }
+                }
+                if (e != cudaSuccess) break;
             }
-            if (e != cudaSuccess) break;
             // Non-chunked consumers (the fused per-slot fallback) need every
             // upload resident before their first read.
             auto fence_uploads = [&]() -> cudaError_t {
@@ -2573,19 +3750,15 @@ cudaError_t RunExpGeneration(
                 return cudaSuccess;
             };
             std::string ffn_err;
-            // Routed accumulation runs acc += coeff * y2 per expert; the fp32
-            // accumulator must be zeroed per layer (the arena is persistent).
-            cudaMemsetAsync(d_moe_acc, 0, sizeof(float) * H, stream);
             const moe::MoERoutedTcScratch tc_scratch{
                 d_qpack_b, d_qscales_b, d_sw_batch, d_alpha_batch};
             const uint8_t *shared_xq = nullptr, *shared_xqs = nullptr;
-            static const bool no_ffn_sbatch =
-                std::getenv("LSX_EXP_FFN_NOSBATCH") != nullptr;
+            // Routed accumulation runs acc += coeff * y2 per expert; the fp32
+            // accumulator must be zeroed per layer (the arena is persistent).
+            cudaMemsetAsync(d_moe_acc, 0, sizeof(float) * H, stream);
             // GA10x has no mixed s8 x f16 tensor-core instruction, so the int8
             // arm has no batched TC chain to take: it composes the three
             // projections from the neutral expert GEMV (RunMoEInt8RoutedFFN).
-            const bool tc_batch_ok = !pw.is_int8 && qwen::QwenTcFastMath() &&
-                                     (I % 16) == 0 && !no_ffn_sbatch;
             if (pw.is_int8) {
                 e = fence_uploads();
                 if (e != cudaSuccess) {
@@ -2634,47 +3807,58 @@ cudaError_t RunExpGeneration(
                     break;
                 }
             } else if (tc_batch_ok) {
-                // Batched TC routed chain (streaming handshake): the host
-                // already holds dev_slot + segment scales, so upload the slot
-                // table directly and replace ~4 launches per expert with 4
-                // batch kernels + one layer activation quant.
-                moe::MoEGvSlotDev tbl[16];
-                for (int k = 0; k < K; ++k) {
-                    const auto &rec =
-                        store.records[static_cast<size_t>(l)]
-                                     [static_cast<size_t>(h_slots[k].eid)];
-                    tbl[k].dev_slot = dev_slots[k];
-                    tbl[k].gs1 = rec.gs1;
-                    tbl[k].gs3 = rec.gs3;
-                    tbl[k].gs2 = rec.gs2;
-                    tbl[k].coeff = h_slots[k].coeff;
-                }
-                const auto &rec0 = store.records[static_cast<size_t>(l)][0];
-                const int64_t w13_b =
-                    static_cast<int64_t>(rec0.w1_bytes + rec0.w3_bytes);
-                const int64_t s13_b =
-                    static_cast<int64_t>(rec0.s1_bytes + rec0.s3_bytes);
-                cudaMemcpyAsync(d_gemv_tbl, tbl,
-                                sizeof(moe::MoEGvSlotDev) * K,
-                                cudaMemcpyHostToDevice, stream);
                 e = lsx_tc::LsxTcQuantizeActsNvfp4(stream, d_mixed, 1, H, d_xq,
                                                    d_xqs);
                 if (e == cudaSuccess) {
                     shared_xq = d_xq;
                     shared_xqs = d_xqs;
-                    e = moe::RunMoERoutedTcBatchStreamed(
-                        stream, stage_on_copy ? copy_stream : nullptr,
-                        stage_on_copy ? ev_uploads : nullptr,
-                        stage_on_copy ? missed : nullptr, cache, d_gemv_tbl,
-                        d_xq, d_xqs, K, H, I, w13_b, s13_b, d_moe_acc,
-                        d_ygu_batch, d_h_batch, d_yp_batch, d_qpack_b,
-                        d_qscales_b, tc_splitk > 1 ? d_tc_splitk : nullptr,
-                        // Depth follows this layer's miss count: a chunk's
-                        // compute can only hide another chunk's copy, so with
-                        // fewer than two misses there is nothing to hide and
-                        // the extra batch launch is pure cost (lifecycle trail
-                        // 2026-11-04-qwen38-flash-next-lifecycle.md, §6).
-                        n_miss >= 2 ? kMoeStageChunks : 1);
+                    if (routes_on_device) {
+                        // Router output stays on the device; the gather kernel
+                        // composes the slot table from the resident mirror.
+                        e = moe::RunMoERoutedTcBatch(
+                            stream, store, cache, l, d_slots, d_xq, d_xqs, K,
+                            H, I, d_mixed, d_moe_acc, d_ygu_batch, d_h_batch,
+                            d_yp_batch, d_qpack_b, d_qscales_b,
+                            tc_splitk > 1 ? d_tc_splitk : nullptr,
+                            d_gemv_tbl);
+                    } else {
+                        // Streaming handshake: the host holds dev_slot +
+                        // segment scales, so upload the slot table directly.
+                        moe::MoEGvSlotDev tbl[16];
+                        for (int k = 0; k < K; ++k) {
+                            const auto &rec =
+                                store.records[static_cast<size_t>(l)]
+                                             [static_cast<size_t>(
+                                                 h_slots[k].eid)];
+                            tbl[k].dev_slot = dev_slots[k];
+                            tbl[k].gs1 = rec.gs1;
+                            tbl[k].gs3 = rec.gs3;
+                            tbl[k].gs2 = rec.gs2;
+                            tbl[k].coeff = h_slots[k].coeff;
+                        }
+                        const auto &rec0 =
+                            store.records[static_cast<size_t>(l)][0];
+                        const int64_t w13_b = static_cast<int64_t>(
+                            rec0.w1_bytes + rec0.w3_bytes);
+                        const int64_t s13_b = static_cast<int64_t>(
+                            rec0.s1_bytes + rec0.s3_bytes);
+                        cudaMemcpyAsync(d_gemv_tbl, tbl,
+                                        sizeof(moe::MoEGvSlotDev) * K,
+                                        cudaMemcpyHostToDevice, stream);
+                        e = moe::RunMoERoutedTcBatchStreamed(
+                            stream, stage_on_copy ? copy_stream : nullptr,
+                            stage_on_copy ? ev_uploads : nullptr,
+                            stage_on_copy ? missed : nullptr, cache,
+                            d_gemv_tbl, d_xq, d_xqs, K, H, I, w13_b, s13_b,
+                            d_moe_acc, d_ygu_batch, d_h_batch, d_yp_batch,
+                            d_qpack_b, d_qscales_b,
+                            tc_splitk > 1 ? d_tc_splitk : nullptr,
+                            // Depth follows this layer's miss count: a chunk's
+                            // compute can only hide another chunk's copy, so
+                            // with fewer than two misses there is nothing to
+                            // hide and the extra batch launch is pure cost.
+                            n_miss >= 2 ? kMoeStageChunks : 1);
+                    }
                     if (e != cudaSuccess) {
                         result.error_msg =
                             "tc-batch experts l" + std::to_string(l);
@@ -2742,7 +3926,7 @@ cudaError_t RunExpGeneration(
         if (pw.mixer_hc_cache) {
             e = RunExpHcMixerCached(stream, d_hyper, *pw.mixer_hc_cache,
                                     pw.d_mixer_norm, 1, H, hc,
-                                    pw.exp_top.hc_lowrank, d_act);
+                                    pw.exp_top.hc_lowrank, d_act, hc_split);
         } else {
             e = RunExpHcMixer(stream, d_hyper, pw.mixer_down, pw.mixer_up,
                               pw.d_mixer_norm, 1, H, hc,

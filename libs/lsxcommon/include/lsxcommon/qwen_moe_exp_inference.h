@@ -26,6 +26,26 @@ cudaError_t RunExpHcGatedResidualCached(
     int hc, int lowrank, float *d_mixed, float *d_inject_out,
     __half *d_mixed_h);
 
+// Bit-exact, lower-latency variant of the cached HC path: same arithmetic
+// order and reduction trees, but wider issue and fewer serialized phases.
+// Kept as a separate entry so the test suite can A/B it against the legacy
+// implementation at the production geometry.
+cudaError_t RunExpHcGatedResidualCachedFast(
+    cudaStream_t stream, const __half *d_hyper_input,
+    const ExpHcDequantCache &w, const uint8_t *d_hc_norm, int seq, int H,
+    int hc, int lowrank, float *d_mixed, float *d_inject_out,
+    __half *d_mixed_h);
+
+// Experimental split-K variant: rows are partitioned across several warps.
+// Deterministic, but NOT bit-identical to the legacy reduction order. Kept
+// separate from the bit-exact fast path so the production policy can choose
+// explicitly and the parity gates can arbitrate.
+cudaError_t RunExpHcGatedResidualCachedSplit(
+    cudaStream_t stream, const __half *d_hyper_input,
+    const ExpHcDequantCache &w, const uint8_t *d_hc_norm, int seq, int H,
+    int hc, int lowrank, float *d_mixed, float *d_inject_out,
+    __half *d_mixed_h);
+
 // GatedResidual hyper-connection: mixed[H] + injection weights[hc] per token.
 // d_hyper_input: [seq, hc*H] __half. d_hc_norm: BF16 bit-cast weight [hc*H]
 // (1 + w centering applied on device). d_normed_scratch: [seq, hc*H] __half
@@ -64,7 +84,8 @@ cudaError_t RunExpHcMixer(cudaStream_t stream, const __half *d_hidden,
 cudaError_t RunExpHcMixerCached(cudaStream_t stream, const __half *d_hidden,
                                 const ExpHcDequantCache &w,
                                 const uint8_t *d_mixer_norm, int seq, int H,
-                                int hc, int lowrank, __half *d_out);
+                                int hc, int lowrank, __half *d_out,
+                                bool split_hc = false);
 
 // ── QSA indexer state + kernels (Task 5) ─────────────────────────────────
 
@@ -161,6 +182,34 @@ cudaError_t RunExpPleInject(cudaStream_t stream, ExpPleState &st,
                             const lsx_nvfp4::LsxNvfp4Weight *key_proj_res = nullptr,
                             const lsx_nvfp4::LsxNvfp4Weight *value_proj_res = nullptr);
 
+// Bit-exact fast twin of RunExpPleInject. The projection rows and the PLE
+// elementwise phases keep their arithmetic order; only the launch geometry
+// and independent per-stream reductions change.
+cudaError_t RunExpPleInjectFast(
+    cudaStream_t stream, ExpPleState &st,
+    const lsx_nvfp4::LsxNvfp4Weight &key_proj,
+    const lsx_nvfp4::LsxNvfp4Weight &value_proj,
+    const uint8_t *d_norm_key, const uint8_t *d_norm_query,
+    const uint8_t *d_norm_conv, const uint8_t *d_ple_conv_bf16,
+    const int32_t *d_token, const float *d_emb_row, int heads, int head_dim,
+    float eps, __half *d_hidden,
+    const lsx_nvfp4::LsxNvfp4Weight *key_proj_res = nullptr,
+    const lsx_nvfp4::LsxNvfp4Weight *value_proj_res = nullptr);
+
+// FP32-accumulate variant of the PLE projections (tolerance class). The
+// elementwise/inject phases are the same deterministic kernels as the fast
+// path; only the projection dot-product accumulation changes precision.
+cudaError_t RunExpPleInjectF32(
+    cudaStream_t stream, ExpPleState &st,
+    const lsx_nvfp4::LsxNvfp4Weight &key_proj,
+    const lsx_nvfp4::LsxNvfp4Weight &value_proj,
+    const uint8_t *d_norm_key, const uint8_t *d_norm_query,
+    const uint8_t *d_norm_conv, const uint8_t *d_ple_conv_bf16,
+    const int32_t *d_token, const float *d_emb_row, int heads, int head_dim,
+    float eps, __half *d_hidden,
+    const lsx_nvfp4::LsxNvfp4Weight *key_proj_res = nullptr,
+    const lsx_nvfp4::LsxNvfp4Weight *value_proj_res = nullptr);
+
 // LM head GEMM: logits[v] = head_w[v,:] . hidden[:] (FP16 weights in,
 // FP32 accumulate + output). Device-independent, deterministic GEMV.
 cudaError_t RunExpHeadGemm(cudaStream_t stream, const __half *d_head_f16,
@@ -195,6 +244,7 @@ cudaError_t RunExpGeneration(
     const std::vector<int32_t> &prompt, int max_new, int eos_id,
     qwen::GenerationResult &result, lsxcommon::sample::ISampler &sampler,
     qwen::KvCache *kv,
-    const lsxcommon::GenerationStream *gs = nullptr);
+    const lsxcommon::GenerationStream *gs = nullptr,
+    bool split_hc = false);
 
 } // namespace lsxcommon::qwen_moe_exp

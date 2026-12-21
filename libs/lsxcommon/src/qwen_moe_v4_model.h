@@ -37,6 +37,14 @@ public:
     }
     bool ValidateGeometry(
         const qwen_moe_exp::Qwen4ExpTopology &top) const override;
+
+protected:
+    // Measured on the RTX 5090 nvfp4 artifact: a 4 GiB floor leaves 158 of
+    // 10240 expert slots unallocated; 3.5 GiB fits the full pool and removes
+    // the capacity miss stream. The generation arena and embed table are
+    // already accounted separately, so this is a floor, not the whole reserve.
+    std::size_t ExpertCacheFloorBytes() const override;
+    bool UseSplitHc() const override { return true; }
 };
 
 } // namespace lsxcommon

@@ -98,58 +98,34 @@ __device__ __forceinline__ float QwenRouterDotRow(
     return dot;
 }
 
-// Decode-split router: stage 1 computes logits with 8 THREADS PER EXPERT.
-// Thread L owns chain L of the QwenRouterDotRow 8-chain fold: every thread
-// walks the same ascending element sequence (chain, chain+8, ...) so the
-// per-chain accumulation order — and therefore the logits bits — is
-// identical to the single-thread etalon; only the fold of the 8 partials is
-// shared via shuffle in the fixed etalon order
-// ((a0+a1)+(a2+a3))+((a4+a5)+(a6+a7)).
-// Replaces the one-thread-per-expert shape (latency-bound at ~50us/token:
-// a single serial 4KB read chain per expert with 256 threads in flight).
-// Loads are 2-byte strided (element-width) instead of full uint4: the old
-// uint4 walk held 8x16B in flight per thread (~64 registers) and serialized
-// on this narrow occupancy (E*8 = 2048 threads = 16 blocks), measuring
-// 34us/call in situ; the strided walk issues the same 256 coalesced
-// transactions per warp group but with a tiny register footprint and lands
-// ~6.3us standalone / ~13us through the production entry (4x). The emitted
-// FP32 mul-add sequence is bit-identical (pinned by
-// "router decode-split matches prefill bit-exact" + the real-shape budget).
-__global__ void moe_router_dots_kernel(
+// 64-element-per-thread unroll of the same chain walk. The per-chain
+// accumulation order is unchanged (ascending d, stride 8); the wider issue
+// only hides global-load latency, which is what made the original 256-trip
+// loop latency-bound. Bit-identical to the pre-unroll chain kernel.
+__global__ void moe_router_dots_unroll64_kernel(
     const __nv_bfloat16 *__restrict__ proj, const __half *__restrict__ x,
     int H, float *__restrict__ logits, int E)
 {
     const int g = blockIdx.x * blockDim.x + threadIdx.x;
     const int chain = g & 7;
     const int e = g >> 3;
-    const bool ok = e < E;
-    const bool vec = ok && (H & 7) == 0 &&
-                     ((reinterpret_cast<uintptr_t>(
-                           proj + static_cast<int64_t>(e) * H) |
-                       reinterpret_cast<uintptr_t>(x)) &
-                      15) == 0;
+    if (e >= E) return;
+    const __nv_bfloat16 *pr = proj + static_cast<int64_t>(e) * H;
     float a = 0.f;
-    bool direct = false;   // scalar path: chain 0 wrote the dot itself
-    if (ok) {
-        const __half *xr = x;   // decode: t == 0
-        const __nv_bfloat16 *pr = proj + static_cast<int64_t>(e) * H;
-        if (vec) {
-            // Strided element-width walk: chain L accumulates elements
-            // L, L+8, L+16, ... in ascending order — exactly the per-chain
-            // order of the uint4 fold above, with a minimal register set.
-            for (int d = chain; d < H; d += 8)
-                a += __bfloat162float(pr[d]) * __half2float(xr[d]);
-        } else if (chain == 0) {
-            float dot = 0.f;
-            for (int d = 0; d < H; ++d)
-                dot += __bfloat162float(pr[d]) * __half2float(xr[d]);
-            logits[e] = dot;
-            direct = true;
-        }
+    int d = chain;
+    for (; d + 64 * 8 <= H; d += 64 * 8) {
+        float w[64], xv[64];
+#pragma unroll
+        for (int j = 0; j < 64; ++j)
+            w[j] = __bfloat162float(pr[d + j * 8]);
+#pragma unroll
+        for (int j = 0; j < 64; ++j)
+            xv[j] = __half2float(x[d + j * 8]);
+#pragma unroll
+        for (int j = 0; j < 64; ++j) a += w[j] * xv[j];
     }
-    // Fold the 8 chain partials in the etalon order; group = 8 consecutive
-    // threads (all lanes of the warp participate in the shuffles — the fold
-    // is reached uniformly, out-of-range tails contribute zeros).
+    for (; d < H; d += 8)
+        a += __bfloat162float(pr[d]) * __half2float(x[d]);
     const int lane = threadIdx.x & 31;
     const int base = lane & ~7;
     const float a0 = __shfl_sync(0xffffffffu, a, base + 0);
@@ -160,7 +136,7 @@ __global__ void moe_router_dots_kernel(
     const float a5 = __shfl_sync(0xffffffffu, a, base + 5);
     const float a6 = __shfl_sync(0xffffffffu, a, base + 6);
     const float a7 = __shfl_sync(0xffffffffu, a, base + 7);
-    if (chain == 0 && ok && !direct)
+    if (chain == 0)
         logits[e] = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
 }
 
@@ -325,8 +301,11 @@ cudaError_t RunMoERouterTopK(cudaStream_t stream,                               
         float *d_logits = static_cast<float *>(logits_raw);
         // 8 threads per expert (chain-parallel etalon walk): E*8 threads
         // across 128-thread blocks engage all SMs on the 1MB row stream.
-        moe_router_dots_kernel<<<(E * 8 + 127) / 128, 128, 0, stream>>>(
-            router_w, normed, H, d_logits, E);
+        // The 64-element unroll keeps the same per-chain accumulation order
+        // while hiding the global-load latency of the 256-trip chain.
+        moe_router_dots_unroll64_kernel<<<(E * 8 + 127) / 128, 128, 0,
+                                          stream>>>(router_w, normed, H,
+                                                    d_logits, E);
         le = cudaGetLastError();
         if (le == cudaSuccess)
             moe_router_select_kernel<<<seq, kRouterBlock,
