@@ -641,11 +641,11 @@ VramTensorPolicy CosmosVramPolicy(bool nvfp4_planes,
     if (residual == CosmosResidualPlacement::kNone)
         return {+[](const std::string &n) { return VramPlaneIsNvfp4(n); },
                 nullptr, nullptr, 0};
-    VramTensorPolicy p{+[](const std::string &n) { return VramPlaneIsNvfp4(n); },
-                       nullptr,
-                       +[](const std::string &n) {
-                           return VramPlaneHasResidual(n);
-                       }};
+    VramTensorPolicy p;
+    p.is_nvfp4 = +[](const std::string &n) { return VramPlaneIsNvfp4(n); };
+    p.has_residual = +[](const std::string &n) {
+        return VramPlaneHasResidual(n);
+    };
     // The DEPTH is what turns "one extra record" into "N extra records": the
     // estimator multiplies by 1 + this.
     p.residual_planes = g_residual_planes > 0 ? g_residual_planes : 1;
