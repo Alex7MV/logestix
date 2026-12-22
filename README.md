@@ -62,7 +62,7 @@ Blackwell and the RTX 5090, and to **AMD** for the EPYC 9V74 host.
 
 | Dependency | Version | Source | Type |
 |---|---|---|---|
-| Apache Arrow | 26.0.1 | FetchContent (BUNDLED) | Shared (`arrow.dll`) |
+| Apache Arrow | 27.0.0 | FetchContent (BUNDLED) | Shared (`arrow.dll`) |
 | spdlog | 1.17.0 | FetchContent | Header-only |
 | FlatBuffers | v25.12.19 | submodule (`third_party/flatbuffers`) | Static |
 | libzmq | v4.3.5 | submodule (`third_party/libzmq`) | Static |

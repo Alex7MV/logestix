@@ -322,7 +322,7 @@ set(ARROW_ENABLE_THREADING ON CACHE INTERNAL "Enable threading in Arrow core")
 FetchContent_Declare(
   Arrow
   GIT_REPOSITORY "https://github.com/apache/arrow.git"
-  GIT_TAG        "apache-arrow-26.0.1"
+  GIT_TAG        "apache-arrow-27.0.0"
   SOURCE_SUBDIR  "cpp"
   GIT_SHALLOW    TRUE
 )
@@ -337,7 +337,7 @@ set(ARROW_RUNTIME_SIMD_LEVEL "NONE" CACHE STRING "Arrow runtime SIMD level")
 FetchContent_MakeAvailable(Arrow)
 
 # Patch Boost 1.92.0 multiprecision literals.hpp for MSVC C++20 compat (Arrow
-# 26.0.1 still bundles Boost 1.92.0; the same four macro invocations are still
+# 27.0.0 still bundles Boost 1.92.0; the same four macro invocations are still
 # there in the same shape, so this string-keyed patch still matches).
 # The `operator""_cppi` / `_cppui` variadic UDL templates fail with MSVC 2026
 # due to redefinition errors between the unsized and sized (_cppi128 etc)
@@ -356,6 +356,29 @@ if(EXISTS "${_boost_literals}")
     _content "${_content}")
   file(WRITE "${_boost_literals}" "${_content}")
 endif()
+
+# Arrow 27 implements ARROW_ASSIGN_OR_RAISE with a GNU statement expression
+# (`lhs = __extension__({ ... })`) on GCC/Clang. NVCC 13.5's cicc segfaults on
+# that form while compiling .cu TUs that include <arrow/array/builder_binary.h>
+# (reproduced with nvcc 13.5.79). Keep the pre-27 multi-statement fallback for
+# NVCC; host GCC/Clang keep the upstream stack-usage improvement.
+set(_arrow_result "${arrow_SOURCE_DIR}/cpp/src/arrow/result.h")
+if(EXISTS "${_arrow_result}")
+  file(READ "${_arrow_result}" _arrow_result_content)
+  string(FIND "${_arrow_result_content}"
+    "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__)"
+    _arrow_result_marker)
+  if(_arrow_result_marker EQUAL -1)
+    string(REPLACE
+      "#if defined(__GNUC__) || defined(__clang__)"
+      "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__)"
+      _arrow_result_content "${_arrow_result_content}")
+    file(WRITE "${_arrow_result}" "${_arrow_result_content}")
+  endif()
+  unset(_arrow_result_marker)
+  unset(_arrow_result_content)
+endif()
+unset(_arrow_result)
 
 # ── DEPENDENCIES: spdlog via FetchContent ────────────────────────────────────
 

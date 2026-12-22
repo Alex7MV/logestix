@@ -66,6 +66,14 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Changed
 
+- Bumped Apache Arrow 26.0.1 -> 27.0.0 (FetchContent pin
+  `apache-arrow-27.0.0`; bundled xsimd moves to 14.3.0, Boost stays
+  1.92.0). Arrow 27's `ARROW_ASSIGN_OR_RAISE` uses a GNU statement
+  expression that segfaults NVCC 13.5's cicc in `.cu` TUs, so the
+  patch-after-fetch keeps the pre-27 fallback under `__CUDACC__`. The
+  version guard now asserts 27.0.0 for both the headers and the loaded
+  shared library.
+
 - **Host CPU (AVX-512) routed-expert backend, stage 1 (decode).** A neutral
   `lsxcommon::cpu::moe` layer computes a MoE expert's FFN where its bytes already
   live — memory-mapped NVFP4 in the page cache — instead of streaming them to a

@@ -31,6 +31,10 @@ namespace fs = std::filesystem;
 #define LSX_ABSL_SOURCE_DIR ""
 #endif
 
+#ifndef LSX_ARROW_SOURCE_DIR
+#define LSX_ARROW_SOURCE_DIR ""
+#endif
+
 // Fallback for standalone compilation; the CTest target injects the Git
 // executable CMake found at configure time.
 #ifndef LSX_GIT_COMMAND
@@ -594,6 +598,28 @@ TEST_CASE("infra guard: abseil trivially-relocatable builtin is off for NVCC",
         found = true;
         INFO("Abseil branch: " << line);
         CHECK(line.find("&& !defined(__NVCC__)") != std::string::npos);
+    }
+    CHECK(found);
+}
+
+// Arrow 27 implements ARROW_ASSIGN_OR_RAISE with a GNU statement expression
+// on GCC/Clang. NVCC 13.5's cicc segfaults on that form in .cu TUs, so the
+// patch-after-fetch must keep the pre-27 fallback for __CUDACC__.
+TEST_CASE("infra guard: Arrow ARROW_ASSIGN_OR_RAISE falls back for NVCC",
+          "[guard][infra]")
+{
+    const fs::path header =
+        fs::path(LSX_ARROW_SOURCE_DIR) / "cpp/src/arrow/result.h";
+    REQUIRE(fs::exists(header));
+    bool found = false;
+    for (const auto &line : Lines(ReadFile(header))) {
+        if (line.rfind("#if", 0) != 0 ||
+            line.find("defined(__GNUC__)") == std::string::npos ||
+            line.find("defined(__clang__)") == std::string::npos)
+            continue;
+        found = true;
+        INFO("Arrow branch: " << line);
+        CHECK(line.find("!defined(__CUDACC__)") != std::string::npos);
     }
     CHECK(found);
 }

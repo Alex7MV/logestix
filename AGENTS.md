@@ -274,7 +274,7 @@ family's suite is complete and self-contained.
 
 | Dependency | Version | Source | Type |
 |---|---|---|---|
-| Apache Arrow | 26.0.1 | FetchContent (BUNDLED) | Shared (`arrow.dll`) |
+| Apache Arrow | 27.0.0 | FetchContent (BUNDLED) | Shared (`arrow.dll`) |
 | spdlog | 1.17.0 | FetchContent | Header-only |
 | FlatBuffers | v25.12.19 | submodule | Static |
 | libzmq | v4.3.5 | submodule | Static |

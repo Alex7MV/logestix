@@ -5830,6 +5830,9 @@ lsx_add_test(NAME test_infrastructure_guard
            # Abseil's NVCC compatibility patch is applied after FetchContent;
            # the guard reads the actual configured header, not a source copy.
            "LSX_ABSL_SOURCE_DIR=\"${abseil-cpp_SOURCE_DIR}\""
+           # Arrow 27's ARROW_ASSIGN_OR_RAISE statement-expression form
+           # segfaults NVCC 13.5; the guard reads the configured header.
+           "LSX_ARROW_SOURCE_DIR=\"${arrow_SOURCE_DIR}\""
            # The cmake that configured this tree: the arch-validator probe runs
            # the real cmake/LsxArch.cmake through it, so the test and the build
            # cannot disagree about which pattern is in force.
