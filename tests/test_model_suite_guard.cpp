@@ -92,7 +92,7 @@ struct StageSpec
 constexpr const char *kStageOrder[] = {"convert", "load",    "model",
                                        "kernels", "selfcheck", "fsi",
                                        "code",    "det",     "mcp",
-                                       "dec",     "perf"};
+                                       "tool",    "dec",     "perf"};
 
 struct SuiteSpec
 {
@@ -243,7 +243,7 @@ std::vector<std::string> CheckSelfcheckSkip(const std::string &cmake_text)
             const std::string stage = st.stage;
             if (stage != "selfcheck" && stage != "fsi" &&
                 stage != "code" && stage != "det" && stage != "mcp" &&
-                stage != "dec") continue;
+                stage != "tool" && stage != "dec") continue;
             for (const auto *t : st.targets)
                 if (!HasSkipReturnCode4(cmake_text, t))
                     v.push_back(std::string("selfcheck target without "
@@ -771,11 +771,11 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         {"deepseek-v4.1-flash-1214", {"test_deepseek_tool_framing"}},
         {"deepseek-v4-pro-0813", {"test_deepseek_tool_framing"}},
         {"qwen3.5-9b", {"test_qwen_tool_framing"}},
-        // The 27B adds a real-weight round-trip case to its selfcheck target
+        // The 27B adds a real-weight TOOLSelfCheck case to its lifecycle
         // (native ChatML/XML render -> generate -> parse on the converted
         // checkpoint), so the verdict is proven twice.
         {"qwen3.8-27b",
-         {"test_qwen_tool_framing", "test_qwen_dense_27b_selfcheck"}},
+         {"test_qwen_tool_framing", "test_qwen_dense_27b_tool_selfcheck"}},
         {"qwen3.5-35b-a3b", {"test_qwen_tool_framing"}},
         {"qwen3.6-35b-a3b", {"test_qwen_tool_framing"}},
         {"qwen3.8-flash-next", {"test_qwen_tool_framing"}},
@@ -819,13 +819,15 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         // Cosmos3-Edge's template is the Nemotron/Qwen ChatML XML family (a
         // `<tools>` preamble plus `<tool_call><function=…>`), so the shared XML
         // parser is reused and the render/parse round-trip is proven on a
-        // synthetic tokenizer in the host test; the real-weight round-trip
-        // rides the selfcheck target's tool hook.
-        {"cosmos-edge", {"test_cosmos_tool_framing", "test_cosmos_dense_selfcheck"}},
+        // synthetic tokenizer in the host test; the real-weight gate is the
+        // TOOLSelfCheck stage.
+        {"cosmos-edge",
+         {"test_cosmos_tool_framing", "test_cosmos_dense_tool_selfcheck"}},
         // Dory's native renderer + the shared Qwen3-Coder XML parser, verified
         // against the checkpoint's chat_template.jinja in the host test; the
-        // real-weight round-trip rides the selfcheck target's tool hook.
-        {"dory-1.0-4b", {"test_dory_tool_framing", "test_dory_dense_selfcheck"}},
+        // real-weight gate is the TOOLSelfCheck stage.
+        {"dory-1.0-4b",
+         {"test_dory_tool_framing", "test_dory_dense_tool_selfcheck"}},
         {"granite-4.2-30b", {}},
         {"granite-switch-4.1-30b", {"test_granite_switch_tool_framing"}},
         // The 8B ships a byte-identical chat template and tokenizer
@@ -848,9 +850,9 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
          {"test_nemotron_moe_cascade_model"}},
         // Ultra renders with its OWN codec (its chat template differs from the
         // 30B sibling's): the framing target proves render+parse, and the
-        // real-weight round-trip rides the selfcheck target's tool hook.
+        // real-weight gate is the TOOLSelfCheck stage.
         {"nemotron-ultra-550b-a55b",
-         {"test_nemotron_ultra_tool_framing", "test_nemotron_ultra_selfcheck"}},
+         {"test_nemotron_ultra_tool_framing", "test_nemotron_ultra_tool_selfcheck"}},
         {"gigachat3.5-432b-a28b-reasoning", {"test_gigachat_tool_framing"}},
         // The Omni member speaks the same chatml-v5 GCML wire format (the
         // template diff against the reasoning sibling is multimodal plumbing),
@@ -881,7 +883,8 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         // Mistral 5 Nano speaks the same [MODEL_SETTINGS] + [TOOL_CALLS]
         // wire format with tekken v15 special tokens; the host target
         // proves render+parse round-trip on the nano checkpoint tokens.
-        {"mistral-5-nano-95b", {"test_mistral_moe_nano_tool_framing"}},
+        {"mistral-5-nano-95b", {"test_mistral_moe_nano_tool_framing",
+                               "test_mistral_moe_nano_tool_selfcheck"}},
         // Mistral 5 Flash is the Nano sibling (same tekken v15 frame and
         // [MODEL_SETTINGS]/[TOOL_CALLS] wire format); the host target proves
         // render+parse round-trip through its own model class.
@@ -1010,29 +1013,26 @@ TEST_CASE("suite guard: every suite row declares the full stage set",
           "[suite][guard]")
 {
     // The header invariant promises convert -> load -> model -> kernels ->
-    // selfcheck -> fsi -> code -> det -> mcp for EVERY row, but nothing enforced
-    // the stage list — only that the named targets exist. A row that quietly
-    // dropped "model" stayed green forever.
+    // selfcheck -> fsi -> code -> det -> mcp -> tool for EVERY generative row,
+    // but nothing enforced the stage list — only that the named targets exist.
+    // A row that quietly dropped "model" stayed green forever.
     //
-    // `mcp` IS required (operator directive, 2026-11-28). It is a lifecycle gate
-    // with the same standing as SelfCheck/FSI/CODE/DET — the JSON-RPC 2.0
-    // payloads an agent harness emits are part of what a served model must be
-    // able to produce. It was a pilot only while the roll-out was in progress;
-    // every row now declares a target, so `mcp` is no longer in the generator's
-    // OPTIONAL_STAGES either. A row whose golden could not be captured declares
-    // `golden_debt.mcp` (the golden-coverage test below), which is the same
-    // treatment the other three parity gates get — "not measured here, and here
-    // is why" — never silence.
+    // `mcp` IS required (operator directive, 2026-11-28), and `tool` is required
+    // now too: TOOLSelfCheck is the unified replacement for the legacy single
+    // get_weather hook, which has been removed from test_selfcheck_driver.
+    // Every generative row declares the stage and has a target. A row whose
+    // golden could not be captured declares `golden_debt.tool`, the same
+    // treatment the other parity gates get — never silence.
     static const std::vector<const char *> kRequired = {
-        "convert", "load",          "model",     "kernels", "selfcheck",
-        "fsi",     "code",          "det",       "mcp",     "perf"};
+        "convert", "load", "model", "kernels", "selfcheck",
+        "fsi", "code", "det", "mcp", "tool", "perf"};
     // DeepSeek-V4-Flash has no converter in the repo by design (it ingests a
     // pre-converted logestix layout), so "convert" is exempt for that row only.
     static const std::set<std::string> kConvertExempt = {"deepseek-v4-flash"};
 
     // Decision models (a suite declaring the `dec` stage) have no generative
-    // surface: DECSelfCheck replaces selfcheck/fsi/code/det/mcp, and the perf
-    // baseline protocol is a token-throughput one.
+    // surface: DECSelfCheck replaces selfcheck/fsi/code/det/mcp/tool, and the
+    // perf baseline protocol is a token-throughput one.
     static const std::vector<const char *> kDecisionRequired = {
         "convert", "load", "model", "kernels", "dec"};
     std::vector<std::string> missing;
@@ -1081,7 +1081,7 @@ TEST_CASE("suite guard: every parity golden is present or declared as debt",
           "[guard]")
 {
     static const std::vector<const char *> kGoldenStages = {"fsi", "code", "det",
-                                                            "mcp", "dec"};
+                                                            "mcp", "tool", "dec"};
     // Declared debt, as "<model>:<stage>". Every entry is a real gap; keeping the
     // list here rather than inferring it means the test output names what is
     // missing instead of merely counting what is present.
@@ -1178,7 +1178,7 @@ TEST_CASE("suite guard: a golden with no captured raw declares a template source
     const fs::path root(LSX_SOURCE_DIR);
     std::vector<std::string> mislabelled;
 
-    for (const char *stage : {"fsi", "code", "det", "mcp", "dec"})
+    for (const char *stage : {"fsi", "code", "det", "mcp", "tool", "dec"})
     {
         const fs::path dir = root / "tests" / "fixtures" / stage;
         if (!fs::exists(dir)) continue;

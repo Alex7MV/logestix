@@ -64,9 +64,15 @@
           "cases": "3/3",
           "exact": true,
           "date": "2026-12-17"
+        },
+        "tool": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-22"
         }
       },
-      "notes": "Converted 2026-12-17 on RTX 5090 (sm_120): 40 blocks (8 full DSA, 28 latent MoE), 14336 routed experts, 1056 pinned tensors, 276 vision + 2081 MTP tensors stripped; 59.0 GB tree from the 63.3 GB source. SelfCheck Paris x3 bit-exact; FSI/CODE/DET/MCP are 3/3 on template-derived goldens (the 63 GB MXFP4 consolidated source has no local runner); tool round-trip get_weather {\"city\":\"Paris\"}; 132.70 t/s auto / 116.22 t/s r3 (bit-exact) at the canonical 2048-token protocol after the 2026-12-18 decode-throughput pass (14.81/14.80 at ingestion; direct lsxbenchmark 136.2 auto; logits_hash re-recorded for the vectorised decode numeric class)."
+      "notes": "Converted 2026-12-17 on RTX 5090 (sm_120): 40 blocks (8 full DSA, 28 latent MoE), 14336 routed experts, 1056 pinned tensors, 276 vision + 2081 MTP tensors stripped; 59.0 GB tree from the 63.3 GB source. SelfCheck Paris x3 bit-exact; FSI/CODE/DET/MCP are 3/3 on template-derived goldens (the 63 GB MXFP4 consolidated source has no local runner); TOOLSelfCheck 3/3 at kOff with three deterministic runs per case (schema disambiguation, parameter/type isolation, tool-result loop closure); the legacy single get_weather hook is removed; 132.70 t/s auto / 116.22 t/s r3 (bit-exact) at the canonical 2048-token protocol after the 2026-12-18 decode-throughput pass (14.81/14.80 at ingestion; direct lsxbenchmark 136.2 auto; logits_hash re-recorded for the vectorised decode numeric class)."
     }
   },
   "lifecycle_tu": [
@@ -102,6 +108,9 @@
     ],
     "mcp": [
       "test_mistral_moe_nano_mcp_selfcheck"
+    ],
+    "tool": [
+      "test_mistral_moe_nano_tool_selfcheck"
     ],
     "perf": [
       "test_perf_baseline_mistral_nano"
@@ -156,9 +165,13 @@
       "timeout": 3600,
       "form": "parity",
       "kind": "mcp"
+    },
+    "test_mistral_moe_nano_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
-  "tool_roundtrip": true,
   "auto_path_determinism": false,
   "report": "docs/model-reports/2026-12-17-NemoChonk-Nano-95B-A7B-Preview.md",
   "notes": "95B-A7B Mistral 5 Nano: GDP linear attention + DSA sparse MQA, 3-stream wide residual, 512-expert latent MoE top-10",

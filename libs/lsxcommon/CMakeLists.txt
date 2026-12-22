@@ -135,6 +135,7 @@ add_library(lsxcommon STATIC
     src/code_selfcheck.cpp
     src/det_selfcheck.cpp
     src/mcp_selfcheck.cpp
+    src/tool_selfcheck.cpp
     src/path_registry.cpp
     src/hardware_target.cpp
     src/index_layout.cpp

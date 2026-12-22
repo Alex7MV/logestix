@@ -62,6 +62,9 @@
     "mcp": [
       "test_deepseek_moe_mcp_selfcheck"
     ],
+    "tool": [
+      "test_deepseek_moe_tool_selfcheck"
+    ],
     "perf": [
       "test_perf_baseline_deepseek_v4_flash"
     ]
@@ -130,14 +133,19 @@
     "test_deepseek_moe_mcp_selfcheck": {
       "form": "parity",
       "kind": "mcp"
+    },
+    "test_deepseek_moe_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
-  "tool_roundtrip": true,
   "auto_path_determinism": false,
   "golden_debt": {
     "code": "declared debt (see docs/OPEN_TASKS.md)",
     "det": "declared debt (see docs/OPEN_TASKS.md)",
-    "fsi": "declared debt (see docs/OPEN_TASKS.md)"
+    "fsi": "declared debt (see docs/OPEN_TASKS.md)",
+    "tool": "tokenizer has no chat template for tools; custom capture pending"
   },
   "report": "",
   "notes": "two stages: the checkpoint is converted with the generic converter (`--generic`; test_deepseek_moe_convert drives it), and `--deepseek_nvfp4` then repacks the expert planes offline (logestix-v1 -> v1-nvfp4). `--plan` validates the first stage.",

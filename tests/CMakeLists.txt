@@ -1515,6 +1515,10 @@ lsx_add_test(NAME test_dec_selfcheck LINK lsxcommon LABEL fast)
 # ── Unified SelfCheck contract (verification class dispatch, both classes) ──
 lsx_add_test(NAME test_unified_selfcheck LINK lsxcommon LABEL fast TIMEOUT 120)
 
+# ── TOOLSelfCheck: host-only golden/validation/harness unit tests (no GPU) ──
+lsx_add_test(NAME test_tool_selfcheck LINK lsxcommon LABEL fast TIMEOUT 120
+    DEFINE "LSX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
+
 # ── Nemotron-3.5-Decision-8B tests (in-flight ingestion, stages 1-7) ──
 add_executable(test_nemotron_dense_loader test_nemotron_dense_loader.cpp)
 target_compile_definitions(test_nemotron_dense_loader PRIVATE
@@ -2989,9 +2993,8 @@ target_link_libraries(test_kimi_k3_model PRIVATE lsxcommon Catch2::Catch2WithMai
 # ── Kimi-K3 SelfCheck (real weights; SKIP without a model) ─────────────────
 
 # ── Kimi-K3.1-Pro SelfCheck (real weights; SKIP without a model) ───────────
-# Two cases: Paris x3 cycles and the real-weight XTML tool round-trip. The
-# round-trip generates up to 256 tokens through the thinking channel, so the
-# budget covers both on a host-store-bound 2.8T model.
+# Paris x3 cycles. Tool use is the separate TOOLSelfCheck stage
+# (test_kimi_pro_tool_selfcheck), not a hook in this driver.
 
 # ── Kimi-K3 XTML chat/tool codec (host-only, synthetic tokenizer) ───────────
 add_executable(test_kimi_k3_tool_framing test_kimi_k3_tool_framing.cpp)
@@ -7568,8 +7571,9 @@ target_compile_definitions(test_xing_moe_det_selfcheck PRIVATE
 
 
 # ── SelfCheck (the "Paris" gate) — one driver, declared per-model hooks ──
-# paris_cycles always; tool_roundtrip / auto_path_determinism come from the
-# manifest row. A family case that is not a hook keeps its own file.
+# paris_cycles always; auto_path_determinism / cooperative_cancel come from
+# the manifest row. Tool use is the separate TOOLSelfCheck stage, not a hook
+# here. A family case that is not a hook keeps its own file.
 add_executable(test_alice_moe_selfcheck test_selfcheck_driver.cpp)
 target_include_directories(test_alice_moe_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_alice_moe_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
@@ -7885,6 +7889,13 @@ add_test(NAME test_source_capture_cosmos_selftest
 set_tests_properties(test_source_capture_cosmos_selftest PROPERTIES LABELS fast)
 set_tests_properties(test_source_capture_cosmos_selftest PROPERTIES TIMEOUT 120)
 
+# ── TOOLSelfCheck prompt-set/capture contract self-test (host-only) ───────
+add_test(NAME test_tool_capture_selftest
+         COMMAND "${LSX_PYTHON3}"
+                 "${PROJECT_SOURCE_DIR}/tools/tool_capture.py" --selftest)
+set_tests_properties(test_tool_capture_selftest PROPERTIES LABELS fast)
+set_tests_properties(test_tool_capture_selftest PROPERTIES TIMEOUT 120)
+
 # ── Duplication-residue instrument self-test (host-only, label fast) ──────
 # tools/dedup_scan.py measures the absolute duplication residue before/after
 # a consolidation phase. Synthetic fixtures pin its grouping rules; without
@@ -8101,3 +8112,69 @@ foreach(_lsx_test_name IN LISTS _lsx_all_tests)
                      ENVIRONMENT "LSX_GPU_TEST_LOCK=1")
     endif()
 endforeach()
+
+# ── TOOLSelfCheck: required tool-use contract gate (every generative row) ──
+# The stage is part of the lifecycle; the add_test/label/SKIP/GPU-lock half
+# is emitted from models/<org>/<model>.json into model_targets.cmake.
+lsx_add_parity_gate(NAME test_ergo_moe_tool_selfcheck MODEL ergo-1.0 KIND tool)
+lsx_add_parity_gate(NAME test_mellum_moe_tool_selfcheck MODEL mellum2-12b-a2.5b-thinking KIND tool)
+lsx_add_parity_gate(NAME test_minimax_moe_flash_tool_selfcheck MODEL minimax-m3.1-flash KIND tool)
+lsx_add_parity_gate(NAME test_minimax_moe_tool_selfcheck MODEL minimax-m3 KIND tool)
+lsx_add_parity_gate(NAME test_qwen_moe_tool_selfcheck MODEL qwen3.5-35b-a3b KIND tool)
+lsx_add_parity_gate(NAME test_qwen_dense_tool_selfcheck MODEL qwen3.5-9b KIND tool)
+lsx_add_parity_gate(NAME test_qwen_moe_36_tool_selfcheck MODEL qwen3.6-35b-a3b KIND tool)
+lsx_add_parity_gate(NAME test_qwen_dense_27b_tool_selfcheck MODEL qwen3.8-27b KIND tool)
+lsx_add_parity_gate(NAME test_qwen_moe_exp_tool_selfcheck MODEL qwen3.8-flash-next KIND tool)
+lsx_add_parity_gate(NAME test_qwen_moe_v4_tool_selfcheck MODEL qwen4-35b-a3b KIND tool)
+lsx_add_parity_gate(NAME test_flint_moe_tool_selfcheck MODEL flint KIND tool)
+lsx_add_parity_gate(NAME test_mimo_moe_tool_selfcheck MODEL mimo-v2.6-flash-rl KIND tool)
+lsx_add_parity_gate(NAME test_xing_moe_tool_selfcheck MODEL xing4.0-29b-a4b KIND tool)
+lsx_add_parity_gate(NAME test_zaya_moe_tool_selfcheck MODEL zaya1.5-8b-diffusion KIND tool)
+lsx_add_parity_gate(NAME test_gigachat_moe_tool_selfcheck MODEL gigachat3.5-432b-a28b-reasoning KIND tool)
+lsx_add_parity_gate(NAME test_gigachat_moe_omni_tool_selfcheck MODEL gigachat3.5-432b-a28b-omni KIND tool)
+lsx_add_parity_gate(NAME test_gigachat_moe_37b_tool_selfcheck MODEL gigachat4-37b-a4b KIND tool)
+lsx_add_parity_gate(NAME test_gigachat_moe_708b_tool_selfcheck MODEL gigachat4-708b-a41b KIND tool)
+lsx_add_parity_gate(NAME test_glm_moe_feynman_tool_selfcheck MODEL feynman-0-flash KIND tool)
+lsx_add_parity_gate(NAME test_deepseek_moe_tool_selfcheck MODEL deepseek-v4-flash KIND tool)
+lsx_add_parity_gate(NAME test_deepseek_moe_pro_tool_selfcheck MODEL deepseek-v4-pro-0813 KIND tool)
+lsx_add_parity_gate(NAME test_deepseek_moe_v41_1017_tool_selfcheck MODEL deepseek-v4.1-flash-1017 KIND tool)
+lsx_add_parity_gate(NAME test_deepseek_moe_v41_1214_tool_selfcheck MODEL deepseek-v4.1-flash-1214 KIND tool)
+lsx_add_parity_gate(NAME test_deepseek_moe_v41_tool_selfcheck MODEL deepseek-v4.1-flash KIND tool)
+lsx_add_parity_gate(NAME test_gemma_dense_12b_tool_selfcheck MODEL gemma-4-12b-it KIND tool)
+lsx_add_parity_gate(NAME test_gemma_moe_tool_selfcheck MODEL gemma-4-26b-a4b-it KIND tool)
+lsx_add_parity_gate(NAME test_gemma_dense_tool_selfcheck MODEL gemma-4-31b-it KIND tool)
+lsx_add_parity_gate(NAME test_gemma_moe_med2_tool_selfcheck MODEL medgemma-2-26b-a4b-it KIND tool)
+lsx_add_parity_gate(NAME test_gemma_dense_e4b_tool_selfcheck MODEL medgemma-2-e4b-it KIND tool)
+lsx_add_parity_gate(NAME test_granite_dense_tool_selfcheck MODEL granite-4.2-30b KIND tool)
+lsx_add_parity_gate(NAME test_granite_switch_tool_selfcheck MODEL granite-switch-4.1-30b KIND tool)
+lsx_add_parity_gate(NAME test_granite_switch_8b_tool_selfcheck MODEL granite-switch-4.1-8b KIND tool)
+lsx_add_parity_gate(NAME test_ling_moe_tool_selfcheck MODEL ling KIND tool)
+lsx_add_parity_gate(NAME test_muse_dense_15_tool_selfcheck MODEL muse-glimmer-1.5-30b KIND tool)
+lsx_add_parity_gate(NAME test_muse_dense_tool_selfcheck MODEL muse-glimmer-30b KIND tool)
+lsx_add_parity_gate(NAME test_phi_dense_tool_selfcheck MODEL phi-4 KIND tool)
+lsx_add_parity_gate(NAME test_mistral_moe_large4_tool_selfcheck MODEL mistral-large-4-1t KIND tool)
+lsx_add_parity_gate(NAME test_mistral_moe_tool_selfcheck MODEL mistral-small-4-119b KIND tool)
+lsx_add_parity_gate(NAME test_mistral_moe_flash_tool_selfcheck MODEL mistral-5-flash-422b KIND tool)
+lsx_add_parity_gate(NAME test_mistral_moe_nano_tool_selfcheck MODEL mistral-5-nano-95b KIND tool)
+lsx_add_parity_gate(NAME test_kimi_moe_tool_selfcheck MODEL kimi-k2.7-code KIND tool)
+lsx_add_parity_gate(NAME test_kimi_pro_tool_selfcheck MODEL kimi-k3.1-pro KIND tool)
+lsx_add_parity_gate(NAME test_kimi_k3_tool_selfcheck MODEL kimi-k3 KIND tool)
+lsx_add_parity_gate(NAME test_cosmos_dense_tool_selfcheck MODEL cosmos-edge KIND tool)
+lsx_add_parity_gate(NAME test_nemotron_ultra_tool_selfcheck MODEL nemotron-ultra-550b-a55b KIND tool)
+lsx_add_parity_gate(NAME test_nemotron_moe_tool_selfcheck MODEL nemotron-3.5-lightning-30b-a3b KIND tool)
+lsx_add_parity_gate(NAME test_nemotron_moe_nvfp4_tool_selfcheck MODEL nemotron-3.5-lightning-30b-a3b-nvfp4 KIND tool)
+lsx_add_parity_gate(NAME test_dory_dense_tool_selfcheck MODEL dory-1.0-4b KIND tool)
+lsx_add_parity_gate(NAME test_nemotron_moe_cascade_tool_selfcheck MODEL nemotron-labs-cascade-3-30b-a3b KIND tool)
+lsx_add_parity_gate(NAME test_ornith_moe_tool_selfcheck MODEL ornith-1.5-35b-a3b KIND tool)
+lsx_add_parity_gate(NAME test_beam_moe_tool_selfcheck MODEL beam KIND tool)
+lsx_add_parity_gate(NAME test_step_moe_tool_selfcheck MODEL step-5-preview KIND tool)
+lsx_add_parity_gate(NAME test_hy_moe_tool_selfcheck MODEL hy-memory-30b-a3b KIND tool)
+lsx_add_parity_gate(NAME test_hy_moe_simulmt_tool_selfcheck MODEL hy-simulmt-30b-a3b KIND tool)
+lsx_add_parity_gate(NAME test_hy_moe_flash_tool_selfcheck MODEL hy4-flash KIND tool)
+lsx_add_parity_gate(NAME test_inkling_moe_loop_tool_selfcheck MODEL inkling-2-mini KIND tool)
+lsx_add_parity_gate(NAME test_inkling_moe_tool_selfcheck MODEL inkling-2-small KIND tool)
+lsx_add_parity_gate(NAME test_inkling_moe_base_tool_selfcheck MODEL inkling KIND tool)
+lsx_add_parity_gate(NAME test_inkling_moe_varloop_tool_selfcheck MODEL tml-d24-varloop-research KIND tool)
+lsx_add_parity_gate(NAME test_alice_moe_tool_selfcheck MODEL alice-foundation-80b-a3b KIND tool)
+lsx_add_parity_gate(NAME test_glm_moe_tool_selfcheck MODEL glm-5.2 KIND tool)
+lsx_add_parity_gate(NAME test_glm_moe_flash_tool_selfcheck MODEL glm-5.3-flash KIND tool)

@@ -23,7 +23,8 @@ sys.path.insert(0, HERE)
 
 import qwen4_oracle  # noqa: E402
 
-# The tool round-trip prompt (tests/test_tool_roundtrip.h), and the exact ids the
+# The legacy single get_weather round-trip prompt (retired; this probe keeps
+# its own copy for the fork comparison), and the exact ids the
 # SOURCE emits up to and including `<function` — the last token the two agree on.
 TOOL_SYSTEM = "You are a helpful assistant. Use the provided tools when needed."
 TOOL_USER = "What is the current weather in Paris? Use the get_weather tool."

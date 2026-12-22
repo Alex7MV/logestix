@@ -105,6 +105,9 @@
     "mcp": [
       "test_mistral_moe_flash_mcp_selfcheck"
     ],
+    "tool": [
+      "test_mistral_moe_flash_tool_selfcheck"
+    ],
     "perf": [
       "test_perf_baseline_mistral_flash",
       "test_perf_baseline_mistral_flash_cpu_moe"
@@ -175,9 +178,13 @@
       "env": [
         "LSX_CPU_MOE=off"
       ]
+    },
+    "test_mistral_moe_flash_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
-  "tool_roundtrip": true,
   "auto_path_determinism": false,
   "aliases": [
     "nemochonk-flash-422b-a24b-preview"

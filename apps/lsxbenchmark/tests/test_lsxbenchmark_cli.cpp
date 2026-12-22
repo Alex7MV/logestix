@@ -80,6 +80,19 @@ TEST_CASE("lsxbenchmark cli: --det-selfcheck selects verification mode",
     REQUIRE_FALSE(a.code_selfcheck);
 }
 
+TEST_CASE("lsxbenchmark cli: --tool-selfcheck selects verification mode",
+          "[lsxbenchmark][cli]") {
+    const lsxbenchmark::BenchmarkCliArgs a =
+        Parse({"lsxbenchmark", "--tool-selfcheck"});
+    REQUIRE(a.tool_selfcheck);
+    REQUIRE_FALSE(a.bench);
+    REQUIRE_FALSE(a.selfcheck);
+    REQUIRE_FALSE(a.fsi_selfcheck);
+    REQUIRE_FALSE(a.code_selfcheck);
+    REQUIRE_FALSE(a.det_selfcheck);
+    REQUIRE_FALSE(a.mcp_selfcheck);
+}
+
 TEST_CASE("lsxbenchmark cli: unknown flags are silently ignored",
           "[lsxbenchmark][cli]") {
     const lsxbenchmark::BenchmarkCliArgs a = Parse(

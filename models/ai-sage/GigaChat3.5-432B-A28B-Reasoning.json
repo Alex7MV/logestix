@@ -61,6 +61,9 @@
     "mcp": [
       "test_gigachat_moe_mcp_selfcheck"
     ],
+    "tool": [
+      "test_gigachat_moe_tool_selfcheck"
+    ],
     "perf": [
       "test_perf_baseline_gigachat"
     ]
@@ -119,9 +122,13 @@
     "test_gigachat_moe_mcp_selfcheck": {
       "form": "parity",
       "kind": "mcp"
+    },
+    "test_gigachat_moe_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
-  "tool_roundtrip": true,
   "auto_path_determinism": false,
   "golden_debt": {},
   "report": "docs/model-reports/2026-10-31-GigaChat3.5-432B-A28B-Reasoning.md",

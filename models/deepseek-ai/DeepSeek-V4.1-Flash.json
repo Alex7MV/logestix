@@ -59,6 +59,9 @@
     "mcp": [
       "test_deepseek_moe_v41_mcp_selfcheck"
     ],
+    "tool": [
+      "test_deepseek_moe_v41_tool_selfcheck"
+    ],
     "perf": [
       "test_perf_baseline_deepseek_v41_flash"
     ]
@@ -115,11 +118,17 @@
     "test_deepseek_moe_v41_mcp_selfcheck": {
       "form": "parity",
       "kind": "mcp"
+    },
+    "test_deepseek_moe_v41_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
-  "tool_roundtrip": true,
   "auto_path_determinism": false,
-  "golden_debt": {},
+  "golden_debt": {
+    "tool": "tokenizer has no chat template for tools; custom capture pending"
+  },
   "report": "",
   "notes": "",
   "cooperative_cancel": true,

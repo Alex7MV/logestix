@@ -115,6 +115,9 @@ int RunCliDetSelfCheck(const GenerationCliArgs &args);
 // MCPSelfCheck: JSON-RPC 2.0 payload parity, LSX_MCP_GOLDEN_DIR,
 // <model_type>.json, always FastMathMode::kOff.
 int RunCliMcpSelfCheck(const GenerationCliArgs &args);
+// TOOLSelfCheck: exact tool selection/argument types plus the tool-result
+// loop, LSX_TOOL_GOLDEN_DIR, <model_type>.json, always FastMathMode::kOff.
+int RunCliToolSelfCheck(const GenerationCliArgs &args);
 // Speed-measurement lifecycle (lsxbenchmark --bench): Create -> Load ->
 // frame/encode -> Infer -> print -> Unload. Runs at args.fast_math_mode
 // (kAuto = maximum-speed auto policy; kOff = bit-exact measurement).

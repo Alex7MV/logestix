@@ -98,74 +98,74 @@ because it fails when a registered target is missing.
 
 | verification_class | required gates | models |
 |---|---|---|
-| generative_llm | selfcheck, fsi, code, det, mcp | 62 |
+| generative_llm | selfcheck, fsi, code, det, mcp, tool | 62 |
 | decision_scorer | dec | 1 |
 
-| model | verification_class | SelfCheck | FSI | CODE | DET | MCP | DEC | preferred profile gates |
-|---|---|---|---|---|---|---|---|---|
-| alice-foundation-80b-a3b | generative_llm | declared | declared | declared | declared | declared | — | — |
-| beam | generative_llm | declared | debt | debt | debt | debt | — | — |
-| cosmos-edge | generative_llm | pass | debt | debt | debt | declared | — | selfcheck=pass |
-| deepseek-v4-flash | generative_llm | declared | debt | debt | debt | declared | — | — |
-| deepseek-v4-pro-0813 | generative_llm | declared | declared | declared | declared | declared | — | — |
-| deepseek-v4.1-flash | generative_llm | declared | declared | declared | declared | declared | — | — |
-| deepseek-v4.1-flash-1017 | generative_llm | declared | declared | declared | declared | declared | — | — |
-| deepseek-v4.1-flash-1214 | generative_llm | pass | fail | fail | pass | fail | — | selfcheck=pass, fsi=fail, code=fail, det=pass, mcp=fail |
-| dory-1.0-4b | generative_llm | pass | declared | declared | declared | declared | — | — |
-| ergo-1.0 | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
-| feynman-0-flash | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
-| flint | generative_llm | declared | debt | debt | debt | debt | — | — |
-| gemma-4-12b-it | generative_llm | pass | fail | pass | pass | pass | — | selfcheck=pass, fsi=fail, code=pass, det=pass, mcp=pass |
-| gemma-4-26b-a4b-it | generative_llm | declared | declared | declared | declared | declared | — | — |
-| gemma-4-31b-it | generative_llm | declared | declared | declared | declared | declared | — | — |
-| gigachat3.5-432b-a28b-omni | generative_llm | pass | fail | pass | pass | pass | — | selfcheck=pass, fsi=fail, code=pass, det=pass, mcp=pass |
-| gigachat3.5-432b-a28b-reasoning | generative_llm | declared | declared | declared | declared | declared | — | — |
-| gigachat4-37b-a4b | generative_llm | declared | declared | declared | declared | declared | — | — |
-| gigachat4-708b-a41b | generative_llm | pass | declared | declared | declared | declared | — | selfcheck=pass |
-| glm-5.2 | generative_llm | declared | debt | debt | debt | debt | — | — |
-| glm-5.3-flash | generative_llm | declared | declared | declared | declared | declared | — | — |
-| granite-4.2-30b | generative_llm | declared | declared | declared | declared | declared | — | — |
-| granite-switch-4.1-30b | generative_llm | declared | declared | declared | declared | declared | — | — |
-| granite-switch-4.1-8b | generative_llm | pass | pass | pass | fail | pass | — | selfcheck=pass, fsi=pass, code=pass, det=fail, mcp=pass |
-| hy-memory-30b-a3b | generative_llm | declared | declared | declared | declared | declared | — | — |
-| hy-simulmt-30b-a3b | generative_llm | declared | debt | debt | debt | declared | — | — |
-| hy4-flash | generative_llm | declared | declared | declared | declared | declared | — | — |
-| inkling | generative_llm | declared | declared | declared | declared | declared | — | — |
-| inkling-2-mini | generative_llm | declared | declared | declared | declared | declared | — | — |
-| inkling-2-small | generative_llm | declared | declared | declared | declared | declared | — | — |
-| kimi-k2.7-code | generative_llm | declared | debt | debt | debt | declared | — | — |
-| kimi-k3 | generative_llm | declared | declared | declared | declared | debt | — | — |
-| kimi-k3.1-pro | generative_llm | declared | declared | declared | declared | declared | — | — |
-| ling | generative_llm | declared | debt | debt | debt | debt | — | — |
-| medgemma-2-26b-a4b-it | generative_llm | pass | fail | pass | pass | pass | — | selfcheck=pass, fsi=fail, code=pass, det=pass, mcp=pass |
-| medgemma-2-e4b-it | generative_llm | pass | pass | pass | fail | pass | — | selfcheck=pass, fsi=pass, code=pass, det=fail, mcp=pass |
-| mellum2-12b-a2.5b-thinking | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
-| mimo-v2.6-flash-rl | generative_llm | declared | debt | debt | debt | debt | — | — |
-| minimax-m3 | generative_llm | declared | declared | declared | declared | debt | — | — |
-| minimax-m3.1-flash | generative_llm | declared | declared | declared | declared | declared | — | — |
-| mistral-5-flash-422b | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
-| mistral-5-nano-95b | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
-| mistral-large-4-1t | generative_llm | declared | declared | declared | declared | debt | — | — |
-| mistral-small-4-119b | generative_llm | declared | debt | debt | debt | declared | — | — |
-| muse-glimmer-1.5-30b | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
-| muse-glimmer-30b | generative_llm | declared | declared | declared | declared | declared | — | — |
-| nemotron-3.5-decision-8b | decision_scorer | — | — | — | — | — | pass | dec=pass |
-| nemotron-3.5-lightning-30b-a3b | generative_llm | declared | declared | declared | declared | declared | — | — |
-| nemotron-3.5-lightning-30b-a3b-nvfp4 | generative_llm | declared | debt | debt | debt | declared | — | — |
-| nemotron-labs-cascade-3-30b-a3b | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
-| nemotron-ultra-550b-a55b | generative_llm | pass | declared | declared | declared | declared | — | selfcheck=pass |
-| ornith-1.5-35b-a3b | generative_llm | declared | declared | declared | declared | declared | — | — |
-| phi-4 | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
-| qwen3.5-35b-a3b | generative_llm | declared | declared | declared | declared | declared | — | — |
-| qwen3.5-9b | generative_llm | pass | pass | pass | fail | pass | — | selfcheck=pass, fsi=pass, code=pass, det=fail, mcp=pass |
-| qwen3.6-35b-a3b | generative_llm | declared | declared | declared | declared | declared | — | — |
-| qwen3.8-27b | generative_llm | declared | declared | declared | declared | declared | — | — |
-| qwen3.8-flash-next | generative_llm | declared | declared | declared | declared | declared | — | — |
-| qwen4-35b-a3b | generative_llm | fail | pass | pass | pass | pass | — | selfcheck=fail, fsi=pass, code=pass, det=pass, mcp=pass |
-| step-5-preview | generative_llm | declared | debt | debt | debt | debt | — | — |
-| tml-d24-varloop-research | generative_llm | declared | declared | declared | declared | declared | — | — |
-| xing4.0-29b-a4b | generative_llm | declared | declared | declared | declared | declared | — | — |
-| zaya1.5-8b-diffusion | generative_llm | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
+| model | verification_class | SelfCheck | FSI | CODE | DET | MCP | TOOL | DEC | preferred profile gates |
+|---|---|---|---|---|---|---|---|---|---|
+| alice-foundation-80b-a3b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| beam | generative_llm | declared | debt | debt | debt | debt | debt | — | — |
+| cosmos-edge | generative_llm | pass | debt | debt | debt | declared | declared | — | selfcheck=pass |
+| deepseek-v4-flash | generative_llm | declared | debt | debt | debt | declared | debt | — | — |
+| deepseek-v4-pro-0813 | generative_llm | declared | declared | declared | declared | declared | debt | — | — |
+| deepseek-v4.1-flash | generative_llm | declared | declared | declared | declared | declared | debt | — | — |
+| deepseek-v4.1-flash-1017 | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| deepseek-v4.1-flash-1214 | generative_llm | pass | fail | fail | pass | fail | declared | — | selfcheck=pass, fsi=fail, code=fail, det=pass, mcp=fail |
+| dory-1.0-4b | generative_llm | pass | declared | declared | declared | declared | declared | — | — |
+| ergo-1.0 | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
+| feynman-0-flash | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
+| flint | generative_llm | declared | debt | debt | debt | debt | debt | — | — |
+| gemma-4-12b-it | generative_llm | pass | fail | pass | pass | pass | declared | — | selfcheck=pass, fsi=fail, code=pass, det=pass, mcp=pass |
+| gemma-4-26b-a4b-it | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| gemma-4-31b-it | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| gigachat3.5-432b-a28b-omni | generative_llm | pass | fail | pass | pass | pass | declared | — | selfcheck=pass, fsi=fail, code=pass, det=pass, mcp=pass |
+| gigachat3.5-432b-a28b-reasoning | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| gigachat4-37b-a4b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| gigachat4-708b-a41b | generative_llm | pass | declared | declared | declared | declared | declared | — | selfcheck=pass |
+| glm-5.2 | generative_llm | declared | debt | debt | debt | debt | debt | — | — |
+| glm-5.3-flash | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| granite-4.2-30b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| granite-switch-4.1-30b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| granite-switch-4.1-8b | generative_llm | pass | pass | pass | fail | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=fail, mcp=pass |
+| hy-memory-30b-a3b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| hy-simulmt-30b-a3b | generative_llm | declared | debt | debt | debt | declared | declared | — | — |
+| hy4-flash | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| inkling | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| inkling-2-mini | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| inkling-2-small | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| kimi-k2.7-code | generative_llm | declared | debt | debt | debt | declared | debt | — | — |
+| kimi-k3 | generative_llm | declared | declared | declared | declared | debt | debt | — | — |
+| kimi-k3.1-pro | generative_llm | declared | declared | declared | declared | declared | debt | — | — |
+| ling | generative_llm | declared | debt | debt | debt | debt | debt | — | — |
+| medgemma-2-26b-a4b-it | generative_llm | pass | fail | pass | pass | pass | declared | — | selfcheck=pass, fsi=fail, code=pass, det=pass, mcp=pass |
+| medgemma-2-e4b-it | generative_llm | pass | pass | pass | fail | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=fail, mcp=pass |
+| mellum2-12b-a2.5b-thinking | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
+| mimo-v2.6-flash-rl | generative_llm | declared | debt | debt | debt | debt | debt | — | — |
+| minimax-m3 | generative_llm | declared | declared | declared | declared | debt | debt | — | — |
+| minimax-m3.1-flash | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| mistral-5-flash-422b | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
+| mistral-5-nano-95b | generative_llm | pass | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass, tool=pass |
+| mistral-large-4-1t | generative_llm | declared | declared | declared | declared | debt | debt | — | — |
+| mistral-small-4-119b | generative_llm | declared | debt | debt | debt | declared | debt | — | — |
+| muse-glimmer-1.5-30b | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
+| muse-glimmer-30b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| nemotron-3.5-decision-8b | decision_scorer | — | — | — | — | — | — | pass | dec=pass |
+| nemotron-3.5-lightning-30b-a3b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| nemotron-3.5-lightning-30b-a3b-nvfp4 | generative_llm | declared | debt | debt | debt | declared | declared | — | — |
+| nemotron-labs-cascade-3-30b-a3b | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
+| nemotron-ultra-550b-a55b | generative_llm | pass | declared | declared | declared | declared | declared | — | selfcheck=pass |
+| ornith-1.5-35b-a3b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| phi-4 | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
+| qwen3.5-35b-a3b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| qwen3.5-9b | generative_llm | pass | pass | pass | fail | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=fail, mcp=pass |
+| qwen3.6-35b-a3b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| qwen3.8-27b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| qwen3.8-flash-next | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| qwen4-35b-a3b | generative_llm | fail | pass | pass | pass | pass | declared | — | selfcheck=fail, fsi=pass, code=pass, det=pass, mcp=pass |
+| step-5-preview | generative_llm | declared | debt | debt | debt | debt | debt | — | — |
+| tml-d24-varloop-research | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| xing4.0-29b-a4b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| zaya1.5-8b-diffusion | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
 <!-- END GENERATED verification-summary -->
 
 
@@ -178,7 +178,15 @@ because it fails when a registered target is missing.
 
 
 
-## What the five gates mean
+
+
+
+
+
+
+
+
+## What the six gates mean
 
 | gate | oracle | cases |
 |---|---|---|
@@ -187,6 +195,7 @@ because it fails when a registered target is missing.
 | **CODE** | same, compiler-syntactic strictness (`tools/code_capture.py`), exact match, no algebraic canonicalisation | 3 prompts |
 | **DET** | same, plus R>=3 byte-identical `gen_tokens` runs (`tools/det_capture.py`) | 3 prompts |
 | **MCP** | JSON-RPC 2.0 payloads the harness emits (`tools/mcp_prompts.json`), compared as **documents** (key order free), plus a recorded byte-exactness flag | 3 prompts |
+| **TOOL** | exact tool selection and argument types (`tools/tool_prompts.json`), plus a closed tool-result loop; three deterministic runs per case | 3 prompts |
 
 ### What a recorded `logits_hash` means (2026-12-02)
 
@@ -217,6 +226,9 @@ MCP is a **required lifecycle stage** (operator directive, 2026-11-28), so it is
 a per-model column like the other three parity gates. Every row declares the
 stage and has a target; a row whose golden could not be captured carries
 `golden_debt.mcp` and is called out in §2, exactly like an FSI/CODE/DET debt.
+TOOLSelfCheck is required for every generative row as well; its golden is
+contract-defined and captured tokenizer-only, and a row that cannot produce
+the framed prompt declares `golden_debt.tool`.
 
 `SKIP` (ctest exit code 4) is **not** a pass: it means the converted tree or the
 golden is absent. A golden that was never captured looks exactly like a passing
@@ -623,6 +635,19 @@ byte-exactness flag is `yes` on both even though they disagree on fencing: the
 flag compares the extracted payload, not the surrounding stream. A re-keyed
 golden still passes with the flag `no`, and a one-token protocol error fails and
 names the field (`error.code: -32601 != -32602`).
+
+### 1b. TOOL contract verdicts (measured 2026-12-22)
+
+| model (artifact) | TOOL-TEST-01 | TOOL-TEST-02 | TOOL-TEST-03 | determinism |
+|---|---|---|---|---|
+| mistral-5-nano-95b (`mistralai/NemoChonk-Nano-95B-A7B-Preview/nvfp4`) | PASS — `get_weather_alerts {"city":"Paris"}` | PASS — `get_hourly_forecast {"city":"Paris","hours":12,"units":"metric"}` | PASS — tool result returned, final answer EOS-terminated, no repeated call | 3/3 runs per case, token-identical |
+
+TOOL-TEST-01/02 are exact about keys and JSON types; TOOL-TEST-03 gates loop
+closure, so its first call may carry the optional `units` argument. The stage
+is required for every generative model; the legacy single-`get_weather` hook
+is removed. 47 goldens are committed; 15 rows carry `golden_debt.tool` (13
+empty source placeholders and two DeepSeek tokenizers without a tool chat
+template).
 
 ## 2. Converted tree present, **no committed golden** — declared debt (FSI/CODE/DET SKIP or measured red)
 

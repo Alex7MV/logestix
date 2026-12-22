@@ -130,7 +130,7 @@ function(lsx_add_test)
     endif()
 endfunction()
 
-# lsx_add_parity_gate(NAME <target> MODEL <model_type> KIND <fsi|code|det|mcp>)
+# lsx_add_parity_gate(NAME <target> MODEL <model_type> KIND <fsi|code|det|mcp|tool|dec>)
 #
 # Build wiring for one real-model parity gate: the shared driver
 # tests/test_parity_gate.cpp compiled with the (model, kind) constants, and the
@@ -152,9 +152,9 @@ function(lsx_add_parity_gate)
         message(FATAL_ERROR
             "lsx_add_parity_gate: NAME, MODEL and KIND are required")
     endif()
-    if(NOT P_KIND MATCHES "^(fsi|code|det|mcp|dec)$")
+    if(NOT P_KIND MATCHES "^(fsi|code|det|mcp|tool|dec)$")
         message(FATAL_ERROR
-            "lsx_add_parity_gate: KIND must be fsi, code, det or mcp "
+            "lsx_add_parity_gate: KIND must be fsi, code, det, mcp, tool or dec "
             "(got '${P_KIND}')")
     endif()
     add_executable(${P_NAME} test_parity_gate.cpp)

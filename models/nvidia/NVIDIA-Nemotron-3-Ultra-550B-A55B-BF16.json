@@ -87,6 +87,9 @@
     "mcp": [
       "test_nemotron_ultra_mcp_selfcheck"
     ],
+    "tool": [
+      "test_nemotron_ultra_tool_selfcheck"
+    ],
     "perf": [
       "test_perf_baseline_nemotron_ultra",
       "test_perf_baseline_nemotron_ultra_cpu_moe"
@@ -153,9 +156,13 @@
     "test_nemotron_ultra_selfcheck_hybrid": {
       "form": "selfcheck",
       "command": "test_nemotron_ultra_selfcheck"
+    },
+    "test_nemotron_ultra_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
-  "tool_roundtrip": true,
   "auto_path_determinism": false,
   "report": "docs/model-reports/2026-11-11-NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16.md",
   "notes": "separate lineage; 1.78 t/s (r3 1.75)",

@@ -56,6 +56,9 @@
     "mcp": [
       "test_ling_moe_mcp_selfcheck"
     ],
+    "tool": [
+      "test_ling_moe_tool_selfcheck"
+    ],
     "perf": [
       "test_perf_baseline_ling"
     ]
@@ -116,15 +119,20 @@
     "test_ling_moe_mcp_selfcheck": {
       "form": "parity",
       "kind": "mcp"
+    },
+    "test_ling_moe_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
-  "tool_roundtrip": true,
   "auto_path_determinism": true,
   "golden_debt": {
     "code": "declared debt (see docs/OPEN_TASKS.md)",
     "det": "declared debt (see docs/OPEN_TASKS.md)",
     "fsi": "declared debt (see docs/OPEN_TASKS.md)",
-    "mcp": "not capturable: vault dir empty (checkpoint reclaimed), no artifact, so the checkpoint's tokenizer is gone; see docs/open-tasks/2026-11-28-mcp-gate-rollout-closed.md"
+    "mcp": "not capturable: vault dir empty (checkpoint reclaimed), no artifact, so the checkpoint's tokenizer is gone; see docs/open-tasks/2026-11-28-mcp-gate-rollout-closed.md",
+    "tool": "source checkpoint is an empty placeholder; tokenizer/chat template unavailable for TOOL capture"
   },
   "report": "",
   "notes": "",

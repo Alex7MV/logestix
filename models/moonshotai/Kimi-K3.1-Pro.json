@@ -57,6 +57,9 @@
     "mcp": [
       "test_kimi_pro_mcp_selfcheck"
     ],
+    "tool": [
+      "test_kimi_pro_tool_selfcheck"
+    ],
     "perf": [
       "test_perf_baseline_kimi_k31_pro"
     ]
@@ -112,11 +115,17 @@
     "test_kimi_pro_mcp_selfcheck": {
       "form": "parity",
       "kind": "mcp"
+    },
+    "test_kimi_pro_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
-  "tool_roundtrip": true,
   "auto_path_determinism": true,
-  "golden_debt": {},
+  "golden_debt": {
+    "tool": "source checkpoint is an empty placeholder; tokenizer/chat template unavailable for TOOL capture"
+  },
   "report": "docs/model-reports/2026-11-05-Kimi-K3.1-Pro.md",
   "notes": "Same host-store bound as kimi-k3; the Pro adds the tiny indexer set, which is resident. Measured basis ~0.125 t/s: 2 x 2048 tokens ~= 9.1 h, plus two 23 GB loads, cooldown and DRAM probe ~= 9.6 h (43200 s).",
   "selfcheck_max_gen": 64,

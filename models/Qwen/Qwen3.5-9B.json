@@ -195,6 +195,9 @@
     "mcp": [
       "test_qwen_dense_mcp_selfcheck"
     ],
+    "tool": [
+      "test_qwen_dense_tool_selfcheck"
+    ],
     "perf": [
       "test_perf_baseline_qwen3_5_9b"
     ]
@@ -273,9 +276,13 @@
     "test_qwen_dense_arena": {
       "label": "fast",
       "env": []
+    },
+    "test_qwen_dense_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
-  "tool_roundtrip": false,
   "auto_path_determinism": false,
   "golden_debt": {},
   "report": "docs/model-reports/2026-12-03-Qwen3.5-9B-orin-int8-w8a16.md",

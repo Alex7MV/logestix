@@ -99,11 +99,14 @@
     "det": [
       "test_gemma_dense_12b_det_selfcheck"
     ],
-    "perf": [
-      "test_perf_baseline_gemma_4_12b_it"
-    ],
     "mcp": [
       "test_gemma_dense_12b_mcp_selfcheck"
+    ],
+    "tool": [
+      "test_gemma_dense_12b_tool_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_gemma_4_12b_it"
     ]
   },
   "perf": {
@@ -138,9 +141,13 @@
     "test_gemma_dense_12b_mcp_selfcheck": {
       "form": "parity",
       "kind": "mcp"
+    },
+    "test_gemma_dense_12b_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
-  "tool_roundtrip": true,
   "auto_path_determinism": false,
   "golden_debt": {},
   "report": "docs/model-reports/2026-11-28-Gemma-4-12B-IT.md",

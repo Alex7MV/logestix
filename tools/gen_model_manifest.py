@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 STAGES = ("convert", "load", "model", "kernels", "selfcheck",
-          "fsi", "code", "det", "mcp", "dec", "perf")
+          "fsi", "code", "det", "mcp", "tool", "dec", "perf")
 
 # stage -> (label, timeout seconds or 0 for none, sets SKIP_RETURN_CODE 4)
 #
@@ -55,6 +55,7 @@ STAGE_DEFAULTS = {
     "code": ("inference", 0, True),
     "det": ("inference", 0, True),
     "mcp": ("inference", 0, True),
+    "tool": ("inference", 0, True),
     "dec": ("inference", 0, True),
     "perf": ("perf", 3000, True),
 }
@@ -72,16 +73,18 @@ STAGE_DEFAULTS = {
 # docs/OPEN_TASKS.md §G1), so the operator rule remains "one GPU run at a time".
 STAGE_LOCKS = {stage: "gpu" for stage in
                ("convert", "load", "model", "kernels", "selfcheck",
-                "fsi", "code", "det", "mcp", "dec", "perf")}
+                "fsi", "code", "det", "mcp", "tool", "dec", "perf")}
 
 # Stages whose tests build a synthetic checkpoint/tree and therefore need the
 # geometry override. deviates are expressed in the manifest's target_overrides.
 SYNTHETIC_ENV = "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
 SYNTHETIC_STAGES = ("convert", "load", "model")
 
-# Stages that are allowed to be absent without a debt reason. `perf` is the only
-# one left: a baseline is seeded only when a model is measured, so "absent" means
-# "no number recorded yet", not "this model cannot have a number".
+# Stages that are allowed to be absent without a debt reason.
+#
+# `perf` is the only permanent member: a baseline is seeded only when a model
+# is measured, so "absent" means "no number recorded yet", not "this model
+# cannot have a number".
 #
 # `mcp` is NOT in this list any more (operator directive, 2026-11-28). MCP is a
 # lifecycle gate with the same standing as SelfCheck/FSI/CODE/DET, not a pilot:
@@ -89,14 +92,18 @@ SYNTHETIC_STAGES = ("convert", "load", "model")
 # golden declares the gap. The pilot list existed for ROLLOUT, and the rollout
 # finished — keeping it here would relax "an empty stage is a gap unless
 # declared" for a gate that is now required.
+# `tool` is NOT in this list either: TOOLSelfCheck is the unified replacement
+# for the legacy single get_weather hook, and every generative row declares the
+# stage. A row whose golden cannot be captured declares `golden_debt.tool`, the
+# same treatment the other parity gates get.
 # `dec` is the decision-model gate (DECSelfCheck: determinism/injection/routing).
-# It replaces the generative selfcheck/fsi/code/det/mcp surface for decision
-# models; other models do not declare it.
+# It replaces the generative selfcheck/fsi/code/det/mcp/tool surface for
+# decision models; other models do not declare it.
 OPTIONAL_STAGES = ("dec", "perf")
 
 # The gate kinds tests/test_parity_gate.cpp compiles. A parity target whose
 # name does not end in one of these spells a gate the driver has no branch for.
-PARITY_KINDS = ("fsi", "code", "det", "mcp", "dec")
+PARITY_KINDS = ("fsi", "code", "det", "mcp", "tool", "dec")
 
 # Codec names a profile may declare. They are `PlaneCodec`'s spellings
 # (libs/lsxcommon/hardware_target.h) in lower case: the mask an artifact encodes
@@ -106,14 +113,14 @@ CODEC_NAMES = ("f32", "f16", "bf16", "nvfp4", "fp8", "int8", "int4")
 
 # Verification classes (Model Ingestion Protocol). The manifest field
 # `verification_class` is required and must agree with the declared gates:
-#   generative_llm   -> selfcheck, fsi, code, det, mcp (no dec)
+#   generative_llm   -> selfcheck, fsi, code, det, mcp, tool (no dec)
 #   decision_scorer  -> dec (no generative gates)
 # multimodal_vlm and embedding_reranker are reserved enum values: accepted by the
 # schema so future families can land without a schema migration, with no model
 # stubs in code. They have no required gate set yet.
 VERIFICATION_CLASSES = ("generative_llm", "decision_scorer", "multimodal_vlm",
                         "embedding_reranker")
-GENERATIVE_GATES = ("selfcheck", "fsi", "code", "det", "mcp")
+GENERATIVE_GATES = ("selfcheck", "fsi", "code", "det", "mcp", "tool")
 VERIFICATION_REQUIRED_STAGES = {
     "generative_llm": GENERATIVE_GATES,
     "decision_scorer": ("dec",),
@@ -127,9 +134,9 @@ VERIFICATION_FORBIDDEN_STAGES = {
     "embedding_reranker": (),
 }
 
-# Gates a profile records measurements for. Same five stages the lifecycle
-# defines; `selfcheck` is Paris, the rest are the parity gates.
-PROFILE_GATES = ("selfcheck", "fsi", "code", "det", "mcp", "dec")
+# Gates a profile records measurements for. `selfcheck` is Paris, the rest are
+# the parity gates.
+PROFILE_GATES = ("selfcheck", "fsi", "code", "det", "mcp", "tool", "dec")
 VERIFICATION_PROFILE_GATES = {
     "generative_llm": set(GENERATIVE_GATES),
     "decision_scorer": {"dec"},
@@ -164,7 +171,7 @@ MODEL_FIELDS = ("model_type", "display_name", "family", "variant", "model_class"
                 # Registry layout: one file per model at models/<org>/<model>.json,
                 # whose PROFILES object says what each codec profile of it holds.
                 "preferred_profile", "profiles",
-                "tool_roundtrip", "auto_path_determinism", "cooperative_cancel",
+                "auto_path_determinism", "cooperative_cancel",
                 "selfcheck_frame_prompt", "selfcheck_max_gen",
                 "selfcheck_bit_exact",
                 # The checkpoint CLASS this row expects, read off the source's
@@ -199,7 +206,7 @@ ROW_FIELDS = ("model_type", "family", "variant", "model_class",
               # `<root>/phi-4` vs the real `<root>/microsoft/phi-4`. `profile` is
               # the artifact directory the suite's gates expect.
               "vault_org", "vault_dir", "vault_profile", "vault_env",
-              "tokenizer_kind", "tool_roundtrip", "auto_path_determinism",
+              "tokenizer_kind", "auto_path_determinism",
               "cooperative_cancel", "selfcheck_frame_prompt",
               "selfcheck_max_gen", "selfcheck_bit_exact",
               "convert_residual_plane",
@@ -270,7 +277,6 @@ class Manifest:
     golden_debt: dict
     target_overrides: dict
     perf: dict
-    tool_roundtrip: bool
     auto_path_determinism: bool
     cooperative_cancel: bool
     selfcheck_frame_prompt: bool
@@ -418,7 +424,6 @@ def row_values(m) -> dict:
         "vault_profile": m.vault_profile,
         "vault_env": m.vault_env,
         "tokenizer_kind": m.tokenizer_kind,
-        "tool_roundtrip": int(m.tool_roundtrip),
         "auto_path_determinism": int(m.auto_path_determinism),
         "cooperative_cancel": int(m.cooperative_cancel),
         "selfcheck_frame_prompt": int(m.selfcheck_frame_prompt),
@@ -525,7 +530,6 @@ def load_one(path: Path) -> Manifest:
         golden_debt=dict(doc.get("golden_debt", {})),
         target_overrides=dict(doc.get("target_overrides", {})),
         perf=dict(doc.get("perf", {})),
-        tool_roundtrip=bool(doc.get("tool_roundtrip", False)),
         resource_lock=doc.get("resource_lock", ""),
         aliases=list(doc.get("aliases", [])),
         auto_path_determinism=bool(doc.get("auto_path_determinism", False)),
@@ -1087,8 +1091,10 @@ DOC_SECTION_BUDGET = 15      # lines
 # of the catalogue - is still enforced by the LINE budget and by the fact that
 # `notes`/debt reasons stay short; Cosmos3-Edge is the widest row at 990 and the
 # next profile added to it is what should trigger a review of the emit format
-# itself, not another raise.
-DOC_SECTION_CHARS = 1100
+# itself, not another raise. Raised 1100 -> 1120 on 2026-12-22 when TOOLSelfCheck
+# became a REQUIRED lifecycle gate: every generative row now carries a `tool:
+# yes` stage phrase, which is registry evidence (the stage exists), not narrative.
+DOC_SECTION_CHARS = 1120
 
 
 def check_doc_budget(manifests):
@@ -1413,6 +1419,8 @@ _NON_MODEL_TESTS = frozenset({
     "test_model_factory", "test_model_independence_guard", "test_model_integrity", "test_model_runtime",
     "test_model_suite_guard", "test_mosaic_frontend_route", "test_mosaic_network", "test_nvfp4_pack",
     "test_unified_selfcheck",
+    "test_tool_selfcheck",
+    "test_tool_capture_selftest",
     "test_nvfp4_scale", "test_parity_selfcheck_naming_guard", "test_path_registry", "test_perf_baseline",
     "test_perf_baseline_logic", "test_perf_knobs_apply", "test_pread_pool", "test_cpu_thread_pool", "test_cpu_moe_hybrid_threads", "test_cpu_moe_gemv", "test_cpu_moe_expert", "test_cpu_moe_hybrid_split", "test_cpu_moe_hybrid_seam", "test_host_moe_parity",
     "test_cpu_moe_gigachat_adapter", "test_prompt_bridge",
@@ -1487,14 +1495,13 @@ def emit_header(manifests) -> str:
     rows = []
     for m in models:
         rows.append(
-            "    {%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s, %s, %d, %s, %s, %s, %s, %s},"
+            "    {%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s, %d, %s, %s, %s, %s, %s},"
             % (cstr(m.model_type), cstr(m.family), cstr(m.variant),
                cstr(m.model_class), cstr(m.verification_class),
                cstr(m.model_header), cstr(m.passport),
                cstr(m.ns), cstr(m.format_tag), cstr(m.vault_org),
                cstr(m.vault_dir), cstr(m.vault_profile),
                cstr(m.vault_env), m.tokenizer_kind,
-               "true" if m.tool_roundtrip else "false",
                "true" if m.auto_path_determinism else "false",
                "true" if m.cooperative_cancel else "false",
                "true" if m.selfcheck_frame_prompt else "false",
@@ -1541,7 +1548,7 @@ struct ModelRow {{
     // <source root>/<vault_org>/<vault_dir> and the artifact is
     // <artifact root>/<vault_org>/<vault_dir>/<vault_profile>.
     const char *vault_org; const char *vault_dir; const char *vault_profile;
-    const char *vault_env; int tokenizer_kind; bool tool_roundtrip;
+    const char *vault_env; int tokenizer_kind;
     bool auto_path_determinism; bool cooperative_cancel;
     bool selfcheck_frame_prompt; int selfcheck_max_gen;
     bool selfcheck_bit_exact;
@@ -1825,8 +1832,10 @@ def emit_model_section(m, baseline) -> str:
     """The catalogue block for one model. Kept separate so the line budget is
     measured on the same text that gets written (see check_doc_budget)."""
     gates = []
-    for stage in ("selfcheck", "fsi", "code", "det", "mcp", "dec"):
+    for stage in ("selfcheck", "fsi", "code", "det", "mcp", "tool", "dec"):
         names = m.stages.get(stage, [])
+        if stage == "tool" and not names and stage not in m.golden_debt:
+            continue
         gates.append(
             f"{stage}: "
             f"{'debt' if stage in m.golden_debt else ('yes' if names else 'no')}")
@@ -1892,7 +1901,7 @@ def profile_line(name, body, preferred):
     gates = body.get("gates") or {}
     tally = ", ".join(
         f"{g} {'pass' if gates[g]['result'] == 'pass' else gates[g]['result']}"
-        for g in ("selfcheck", "fsi", "code", "det", "mcp", "dec") if g in gates)
+        for g in ("selfcheck", "fsi", "code", "det", "mcp", "tool", "dec") if g in gates)
     return (f"{tag} — built for `{body['target']}`, codecs "
             f"{'|'.join(body['codecs'])}, sha256 `{art.get('sha256', '')[:12]}…`"
             + (f", {tally}" if tally else ""))
@@ -1988,7 +1997,7 @@ def render_selfcheck_summary(manifests):
     counts = {c: 0 for c in VERIFICATION_CLASSES}
     for m in ordered:
         counts[m.verification_class] = counts.get(m.verification_class, 0) + 1
-    gates = ("selfcheck", "fsi", "code", "det", "mcp", "dec")
+    gates = ("selfcheck", "fsi", "code", "det", "mcp", "tool", "dec")
     lines = [
         "## Verification classes — generated summary",
         "",
@@ -2010,8 +2019,8 @@ def render_selfcheck_summary(manifests):
         lines.append(f"| {c} | {', '.join(req) if req else '—'} | {counts[c]} |")
     lines += [
         "",
-        "| model | verification_class | SelfCheck | FSI | CODE | DET | MCP | DEC | preferred profile gates |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| model | verification_class | SelfCheck | FSI | CODE | DET | MCP | TOOL | DEC | preferred profile gates |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for m in ordered:
         cells = [m.model_type, m.verification_class] + [

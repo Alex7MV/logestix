@@ -57,6 +57,9 @@
     "mcp": [
       "test_qwen_dense_27b_mcp_selfcheck"
     ],
+    "tool": [
+      "test_qwen_dense_27b_tool_selfcheck"
+    ],
     "perf": [
       "test_perf_baseline_qwen3_8_27b"
     ]
@@ -104,9 +107,13 @@
     "test_qwen_dense_27b_mcp_selfcheck": {
       "form": "parity",
       "kind": "mcp"
+    },
+    "test_qwen_dense_27b_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
-  "tool_roundtrip": true,
   "auto_path_determinism": false,
   "golden_debt": {},
   "report": "docs/model-reports/2026-11-03-Qwen3.8-27B.md",

@@ -410,6 +410,15 @@ server.
   `tools/mcp_capture_all.py` for every row. A row whose checkpoint is gone and
   has no artifact cannot produce the framed prompt: declare `golden_debt.mcp`
   with the reason in the same commit. Sub-skill **`mcp-selfcheck`**.
+- Add the **TOOL contract gate** — a REQUIRED stage for every generative
+  model, the unified replacement for the legacy single `get_weather` hook:
+  `test_<family>_tool_selfcheck` + `tests/fixtures/tool/<model_type>.json` +
+  `"tool"` in the manifest's `stages` + the `{"form": "parity", "kind":
+  "tool"}` override + one `lsx_add_parity_gate(... KIND tool)` line. The golden
+  is **contract-defined**, so it is captured tokenizer-only:
+  `python3 tools/tool_capture.py --model <ckpt> --type <model_type> --out …`.
+  The old `tool_roundtrip` field and `tests/test_tool_roundtrip.h` are deleted;
+  do not reintroduce them. Sub-skill **`tool-selfcheck`**.
 - Add the perf baseline — **three** things, not two: an entry in
   `tests/perf/perf_baselines.json`, a `TEST_CASE("perf baseline: <model_type>")`
   in `tests/test_perf_baseline.cpp`, **and** an
@@ -632,10 +641,10 @@ reproduced with zero differences is the standard this registry was migrated at.
   "lifecycle_tu": ["flint_moe_model.cpp", "flint_moe_inference_pipeline.cu"],
   "stages": { "convert": [...], "load": [...], "model": [...], "kernels": [...],
               "selfcheck": [...], "fsi": [...], "code": [...], "det": [...],
-              "perf": [...] },
+              "mcp": [...], "tool": [...], "perf": [...] },
   "perf": { "vault_subdir": "flint", "timeout": 3000, "resource_lock": "gpu" },
   "target_overrides": { "test_x": { "label": "inference", "timeout": 1800 } },
-  "tool_roundtrip": true, "auto_path_determinism": true,
+  "auto_path_determinism": true,
   "cooperative_cancel": true,        // the decode loop polls req.abort_flag
   "selfcheck_frame_prompt": false,   // Paris probe via BuildPromptInputIds
   "selfcheck_max_gen": 2,            // the family's own decode budget
@@ -661,11 +670,11 @@ are shared drivers parameterised by the manifest:
   per-family gate file: it is how three files came to SKIP with a neighbour's
   model name.
 - SelfCheck → `tests/test_selfcheck_driver.cpp` with declared hooks
-  (`paris_cycles` always; `tool_roundtrip`, `auto_path_determinism`,
-  `cooperative_cancel`, `selfcheck_frame_prompt`, `selfcheck_max_gen`,
-  `selfcheck_bit_exact` per flag). A family case that is not one of those hooks
-  keeps its own file and target (`test_qwen_moe_exp_eos_selfcheck` is the
-  precedent).
+  (`paris_cycles` always; `auto_path_determinism`, `cooperative_cancel`,
+  `selfcheck_frame_prompt`, `selfcheck_max_gen`, `selfcheck_bit_exact` per flag).
+  Tool use is the separate TOOLSelfCheck stage, not a selfcheck hook. A family
+  case that is not one of those hooks keeps its own file and target
+  (`test_qwen_moe_exp_eos_selfcheck` is the precedent).
 
   **The probe is data, not a constant.** `selfcheck_frame_prompt`,
   `selfcheck_max_gen` and `selfcheck_bit_exact` are not decoration: `final_logits`
@@ -714,13 +723,14 @@ are shared drivers parameterised by the manifest:
       regenerated in the same commit.
 - [ ] SelfCheck ≥3 bit-exact cycles (the shared driver does it; a family case
       outside the hooks gets its own file).
-- [ ] FSI/CODE/DET/MCP goldens captured and the gates **run** (a SKIP is not a
-      pass). MCP's golden is protocol-defined, so it is captured tokenizer-only
-      with no forward pass; if the checkpoint is gone and no artifact exists,
-      declare `golden_debt.mcp` in the same commit. If a gate is red on a
-      borderline answer, follow "Parity fix: the residual plane" in stage 2 —
-      and record the outcome (green, or the measured reason it cannot be green on
-      this card) in `docs/SELFCHECK_MATRIX.md` + `docs/OPEN_TASKS.md`.
+- [ ] FSI/CODE/DET/MCP/TOOL goldens captured and the gates **run** (a SKIP is
+      not a pass). MCP and TOOL goldens are protocol/contract-defined, so they
+      are captured tokenizer-only with no forward pass; if the checkpoint is
+      gone and no artifact exists, declare `golden_debt.mcp` / `golden_debt.tool`
+      in the same commit. If a gate is red on a borderline answer, follow
+      "Parity fix: the residual plane" in stage 2 — and record the outcome
+      (green, or the measured reason it cannot be green on this card) in
+      `docs/SELFCHECK_MATRIX.md` + `docs/OPEN_TASKS.md`.
 - [ ] perf entry in `tests/perf/perf_baselines.json` + a `TEST_CASE` in
       `test_perf_baseline.cpp`; the `perf` stage target in the manifest supplies
       the ctest registration (label `perf`, `SKIP_RETURN_CODE 4`).

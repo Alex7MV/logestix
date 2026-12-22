@@ -83,6 +83,9 @@
     "mcp": [
       "test_gigachat_moe_708b_mcp_selfcheck"
     ],
+    "tool": [
+      "test_gigachat_moe_708b_tool_selfcheck"
+    ],
     "perf": [
       "test_perf_baseline_gigachat4_708b",
       "test_perf_baseline_gigachat4_708b_cpu_moe"
@@ -126,13 +129,17 @@
     "test_gigachat_moe_708b_selfcheck_hybrid": {
       "form": "selfcheck",
       "command": "test_gigachat_moe_708b_selfcheck"
+    },
+    "test_gigachat_moe_708b_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
   "perf": {
     "target": "test_perf_baseline_gigachat4_708b",
     "timeout": 5400
   },
-  "tool_roundtrip": true,
   "auto_path_determinism": false,
   "cooperative_cancel": true,
   "selfcheck_max_gen": 2,

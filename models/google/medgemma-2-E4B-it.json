@@ -156,6 +156,9 @@
     "mcp": [
       "test_gemma_dense_e4b_mcp_selfcheck"
     ],
+    "tool": [
+      "test_gemma_dense_e4b_tool_selfcheck"
+    ],
     "perf": [
       "test_perf_baseline_medgemma_2_e4b_it"
     ]
@@ -192,9 +195,13 @@
     },
     "test_gemma_dense_e4b_selfcheck": {
       "form": "selfcheck"
+    },
+    "test_gemma_dense_e4b_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
-  "tool_roundtrip": true,
   "auto_path_determinism": false,
   "cooperative_cancel": true,
   "golden_debt": {},

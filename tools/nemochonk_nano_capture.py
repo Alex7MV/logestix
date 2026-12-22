@@ -9,6 +9,10 @@ mistral-common's InstructTokenizerV15 -- the same frame the engine's
 `Mistral5NanoMoeModel::BuildPromptInputIds` renders
 (`<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]body[/INST]`).
 
+The TOOL golden is contract-defined as well: `tool_capture.capture` writes
+`tool/mistral-5-nano-95b.json` from the same tokenizer, with the three tool
+schemas and the exact expected call/argument contract.
+
 `answer_start_token_id` is `[/THINK]` (id 35): the model reasons inline and the
 verifier reads only the final answer after the thinking block closes.
 
@@ -28,6 +32,7 @@ import lsx_paths  # noqa: E402
 import code_capture  # noqa: E402
 import det_capture  # noqa: E402
 import mcp_capture  # noqa: E402
+import tool_capture  # noqa: E402
 
 MODEL_TYPE = "mistral-5-nano-95b"
 ANSWER_START_TOKEN_ID = 35  # [/THINK] in tekken v15
@@ -162,6 +167,11 @@ def capture(model_dir, out_dir, max_new_tokens):
         "runtime": runtime,
         "prompts": cases,
     })
+
+    # ── TOOL (contract-defined tool calls; tokenizer-only capture) ─────────
+    tool_capture.capture(
+        model_dir, MODEL_TYPE,
+        os.path.join(out_dir, "tool", MODEL_TYPE + ".json"))
 
 
 def main():

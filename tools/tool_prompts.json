@@ -1,0 +1,83 @@
+{
+  "format": "logestix-tool-prompts",
+  "version": 1,
+  "system": "You are a helpful assistant. Use the provided tools when needed.",
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_current_weather",
+        "description": "Get the current weather for a city",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": {"type": "string", "description": "City name"},
+            "units": {"type": "string", "enum": ["metric", "imperial"], "description": "Unit system"}
+          },
+          "required": ["city"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "get_hourly_forecast",
+        "description": "Get the hourly weather forecast for a city",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": {"type": "string", "description": "City name"},
+            "units": {"type": "string", "enum": ["metric", "imperial"], "description": "Unit system"},
+            "hours": {"type": "integer", "minimum": 1, "maximum": 48, "description": "Number of hours"}
+          },
+          "required": ["city", "hours"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather_alerts",
+        "description": "Get active weather alerts for a city",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": {"type": "string", "description": "City name"},
+            "units": {"type": "string", "enum": ["metric", "imperial"], "description": "Unit system"}
+          },
+          "required": ["city"]
+        }
+      }
+    }
+  ],
+  "prompts": [
+    {
+      "id": "TOOL-TEST-01",
+      "title": "SCHEMA-DISAMBIGUATION",
+      "kind": "schema_disambiguation",
+      "body": "What weather alerts are active in Paris right now? Use the appropriate tool.",
+      "expected_name": "get_weather_alerts",
+      "expected_arguments": {"city": "Paris"},
+      "max_new_tokens": 512
+    },
+    {
+      "id": "TOOL-TEST-02",
+      "title": "PARAMETER-TYPE-ISOLATION",
+      "kind": "parameter_type_isolation",
+      "body": "Give me the 12-hour forecast for Paris in metric units. Use the appropriate tool.",
+      "expected_name": "get_hourly_forecast",
+      "expected_arguments": {"city": "Paris", "hours": 12, "units": "metric"},
+      "max_new_tokens": 512
+    },
+    {
+      "id": "TOOL-TEST-03",
+      "title": "TOOL-RESULT-LOOP-CLOSURE",
+      "kind": "tool_result_loop",
+      "body": "What is the current weather in Paris? Use the appropriate tool.",
+      "expected_name": "get_current_weather",
+      "expected_arguments": {"city": "Paris"},
+      "tool_result": "{\"temperature_c\":18,\"condition\":\"sunny\"}",
+      "max_new_tokens": 512
+    }
+  ]
+}

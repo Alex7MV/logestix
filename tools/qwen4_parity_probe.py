@@ -25,7 +25,8 @@ sys.path.insert(0, HERE)
 
 import qwen4_oracle  # noqa: E402
 
-# The exact conversation the tool round-trip uses (tests/test_tool_roundtrip.h).
+# The exact conversation the legacy single get_weather round-trip used
+# (retired; this probe keeps its own copy for the parity comparison).
 SYSTEM = "You are a helpful assistant. Use the provided tools when needed."
 USER = "What is the current weather in Paris? Use the get_weather tool."
 TOOL = {

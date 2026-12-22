@@ -111,6 +111,9 @@
     "mcp": [
       "test_gigachat_moe_omni_mcp_selfcheck"
     ],
+    "tool": [
+      "test_gigachat_moe_omni_tool_selfcheck"
+    ],
     "perf": [
       "test_perf_baseline_gigachat_omni",
       "test_perf_baseline_gigachat_omni_cpu_moe"
@@ -177,9 +180,13 @@
         "LSX_CPU_MOE="
       ],
       "timeout": 3600
+    },
+    "test_gigachat_moe_omni_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
-  "tool_roundtrip": true,
   "auto_path_determinism": false,
   "cooperative_cancel": true,
   "selfcheck_frame_prompt": false,

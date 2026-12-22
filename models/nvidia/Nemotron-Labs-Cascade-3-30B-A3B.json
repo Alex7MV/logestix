@@ -106,6 +106,9 @@
     "mcp": [
       "test_nemotron_moe_cascade_mcp_selfcheck"
     ],
+    "tool": [
+      "test_nemotron_moe_cascade_tool_selfcheck"
+    ],
     "perf": [
       "test_perf_baseline_nemotron_cascade"
     ]
@@ -154,9 +157,13 @@
     "test_nemotron_moe_cascade_mcp_selfcheck": {
       "form": "parity",
       "kind": "mcp"
+    },
+    "test_nemotron_moe_cascade_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
-  "tool_roundtrip": true,
   "auto_path_determinism": false,
   "cooperative_cancel": true,
   "selfcheck_frame_prompt": false,

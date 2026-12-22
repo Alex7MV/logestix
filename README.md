@@ -39,11 +39,17 @@ done or as declared **debt** — is the same for every profile:
   standing as the other three (it is in the suite guard's `kRequired`, not a
   pilot), but its golden is **protocol-defined** — the spec fixes the fields, so
   key order is free, the comparison is on JSON documents rather than bytes, and
-  it is captured tokenizer-only with no forward pass. A gate whose golden was
-  never captured is declared **debt** in the manifest, per kind; it is not
+  it is captured tokenizer-only with no forward pass. **TOOLSelfCheck** is the
+  unified tool-use gate (schema disambiguation, exact argument types, and
+  tool-result loop closure) and is a required lifecycle stage for every
+  generative model; the legacy single-`get_weather` hook is removed. 47
+  goldens are committed; 15 rows carry `golden_debt.tool`. A gate whose golden
+  was never captured is declared **debt** in the manifest, per kind; it is not
   silently absent.
 - **Native tool round-trip** — the checkpoint's own chat/tool template, rendered
-  and parsed on real weights, not the generic fallback.
+  and parsed on real weights, not the generic fallback. Every generative row
+  declares the `tool` stage; rows without a captured golden carry
+  `golden_debt.tool`.
 - **A seeded throughput row** at the canonical 2048-token protocol.
 
 Measured verdicts, including the red and debt cells, live in

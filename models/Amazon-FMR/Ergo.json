@@ -107,6 +107,9 @@
     "mcp": [
       "test_ergo_moe_mcp_selfcheck"
     ],
+    "tool": [
+      "test_ergo_moe_tool_selfcheck"
+    ],
     "perf": [
       "test_perf_baseline_ergo"
     ]
@@ -159,9 +162,13 @@
       "timeout": 7200,
       "form": "parity",
       "kind": "mcp"
+    },
+    "test_ergo_moe_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
-  "tool_roundtrip": true,
   "auto_path_determinism": false,
   "cooperative_cancel": true,
   "selfcheck_frame_prompt": true,

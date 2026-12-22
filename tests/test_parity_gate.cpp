@@ -28,6 +28,7 @@
 #include <lsxcommon/mcp_selfcheck.h>
 #include <lsxcommon/model.h>
 #include <lsxcommon/model_factory.h>
+#include <lsxcommon/tool_selfcheck.h>
 
 #include <lsxstorage/artifact.h>
 
@@ -38,7 +39,7 @@
 #error "LSX_GATE_MODEL must be defined (the model_type of one manifest row)"
 #endif
 #ifndef LSX_GATE_KIND
-#error "LSX_GATE_KIND must be defined (fsi, code, det, mcp or dec)"
+#error "LSX_GATE_KIND must be defined (fsi, code, det, mcp, tool or dec)"
 #endif
 // The golden directory MUST come from CMake, and a missing define is a BUILD
 // ERROR rather than a relative fallback. A fallback like "tests/fixtures/fsi" is
@@ -61,8 +62,8 @@ namespace {
 constexpr std::string_view kModel = LSX_GATE_MODEL;
 constexpr std::string_view kKind = LSX_GATE_KIND;
 static_assert(kKind == "fsi" || kKind == "code" || kKind == "det" ||
-                  kKind == "mcp" || kKind == "dec",
-              "LSX_GATE_KIND must be fsi, code, det, mcp or dec");
+                  kKind == "mcp" || kKind == "tool" || kKind == "dec",
+              "LSX_GATE_KIND must be fsi, code, det, mcp, tool or dec");
 
 std::filesystem::path GoldenDir()
 {
@@ -73,6 +74,7 @@ std::filesystem::path GoldenDir()
             : kKind == "code" ? "LSX_CODE_GOLDEN_DIR"
             : kKind == "det" ? "LSX_DET_GOLDEN_DIR"
             : kKind == "dec" ? "LSX_DEC_GOLDEN_DIR"
+            : kKind == "tool" ? "LSX_TOOL_GOLDEN_DIR"
                              : "LSX_MCP_GOLDEN_DIR"))
         return std::filesystem::path(env);
     return std::filesystem::path(LSX_GOLDEN_DIR);
@@ -152,6 +154,11 @@ std::string ExplainCases(const Cases &cases)
                                      lsxcommon::mcp::McpCaseResult>)
             why += std::string(" exact=") + (c.exact ? "true" : "false") +
                    " diff='" + c.diff + "'";
+        else if constexpr (std::is_same_v<typename Cases::value_type,
+                                          lsxcommon::tool::ToolCaseResult>)
+            why += std::string(" deterministic=") +
+                   (c.deterministic ? "true" : "false") +
+                   " diff='" + c.diff + "'";
         why += "\n    raw=" + tail;
     }
     return why;
@@ -216,6 +223,17 @@ TEST_CASE("parity gate: golden answers match", "[parity][real-model]")
         REQUIRE(lsxcommon::dec::LoadDecGoldenFile(golden_path.string(), golden, &err));
         REQUIRE(golden.model_type == kModel);
         const auto result = lsxcommon::dec::RunDecSelfCheck(*model, golden);
+        INFO(ExplainCases(result.cases));
+        REQUIRE(result.all_passed);
+    }
+    else if constexpr (std::string_view(LSX_GATE_KIND) == "tool")
+    {
+        lsxcommon::tool::ToolGolden golden;
+        std::string err;
+        REQUIRE(lsxcommon::tool::LoadToolGoldenFile(golden_path.string(),
+                                                   golden, &err));
+        REQUIRE(golden.model_type == kModel);
+        const auto result = lsxcommon::tool::RunToolSelfCheck(*model, golden);
         INFO(ExplainCases(result.cases));
         REQUIRE(result.all_passed);
     }

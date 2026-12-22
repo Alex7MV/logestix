@@ -8,7 +8,7 @@
 | Converted tree | 59 007 598 083 B, 14 411 Arrow files: 1 056 pinned tensors (4 globals + 948 BF16/F32 layer edges + 104 NVFP4 planes across 32 layers) and 14 336 routed-expert arrows (`experts/layer_<b>/exp_<e>.arrow`, uniform) |
 | Hardware | 1 × RTX 5090 (32 GB), 768 GB host RAM, CUDA 13.5 / driver 620.73.04, `linux-release-znver4-aocc` |
 | Runtime | token-by-token decode; 3-stream wide residual; GDP linear attention (conv width 4 + Householder delta rule) + DSA sparse MQA (NoPE, indexer 4×128 top-2048, FP8 indexer + FP8 KV cache); pinned routed-expert host store + device slot LRU (6 669 slots of 20 480) |
-| Date | 2026-12-17 (ingestion gates); 2026-12-18 (decode-throughput pass) |
+| Date | 2026-12-17 (ingestion gates); 2026-12-18 (decode-throughput pass); 2026-12-22 (TOOLSelfCheck standard and gate) |
 | Reference | `mistral/Mistral5-NemoChonk-Preview` (`vllm/models/mistral/mistral_large5/nvidia/{model,moe,mlp,gdp,gdp_log_decay,gdp_decode_prep,indexer,sparse_mqa,sparse_mqa_fp8_cache,wide_residual}.py`) and `mistral-common` 1.13.0 tekken v15 |
 
 **Verdict at a glance:** a 95B-total / 7B-active hybrid that ports cleanly once
@@ -18,10 +18,11 @@ MoE (experts live in a 768-wide latent space, router reads the pre-attention
 stream), the clamped squared-ReLU, the DSA indexer with FP8 keys and a
 power-of-two KV cache, and the tekken v15 frame. On the real weights the
 converted model is coherent and deterministic: Paris ×3 with bit-identical
-logits (`67606aa9053d8a11`), FSI/CODE/DET/MCP 3/3, native tool round-trip
-`get_weather {"city": "Paris"}`, and **132.70 t/s** auto / **116.22 t/s**
-bit-exact at the canonical 2048-token protocol on one RTX 5090 after the
-decode-throughput pass (14.81 / 14.80 t/s at ingestion).
+logits (`67606aa9053d8a11`), FSI/CODE/DET/MCP 3/3, TOOLSelfCheck 3/3
+(schema disambiguation, exact parameter types and a closed tool-result loop,
+three deterministic `kOff` runs per case), and **132.70 t/s** auto /
+**116.22 t/s** bit-exact at the canonical 2048-token protocol on one RTX 5090
+after the decode-throughput pass (14.81 / 14.80 t/s at ingestion).
 
 ---
 
@@ -124,13 +125,14 @@ on the final tree).
 
 **Measured results** (RTX 5090, `linux-release-znver4-aocc`, 2026‑12‑18,
 7 842 MiB pinned dense graph + 6 669 / 20 480 expert slots, converted tree
-59.0 GB; the five gates were re-run after the decode-throughput pass and the
-perf rows were seeded by the baseline harness):
+59.0 GB; the five legacy gates were re-run after the decode-throughput pass and
+the perf rows were seeded by the baseline harness. TOOLSelfCheck was added on
+2026‑12‑22 and run on the same tree):
 
 | gate | result |
 |---|---|
 | SelfCheck ("Paris") | **PASS** — bit-exact over 3 cycles, `logits_hash 67606aa9053d8a11`, top-1 `34`, framed; the answer window closes with "…The capital of France is **Paris**." |
-| tool-call round-trip | **PASS** — native `get_weather {"city": "Paris"}` rendered and parsed on real weights |
+| TOOLSelfCheck (tool contract) | **3/3** — TOOL-TEST-01 `get_weather_alerts {"city":"Paris"}`, TOOL-TEST-02 `get_hourly_forecast {"city":"Paris","hours":12,"units":"metric"}`, TOOL-TEST-03 tool result returned and the turn closed with no repeated call; every case deterministic over 3 runs at `kOff` |
 | FSI parity | **3/3** (template-derived golden; answer read after `[/THINK]`, id 35) |
 | CODE parity | **3/3** (template-derived golden) |
 | DET parity (3 runs each) | **3/3**, deterministic |
@@ -211,8 +213,10 @@ pattern, tokenizer verdict, ballast count). Geometry summary:
   `lsxcommon::mistral_nano::frozen`, forge flag `--mistral_nano`,
   `tokenizer_kind 15`, vault `mistralai/NemoChonk-Nano-95B-A7B-Preview`, env
   `LSX_TEST_MISTRAL_5_NANO_95B_ROOT`, `selfcheck_frame_prompt true`,
-  `selfcheck_max_gen 128`, `selfcheck_bit_exact true`, `tool_roundtrip true`.
-  The `nvfp4` profile is `built` and pins the artifact below, the five gate
+  `selfcheck_max_gen 128`, `selfcheck_bit_exact true`, `stages.tool
+  ["test_mistral_moe_nano_tool_selfcheck"]` (the legacy single `get_weather`
+  hook is removed from the tree).
+  The `nvfp4` profile is `built` and pins the artifact below, the six gate
   verdicts and the two perf rows.
 - `python3 tools/gen_model_manifest.py --check --strict --root .` → clean;
   `docs/MODELS.md` and `docs/SELFCHECK_MATRIX.md` regenerated in the same commit.
@@ -248,7 +252,8 @@ pattern, tokenizer verdict, ballast count). Geometry summary:
 | `tests/test_mistral_moe_nano_kernels.cu` | every family kernel vs a host reference (2 931 assertions, 11 cases in Release): wide residual read/write (float4 and scalar cast paths), vectorised BF16 GEMV, router sigmoid+bias top-k with tie order, clamped relu2, GDP conv + Householder recurrence, FP8 KV cache, indexer K/Q/scores, sparse MQA, plus latency budgets for router, sparse MQA, GDP recurrence, BF16 GEMV and wide read/norm |
 | `tests/test_mistral_moe_nano_tool_framing.cpp` | v15 render text vs mistral-common transcripts (plain, effort validation, tools + call + result) and token-bridge render/parse round-trip |
 | `tests/test_mistral_moe_nano_model.cpp` | synthetic end-to-end Load/Infer: determinism, final-logits bit equality, streaming callback, pre-set abort, unload |
-| `tests/test_selfcheck_driver.cpp` (`test_mistral_moe_nano_selfcheck`) | Paris ×3 bit-exact + real-weight tool round-trip |
+| `tests/test_selfcheck_driver.cpp` (`test_mistral_moe_nano_selfcheck`) | Paris ×3 bit-exact (the legacy `get_weather` hook is removed) |
+| `tests/test_parity_gate.cpp` (`test_mistral_moe_nano_tool_selfcheck`) | TOOL-TEST-01/02 exact tool + argument types; TOOL-TEST-03 tool-result loop closure; three deterministic runs per case at `kOff` |
 
 ### Convert
 
@@ -291,10 +296,10 @@ Digest and sizes: `sha256(artifact.fb) = 43ef82f1e0a1df0400b570655bc9583709bcba0
 ### Gates (real weights, Release/AOCC tree)
 
 Serial runs on `build/linux-release-znver4-aocc`, `-j 1`, `LSX_ARTIFACT_ROOT`
-and `LSX_SOURCE_ROOT` exported; the five real-weight gates and the perf row
+and `LSX_SOURCE_ROOT` exported; the six real-weight gates and the perf row
 were re-run on 2026-12-18 after the decode-throughput pass (timings below are
 the re-run, which is why the generation gates are ~4× faster than at
-ingestion):
+ingestion). TOOLSelfCheck was added and run on 2026-12-22:
 
 | target | verdict |
 |---|---|
@@ -304,23 +309,45 @@ ingestion):
 | `test_mistral_moe_nano_model` | pass (0.47 s, Debug) |
 | `test_mistral_moe_nano_tool_framing` | pass (0.10 s, Debug) |
 | `test_mistral_moe_nano_kernels` | pass (2 931 assertions, 11 cases in Release; budget cases skip in Debug) |
-| `test_mistral_moe_nano_selfcheck` | **pass** — Paris ×3 bit-exact `67606aa9053d8a11`, top-1 34, tool round-trip green (29.36 s) |
+| `test_mistral_moe_nano_selfcheck` | **pass** — Paris ×3 bit-exact `67606aa9053d8a11`, top-1 34 (12.21 s after the legacy tool hook was removed) |
+| `test_mistral_moe_nano_tool_selfcheck` | **3/3** — TOOL-TEST-01/02/03, three deterministic runs per case at `kOff` (53.58 s) |
 | `test_mistral_moe_nano_fsi_selfcheck` | **3/3** (21.02 s), template-derived golden |
 | `test_mistral_moe_nano_code_selfcheck` | **3/3** (19.97 s), template-derived golden |
 | `test_mistral_moe_nano_det_selfcheck` | **3/3** deterministic (35.37 s), template-derived golden |
 | `test_mistral_moe_nano_mcp_selfcheck` | **3/3** `exact=true` (21.39 s), protocol-defined golden |
 | `test_perf_baseline_mistral_nano` | **seeded** — 132.70 t/s `perf`, 116.22 t/s `r3` at 2048 tokens (recorded by the passing test, 73.77 s) |
 
+### TOOLSelfCheck (2026-12-22)
+
+The unified tool-use gate is a required lifecycle stage for every generative
+model; the legacy single `get_weather` hook (`tests/test_tool_roundtrip.h` and
+the `tool_roundtrip` manifest field) is removed from the tree. This row declares
+`stages.tool ["test_mistral_moe_nano_tool_selfcheck"]`. The gate is a separate
+`test_parity_gate.cpp` target with a contract-defined golden, and it runs at
+`FastMathMode::kOff` with three deterministic runs per case.
+
+| case | observed call / outcome |
+|---|---|
+| TOOL-TEST-01 Schema Disambiguation | `get_weather_alerts {"city": "Paris"}` — exactly one call, exact key set |
+| TOOL-TEST-02 Parameter & Type Isolation | `get_hourly_forecast {"city": "Paris", "hours": 12, "units": "metric"}` — `hours` is a JSON integer |
+| TOOL-TEST-03 Tool-Result Loop Closure | `get_current_weather {"city": "Paris", "units": "metric"}` (optional `units` allowed), then `{"temperature_c":18,"condition":"sunny"}` returned through the native v15 bridge; final answer `It’s currently **sunny in Paris**, with a temperature of **18°C**.`, EOS-terminated, no repeated call |
+
+All three cases were token-identical across their three runs
+(`deterministic=true`). TOOL-TEST-03 deliberately gates loop closure, not the
+first call's optional arguments; the other two cases are exact about keys and
+types. The golden is tokenizer-only and contract-defined
+(`tools/tool_prompts.json`), so no source forward pass is involved.
+
 Debug-scoped run: `ctest --test-dir build/linux-debug -R
 "test_mistral_moe_nano_(convert|loader|tokenizer|model|tool_framing|kernels)"
--j1` → 6/6 pass; the five real-weight gates SKIP in Debug by design (no artifact
+-j1` → 6/6 pass; the six real-weight gates SKIP in Debug by design (no artifact
 loaded there). Fast-guard sweep `ctest --test-dir build/linux-debug -L fast -j24`
-→ 242 targets, 0 failed, 6 store-dependent SKIP.
+→ 250 targets, 0 failed, 6 store-dependent SKIP.
 
 ### Golden provenance
 
-`tools/nemochonk_nano_capture.py` writes the four goldens to
-`tests/fixtures/{fsi,code,det,mcp}/mistral-5-nano-95b.json`. Each case's
+`tools/nemochonk_nano_capture.py` writes the five goldens to
+`tests/fixtures/{fsi,code,det,mcp,tool}/mistral-5-nano-95b.json`. Each case's
 `input_ids` come from the checkpoint's own `tekken.json` through
 `mistral-common` 1.13.0 `EncodeChatCompletion` (the same frame the engine's
 `BuildPromptInputIds` renders); `expected` is the prompt set's canonical answer
@@ -328,6 +355,15 @@ loaded there). Fast-guard sweep `ctest --test-dir build/linux-debug -L fast -j24
 carries `answer_start_token_id = 35` (`[/THINK]`), so the verifier reads the
 final answer after the inline reasoning block. `mcp` is protocol-defined and
 tokenizer-only, as for every other model.
+
+The `tool` golden is contract-defined too: `tool_capture.py` captures the three
+tool-framed prompts with the same tekken v15 tokenizer, while the expected
+calls and argument types come from `tools/tool_prompts.json`. TOOL-TEST-01 and
+TOOL-TEST-02 require the exact argument object; TOOL-TEST-03 requires a valid
+first call but deliberately does not gate its optional `units` argument — the
+case is about returning the tool result and closing the turn, which the model
+did with `{"temperature_c":18,"condition":"sunny"}` and a final
+`It’s currently **sunny in Paris**, with a temperature of **18°C**.`
 
 ### Determinism defect found and fixed (expert cache)
 
@@ -423,7 +459,7 @@ DET 3/3) holds after each pass.
 
 ### Open items
 
-- None blocking. The `nvfp4` profile is `built`, all five lifecycle gates pass
+- None blocking. The `nvfp4` profile is `built`, all six lifecycle gates pass
   on the real tree, both perf rows are seeded and the manifest carries no
   `golden_debt`.
 - Source-class declaration stays in `tools/source_class_baseline.json` (no

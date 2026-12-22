@@ -130,6 +130,7 @@ so do not "fix" a future mismatch by putting one of those on it.
 | labels, presets, test router | skill **`test-lifecycle`** |
 | FSI / CODE / DET checkpoint gates | skills **`fsi-selfcheck`**, **`code-selfcheck`**, **`det-selfcheck`** |
 | MCP / JSON-RPC 2.0 payload gate | skill **`mcp-selfcheck`** |
+| TOOL tool-use contract gate | skill **`tool-selfcheck`** |
 | host C++ style, logging, git | skill **`coding-conventions`** |
 | containers/strings in host C++ | skill **`absl-in-cuda-cpp`** |
 | NVFP4 / Blackwell kernel rules | skill **`nvfp4-blackwell-conventions`** |
@@ -142,7 +143,7 @@ machine-checked registry disagree, the registry wins.
 
 `models/<org>/<model>.json` is the single source of truth for one ingested model:
 nested by the store's org, with a `profiles` object naming each codec profile's
-artifact (`sha256`, bytes), its codecs and its measured SelfCheck/FSI/CODE/DET/MCP
+artifact (`sha256`, bytes), its codecs and its measured SelfCheck/FSI/CODE/DET/MCP/TOOL
 results. `status: built` requires an artifact digest; `not-built` may carry no
 metrics at all, so a verdict can never outlive the tree it described.
 Everything derived from it is generated at configure time into
@@ -170,8 +171,12 @@ python3 tools/gen_model_manifest.py --docs docs/MODELS.md --root .
 
 Every model must satisfy: SelfCheck ("Paris", >= 3 bit-exact cycles), FSI, CODE,
 DET, MCP (`docs/SELFCHECK_MATRIX.md`), a native tool round-trip, and a seeded
-perf row at the canonical 2048-token protocol. A gate that SKIPs is **not** a pass;
-a gate whose golden was never captured is declared debt in the manifest, and
+perf row at the canonical 2048-token protocol. **TOOLSelfCheck** is the unified
+successor of the single `get_weather` round-trip: it checks schema
+disambiguation, exact argument types and tool-result loop closure, and is a
+required lifecycle stage for every generative row (`stages.tool`, skill
+**`tool-selfcheck`**). A gate that SKIPs is **not** a pass; a gate whose golden
+was never captured is declared debt in the manifest, and
 `test_model_suite_guard` fails an undeclared gap.
 
 **MCP is a lifecycle gate, with the same standing as SelfCheck/FSI/CODE/DET.**
@@ -183,6 +188,19 @@ fields are gated. Every row declares the stage and has a target; `mcp` is in
 roll-out). A row whose framed prompt could not be captured declares
 `golden_debt.mcp`, the same treatment the other parity gates get, so a gap is
 never silent. Skill **`mcp-selfcheck`**.
+
+`tool` is a required lifecycle stage for every generative model, with the same
+standing as SelfCheck/FSI/CODE/DET/MCP. `tool::RunToolSelfCheck`
+(`--tool-selfcheck`, `LSX_TOOL_GOLDEN_DIR`) asks for the three tool-use
+behaviours an agent harness needs: schema disambiguation, exact argument types,
+and a closed tool-result loop. The golden is contract-defined and captured
+tokenizer-only, like MCP's. The legacy single-`get_weather` hook
+(`tests/test_tool_roundtrip.h` and the `tool_roundtrip` manifest field) is
+removed; every generative row declares `stages.tool` and has a target, and a
+row whose golden cannot be captured declares `golden_debt.tool`, the same
+treatment the other parity gates get. 47 goldens are committed; 15 rows carry
+`golden_debt.tool` (13 empty source placeholders and two DeepSeek tokenizers
+without a tool chat template). Skill **`tool-selfcheck`**.
 
 Shared kernel layers exist so families do not copy each other: `lsx_nvfp4`
 (the only NVFP4 path), `lsx_gemv` (**the only GEMM path** — cuBLAS is not linked),
@@ -283,7 +301,7 @@ bump procedure (pin + guard + tables + re-check the after-fetch patches) is skil
 | 0. intake / triage | **`ingesting-a-model`** § Stage 0 | new family or sibling? geometry, tokenizer verdict, ballast, does it fit |
 | 1. ingestion | **`ingesting-a-model`** stages 1–8 | manifest → converter → NVFP4 → tokenizer bridge → 4b tool calling → kernels → sandbox → tests (stage 7, the token-translation passport, is retired) |
 | 2. build | **`building-the-project`**, `cuda-cmake-build-gotchas` | presets, toolchain, where binaries land, why the build breaks |
-| 3. correctness gates | **`test-lifecycle`**, `fsi-selfcheck`, `code-selfcheck`, `det-selfcheck` | labels, targets, the three parity/determinism goldens |
+| 3. correctness gates | **`test-lifecycle`**, `fsi-selfcheck`, `code-selfcheck`, `det-selfcheck`, `tool-selfcheck` | labels, targets, the parity/determinism/tool goldens |
 | 4. throughput | **`perf-tuning-a-model`** | attribute wall time, budget tests, baselines |
 | 5. launch + serve | **`running-a-model`** §2a/§2b | the ordered fast-launch runbook and the acceptance checklist |
 | 6. locating code / rules | **`logestix-repo-map`**, `nvfp4-blackwell-conventions`, `absl-in-cuda-cpp`, `coding-conventions` | which file owns what; kernel and host-C++ rules |

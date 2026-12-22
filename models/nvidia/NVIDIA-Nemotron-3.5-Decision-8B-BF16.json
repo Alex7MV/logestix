@@ -112,7 +112,6 @@
       "kind": "dec"
     }
   },
-  "tool_roundtrip": false,
   "auto_path_determinism": false,
   "cooperative_cancel": true,
   "selfcheck_max_gen": 2,

@@ -22,12 +22,13 @@
 #include "lsxcommon/code_selfcheck.h"
 #include "lsxcommon/det_selfcheck.h"
 #include "lsxcommon/mcp_selfcheck.h"
+#include "lsxcommon/tool_selfcheck.h"
 
 namespace lsxcommon {
 
 namespace {
 
-// One golden-resolution site for all four parity gates. The rule (and the
+// One golden-resolution site for every parity gate. The rule (and the
 // fallback to the historical un-suffixed name) is in golden_profile.h; what
 // matters here is that the reason is LOGGED, so a run that used another
 // profile's golden says so instead of looking profile-specific.
@@ -431,6 +432,39 @@ int RunCliMcpSelfCheck(const GenerationCliArgs &args)
         lsxcommon::log::info(absl::StrFormat(
             "%s  exact=%s  diff='%s'  %s", c.id.c_str(),
             c.exact ? "yes" : "no", c.diff.c_str(),
+            c.passed ? "PASS" : "FAIL"));
+    lsxcommon::log::info(
+        absl::StrFormat("result   : %s", result.all_passed ? "PASS" : "FAIL"));
+    m.model->Unload();
+    return result.all_passed ? 0 : 1;
+}
+
+int RunCliToolSelfCheck(const GenerationCliArgs &args)
+{
+    lsxcommon::log::info("Running TOOL self-check (tool contract)...");
+    const char *dir = std::getenv("LSX_TOOL_GOLDEN_DIR");
+    if (!dir || !*dir) {
+        lsxcommon::log::error(
+            "LSX_TOOL_GOLDEN_DIR is not set (directory with <model_type>.json)");
+        return 1;
+    }
+    CliModel m = CreateCliModel(args.model_path, FastMathMode::kOff);
+    if (!m.ok) return 1;
+    const std::string golden_path = GoldenPathOrLog(*m.model, dir);
+    tool::ToolGolden golden;
+    std::string err;
+    if (!tool::LoadToolGoldenFile(golden_path, golden, &err)) {
+        lsxcommon::log::error(
+            absl::StrFormat("TOOL golden load failed: %s", err.c_str()));
+        m.model->Unload();
+        return 1;
+    }
+    const tool::ToolResult result = tool::RunToolSelfCheck(*m.model, golden);
+    lsxcommon::log::info("=== lsxbenchmark: tool-selfcheck ===");
+    for (const tool::ToolCaseResult &c : result.cases)
+        lsxcommon::log::info(absl::StrFormat(
+            "%s  runs=%d  deterministic=%s  diff='%s'  %s", c.id.c_str(),
+            c.runs, c.deterministic ? "yes" : "no", c.diff.c_str(),
             c.passed ? "PASS" : "FAIL"));
     lsxcommon::log::info(
         absl::StrFormat("result   : %s", result.all_passed ? "PASS" : "FAIL"));

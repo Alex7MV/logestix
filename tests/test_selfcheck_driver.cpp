@@ -1,15 +1,19 @@
 // SelfCheck — the "Paris" gate — as ONE driver with declared hooks.
 //
 // Each model used to carry its own file: the same "The capital of France is" ->
-// "Paris" case, >= 3 bit-exact cycles, an optional tool round-trip and an
-// optional kAuto determinism case, differing only in a vault path and a cycle
-// count env var. Thirty-five copies of that is how the family-name drift in the
-// parity gates started, so the shapes are DECLARED here instead:
+// "Paris" case, >= 3 bit-exact cycles and an optional kAuto determinism case,
+// differing only in a vault path and a cycle count env var. Thirty-five copies
+// of that is how the family-name drift in the parity gates started, so the
+// shapes are DECLARED here instead:
 //
 //   paris_cycles           always: Paris + >= 3 bit-exact final_logits cycles
-//   tool_roundtrip         manifest `tool_roundtrip: true`
 //   auto_path_determinism  manifest `auto_path_determinism: true`
 //   cooperative_cancel     manifest `cooperative_cancel: true`
+//
+// Tool use is NOT a hook here any more. The legacy single `get_weather`
+// round-trip was removed; every generative row declares the TOOLSelfCheck
+// stage (`stages.tool`), which runs the three-case contract from
+// tools/tool_prompts.json through tests/test_parity_gate.cpp.
 //
 // The PARIS CASE ITSELF is parameterised, because "the same case" was never the
 // same probe: `selfcheck_frame_prompt` (raw BPE vs BuildPromptInputIds),
@@ -55,7 +59,6 @@
 #include "test_manifest_query_root.h"
 #include "test_loaded_model.h"
 #include "test_streaming_assert.h"
-#include "test_tool_roundtrip.h"
 
 #ifndef LSX_SELFCHECK_MODEL
 #error "LSX_SELFCHECK_MODEL must be defined (the model_type of one manifest row)"
@@ -215,29 +218,6 @@ TEST_CASE("selfcheck answers Paris with bit-exact cycles", "[selfcheck][inferenc
     REQUIRE(report.answer_ok);
     REQUIRE(report.top_1 >= 0);
     REQUIRE(report.hash.size() == 16);
-    model->Unload();
-}
-
-TEST_CASE("selfcheck tool round-trip on the converted weights",
-          "[selfcheck][tool][real-model]")
-{
-    const lsxmanifest::ModelRow *row = manifest_query::FindModel(kModel);
-    REQUIRE(row != nullptr);
-    if (!row->tool_roundtrip)
-    {
-        SKIP("tool_roundtrip hook not declared for " << row->model_type);
-        return;
-    }
-    const std::filesystem::path root = manifest_query::ModelRoot(*row);
-    RequireVault(*row, root);
-
-    lsxcommon::EnsureModelRegistry();
-    auto model = Load(*row, root, SelfCheckMathMode(*row));
-
-    std::vector<int32_t> gen_tokens;
-    const auto calls = RunToolRoundTrip(*model, 512, &gen_tokens);
-    REQUIRE(!calls.empty());
-    CHECK_FALSE(calls[0].name.empty());
     model->Unload();
 }
 

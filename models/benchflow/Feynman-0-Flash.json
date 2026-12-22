@@ -105,6 +105,9 @@
     "mcp": [
       "test_glm_moe_feynman_mcp_selfcheck"
     ],
+    "tool": [
+      "test_glm_moe_feynman_tool_selfcheck"
+    ],
     "perf": [
       "test_perf_baseline_feynman_0_flash",
       "test_perf_baseline_feynman_0_flash_cpu_moe"
@@ -171,9 +174,13 @@
       "env": [
         "LSX_CPU_MOE=off"
       ]
+    },
+    "test_glm_moe_feynman_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
-  "tool_roundtrip": true,
   "auto_path_determinism": false,
   "golden_debt": {},
   "report": "docs/model-reports/2026-12-14-Feynman-0-Flash.md",

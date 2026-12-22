@@ -154,6 +154,9 @@
     "mcp": [
       "test_zaya_moe_mcp_selfcheck"
     ],
+    "tool": [
+      "test_zaya_moe_tool_selfcheck"
+    ],
     "perf": [
       "test_perf_baseline_zaya1_5_8b_diffusion"
     ]
@@ -196,9 +199,13 @@
       "timeout": 1800,
       "form": "parity",
       "kind": "mcp"
+    },
+    "test_zaya_moe_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
     }
   },
-  "tool_roundtrip": true,
   "auto_path_determinism": true,
   "golden_debt": {},
   "source_class": {
