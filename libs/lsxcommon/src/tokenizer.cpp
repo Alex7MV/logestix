@@ -171,7 +171,8 @@ arrow::Status load_tokenizer_metadata(
             db.tokenizer_kind == 6 || db.tokenizer_kind == 7 ||
             db.tokenizer_kind == 8 || db.tokenizer_kind == 9 ||
             db.tokenizer_kind == 10 || db.tokenizer_kind == 12 ||
-            db.tokenizer_kind == 13 || db.tokenizer_kind == 14) {
+            db.tokenizer_kind == 13 || db.tokenizer_kind == 14 ||
+            db.tokenizer_kind == 16) {
             if (db.base_vocab_size <= 0 || db.base_vocab_size > db.vocab_size)
                 return arrow::Status::Invalid(
                     "tokenizer: bad base_vocab_size for tiktoken BPE");
@@ -1098,6 +1099,14 @@ int32_t bpe_encode_mellum(const ArrowTokenizerDb &db, const char *text,
                                                  max_out_len);
 }
 
+int32_t bpe_encode_superbpe(const ArrowTokenizerDb &db, const char *text,
+                            size_t text_len, int32_t *out_tokens,
+                            size_t *max_out_len)
+{
+    return bpe_encode_case_run<SuperBpeWordStream>(db, text, text_len,
+                                                   out_tokens, max_out_len);
+}
+
 } // namespace
 
 int32_t arrow_tokenizer_encode_impl(const ArrowTokenizerDb &db, const char *text,
@@ -1151,6 +1160,8 @@ int32_t arrow_tokenizer_encode_impl(const ArrowTokenizerDb &db, const char *text
                                  max_out_len);
     if (db.tokenizer_kind == 14)
         return bpe_encode_mellum(db, text, text_len, out_tokens, max_out_len);
+    if (db.tokenizer_kind == 16)
+        return bpe_encode_superbpe(db, text, text_len, out_tokens, max_out_len);
     if (db.tokenizer_kind == 0 && !db.literal_ids.empty())
         return gpt2_bpe_encode_with_literals(db, text, text_len, out_tokens,
                                              max_out_len);

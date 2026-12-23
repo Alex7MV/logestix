@@ -158,10 +158,25 @@ private:
 // chat template spells the marker out as text, so an auto-prepended BOS would
 // duplicate it); a stop id that differs from its tokenizer_config entry is
 // passed explicitly. Same contract as TikTokenSpecialPolicy below.
+// One extra control/special token to add to the Arrow vocabulary. Used by
+// checkpoints whose chat control ids are not listed in tokenizer.json
+// (ZONOS3's chat-format v1 table).
+struct TokenizerExtraToken {
+    std::string content;
+    int32_t id = -1;
+    bool special = true;
+};
+
 struct TokenizerSpecialPolicy {
     int32_t bos_id = INT32_MIN;
     int32_t eos_id = INT32_MIN;
     int32_t pad_id = INT32_MIN;
+    // Added to every model.vocab id (not to added/extra token ids). ZONOS3
+    // stores BPE ranks 0..40959 but consumes them at 4..40963.
+    int32_t vocab_id_offset = 0;
+    // Extra control tokens merged after tokenizer.json's added_tokens. The
+    // caller must keep the resulting id space dense (fill holes).
+    std::vector<TokenizerExtraToken> extra_tokens;
     // Pre-tokenizer family of a byte-level BPE checkpoint:
     //   0 = legacy GPT-2 / cl100k 3-split (WordStream; default)
     //   1 = Llama-3 / o200k 7-alternative pattern (Llama3WordStream: case runs,

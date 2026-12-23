@@ -108,6 +108,18 @@ arrow::Status BuildTokenizerArrowFiles(const std::string &tokenizer_json_path,
         }
     }
 
+    // Extra control tokens supplied by the caller (ZONOS3 chat-format v1).
+    // They are merged after tokenizer.json's added_tokens and before the
+    // model vocab, so id collisions are resolved in the caller's favour only
+    // when it deliberately reuses an id.
+    for (const auto &t : policy.extra_tokens) {
+        if (t.id < 0 || t.content.empty()) continue;
+        added_content[t.id] = t.content;
+        key_to_id[t.content] = t.id;
+        id_to_key[t.id] = t.content;
+        if (t.special) special_ids.insert(t.id);
+    }
+
     // Fallback specials for byte-level models without added_tokens.
     if (!has_added) {
         special_ids.insert(0);
@@ -160,7 +172,7 @@ arrow::Status BuildTokenizerArrowFiles(const std::string &tokenizer_json_path,
             if (entry.unescaped_key().get(key) != simdjson::SUCCESS) continue;
             if (entry.value().get_int64().get(id) != simdjson::SUCCESS) continue;
             auto k = EngineKey(key);
-            auto i = static_cast<int32_t>(id);
+            auto i = static_cast<int32_t>(id) + policy.vocab_id_offset;
             key_to_id[k] = i;
             if (id_to_key.find(i) == id_to_key.end())
                 id_to_key[i] = std::move(k);
@@ -533,6 +545,15 @@ arrow::Status BuildTokenizerArrowFiles(const std::string &tokenizer_json_path,
         // tokenizer_kind = 14.
         meta.tokenizer_kind = 14;
         meta.base_vocab_size = model_vocab_count;
+    }
+
+    if (policy.pretokenizer == 13) {
+        // ZONOS3 SuperBPE: one Split regex with digit groups of <=3, a
+        // two-or-more punctuation/symbol run and the GPT-2 whitespace
+        // lookahead. The BPE ranks are shifted by vocab_id_offset (4) and
+        // the chat-format control ids live above the shifted BPE range.
+        meta.tokenizer_kind = 16;
+        meta.base_vocab_size = model_vocab_count + policy.vocab_id_offset;
     }
 
     auto vbatch = TokenizerVocabSchema::MakeBatch(vocab_rows, meta);

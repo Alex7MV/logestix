@@ -1,0 +1,31 @@
+{
+  "format": "zonos-superbpe-cases",
+  "source": "Zyphra/ZONOS3-Small lm/zonos3/tokenizer/superbpe_35000_40960.json via vendor zonos3.tokenizer.SuperBPE",
+  "cases": [
+    {
+      "text": "The capital of France is",
+      "text_ids": [945, 6470, 310, 8544, 358],
+      "chat_text_ids": [945, 6470, 310, 8544, 358]
+    },
+    {
+      "text": "  hello, world! 12345",
+      "text_ids": [226, 21138, 17, 1582, 6, 226, 29030, 6690],
+      "chat_text_ids": [226, 21138, 17, 1582, 6, 226, 29030, 6690]
+    },
+    {
+      "text": "Hello 世界! Café naïve.",
+      "text_ids": [17137, 226, 5983, 6, 414, 3118, 402, 1267, 17264, 332, 19],
+      "chat_text_ids": [17137, 226, 5983, 6, 414, 3118, 402, 1267, 17264, 332, 19]
+    },
+    {
+      "text": "The quick brown fox jumps over the lazy dog.",
+      "text_ids": [945, 3708, 13908, 2320, 93, 394, 17776, 35276, 34843, 5739, 19],
+      "chat_text_ids": [945, 3708, 13908, 2320, 93, 394, 17776, 35276, 34843, 5739, 19]
+    },
+    {
+      "text": "[speaker:1] Hello [pause:0.5]",
+      "text_ids": [64, 30451, 6871, 31, 22, 66, 11832, 1920, 2090, 547, 31, 21, 19, 26, 66],
+      "chat_text_ids": [40975, 11832, 226, 41013]
+    }
+  ]
+}

@@ -64,6 +64,10 @@ add_library(lsxcommon STATIC
     src/dory_dense_model.cpp
     src/dory_tool_format.cpp
     src/zaya_moe_convert.cpp
+    src/zonos_moe_convert.cpp
+    src/zonos_moe_load.cpp
+    src/zonos_moe_tool_format.cpp
+    src/zonos_moe_model.cpp
     src/zaya_moe_load.cpp
     src/zaya_moe_model.cpp
     src/zaya_moe_tool_format.cpp
@@ -473,6 +477,31 @@ target_compile_options(lsxcommon_minimax_cu PRIVATE
 target_include_directories(lsxcommon_minimax_cu PRIVATE ${LSXCOMMON_CU_INCLUDES})
 target_compile_definitions(lsxcommon_minimax_cu PRIVATE ${LSXCOMMON_CU_DEFS})
 target_link_libraries(lsxcommon_minimax_cu
+    "${CUDA_CUDART_LIBRARY}"
+    lsx_dep_includes
+)
+
+# ZONOS3-Small text backbone kernels (AttnRes, router, embedding, head).
+# -fmad=false: the AttnRes/router reductions decide the residual stream and the
+# expert set, so their arithmetic must not be reassociated.
+add_library(lsxcommon_zonos_cu OBJECT
+    src/zonos_moe_kernels.cu
+    src/zonos_moe_inference_pipeline.cu
+)
+set_target_properties(lsxcommon_zonos_cu PROPERTIES
+    CUDA_ARCHITECTURES OFF
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON
+)
+target_compile_options(lsxcommon_zonos_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:${LSX_CUDA_GENCODE_FLAGS}>)
+target_compile_options(lsxcommon_zonos_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda;-fmad=false>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<PLATFORM_ID:Windows>>:-Xcompiler=/utf-8>
+)
+target_include_directories(lsxcommon_zonos_cu PRIVATE ${LSXCOMMON_CU_INCLUDES})
+target_compile_definitions(lsxcommon_zonos_cu PRIVATE ${LSXCOMMON_CU_DEFS})
+target_link_libraries(lsxcommon_zonos_cu
     "${CUDA_CUDART_LIBRARY}"
     lsx_dep_includes
 )
@@ -1160,6 +1189,7 @@ target_link_libraries(lsxcommon PUBLIC lsxcommon_cu lsxcommon_glm_cu
     lsxcommon_minimax_cu
     lsxcommon_hy_cu
     lsxcommon_zaya_cu
+    lsxcommon_zonos_cu
     lsxcommon_ergo_cu
     lsxcommon_flint_cu
     lsxcommon_inkling_cu

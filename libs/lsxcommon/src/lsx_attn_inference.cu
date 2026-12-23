@@ -752,7 +752,7 @@ cudaError_t LaunchNorm1d(const __half *x, const __half *w, __half *y,
 __global__ void qwen_split_query_kernel(
     const __half *__restrict__ d_qc, __half *__restrict__ d_gate, __half *__restrict__ d_q,
     const __half *__restrict__ d_k_norm, int seq, int NH, int HD, const __half *__restrict__ d_q_norm,
-    const __half *__restrict__ d_k_norm2, float eps)
+    const __half *__restrict__ d_k_norm2, float eps, bool per_head_norm)
 {
     const int64_t idx = (int64_t)blockIdx.x;      // t*NH + h
     const int h = (int)(idx % NH);
@@ -778,7 +778,8 @@ __global__ void qwen_split_query_kernel(
         __syncthreads();
     }
     float inv = rsqrtf(ssum[0] / (float)HD + eps);
-    float wf = __half2float(d_q_norm[d]);
+    const int wi = per_head_norm ? h * HD + d : d;
+    float wf = __half2float(d_q_norm[wi]);
     d_q[idx * HD + d] = __float2half(v * inv * (1.0f + wf));
     (void)d_k_norm; (void)d_k_norm2;
 }
@@ -786,9 +787,10 @@ __global__ void qwen_split_query_kernel(
 // Per-head RMSNorm offset form on [seq, NH, HD] (in place).
 __global__ void qwen_head_norm_kernel(const __half *__restrict__ x, const __half *__restrict__ w,
                                       __half *y, int seq, int NH, int HD,
-                                      float eps)
+                                      float eps, bool per_head_norm)
 {
     const int64_t idx = (int64_t)blockIdx.x;      // t*NH + h
+    const int h = (int)(idx % NH);
     const int d = threadIdx.x;
     if (d >= HD) return;
     extern __shared__ float ssum[];
@@ -801,7 +803,8 @@ __global__ void qwen_head_norm_kernel(const __half *__restrict__ x, const __half
         __syncthreads();
     }
     float inv = rsqrtf(ssum[0] / (float)HD + eps);
-    float wf = __half2float(w[d]);
+    const int wi = per_head_norm ? h * HD + d : d;
+    float wf = __half2float(w[wi]);
     y[idx * HD + d] = __float2half(v * inv * (1.0f + wf));
 }
 
@@ -865,7 +868,7 @@ __global__ void qwen_gated_delta_kernel(
     const __half *__restrict__ v, const float *__restrict__ g,
     const float *__restrict__ beta, __half *__restrict__ out,
     int seq, int nk, int kd, int nv, int vd, int r, int stride,
-    float *__restrict__ col_seed)
+    float *__restrict__ col_seed, float output_scale)
 {
     const int t = blockIdx.x;
     const int vh = blockIdx.y;
@@ -907,7 +910,8 @@ __global__ void qwen_gated_delta_kernel(
 
     float acc = 0.0f;
     for (int l = 0; l < kd; ++l) acc += col[l] * __half2float(qrow[l]);
-    out[((int64_t)t * nv + vh) * vd + d] = __float2half(acc);
+    out[((int64_t)t * nv + vh) * vd + d] =
+        __float2half(acc * output_scale);
 }
 
 // ── Fused decoder (seq=1) full-attention segments ─────────────────────────
@@ -1739,7 +1743,7 @@ cudaError_t RunAttnFusedLinearAttnKernel(
         const int threads = std::min(vd, 256);
         qwen_gated_delta_kernel<<<grid, threads, 0, stream>>>(
             qsplit, ksplit, vsplit, d_g, d_beta, d_core, seq,
-            nk, kd, nv, vd, r, S, d_gd_state);
+            nk, kd, nv, vd, r, S, d_gd_state, 1.0f);
         e = cudaGetLastError(); if (e) return e;
     }
     {
@@ -1956,7 +1960,10 @@ cudaError_t RunAttnFullAttention(cudaStream_t stream,
         qwen_split_query_kernel<<<seq * NH, threads, HD * sizeof(float),
                                   stream>>>(
             d_qc, d_gate, d_q, nullptr, seq, NH, HD, lw.d_q_norm,
-            lw.d_k_norm, (float)geo.rms_norm_eps);
+            lw.d_k_norm,
+            (float)(geo.qk_rms_norm_eps > 0.0 ? geo.qk_rms_norm_eps
+                                               : geo.rms_norm_eps),
+            lw.q_norm_size == NH * HD);
         e = cudaGetLastError(); if (e) return e;
     }
 
@@ -1965,7 +1972,10 @@ cudaError_t RunAttnFullAttention(cudaStream_t stream,
         const int threads = std::min(HD, 512);
         qwen_head_norm_kernel<<<seq * NKV, threads, HD * sizeof(float),
                                   stream>>>(
-            k_row0, lw.d_k_norm, k_row0, seq, NKV, HD, (float)geo.rms_norm_eps);
+            k_row0, lw.d_k_norm, k_row0, seq, NKV, HD,
+            (float)(geo.qk_rms_norm_eps > 0.0 ? geo.qk_rms_norm_eps
+                                               : geo.rms_norm_eps),
+            lw.k_norm_size == NKV * HD);
         e = cudaGetLastError(); if (e) return e;
     }
 
@@ -2100,7 +2110,12 @@ cudaError_t RunAttnLinearAttention(cudaStream_t stream,
         if (vd > 256) return cudaErrorInvalidValue;  // col[256] in delta kernel
         int nthreads = 1;
         while (nthreads < kd) nthreads <<= 1;
-        const float q_scale = 1.0f / sqrtf((float)kd);
+        const float q_scale = geo.linear_output_scale > 0.0
+                                 ? 1.0f
+                                 : 1.0f / sqrtf((float)kd);
+        const float out_scale = geo.linear_output_scale > 0.0
+                                    ? (float)geo.linear_output_scale
+                                    : 1.0f;
         const dim3 norm_grid(seq, nk);
         qwen_l2norm_rows_kernel<<<norm_grid, nthreads, 0, stream>>>(
             d_conv, seq, nk, kd, S, 0, q_scale);
@@ -2118,7 +2133,7 @@ cudaError_t RunAttnLinearAttention(cudaStream_t stream,
         const int threads = std::min(vd, 256);
         qwen_gated_delta_kernel<<<grid, threads, 0, stream>>>(
             qsplit, ksplit, vsplit, d_g, d_beta, d_core, seq,
-            nk, kd, nv, vd, r, S, d_gd_state);
+            nk, kd, nv, vd, r, S, d_gd_state, out_scale);
         e = cudaGetLastError(); if (e) return e;
     }
 
@@ -2127,7 +2142,8 @@ cudaError_t RunAttnLinearAttention(cudaStream_t stream,
         const int threads = std::min(vd, 256);
         rmsnorm_gated_kernel<<<seq * nv, threads, vd * sizeof(float), stream>>>(
             d_core, d_z, lw.d_attn_norm, d_gated, seq * nv, vd,
-            geo.rms_norm_eps);
+            geo.linear_rms_norm_eps > 0.0 ? geo.linear_rms_norm_eps
+                                          : geo.rms_norm_eps);
         e = cudaGetLastError(); if (e) return e;
     }
 

@@ -85,6 +85,7 @@ const char *PipelineLabel(Pipeline p)
     case Pipeline::kFlint: return "flint";
     case Pipeline::kMellum: return "mellum";
     case Pipeline::kZaya: return "zaya";
+    case Pipeline::kZonos: return "zonos";
     case Pipeline::kLing: return "ling";
     case Pipeline::kBeam: return "beam";
     case Pipeline::kStep: return "step";
@@ -151,6 +152,7 @@ PipelineKind PipelineKindOf(Pipeline p)
     case Pipeline::kInklingLoop:
     case Pipeline::kInklingVarloop:
     case Pipeline::kZaya:
+    case Pipeline::kZonos:
         return PipelineKind::kZayaMoe;
     default:
         return PipelineKind::kDense;
@@ -171,6 +173,7 @@ bool PipelineConsumesProfile(Pipeline p)
     case Pipeline::kGraniteSwitch:
     case Pipeline::kGemma4Dense:
     case Pipeline::kZaya:
+    case Pipeline::kZonos:
     // qwen4-35b-a3b: nvfp4 (the sm_120 artifact) and int8-w8a16 (the only
     // profile GA10x executes). Its kind is kZayaMoe because the int8 routed
     // experts run through the same neutral expert GEMV.
@@ -186,6 +189,8 @@ bool PipelineImplementsProfile(Pipeline p, CodecProfile resolved)
     if (p == Pipeline::kZaya)
         return resolved == CodecProfile::kNvFp4 ||
                resolved == CodecProfile::kInt8W8A16;
+    if (p == Pipeline::kZonos)
+        return resolved == CodecProfile::kNvFp4;
     // One family implements a strict subset. granite-switch learned
     // `int8-w8a16` (the densest encoding GA10x executes, i.e. the only one an
     // Orin NX's unified pool can hold this checkpoint in) and keeps its

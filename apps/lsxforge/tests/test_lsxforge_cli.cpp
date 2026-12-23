@@ -426,3 +426,21 @@ TEST_CASE("forge cli: --zaya selects the ZAYA conversion pipeline",
     CHECK(rb.error.find("--zaya") != std::string::npos);
     CHECK(rb.error.find("--mellum") != std::string::npos);
 }
+
+TEST_CASE("forge cli: --zonos selects the ZONOS3 conversion pipeline",
+          "[lsxforge][cli]")
+{
+    Flags f = Base();
+    f.zonos = true;
+    const auto r = ResolvePipeline(f);
+    CHECK(r.error.empty());
+    CHECK(r.pipeline == Pipeline::kZonos);
+
+    Flags both = Base();
+    both.zonos = true;
+    both.zaya = true;
+    const auto rb = ResolvePipeline(both);
+    CHECK(rb.pipeline == Pipeline::kError);
+    CHECK(rb.error.find("--zonos") != std::string::npos);
+    CHECK(rb.error.find("--zaya") != std::string::npos);
+}

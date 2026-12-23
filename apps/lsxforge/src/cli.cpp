@@ -45,6 +45,7 @@ Resolution ResolvePipeline(const Flags &flags)
             {"--flint", {Pipeline::kFlint, flags.flint}},
             {"--mellum", {Pipeline::kMellum, flags.mellum}},
             {"--zaya", {Pipeline::kZaya, flags.zaya}},
+            {"--zonos", {Pipeline::kZonos, flags.zonos}},
             {"--ling", {Pipeline::kLing, flags.ling}},
             {"--beam", {Pipeline::kBeam, flags.beam}},
             {"--step", {Pipeline::kStep, flags.step}},

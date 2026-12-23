@@ -8181,3 +8181,37 @@ lsx_add_parity_gate(NAME test_inkling_moe_varloop_tool_selfcheck MODEL tml-d24-v
 lsx_add_parity_gate(NAME test_alice_moe_tool_selfcheck MODEL alice-foundation-80b-a3b KIND tool)
 lsx_add_parity_gate(NAME test_glm_moe_tool_selfcheck MODEL glm-5.2 KIND tool)
 lsx_add_parity_gate(NAME test_glm_moe_flash_tool_selfcheck MODEL glm-5.3-flash KIND tool)
+
+# ── ZONOS3-Small SuperBPE tokenizer bridge (source tokenizer; SKIPs when absent) ──
+add_executable(test_zonos_tokenizer test_zonos_tokenizer.cpp)
+target_include_directories(test_zonos_tokenizer PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(test_zonos_tokenizer PRIVATE
+    "LSX_ZONOS_FIXTURE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/zonos\"")
+target_link_libraries(test_zonos_tokenizer PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+lsx_copy_arrow_dlls(test_zonos_tokenizer)
+
+# ── ZONOS3-Small lifecycle targets (manifest-generated add_test/labels) ──
+foreach(_zt IN ITEMS test_zonos_moe_convert test_zonos_moe_loader test_zonos_moe_model test_zonos_moe_kernels test_zonos_tool_framing)
+    add_executable(${_zt} ${_zt}.cpp)
+    target_include_directories(${_zt} PRIVATE
+        "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../libs/lsxcommon/src")
+    target_link_libraries(${_zt} PRIVATE lsxcommon Catch2::Catch2WithMain)
+    lsx_copy_arrow_dlls(${_zt})
+endforeach()
+
+add_executable(test_zonos_moe_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_zonos_moe_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_zonos_moe_selfcheck PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+target_compile_definitions(test_zonos_moe_selfcheck PRIVATE
+    "LSX_SELFCHECK_MODEL=\"zonos3-small\"")
+
+lsx_add_parity_gate(NAME test_zonos_moe_fsi_selfcheck MODEL zonos3-small KIND fsi)
+lsx_add_parity_gate(NAME test_zonos_moe_code_selfcheck MODEL zonos3-small KIND code)
+lsx_add_parity_gate(NAME test_zonos_moe_det_selfcheck MODEL zonos3-small KIND det)
+lsx_add_parity_gate(NAME test_zonos_moe_mcp_selfcheck MODEL zonos3-small KIND mcp)
+lsx_add_parity_gate(NAME test_zonos_moe_tool_selfcheck MODEL zonos3-small KIND tool)

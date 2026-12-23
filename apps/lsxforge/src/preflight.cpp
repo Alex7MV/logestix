@@ -95,7 +95,11 @@ ConfigFacts ReadConfig(const fs::path &dir)
         // architectures, so the source-class check stays a declared-vs-undeclared
         // comparison.
         path = dir / "params.json";
-        if (!fs::is_regular_file(path, ec)) return facts;
+        if (!fs::is_regular_file(path, ec)) {
+            // ZONOS3's native layout keeps its config beside the LM weights.
+            path = dir / "lm" / "zonos3" / "params.json";
+            if (!fs::is_regular_file(path, ec)) return facts;
+        }
     }
     facts.present = true;
 
@@ -176,6 +180,27 @@ std::optional<TokenizerShape> FindTokenizer(const fs::path &dir, fs::path *out)
             if (fs::is_regular_file(p, ec)) {
                 *out = p;
                 return shape;
+            }
+        }
+    }
+    // ZONOS3 names its SuperBPE file in params.json rather than at the root.
+    const fs::path zparams = dir / "lm" / "zonos3" / "params.json";
+    if (fs::is_regular_file(zparams, ec)) {
+        std::ifstream in(zparams, std::ios::binary);
+        const std::string json((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+        simdjson::dom::parser parser;
+        simdjson::dom::element root;
+        if (parser.parse(simdjson::padded_string(json)).get(root) ==
+            simdjson::SUCCESS) {
+            std::string_view rel;
+            if (root["model"]["text_tokenizer_spec"]["path"]
+                    .get_string().get(rel) == simdjson::SUCCESS) {
+                const fs::path p = zparams.parent_path() / std::string(rel);
+                if (fs::is_regular_file(p, ec)) {
+                    *out = p;
+                    return TokenizerShape::kJson;
+                }
             }
         }
     }
@@ -335,6 +360,12 @@ std::vector<std::string> ShardsOnDisk(const fs::path &dir)
         if (!entry.is_regular_file(ec)) continue;
         if (entry.path().extension() != ".safetensors") continue;
         names.push_back(entry.path().filename().string());
+    }
+    if (names.empty()) {
+        // ZONOS3's native layout keeps the single shard beside params.json.
+        const fs::path nested = dir / "lm" / "zonos3";
+        if (fs::is_regular_file(nested / "model.safetensors", ec))
+            names.push_back("lm/zonos3/model.safetensors");
     }
     std::sort(names.begin(), names.end());
     return names;

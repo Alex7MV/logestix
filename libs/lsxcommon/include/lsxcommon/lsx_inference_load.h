@@ -126,6 +126,15 @@ struct AttnGeometry {
     double rms_norm_eps = 1e-6;
     double partial_rotary_factor = 0.25;
     double rope_theta = 1e7;
+    // Optional per-family overrides. Zero keeps the historical behavior:
+    // qk_rms_norm_eps      -> full-attention q/k RMSNorm (rms_norm_eps)
+    // linear_rms_norm_eps  -> GDN RMSNormGated (rms_norm_eps)
+    // linear_output_scale  -> 0: q is pre-scaled by 1/sqrt(kd) (Qwen);
+    //                         >0: q is unscaled and the delta-rule output is
+    //                         multiplied by this value (ZONOS3).
+    double qk_rms_norm_eps = 0.0;
+    double linear_rms_norm_eps = 0.0;
+    double linear_output_scale = 0.0;
 };
 
 // Geometry of a hybrid linear+full KV session. Explicit scalars, not a model

@@ -959,6 +959,10 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         // The host target proves the render byte-for-byte against a jinja
         // capture and the parse round-trip on the checkpoint's added tokens.
         {"zaya1.5-8b-diffusion", {"test_zaya_moe_tool_framing"}},
+        // ZONOS3 chat-format v1 uses dedicated control ids; the checkpoint
+        // ships no native tool template, so the host target proves the
+        // chat-v1 frame and the generic bare-JSON tool parse.
+        {"zonos3-small", {"test_zonos_tool_framing"}},
     };
     // Every ingested model must be in the table (a new family must state its
     // verdict), and every named target must be a registered ctest target.

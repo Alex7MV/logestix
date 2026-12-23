@@ -1109,6 +1109,17 @@ TEST_CASE("perf baseline: zaya1.5-8b-diffusion", "[perf]")
     RunPerfModel(kZaya);
 }
 
+// Zyphra/ZONOS3-Small (text path of the any-to-any backbone): the canonical
+// 2048-token protocol. The 48-layer hybrid GDN/global-attention latent-MoE
+// streams routed experts from the neutral cache.
+const PerfModel kZonos = {
+    "zonos3-small", "The capital of France is", 2048};
+
+TEST_CASE("perf baseline: zonos3-small", "[perf]")
+{
+    RunPerfModel(kZonos);
+}
+
 TEST_CASE("perf baseline: mellum2-12b-a2.5b-thinking", "[perf]")
 {
     RunPerfModel(kMellum);

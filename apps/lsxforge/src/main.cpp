@@ -46,6 +46,7 @@
 #include "lsxcommon/flint_moe_convert.h"
 #include "lsxcommon/mellum_moe_convert.h"
 #include "lsxcommon/zaya_moe_convert.h"
+#include "lsxcommon/zonos_moe_convert.h"
 #include "lsxcommon/ling_moe_convert.h"
 #include "lsxcommon/minimax_moe_convert.h"
 #include "lsxcommon/minimax_moe_flash_convert.h"
@@ -215,6 +216,9 @@ ABSL_FLAG(bool, mellum, false,
 ABSL_FLAG(bool, zaya, false,
           "Zyphra ZAYA1.5-8B-Diffusion (CCA + top-1 MoE, AR mode) to "
           "logestix-zaya-nvfp4");
+ABSL_FLAG(bool, zonos, false,
+          "Zyphra ZONOS3-Small (hybrid GDN + AttnRes + latent MoE) to "
+          "logestix-zonos3-nvfp4");
 ABSL_FLAG(bool, ling, false,
           "Ling-3.1-flash (63 KDA + 9 gated MLA + 512-expert MoE) conversion "
           "pipeline");
@@ -357,6 +361,7 @@ int main(int argc, char* argv[]) {
     bool flint = absl::GetFlag(FLAGS_flint);
     bool mellum = absl::GetFlag(FLAGS_mellum);
     bool zaya = absl::GetFlag(FLAGS_zaya);
+    bool zonos = absl::GetFlag(FLAGS_zonos);
     bool ling = absl::GetFlag(FLAGS_ling);
     bool beam = absl::GetFlag(FLAGS_beam);
     bool step = absl::GetFlag(FLAGS_step);
@@ -493,6 +498,7 @@ int main(int argc, char* argv[]) {
     flags.flint = flint;
     flags.mellum = mellum;
     flags.zaya = zaya;
+    flags.zonos = zonos;
     flags.ling = ling;
     flags.beam = beam;
     flags.step = step;
@@ -1501,6 +1507,20 @@ int main(int argc, char* argv[]) {
             return finish(1);
         }
         lsxcommon::log::info("zaya conversion complete");
+        return finish(0);
+    }
+
+    case lsxforge::Pipeline::kZonos: {
+        lsxcommon::log::info(
+            "Zyphra ZONOS3-Small pipeline (logestix-zonos3-nvfp4 layout)");
+        auto st = lsxcommon::zonos::ConvertZonosMoeModel(input_path,
+                                                         output_path);
+        if (!st.ok()) {
+            lsxcommon::log::error(
+                absl::StrFormat("zonos conversion failed: %s", st.ToString()));
+            return finish(1);
+        }
+        lsxcommon::log::info("zonos conversion complete");
         return finish(0);
     }
 

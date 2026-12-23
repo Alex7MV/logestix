@@ -1776,4 +1776,157 @@ bool MellumWordStream::next(WordSpan &word)
     return true;
 }
 
+namespace {
+
+bool SuperIsSpace(uint32_t cp)
+{
+    return unicode::is_whitespace(cp);
+}
+
+bool SuperIsLetter(uint32_t cp)
+{
+    return unicode::classify(cp) == unicode::CharClass::Letter;
+}
+
+bool SuperIsNumber(uint32_t cp)
+{
+    return unicode::classify(cp) == unicode::CharClass::Number;
+}
+
+// [^\s\p{L}\p{N}] — marks, punctuation, symbols and everything else that is
+// neither whitespace, a letter nor a number.
+bool SuperIsPunctRunCp(uint32_t cp)
+{
+    const unicode::CharClass k = unicode::classify(cp);
+    return k != unicode::CharClass::Whitespace &&
+           k != unicode::CharClass::Letter &&
+           k != unicode::CharClass::Number;
+}
+
+} // namespace
+
+SuperBpeWordStream::SuperBpeWordStream(const char *text, size_t length)
+    : begin_(text), end_(text + length)
+{
+}
+
+bool SuperBpeWordStream::match_at(size_t pos, size_t &len) const
+{
+    const size_t n = static_cast<size_t>(end_ - begin_);
+    if (pos >= n) return false;
+    size_t cl = 0;
+    const uint32_t cp = decode_utf8(begin_ + pos, n - pos, &cl);
+    if (cp == kInvalidUtf8) return false;
+
+    // alt1: \p{N}{1,3}
+    if (SuperIsNumber(cp)) {
+        size_t q = pos + cl;
+        int count = 1;
+        while (q < n && count < 3) {
+            size_t cq = 0;
+            const uint32_t c2 = decode_utf8(begin_ + q, n - q, &cq);
+            if (c2 == kInvalidUtf8 || !SuperIsNumber(c2)) break;
+            q += cq;
+            ++count;
+        }
+        len = q - pos;
+        return true;
+    }
+
+    // alt2: ' '?[^\s\p{L}\p{N}]{2,}[\r\n/]*
+    {
+        size_t p = pos;
+        if (cp == 0x20) {
+            p += cl;
+            if (p >= n) return false;
+        }
+        size_t q = p;
+        int count = 0;
+        while (q < n) {
+            size_t cq = 0;
+            const uint32_t c2 = decode_utf8(begin_ + q, n - q, &cq);
+            if (c2 == kInvalidUtf8 || !SuperIsPunctRunCp(c2)) break;
+            q += cq;
+            ++count;
+        }
+        if (count >= 2) {
+            while (q < n) {
+                size_t cq = 0;
+                const uint32_t c2 = decode_utf8(begin_ + q, n - q, &cq);
+                if (c2 == kInvalidUtf8 ||
+                    !(c2 == 0x0D || c2 == 0x0A || c2 == 0x2F))
+                    break;
+                q += cq;
+            }
+            len = q - pos;
+            return true;
+        }
+        // The optional space is only consumed when the run has >=2 members;
+        // a single punctuation after a space is a gap, not a match.
+        return false;
+    }
+
+    // alt3: ' '+(?!\S)
+    if (cp == 0x20) {
+        size_t q = pos;
+        while (q < n) {
+            size_t cq = 0;
+            const uint32_t c2 = decode_utf8(begin_ + q, n - q, &cq);
+            if (c2 != 0x20) break;
+            q += cq;
+        }
+        const size_t run = q - pos;
+        if (q >= n) {
+            len = run;
+            return true;
+        }
+        size_t cq = 0;
+        const uint32_t next = decode_utf8(begin_ + q, n - q, &cq);
+        if (next == kInvalidUtf8) return false;
+        if (SuperIsSpace(next)) {
+            len = run;
+            return true;
+        }
+        if (run >= 2) {
+            len = run - 1;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool SuperBpeWordStream::next(WordSpan &word)
+{
+    if (error_) return false;
+    const size_t n = static_cast<size_t>(end_ - begin_);
+    if (pos_ >= n) return false;
+
+    size_t match_pos = pos_;
+    size_t match_len = 0;
+    while (match_pos < n) {
+        size_t cl = 0;
+        const uint32_t cp = decode_utf8(begin_ + match_pos, n - match_pos, &cl);
+        if (cp == kInvalidUtf8) {
+            error_ = 1;
+            return false;
+        }
+        if (match_at(match_pos, match_len)) break;
+        match_pos += cl;
+    }
+    if (match_pos >= n) {
+        word = WordSpan{begin_ + pos_, n - pos_};
+        pos_ = n;
+        return true;
+    }
+    if (match_pos > pos_) {
+        word = WordSpan{begin_ + pos_, match_pos - pos_};
+        pos_ = match_pos;
+        return true;
+    }
+    word = WordSpan{begin_ + pos_, match_len};
+    pos_ += match_len;
+    return true;
+}
+
 } // namespace lsxcommon

@@ -94,11 +94,11 @@ because it fails when a registered target is missing.
      do not edit. `--check --strict` fails on drift; regenerate with
      `python3 tools/gen_model_manifest.py --matrix docs/SELFCHECK_MATRIX.md --root .`. -->
 
-63 models: 62 generative_llm, 1 decision_scorer.
+64 models: 63 generative_llm, 1 decision_scorer.
 
 | verification_class | required gates | models |
 |---|---|---|
-| generative_llm | selfcheck, fsi, code, det, mcp, tool | 62 |
+| generative_llm | selfcheck, fsi, code, det, mcp, tool | 63 |
 | decision_scorer | dec | 1 |
 
 | model | verification_class | SelfCheck | FSI | CODE | DET | MCP | TOOL | DEC | preferred profile gates |
@@ -166,7 +166,12 @@ because it fails when a registered target is missing.
 | tml-d24-varloop-research | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
 | xing4.0-29b-a4b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
 | zaya1.5-8b-diffusion | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
+| zonos3-small | generative_llm | pass | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass, tool=pass |
 <!-- END GENERATED verification-summary -->
+
+
+
+
 
 
 

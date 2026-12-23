@@ -1,0 +1,174 @@
+{
+  "model_type": "zonos3-small",
+  "display_name": "ZONOS3-Small",
+  "verification_class": "generative_llm",
+  "family": "zonos",
+  "variant": null,
+  "model_class": "ZonosMoeModel",
+  "model_header": "zonos_moe_model.h",
+  "passport": "libs/lsxcommon/include/lsxcommon/zonos_moe_constants.h",
+  "namespace": "lsxcommon::zonos::frozen",
+  "format_tag": "logestix-zonos3-nvfp4",
+  "forge_flag": "--zonos",
+  "tokenizer_kind": 16,
+  "vault": {
+    "org": "Zyphra",
+    "dir": "ZONOS3-Small",
+    "env": "LSX_TEST_ZONOS3_SMALL_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "built",
+      "artifact": {
+        "sha256": "2766999e707d0a5ff5e33dc76cf7821c7aaadaba95f192d68123cb623796dd46",
+        "bytes": 1602440,
+        "tree_bytes": 49241120268,
+        "planes": 12132,
+        "store": "Zyphra/ZONOS3-Small/nvfp4"
+      },
+      "codecs": [
+        "bf16",
+        "f32",
+        "nvfp4"
+      ],
+      "codec_mask": 35,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 11570,
+          "text": "Paris",
+          "logits_hash": "71586f94a1589895",
+          "date": "2026-12-23"
+        },
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-23"
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-23"
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-23"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-23"
+        },
+        "tool": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-23"
+        }
+      }
+    }
+  },
+  "lifecycle_tu": [
+    "zonos_moe_model.cpp",
+    "zonos_moe_inference_pipeline.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_zonos_moe_convert"
+    ],
+    "load": [
+      "test_zonos_moe_loader"
+    ],
+    "model": [
+      "test_zonos_moe_model",
+      "test_zonos_tool_framing",
+      "test_zonos_tokenizer"
+    ],
+    "kernels": [
+      "test_zonos_moe_kernels"
+    ],
+    "selfcheck": [
+      "test_zonos_moe_selfcheck"
+    ],
+    "fsi": [
+      "test_zonos_moe_fsi_selfcheck"
+    ],
+    "code": [
+      "test_zonos_moe_code_selfcheck"
+    ],
+    "det": [
+      "test_zonos_moe_det_selfcheck"
+    ],
+    "mcp": [
+      "test_zonos_moe_mcp_selfcheck"
+    ],
+    "tool": [
+      "test_zonos_moe_tool_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_zonos3_small"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_zonos3_small",
+    "timeout": 7200
+  },
+  "target_overrides": {
+    "test_zonos_tokenizer": {
+      "label": "fast",
+      "env": [],
+      "skip": true
+    },
+    "test_zonos_tool_framing": {
+      "label": "fast",
+      "env": [],
+      "skip": true
+    },
+    "test_zonos_moe_selfcheck": {
+      "timeout": 7200,
+      "form": "selfcheck"
+    },
+    "test_zonos_moe_fsi_selfcheck": {
+      "timeout": 7200,
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_zonos_moe_code_selfcheck": {
+      "timeout": 7200,
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_zonos_moe_det_selfcheck": {
+      "timeout": 7200,
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_zonos_moe_mcp_selfcheck": {
+      "timeout": 1800,
+      "form": "parity",
+      "kind": "mcp"
+    },
+    "test_zonos_moe_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
+    }
+  },
+  "auto_path_determinism": true,
+  "cooperative_cancel": true,
+  "selfcheck_frame_prompt": true,
+  "selfcheck_max_gen": 2,
+  "selfcheck_bit_exact": true,
+  "golden_debt": {},
+  "aliases": [
+    "zonos3-small"
+  ],
+  "report": "docs/model-reports/2026-12-23-ZONOS3-Small-nvfp4.md",
+  "notes": "Text-generation path of the unified any-to-any backbone. Audio embeddings/heads, refcomp, wave encoder and codec are preserved in the artifact and counted as deferred; they are not executed."
+}

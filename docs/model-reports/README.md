@@ -173,4 +173,5 @@ only thing the row could tell you.
 | NemoChonk-Flash-422B-A24B-Preview (Mistral 5 Flash) | `2026-12-18-NemoChonk-Flash-422B-A24B-Preview.md` |
 | Muse-Glimmer-1.5-30B | `2026-12-19-Muse-Glimmer-1.5-30B.md` |
 | NVIDIA-Nemotron-Labs-Cascade-3-30B-A3B | `2026-12-21-Nemotron-Labs-Cascade-3-30B-A3B.md` |
+| ZONOS3-Small | `2026-12-23-ZONOS3-Small-nvfp4.md` |
 

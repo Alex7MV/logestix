@@ -382,4 +382,29 @@ private:
     uint32_t error_ = 0;
 };
 
+// ZONOS3 SuperBPE pre-tokenizer (tokenizer_kind 16). The checkpoint declares
+// one Split regex:
+//
+//   \p{N}{1,3} | ?[^\s\p{L}\p{N}]{2,}[\r\n/]*| +(?!\S)
+//
+// Unlike the GPT-2 family there is no letter alternative: letters and single
+// punctuation characters fall into the gaps between matches and are emitted as
+// whole gap spans (the vendor's `_encode_plain` does the same). The BPE ranks
+// live at model ids 4..40963 (the bridge adds the offset).
+class SuperBpeWordStream {
+public:
+    SuperBpeWordStream(const char *text, size_t length);
+
+    bool next(WordSpan &word);
+    uint32_t error() const { return error_; }
+
+private:
+    bool match_at(size_t pos, size_t &len) const;
+
+    const char *const begin_;
+    const char *const end_;
+    size_t pos_ = 0;
+    uint32_t error_ = 0;
+};
+
 } // namespace lsxcommon

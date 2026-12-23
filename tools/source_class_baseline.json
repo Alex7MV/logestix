@@ -60,6 +60,11 @@
       "model_type": "step-5-preview",
       "reason": "checkpoint absent from the source slice; declare config.json model_type/architectures when it is mounted",
       "owner": "step-5-preview"
+    },
+    {
+      "model_type": "zonos3-small",
+      "reason": "native ZONOS3 layout (lm/zonos3/params.json + model.safetensors, no config.json), so there is no model_type/architectures to declare or verify",
+      "owner": "zonos3-small"
     }
   ]
 }
