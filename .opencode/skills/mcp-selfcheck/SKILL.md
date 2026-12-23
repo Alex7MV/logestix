@@ -1,4 +1,7 @@
-# Skill: mcp-selfcheck
+---
+name: mcp-selfcheck
+description: Use when adding, running or debugging MCPSelfCheck in logestix — the MCP / JSON-RPC 2.0 payload parity gate, a required Model Ingestion Protocol stage. Covers tools/mcp_capture.py, the tests/fixtures/mcp/<model>.json golden schema, the shared test_parity_gate KIND mcp target, lsxbenchmark --mcp-selfcheck and LSX_MCP_GOLDEN_DIR. Triggers - MCP, mcp_selfcheck, --mcp-selfcheck, JSON-RPC payload, MCP golden.
+---
 
 # MCPSelfCheck (MCP / JSON-RPC 2.0 payload parity gate)
 
@@ -10,11 +13,11 @@
 > `lsx_add_parity_gate(NAME … MODEL … KIND mcp)` (`cmake/LsxTestHelpers.cmake`).
 >
 > **Status: a required lifecycle stage** (operator directive, 2026-11-28), with
-> the same standing as SelfCheck/FSI/CODE/DET. Every manifest row declares the
-> stage and has a target; `mcp` is in `test_model_suite_guard`'s `kRequired` and
-> no longer in the generator's `OPTIONAL_STAGES`. A row whose framed prompt could
-> not be captured declares `golden_debt.mcp` — a measured, named gap, never
-> silence. See `Rollout` below for how the roll-out was completed.
+> the same standing as SelfCheck/FSI/CODE/DET. Every generative manifest row
+> declares the stage and has a target; `mcp` is in `test_model_suite_guard`'s
+> `kRequired` and no longer in the generator's `OPTIONAL_STAGES`. A row whose
+> framed prompt could not be captured declares `golden_debt.mcp` — a measured,
+> named gap, never silence.
 
 ## Overview
 
@@ -75,22 +78,12 @@ illustrative request from being adopted as its error response.
    Framing facts (chat-template kwargs, vendor system turns, DeepSeek release
    encoders) come from `tools/fsi_capture.py`'s `OVERRIDES` — one table for every
    gate. If a model needs a quirk, add it THERE, not in a second copy.
-2. **Manifest**: add the stage + the override to `models/<org>/<model>.json`:
-   ```json
-   "stages": { "mcp": ["test_<family>_mcp_selfcheck"] },
-   "target_overrides": {
-     "test_<family>_mcp_selfcheck": { "form": "parity", "kind": "mcp" }
-   }
-   ```
-3. **CMake**: one line, with the other rows in `tests/CMakeLists.txt`:
-   ```cmake
-   lsx_add_parity_gate(NAME test_<family>_mcp_selfcheck MODEL <type> KIND mcp)
-   ```
-   The `add_test`/properties half is emitted into `model_targets.cmake`; label
-   `inference`, `SKIP_RETURN_CODE 4` and `RESOURCE_LOCK "gpu"` come from the
-   manifest, so do not restate them here.
-4. **Regenerate**: `python3 tools/gen_model_manifest.py --docs docs/MODELS.md --root .`
-5. **Run**: `ctest --test-dir build/<preset> -R "_mcp_selfcheck" -j 1`.
+2. **Wire** it exactly as `test-lifecycle` § "Parity gate wiring": add the
+   `mcp` stage plus `{"form": "parity", "kind": "mcp"}` in `target_overrides`,
+   one `lsx_add_parity_gate(...)` build line in `tests/CMakeLists.txt`, and
+   regenerate `docs/MODELS.md`.
+3. **Run**: `ctest --test-dir build/<preset> -L "^model-<sanitised id>$" -j 1`
+   (or `-R "_mcp_selfcheck"` for an infrastructure sweep).
 
 A FAIL is a real finding. Investigate the model, do not loosen the criterion —
 and do not delete the case.
@@ -118,46 +111,30 @@ models spend tokens before the payload; if `raw` ends mid-thought, raise
 - Forgetting `"kind": "mcp"` in `target_overrides` (the target then builds
   without a kind and the driver refuses at compile time — the generator also
   rejects an unknown kind at validate time).
-- Claiming the gate covers 47 models. It covers two; the manifest is the truth.
+- Hardcoding coverage counts. `models/<org>/<model>.json` and
+  `docs/SELFCHECK_MATRIX.md` are the truth; a number in this skill rots.
 - Treating this gate as the native tool round-trip (ingestion stage 4b). That
   proves the model's own renderer/parser; this proves the wire format.
 
-## Rollout
+## Coverage
 
-The roll-out is **complete** (2026-11-28). What used to be a two-row pilot is now
-the required lifecycle stage, and the machinery says so rather than a comment:
-
-- `tools/gen_model_manifest.py`: `OPTIONAL_STAGES = ("perf",)` — only `perf` is
-  relaxed (a baseline exists once a model is measured). `mcp` is not.
-- `tests/test_model_suite_guard.cpp`: `kRequired` contains `"mcp"`, so dropping
-  the stage fails the same test as dropping `selfcheck`.
-- the golden-coverage guard already listed `mcp` in `kGoldenStages`, so the
-  two-way rule now applies to a required stage: an **undeclared** gap fails, and
-  a **stale** debt row fails.
-
-Current state: 48 rows declare the stage, 48 targets exist (one
-`lsx_add_parity_gate ... KIND mcp` each), 39 goldens are captured and 9 rows
-carry `golden_debt.mcp`. Those nine are the empty source-store placeholders
-(`minimax-m3`, `flint`, `mimo-v2.6-flash-rl`, `ling`, `mistral-large-4-1t`,
-`kimi-k3`, `beam`, `step-5-preview`, `glm-5.2`): no weights, no artifact, so the
-`input_ids` cannot be produced. Re-capture is one command when a checkpoint
-returns:
+`mcp` is a required lifecycle stage for every generative row, not a rollout
+decision. A new generative manifest row without `stages.mcp` is a broken suite,
+exactly like one without `selfcheck`. Capture the golden while the checkpoint is on disk; if it genuinely
+cannot be captured, declare `golden_debt.mcp` with the reason in the same commit.
+Re-capture every row with:
 
 ```bash
 LSX_SOURCE_ROOT=<store> python3 tools/mcp_capture_all.py          # every row
 LSX_SOURCE_ROOT=<store> python3 tools/mcp_capture_all.py <model>  # one row
 ```
 
-Adding a model to the gate is therefore NOT a rollout decision any more — a new
-manifest row without `stages.mcp` is a broken suite, exactly like one without
-`selfcheck`. Capture the golden while the checkpoint is on disk; if it genuinely
-cannot be captured, declare `golden_debt.mcp` with the reason in the same commit.
-
 ## Verification
 
 ```bash
 ctest --test-dir build/linux-debug -R test_mcp_selfcheck          # host criterion
-ctest --test-dir build/linux-debug -R "_mcp_selfcheck" -j 1       # real weights
+ctest --test-dir build/linux-debug -L "^model-<sanitised id>$" -j 1  # this model
+ctest --test-dir build/linux-debug -R "_mcp_selfcheck" -j 1       # EVERY model: infra only
 ctest --test-dir build/linux-debug -R "test_model_suite_guard|test_manifest_sync|test_ctest_labels_guard"
 python3 tools/mcp_capture.py --selftest
 ```

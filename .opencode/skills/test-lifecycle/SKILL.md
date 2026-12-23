@@ -79,24 +79,62 @@ OBJECT library with `LSX_CUDA_ARCH`, the standard CCCL/MSVC defines,
 against `lsxcommon`. Dependency include paths live only in `lsx_dep_includes`
 (root `CMakeLists.txt`); never spell `${CMAKE_BINARY_DIR}/_deps/...`.
 
+## Parity gate wiring (FSI / CODE / DET / MCP / TOOL / DEC)
+
+All five generative real-model parity gates use the shared
+`tests/test_parity_gate.cpp`; SelfCheck uses `tests/test_selfcheck_driver.cpp`.
+A model row needs:
+
+1. its golden under `tests/fixtures/<kind>/<model_type>.json`, or a declared
+   `golden_debt.<kind>` reason;
+2. `"stages": {"<kind>": ["test_<family>_<kind>_selfcheck"]}` plus
+   `"target_overrides": {"test_<family>_<kind>_selfcheck":
+   {"form": "parity", "kind": "<kind>"}}` in `models/<org>/<model>.json`;
+3. one build-wiring line with the other rows in `tests/CMakeLists.txt`:
+   `lsx_add_parity_gate(NAME test_<family>_<kind>_selfcheck MODEL <model_type> KIND <kind>)`;
+4. regenerated docs: `python3 tools/gen_model_manifest.py --docs docs/MODELS.md --root .`.
+
+The generator emits `add_test`, the label, timeout, `SKIP_RETURN_CODE 4`, GPU
+lock and environment into `model_targets.cmake`. Do **not** add a per-family
+gate `.cpp`, a manual `add_test` / `set_tests_properties`, or a `Suites()` row.
+The gate-specific capture, golden schema and extraction rules live in the five
+gate skills.
+
+SelfCheck build wiring is `add_executable(test_<family>_selfcheck
+test_selfcheck_driver.cpp)` plus `LSX_SELFCHECK_MODEL="<model_type>"`; the
+manifest declares `"form": "selfcheck"` and the probe fields. A family-specific
+selfcheck file is only for behaviour outside the shared driver's hooks.
+
+**Decision models** (`verification_class: decision_scorer`) use **DECSelfCheck**
+(`dec`) instead of the generative gate set. The wiring is the same shared
+pattern: `tests/fixtures/dec/<model_type>.json` +
+`lsx_add_parity_gate(... KIND dec)` + the manifest stage/override. Capture with
+`tools/dec_capture.py`; the criterion is determinism, injection resistance,
+threshold arbitration and routing/permutation invariance
+(`docs/SELFCHECK_MATRIX.md` § "Decision models").
+
 ## Guard tests
 
 | Guard (in `tests/`) | Rule it enforces |
 |---|---|
-| `test_infrastructure_guard` | no `${CMAKE_BINARY_DIR}/_deps` include paths, exactly one definition of the shared converter helpers (`ReadTensorData`, `WriteBatch`, `WriteExpertArrow`, `ExpertArrowPath`, `QuantizeSlice`), `CUDA_ARCHITECTURES` only `${LSX_CUDA_ARCH}`/`OFF` |
+| `test_infrastructure_guard` | no `${CMAKE_BINARY_DIR}/_deps` include paths, exactly one definition of the shared converter helpers (`ReadTensorData`, `WriteBatch`, `WriteExpertArrow`, `ExpertArrowPath`, `QuantizeSlice`), every device target sets `CUDA_ARCHITECTURES OFF` and gets codegen from `lsx_cuda_gencode_flags()` |
 | `test_code_naming_guard.cpp` | model file-naming scheme (`SchemeRegex()` / `AllowedCommon()`) |
-| `test_model_independence_guard.cpp` | unique frozen-geometry passport per model, no cross-family borrowing, `LsxFastMathScope` in `Infer` (`kPassports`, `consumers`) |
+| `test_model_independence_guard.cpp` | unique frozen-geometry passport per model, no cross-family borrowing, `LsxFastMathScope` in `Infer` (the `consumers` list is still hand-maintained), and the lifecycle contract projected from the manifest's `lifecycle_tu` |
 | `test_manifest_sync.cpp` | `models/<org>/<model>.json` is the registry: the compiled table equals the manifests, `docs/MODELS.md` is current (`--check`), no `tests/test_*.{cpp,cu}` file is unclaimed (`--strict`), every row resolves through `LsxModelFactory`, and no `docs/SELFCHECK_MATRIX.md` row names a model with no manifest |
 | `test_manifest_generator_selftest` | the generator's own schema validator: mutates a live manifest and asserts all eight rules fire |
-| `test_model_suite_guard.cpp` | the per-model suite is autonomous AND complete (`Suites()`, projected from the generated `kTargets`): every lifecycle stage (convert → load → model → kernels → selfcheck → fsi → code → det → mcp → tool → **perf**) has a registered ctest target; every family test target is claimed by a row (no orphans) and every row declares the full stage set; `SKIP_RETURN_CODE 4` on the selfcheck/fsi/code/det/mcp/tool targets; **loader/model stage tests must run on synthetic fixtures** — no vault path, and no cross-family fixture borrowing (the synthetic primitives live only in `tests/test_synth_checkpoint.h`). **No test may hardcode a store root** (`/mnt/fast_storage/lsx_model`, `/mnt/llm_models/models`): the path comes from the registry, because the store is org-nested and only `models/<org>/<model>.json` knows the org — `manifest_query::SourceDirFor("<model_type>")` for a checkpoint, `ConvertedDirFor(...)` / `ModelRoot(row)` for an artifact. Two files whose subject IS the store layer (`test_storage_roots`, `test_path_registry`) are allowlisted by name. The scan is RECURSIVE over `tests/` **and** `apps/`, because the rule broke one level down in `apps/lsxforge/tests` first. `test_path_shape_guard` closes the two neighbouring shapes: nothing under `libs/`, `apps/`, `tests/` **or `tools/`** may build a pre-split `logestix/<subdir>` path (Python spells the same defect as `os.path.join(x, "logestix", ...)`), `lsx_model_models_dir()` may be called only from the resolver plus the store-layer files (a join of a bare name drops the org — it was 38 sites, 22 of them pointing at a model whose weights were on disk under its org), and no Python tool may name a store root at all: `tools/lsx_paths.py` is the one resolver (`source_dir`, `artifact_dir`), with `tools/test_lsx_paths.py` as its ctest unit test. One case also pairs every row against `tests/fixtures/{fsi,code,det,mcp,tool}`: a parity golden that is missing **and not declared in `kGoldenDebt`** fails, and a `kGoldenDebt` row whose golden now exists fails too |
+| `test_model_suite_guard.cpp` | the per-model suite is autonomous AND complete (`Suites()`, projected from the generated `kTargets`): every generative row declares convert → load → model → kernels → selfcheck → fsi → code → det → mcp → tool → **perf**, while a `decision_scorer` row declares convert → load → model → kernels → **dec**; every family test target is claimed by a row (no orphans) and every row declares its class's full stage set; `SKIP_RETURN_CODE 4` on the selfcheck/fsi/code/det/mcp/tool/dec targets; **loader/model stage tests must run on synthetic fixtures** — no vault path, and no cross-family fixture borrowing (the synthetic primitives live only in `tests/test_synth_checkpoint.h`). **No test may hardcode a store root** (`/mnt/fast_storage/lsx_model`, `/mnt/llm_models/models`): the path comes from the registry, because the store is org-nested and only `models/<org>/<model>.json` knows the org — `manifest_query::SourceDirFor("<model_type>")` for a checkpoint, `ConvertedDirFor(...)` / `ModelRoot(row)` for an artifact. Two files whose subject IS the store layer (`test_storage_roots`, `test_path_registry`) are allowlisted by name. The scan is RECURSIVE over `tests/` **and** `apps/`, because the rule broke one level down in `apps/lsxforge/tests` first. `test_path_shape_guard` closes the two neighbouring shapes: nothing under `libs/`, `apps/`, `tests/` **or `tools/`** may build a pre-split `logestix/<subdir>` path (Python spells the same defect as `os.path.join(x, "logestix", ...)`), `lsx_model_models_dir()` may be called only from the resolver plus the store-layer files (a join of a bare name drops the org — it was 38 sites, 22 of them pointing at a model whose weights were on disk under its org), and no Python tool may name a store root at all: `tools/lsx_paths.py` is the one resolver (`source_dir`, `artifact_dir`), with `tools/test_lsx_paths.py` as its ctest unit test. One case also pairs every row against `tests/fixtures/{fsi,code,det,mcp,tool,dec}`: a parity golden that is missing **and not declared in `kGoldenDebt`** fails, and a `kGoldenDebt` row whose golden now exists fails too |
 | `test_ctest_labels_guard.cpp` | every test target carries a label; every skip-capable target (`SKIP(` in its source) has `SKIP_RETURN_CODE 4`; `test_perf_baseline.cpp` carries an NDEBUG Release guard (all in addition to the label/TIMEOUT/preset/router checks) |
 | `test_absl_format_guard.cpp` | `absl::StrFormat` is printf-style (`%s/%d/%u/%f`), never `{}` |
 | `test_logging_guard.cpp` | host logging goes through spdlog / `lsxcommon::log`: no `std::cout`/`std::cerr`/`std::clog`, no `printf`/`fprintf`/`vprintf`/`vfprintf`/`puts`/`putchar`/`perror` in `libs/` and `apps/`; the exception allowlist is exact-trimmed-line and two-way (an undeclared call and a stale entry both fail) |
-| `test_cuda_toolkit_guard.cu` | CUDA runtime ≥13.2, header/runtime match, `cuda_fp4` E2M1 semantics, Blackwell-only GPUs |
+| `test_cuda_toolkit_guard.cu` | CUDA runtime ≥12.6 (no major pin), header/runtime match, driver-major compatibility, `cuda_fp4` E2M1 semantics where the toolkit provides them, and the supported device set (Blackwell CC 12.x + Ampere GA10x) |
 
 Extending a model means adding a `models/<org>/<model>.json` row — the registries
-those guards read are GENERATED from it at configure time, so there is no registry
-to hand-edit. What a manifest needs is skill `ingesting-a-model`.
+those guards read are GENERATED from it at configure time. The guard-side lists
+that remain manual are the fast-math `consumers` list in
+`test_model_independence_guard.cpp`, the stage-4b tool-verdict table in
+`test_model_suite_guard.cpp`, and the code-naming vocabulary
+(`SchemeRegex()` / `FamilyStems()` / `AllowedCommon()`). What a manifest needs
+is skill `ingesting-a-model`.
 
 ## Running the suites
 
@@ -133,7 +171,7 @@ Measured 2026-11-22: `linux-debug-inference` is **350 targets across 43 models**
 device target carries `RESOURCE_LOCK "gpu"` the sweep must run `-j1`, so a model
 ingestion that runs "the sweep" spends hours on targets its diff cannot reach.
 Run the model's own row instead — the targets are derived from
-`models/<org>/<model>.json`, so `-R` on the model_type is the whole set.
+`models/<org>/<model>.json`, so the `model-<id>` label is the whole set.
 
 Other OS profiles: `ctest --preset windows-debug` (fast) — the same label
 filters as Linux; a model test is not skipped or filtered by OS. Preset names are built

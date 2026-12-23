@@ -18,8 +18,9 @@ Stage 0 — not once the kernels are written. The operator-side counterpart (how
 to LAUNCH and accept one of these models, in order, at maximum speed) is
 `running-a-model` §2a/§2b.
 
-This skill is the single source of truth for the protocol, the file-naming
-convention and the guard registries. `AGENTS.md` only points here.
+This skill is the single source of truth for the protocol and the file-naming
+convention. `models/<org>/<model>.json` is the source of truth for model/target
+registration; `AGENTS.md` only points here.
 
 Work in **small verified steps**: each stage lands together with the test that
 pins it, in the same commit (see TDD below). Verification commands are at the
@@ -37,7 +38,7 @@ end.
 - **Kernel-level rules** — one stream with no per-token `cudaDeviceSynchronize`,
   the shared-memory sandbox, NVFP4 GEMM only through the model-neutral
   `lsx_inference_nvfp4` layer, CCCL/cub priority, tile programming, alignment
-  and the NVIDIA docs mirror: **REQUIRED SUB-SKILL**
+  and the current-NVIDIA-docs discipline: **REQUIRED SUB-SKILL**
   `nvfp4-blackwell-conventions` (do not restate them here).
 - **No abseil containers in `.cu`/`.cuh`-reachable headers.** Containers and
   streams in device TUs stay `std::`.
@@ -61,8 +62,10 @@ end.
   through `req.token_callback`, so a family that never emits delivers an empty
   stream and cannot be cancelled. Incremental-session state (KV cache +
   generated tail) is created and published INSIDE the lock. All of it is
-  machine-enforced by `test_model_independence_guard.cpp::kLifecycle` —
-  extend that registry in the same commit.
+  machine-enforced by `test_model_independence_guard.cpp` from the generated
+  `kModels`/`kLifecycle` tables. Declare every generation-path TU in the
+  manifest's `lifecycle_tu`; the only hand-maintained list in that guard is the
+  fast-math `consumers` list.
 
 ## Stage 0 — triage the source checkpoint (before stage 1)
 
@@ -80,6 +83,10 @@ here comes back as a silently wrong token.
   pattern, head layout) → **new family** → its own frozen header (stage 3).
 - A tensor the classifier does not recognise → unsupported until you extend the
   classifier deliberately. Never "skip the unknown ones".
+
+If the checkpoint is a **decision scorer** (`verification_class:
+decision_scorer`), its gate is DECSelfCheck (`dec`), not the generative
+SelfCheck/FSI/CODE/DET/MCP/TOOL set — see stage 8.
 
 **0.2 Read the geometry from `config.json` and write it down.** The fields the
 converters actually parse (grep your target converter to confirm): `hidden_size`,
@@ -121,8 +128,8 @@ window + learned sink bias, routed scaling / expert renormalisation, value
 scale, and whether MTP is (not) applied.
 
 **Gate:** do not start stage 1 until you can answer, in one commit message: which
-registry rows you will extend, the geometry table above, the tokenizer verdict,
-what you strip, and the feasibility numbers.
+manifest row and generated targets you will add, the geometry table above, the
+tokenizer verdict, what you strip, and the feasibility numbers.
 
 ## The 8 stages
 
@@ -157,9 +164,11 @@ fixtures may re-export them, e.g. `qwentest::` in `test_qwen_dense_fixture.h`).
    pipeline on a synthetic checkpoint: `config.json` + `*.safetensors` written
    with `WriteSafetensors` into a temporary directory.
 3. **Synthetic geometry**: the converter's frozen gates are relaxed with
-   `LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1` — a **runtime env var** set through
-   `set_tests_properties(... PROPERTIES ENVIRONMENT ...)`, NOT a compile
-   define (a compile define does not export env).
+   `LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1` — a **runtime env var**, declared in the
+   manifest's `target_overrides.<target>.env` so the generated CTest properties
+   carry it (for a non-manifest infrastructure test, use
+   `set_tests_properties(... PROPERTIES ENVIRONMENT ...)`), NOT a compile define
+   (a compile define does not export env).
 4. **The fixture must cover every pipeline path**: globals (embed / lm_head /
    final norm — without them the converter errors), BF16→NVFP4, FP8→NVFP4 with
    scale tiles, raw tensors, routed experts (all 3 projections), empty layers
@@ -269,15 +278,19 @@ gemma-4 changes — copy their shape):
 
 ### 3. Registration in the factory (LsxModelFactory)
 
-- Register the string `kType` in `libs/lsxcommon/src/model_registry.cpp` via
-  `LsxModelFactory::Register(kType, ...)` (pattern: `QwenV5Model::kType =
-  "qwen3.5-9b"`).
+- Add the model row to `models/<org>/<model>.json` (`model_class`,
+  `model_header`, `passport`, `namespace`, `lifecycle_tu`, `stages`, …). The
+  factory list is generated into `model_registry.inc` at configure time:
+  **never edit `libs/lsxcommon/src/model_registry.cpp` or call
+  `LsxModelFactory::Register` by hand.**
 - Implement a `final` `IModel` subclass under `libs/lsxcommon/src`, with
   `Load` / `Infer` / `Unload` / `Inspect` / `SelfCheck` / `Tokenizer`.
 - Lock the geometry with constants + `static_assert` **and** cross-check the
   loaded passport against them (a frozen-geometry mismatch must fail Load).
-- Extend `test_model_independence_guard.cpp`'s `consumers` list with the new
-  model file in the same commit.
+- If the model routes through the neutral NVFP4 layer, add its TU to the
+  hand-maintained `consumers` list in `test_model_independence_guard.cpp` (the
+  per-`Infer` `LsxFastMathScope` check). Lifecycle coverage comes from the
+  manifest's `lifecycle_tu`, not from a hand-edited `kLifecycle`.
 
 ### 4. Per-byte tokenization (Token Bridge)
 
@@ -336,7 +349,8 @@ An ingested model is **not done** without it.
 
 - Write/extend the inference kernels for the model's attention specifics
   (hybrid example: GatedDeltaNet + full attention in
-  `libs/lsxcommon/src/qwen_inference.cu`).
+  `libs/lsxcommon/src/lsx_attn_inference.cu`; the qwen-owned generation driver
+  is `libs/lsxcommon/src/qwen_dense_inference_pipeline.cu`).
 - Use the model-neutral NVFP4 layer (rule above); no family-owned dispatcher.
 - **Stream invariant** and **stride invariant**: all Q/K/V address offsets follow
   the physical tensor geometry — no overlap of adjacent time intervals in
@@ -387,49 +401,52 @@ server.
 ### 8. TDD and SelfCheck harness
 
 - Implement an incremental `SelfCheck()` (1→2 tokens) (pattern:
-  `QwenV5Model::SelfCheck`).
-- The control prompt `"The capital of France is"` MUST deterministically answer
-  `"Paris"` (top-1 on the first decoded token / short prefix),
-  `r.selfcheck_passed == true`.
-- Add `tests/test_<model>_selfcheck.cpp` running ≥3 stress cycles with
-  bit-exact `final_logits` determinism and `exit 0`; cycle count overridable by
-  an env var (e.g. `LSX_TEST_<MODEL>_SELFCHECK_CYCLES`).
-- The selfcheck ctest target MUST set `SKIP_RETURN_CODE 4` (real weights are
-  optional; absence skips, never fails).
-- Add the **FSI parity gate** — a separate stage from SelfCheck (capture from
-  the source safetensors, committed golden, separate
-  `test_<family>_fsi_selfcheck` target, suite-guard `fsi` row):
-  **REQUIRED SUB-SKILL** `fsi-selfcheck`.
-- Add the **MCP payload gate** — a REQUIRED stage, the fourth parity gate
-  (`mcp` is in the suite guard's `kRequired`): `test_<family>_mcp_selfcheck` +
-  `tests/fixtures/mcp/<model_type>.json` + `"mcp"` in the manifest's `stages` +
-  the `{"form": "parity", "kind": "mcp"}` override + one
-  `lsx_add_parity_gate(... KIND mcp)` line. The golden is **protocol-defined**
-  (JSON-RPC 2.0), so it is captured tokenizer-only with **no forward pass** —
-  `python3 tools/mcp_capture.py --model <ckpt> --type <model_type> --out …` or
-  `tools/mcp_capture_all.py` for every row. A row whose checkpoint is gone and
-  has no artifact cannot produce the framed prompt: declare `golden_debt.mcp`
-  with the reason in the same commit. Sub-skill **`mcp-selfcheck`**.
-- Add the **TOOL contract gate** — a REQUIRED stage for every generative
-  model, the unified replacement for the legacy single `get_weather` hook:
-  `test_<family>_tool_selfcheck` + `tests/fixtures/tool/<model_type>.json` +
-  `"tool"` in the manifest's `stages` + the `{"form": "parity", "kind":
-  "tool"}` override + one `lsx_add_parity_gate(... KIND tool)` line. The golden
-  is **contract-defined**, so it is captured tokenizer-only:
+  `QwenV5Model::SelfCheck`). The control prompt `"The capital of France is"`
+  MUST deterministically answer `"Paris"` (top-1 on the first decoded token /
+  short prefix), with `r.selfcheck_passed == true`.
+- Add the selfcheck target through the shared-driver procedure in
+  `test-lifecycle` § "Parity gate wiring": `tests/test_selfcheck_driver.cpp`
+  plus `LSX_SELFCHECK_MODEL="<model_type>"` build wiring in
+  `tests/CMakeLists.txt`, and `"form": "selfcheck"` in the manifest's
+  `target_overrides`. The generated registration supplies `SKIP_RETURN_CODE 4`;
+  do not write a per-family selfcheck file unless the family needs behaviour
+  outside the shared driver's hooks.
+- Declare `selfcheck_frame_prompt`, `selfcheck_max_gen` and
+  `selfcheck_bit_exact` from measurement of the SOURCE family. `final_logits`
+  is the LAST decode step, so `selfcheck_max_gen` and the math mode decide the
+  recorded `logits_hash`; never copy or "normalise" a sibling's values. Prove a
+  probe change by replaying a binary built BEFORE it: same top-1, same `n`,
+  same hash.
+- Add the **FSI / CODE / DET** parity gates through the same
+  `test-lifecycle` procedure (`tests/test_parity_gate.cpp` +
+  `lsx_add_parity_gate(...)` + the manifest stage/override). Capture each
+  golden from the source checkpoint and commit it under
+  `tests/fixtures/<kind>/<model_type>.json`; the gate-specific capture and
+  extraction contracts are the `fsi-selfcheck`, `code-selfcheck` and
+  `det-selfcheck` skills.
+- Add the **MCP payload gate** (`mcp`) and **TOOL contract gate** (`tool`) the
+  same way. Their goldens are protocol/contract-defined, so capture is
+  tokenizer-only with **no forward pass**:
+  `python3 tools/mcp_capture.py --model <ckpt> --type <model_type> --out …` and
   `python3 tools/tool_capture.py --model <ckpt> --type <model_type> --out …`.
-  The old `tool_roundtrip` field and `tests/test_tool_roundtrip.h` are deleted;
-  do not reintroduce them. Sub-skill **`tool-selfcheck`**.
-- Add the perf baseline — **three** things, not two: an entry in
+  If the checkpoint is gone and no artifact exists, declare `golden_debt.mcp` /
+  `golden_debt.tool` with the reason in the same commit. Sub-skills
+  **`mcp-selfcheck`** and **`tool-selfcheck`**.
+- **Decision models (`verification_class: decision_scorer`) use DECSelfCheck
+  instead of the generative gate set.** Capture with `tools/dec_capture.py` into
+  `tests/fixtures/dec/<model_type>.json`, then wire the `dec` stage +
+  `{"form": "parity", "kind": "dec"}` through the same
+  `lsx_add_parity_gate(... KIND dec)` pattern. The gate checks determinism,
+  injection resistance, threshold arbitration and routing/permutation
+  invariance; see `docs/SELFCHECK_MATRIX.md` § "Decision models".
+- Add the perf baseline — three things: an entry in
   `tests/perf/perf_baselines.json`, a `TEST_CASE("perf baseline: <model_type>")`
-  in `tests/test_perf_baseline.cpp`, **and** an
-  `add_test(NAME test_perf_baseline_<model> COMMAND test_perf_baseline "perf
-  baseline: <model_type>")` in `tests/CMakeLists.txt` with label `perf` and
-  `SKIP_RETURN_CODE 4`. `test_perf_baseline_logic` machine-enforces the pairing in
-  both directions, so a missing `add_test` fails the fast suite even though a
-  bare `TEST_CASE` looks like coverage when you read the source and is invisible
-  in ctest. Measure by running the target, not by editing the JSON: only that path
-  captures `ttft_ms` and the NVML power samples. `xing`, `mimo` and `alice` shipped
-  without the `add_test` and `ctest -L perf` ran 16 of 19 families unnoticed.
+  in `tests/test_perf_baseline.cpp`, and the `perf` stage target in the
+  manifest. The generator emits the `add_test` with label `perf`,
+  `SKIP_RETURN_CODE 4` and the GPU lock; **do not hand-write an `add_test` in
+  `tests/CMakeLists.txt`**. `test_perf_baseline_logic` enforces the JSON/case/
+  ctest pairing in both directions. Measure by running the target, not by
+  editing the JSON: only that path captures `ttft_ms` and NVML power samples.
 - The determinism/correctness discipline these tests implement (bit-exact vs
   tolerance class, canonical-length validation, revert-on-red-determinism,
   `SKIP_RETURN_CODE 4`) is `Verifying a numeric change` in
@@ -438,50 +455,39 @@ server.
 ### 9. Model report artifact (closing stage)
 
 Every ingestion ends with one **publishable report** in
-`docs/model-reports/YYYY-MM-DD-<model-card-name>.md` (date prefix = the day the
-real-weight gates were measured; then the model card / vault directory name,
-e.g. `2026-10-31-Beam-1.0-501B-A23B.md`; the index is
-`docs/model-reports/README.md`). A later re-ingestion of the same model adds a
-NEW dated file instead of overwriting the old one, so the history stays
-readable. This is an artifact, not a status note: a
-later session must be able to re-read it instead of replaying the ingestion,
-and an operator must be able to publish it as-is.
+`docs/model-reports/YYYY-MM-DD-<model-card-name>.md` (date = the day the
+real-weight gates were measured; a later re-ingestion adds a NEW dated file).
+It is an artifact, not a status note: a later session must be able to re-read it
+instead of replaying the ingestion, and an operator must be able to publish it
+as-is.
 
-It must be written in the **canonical shape** defined in
-`docs/model-reports/README.md` § "Canonical shape" and machine-checked by
-`test_model_report_guard` (label `fast`). The shape is:
+Write it in the **canonical shape** defined in `docs/model-reports/README.md`
+§ "Canonical shape" and machine-checked by `test_model_report_guard` (label
+`fast`): H1 (`# <name> — <report kind> (YYYY-MM-DD)`), the metadata table, a
+`**Verdict at a glance:**` paragraph, `## Publish-ready post`, and
+`## Evidence`.
 
-1. H1 title `# <name> — <report kind> (YYYY-MM-DD)` on the first non-empty line;
-2. a **metadata table** (`| | |` + rows: Model, Converted layout, Source,
-   Converted tree, Hardware, Runtime, Date, Reference) before the first `## `;
-3. a `**Verdict at a glance:**` paragraph, then `---`;
-4. **`## Publish-ready post`** — English, no repository-internal path prefixes
-   (`/mnt/`, `libs/`, `tests/`, `docs/`, `tools/`, `apps/`, `src/`) or
-   codenames. Its first non-empty line is the unified heading
-   `### Notes from a LogestiX <CODEC> port of <Model Name> on a single <Hardware>`
-   (`<CODEC>` = `NVFP4` / `INT8` / `BF16`; an embedded board carries its power
-   budget instead of `single`, e.g.
-   `### Notes from a LogestiX INT8 port of ZAYA1.5-8B-Diffusion on a 15 W Jetson Orin NX`).
-   State what was converted and on what hardware; what the
-   checkpoint forced into the engine (the semantics that are easy to get
-   wrong) and which reference was used; the artifact-level defects/traps found
-   in the checkpoint (config/tokenizer/generation-config), each with the
-   observed failure mode and a concrete suggestion to the authors; measured
-   numbers (gates, determinism, tool round-trip, perf); and explicitly what
-   was **not** measured and why (the guard requires the phrase
-   "not measured" or "did not measure");
-5. **`## Evidence`** — internal references: the stage-0 design and plan,
-   the `docs/OPEN_TASKS.md` row + its `docs/open-tasks/live/` file, `docs/SELFCHECK_MATRIX.md`, perf rows,
-   the converter command/digest, artifact structure, tests and the exact gate
-   results. A SKIP/debt entry stays a gap; never rewrite it as a pass.
+- **Publish-ready post** — English, no repository-internal path prefixes
+  (`/mnt/`, `libs/`, `tests/`, `docs/`, `tools/`, `apps/`, `src/`) or codenames.
+  Its first non-empty line is
+  `### Notes from a LogestiX <CODEC> port of <Model Name> on a single <Hardware>`
+  (`<CODEC>` = `NVFP4` / `INT8` / `BF16`; an embedded board carries its power
+  budget instead of `single`). State what was converted and on what hardware;
+  the checkpoint semantics that were easy to get wrong and the reference used;
+  artifact-level defects/traps (config/tokenizer/generation-config) with the
+  observed failure mode and a concrete suggestion to the authors; measured
+  numbers (gates, determinism, tool round-trip, perf); and explicitly what was
+  **not measured** and why (the guard requires "not measured" or "did not
+  measure").
+- **Evidence** — internal references: the stage-0 design and plan, the
+  `docs/OPEN_TASKS.md` row + its `docs/open-tasks/live/` file,
+  `docs/SELFCHECK_MATRIX.md`, perf rows, the converter command/digest, artifact
+  structure, tests and exact gate results. A SKIP/debt entry stays a gap; never
+  rewrite it as a pass.
 
-Do not write the report as a free-form status file: the first draft of the
-2026-12-17 NemoChonk report had to be restructured by hand into this shape, and
-the guard exists so the next ingestion cannot repeat that.
-
-Write it **after** the real-weight gates (stage 8) so the numbers in the post
-are measured, not projected. Do not include secrets, customer data or
-unverified claims; every number must point at the evidence section.
+Write it **after** the real-weight gates (stage 8) so the numbers are measured,
+not projected. Do not include secrets, customer data or unverified claims; every
+number must point at the evidence section.
 
 ## Host-side weight storage — `ExpertStore` and Arrow zero-copy
 
@@ -566,32 +572,24 @@ refuted on 2026-10-23 in
 ```
 ^<family>_<type>(_<variant>)?(_exp)?_<role>(_<subsystem>)?$
 ```
-in `libs/lsxcommon/{src,include}` and `tests/`. The **regex in
-`tests/test_code_naming_guard.cpp` (`SchemeRegex()`) is the contract** — the
-token sets below are what it currently accepts.
 
-- `family` ∈ {glm, qwen, gemma, kimi, deepseek}
-- `type` ∈ {moe, dense} — always required
-- `variant` ∈ {27b, flash, 36, v41} — only to disambiguate two models of one `type`
-- `_exp` infix (after type/variant, before role): the Qwen3.8 "Flash-Next"
-  (`qwen4_exp`) marker, e.g. `qwen_moe_exp_convert.cpp`
-- `subsystem` — accepted ONLY on the `inference` role:
-  {attn, csa, head, moe, pipeline, exp}
-- `role` ∈ {convert, load, repack, load_internal, model, inference, kernels,
-  expert_kernels, expert_cache, device_math, dequant, norm_kernels, fp8, constants}
-- Family-prefixed files that intentionally carry NO type marker (allowlist in
-  `AllowedCommon()`): `qwen_inference`, `qwen_base_model`,
-  `qwen_inference_load`, `qwen_device_math`, `qwen_reduce`, `gemma_base_model`,
-  `deepseek_moe_tool_format`.
-- The legacy glued prefix `gemma4` is recognised.
+in `libs/lsxcommon/{src,include}` and `tests/`. The **regex and allowlist in
+`tests/test_code_naming_guard.cpp` (`SchemeRegex()` / `AllowedCommon()`) are the
+contract** — do not copy their token sets into this skill; they grow with every
+family and a stale copy is worse than no copy.
+
+- `type` is always required (`moe` / `dense`); `_exp` is the Qwen Flash-Next
+  marker; `subsystem` is accepted only on the `inference` role.
 - Model versions are NOT in file names; they live in class names and `kType`.
 - Files without a family stem are model-neutral infrastructure and are not
   scanned by the naming guard.
-- **A new family / variant / role / subsystem token must be added to
-  `SchemeRegex()` in the SAME commit as the files that use it** — otherwise the
-  guard rejects the file names.
+- **A new family / variant / role / subsystem token must be added to the
+  code-naming guard's vocabulary (`SchemeRegex()` and, for a new family stem,
+  `FamilyStems()`) in the SAME commit as the files that use it** — otherwise
+  the guard rejects the file names. A family tool codec that intentionally has
+  no type marker goes into `AllowedCommon()` in that same commit.
 
-## The manifest is the only registry you write by hand
+## The manifest is the source of truth for model and target registration
 
 `models/<org>/<model>.json` is the single source of truth for one ingested model.
 Write it (stage 1), then everything the guards and ctest need is GENERATED at
@@ -599,7 +597,7 @@ configure time into `${CMAKE_BINARY_DIR}/generated/`:
 
 | artifact | replaces |
 |---|---|
-| `model_manifest.h` | `kPassports`, `FamilyStems()`, `kGoldenDebt`, `Suites()` and `kLifecycle` — the guards now project this table |
+| `model_manifest.h` | `kPassports`, `kGoldenDebt`, `Suites()` and `kLifecycle` — the guards now project this table. (`test_model_suite_guard`'s family stems come from `manifest_query::Families()`; the code-naming guard keeps its own vocabulary.) |
 | `model_targets.cmake` | every model target's `add_test` + label / timeout / `SKIP_RETURN_CODE` / `RESOURCE_LOCK` / environment |
 | `model_registry.inc` | the `LsxModelFactory` registration list + vault-normalized aliases |
 
@@ -642,7 +640,9 @@ reproduced with zero differences is the standard this registry was migrated at.
   "stages": { "convert": [...], "load": [...], "model": [...], "kernels": [...],
               "selfcheck": [...], "fsi": [...], "code": [...], "det": [...],
               "mcp": [...], "tool": [...], "perf": [...] },
-  "perf": { "vault_subdir": "flint", "timeout": 3000, "resource_lock": "gpu" },
+  // decision_scorer rows replace the generative gate stages with
+  // "dec": ["test_<family>_dec_selfcheck"] (see stage 8).
+  "perf": { "timeout": 3000, "resource_lock": "gpu" },
   "target_overrides": { "test_x": { "label": "inference", "timeout": 1800 } },
   "auto_path_determinism": true,
   "cooperative_cancel": true,        // the decode loop polls req.abort_flag
@@ -662,37 +662,29 @@ that is not the lower-cased vault dir, or a second manifest reusing a namespace.
 
 ### Which test files still exist per model
 
-Most stages are ONE target with its own TU (`test_<family>_<stage>.cpp`). Three
-are shared drivers parameterised by the manifest:
+Most stages are ONE target with its own TU (`test_<family>_<stage>.cpp`). Two
+shared drivers are parameterised by the manifest:
 
-- FSI / CODE / DET → `tests/test_parity_gate.cpp`, compiled once per
-  (model, kind) with `LSX_GATE_MODEL` / `LSX_GATE_KIND`. Do **not** add a
+- FSI / CODE / DET / MCP / TOOL → `tests/test_parity_gate.cpp`, compiled once
+  per (model, kind) with `LSX_GATE_MODEL` / `LSX_GATE_KIND`. Do **not** add a
   per-family gate file: it is how three files came to SKIP with a neighbour's
-  model name.
+  model name. Build wiring is one `lsx_add_parity_gate(...)` line; ctest
+  registration is generated.
 - SelfCheck → `tests/test_selfcheck_driver.cpp` with declared hooks
   (`paris_cycles` always; `auto_path_determinism`, `cooperative_cancel`,
   `selfcheck_frame_prompt`, `selfcheck_max_gen`, `selfcheck_bit_exact` per flag).
   Tool use is the separate TOOLSelfCheck stage, not a selfcheck hook. A family
   case that is not one of those hooks keeps its own file and target
-  (`test_qwen_moe_exp_eos_selfcheck` is the precedent).
-
-  **The probe is data, not a constant.** `selfcheck_frame_prompt`,
-  `selfcheck_max_gen` and `selfcheck_bit_exact` are not decoration: `final_logits`
-  is the LAST decode step, so `selfcheck_max_gen` alone decides the recorded
-  `logits_hash`, and the math mode decides it too. Declare all three from
-  measurement of the SOURCE family — never copy a sibling's numbers, and never
-  "normalise" them, which is exactly how 35 families' hashes were silently
-  re-baselined in the 2026-11-06 migration (`docs/open-tasks/2026-11-20-open-tasks-index-split-closed.md` §G5). Prove a
-  probe change by replaying a binary built BEFORE it: same top-1, same `n`, same
-  hash.
+  (`test_qwen_moe_exp_eos_selfcheck` is the precedent). The probe fields are
+  measured from the source family, not copied — see stage 8.
 
 ### Guards you still run (their data is generated, their rules are not)
 
 | Guard (in `tests/`) | What it enforces now |
 |---|---|
 | `test_manifest_sync.cpp` | the generated table equals the manifests; the committed catalogue is current; no unclaimed test file; every row resolves through `LsxModelFactory` |
-| `test_model_independence_guard.cpp` | unique frozen passport per model, no passport→passport includes, no cross-family geometry borrowing, `LsxFastMathScope` in `Infer`, and the shared lifecycle contract (residency lock, streaming/abort, context teardown, governor lease, result fill, session state under the lock) — all projected from `kModels`/`kLifecycle` |
-| `test_model_suite_guard.cpp` | full lifecycle coverage per model, `SKIP_RETURN_CODE 4` on the gate targets, no cross-family fixtures, no vault loading in loader/model stages, every family target claimed, the stage-4b tool verdict, and the golden/debt pairing |
+| `test_model_independence_guard.cpp` | unique frozen passport per model, no passport→passport includes, no cross-family geometry borrowing, `LsxFastMathScope` in `Infer` (the hand-maintained `consumers` list), and the shared lifecycle contract projected from `kModels`/`kLifecycle` (`lifecycle_tu` in the manifest) |
+| `test_model_suite_guard.cpp` | full lifecycle coverage per verification class (generative rows: convert → load → model → kernels → selfcheck → fsi → code → det → mcp → tool → perf; `decision_scorer` rows: convert → load → model → kernels → dec), `SKIP_RETURN_CODE 4` on the gate targets, no cross-family fixtures, no vault loading in loader/model stages, every family target claimed, the stage-4b tool verdict, and the golden/debt pairing |
 | `test_code_naming_guard.cpp` | file-naming scheme |
 | `test_ctest_labels_guard.cpp` | one label per target (it reads the generated fragment too), skip-capable targets set 4, convert targets carry a bounded TIMEOUT |
 | `test_absl_format_guard.cpp`, `test_logging_guard.cpp`, `test_expert_store_guard.cpp` | unchanged |
@@ -731,12 +723,18 @@ are shared drivers parameterised by the manifest:
       "Parity fix: the residual plane" in stage 2 — and record the outcome
       (green, or the measured reason it cannot be green on this card) in
       `docs/SELFCHECK_MATRIX.md` + `docs/OPEN_TASKS.md`.
+- [ ] Decision-scorer rows: DEC golden captured and the `dec` gate **run**
+      instead of the generative set (stage 8); a SKIP is not a pass.
 - [ ] perf entry in `tests/perf/perf_baselines.json` + a `TEST_CASE` in
       `test_perf_baseline.cpp`; the `perf` stage target in the manifest supplies
       the ctest registration (label `perf`, `SKIP_RETURN_CODE 4`).
-- [ ] No hand-written registry: if you edited a guard registry or a
-      `tests/CMakeLists.txt` registration for a model target, stop — the
-      manifest is missing a field.
+- [ ] No hand-written ctest registration: `add_test`, labels, timeouts,
+      `SKIP_RETURN_CODE`, `RESOURCE_LOCK` and environment are generated from the
+      manifest. Build wiring (`add_executable` / `lsx_add_parity_gate`) still
+      lives in `tests/CMakeLists.txt`; the guard-side lists that remain manual
+      are the fast-math `consumers` list, the stage-4b tool-verdict table, and
+      the code-naming vocabulary (`SchemeRegex()` / `FamilyStems()` /
+      `AllowedCommon()`).
 - [ ] Routed experts are read through the neutral `ExpertStore` (R1/R2 below):
       `test_expert_store_guard` green, and a new family that needs the expert
       host store must NOT appear in that test's `kLegacyConsumers`.
@@ -753,26 +751,20 @@ are shared drivers parameterised by the manifest:
 ## Verification
 
 **Scope the sweeps to the model you are ingesting.** A model-local change cannot
-regress another family, and the label sweeps are enormous: on 2026-11-22
-`linux-debug-inference` held **350 targets across 43 models** (qwen 225, gemma 77,
-…) and every device target carries `RESOURCE_LOCK "gpu"`, so the sweep is `-j1`
-and runs for hours. Ingesting one model and then running all of it measures 340
-targets the diff cannot touch, which is why a "full sweep" was once started three
-times and abandoned three times. What a model ingestion actually has to prove:
+regress another family, and the inference sweep is hundreds of GPU-serialised
+targets. What a model ingestion actually has to prove:
 
 ```bash
 cmake --preset linux-debug && cmake --build --preset linux-debug
 
-# 1. The guards that CAN be broken by any diff (parallel, ~3 min, no GPU lock).
-#    This is the whole "did I break the repo" question, and it is label `fast`.
+# 1. The guards that CAN be broken by any diff (parallel, no GPU lock).
 ctest --preset linux-debug -j 24
 
 # 2. YOUR row's own lifecycle targets, by the `model-<id>` label the generator
 #    puts on every target the row claims (convert → load → model → kernels →
-#    selfcheck → fsi/code/det → perf), derived from models/<org>/<model>.json.
-#    The id is the row's model_type with `.` written as `_`, and the anchors are
-#    load-bearing (six ids are a prefix of another id: `kimi-k3` / `kimi-k3.1-pro`
-#    selects 23 tests unanchored instead of 13).
+#    selfcheck → fsi/code/det/mcp/tool → perf).
+#    The id is model_type with `.` written as `_`; the anchors are load-bearing
+#    (six ids are a prefix of another id: `kimi-k3` / `kimi-k3.1-pro`).
 ctest --test-dir build/linux-debug -L "^model-qwen3_6-35b-a3b$" -j 1
 
 # 3. Optionally the immediate siblings that share the TUs you edited. Name them
@@ -782,43 +774,27 @@ ctest --test-dir build/linux-debug -L "^model-<id>$|^model-<sibling>$" -j 1
 ```
 
 `python3 tools/gen_model_manifest.py --print-model-targets <model_type>` lists
-exactly what a row claims, when the count matters more than the run. A target
-two rows share carries both labels, so it runs twice in a two-row run — that is
-expected, not a duplicate registration.
+exactly what a row claims. A target two rows share carries both labels, so it
+runs twice in a two-row run — expected, not a duplicate registration.
 
 Real weights: run the model's selfcheck/parity targets on the **Release/AOCC
 tree**, not Debug. A Debug real-weight gate is 5-20x slower for the same verdict
 (the varloop selfcheck is 15 s in `linux-release-znver4-aocc` and minutes in
 `linux-debug`), and perf targets `SKIP` in Debug anyway.
 
-```
-ctest --preset linux-debug                                          # fast only
-ctest --test-dir build/linux-debug -L "^model-<sanitised id>$" -j 1  # this model
-cmake -DLSX_PRESET=linux-debug -DLSX_LIST=ON -P tools/test_router.cmake   # dry-run router
-```
-
-The full sweeps stay available and are the right tool for **infrastructure**
-work (a shared kernel layer, a schema, the router, the manifest generator):
-
-```bash
-ctest --preset linux-debug-convert      # converter sweep (infra changes)
-ctest --preset linux-debug-inference    # every model/CUDA target (infra changes)
-```
+The full sweeps (`ctest --preset linux-debug-convert` / `linux-debug-inference`)
+are for **infrastructure** work — a shared kernel layer, a schema, the router,
+the manifest generator — not for a model-local diff.
 
 **Report what you did not run.** If you scope the sweeps, say so in the report
-and name any red you saw in a scope you skipped — a green model-label run is
-not evidence about the other 42 rows, and a pre-existing red discovered during a
-cancelled sweep belongs in `docs/OPEN_TASKS.md` (or in an existing row, if it is
-already there — check before filing).
-
-The guard tests above MUST be green before the model is considered
-ingested. They are all label `fast`, so `ctest --preset linux-debug` is what
-proves them — no sweep is needed for that, and none was ever needed.
+and name any red you saw in a scope you skipped — a green model-label run is not
+evidence about the other rows, and a pre-existing red discovered during a
+cancelled sweep belongs in `docs/OPEN_TASKS.md` (check before filing).
 
 ## Common mistakes
 
 - **Running a full label sweep to verify one model.** It is hours of GPU-serialised
-  work on 340 targets the diff cannot touch; use the fast preset plus
+  work on targets the diff cannot touch; use the fast preset plus
   `-L "^model-<sanitised id>$"`. **A name-regex on the model id is not that
   command**: measured 2026-12-03 it selected targets for 4 of 50 rows, so it
   reported a green run that had executed nothing. The labels exist because of

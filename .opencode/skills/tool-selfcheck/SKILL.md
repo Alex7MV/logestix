@@ -79,21 +79,14 @@ of truth. C++ never embeds the bodies or tool schemas; the golden carries them.
    PYTHONPATH=<mistral-common install> LSX_SOURCE_ROOT=<store> \
        python3 tools/tool_capture_all.py
    ```
-2. **Manifest**: add the stage and override:
-   ```json
-   "stages": { "tool": ["test_<family>_tool_selfcheck"] },
-   "target_overrides": {
-     "test_<family>_tool_selfcheck": { "form": "parity", "kind": "tool" }
-   }
-   ```
-   The legacy `tool_roundtrip` field no longer exists.
-3. **CMake**: one line:
-   ```cmake
-   lsx_add_parity_gate(NAME test_<family>_tool_selfcheck MODEL <type> KIND tool)
-   ```
-4. **Regenerate**: `python3 tools/gen_model_manifest.py --docs docs/MODELS.md --root .`
-5. **Run** the model's own target at `kOff`, then record
-   `profiles.<profile>.gates.tool`.
+2. **Wire** it exactly as `test-lifecycle` § "Parity gate wiring": add the
+   `tool` stage plus `{"form": "parity", "kind": "tool"}` in
+   `target_overrides`, one `lsx_add_parity_gate(...)` build line in
+   `tests/CMakeLists.txt`, and regenerate `docs/MODELS.md`. The legacy
+   `tool_roundtrip` field no longer exists.
+3. **Run** the model's own target at `kOff`, then record
+   `profiles.<profile>.gates.tool`:
+   `ctest --test-dir build/<preset> -L "^model-<sanitised id>$" -j 1`.
 
 A FAIL is a real finding: wrong tool, wrong argument type, a repeated call, or
 nondeterminism. Do not loosen the criterion.
@@ -130,6 +123,6 @@ nondeterminism. Do not loosen the criterion.
 ```bash
 python3 tools/tool_capture.py --selftest
 ctest --test-dir build/linux-debug -R 'test_tool_selfcheck|test_tool_capture_selftest'
-ctest --test-dir build/linux-release-znver4-aocc -R '<model>_tool_selfcheck' -j 1
+ctest --test-dir build/linux-release-znver4-aocc -L "^model-<sanitised id>$" -j 1
 ctest --test-dir build/linux-debug -R 'test_model_suite_guard|test_manifest_sync|test_ctest_labels_guard'
 ```

@@ -7909,6 +7909,18 @@ add_test(NAME test_dedup_scan
 set_tests_properties(test_dedup_scan PROPERTIES LABELS fast)
 set_tests_properties(test_dedup_scan PROPERTIES TIMEOUT 120)
 
+# ── Model-adaptation skill contract (host-only, label fast) ───────────────
+# The skills are executable documentation: a stale registration step, a
+# contradictory ctest selector or a copy-pasted paragraph sends the next
+# ingestion down a path the build no longer supports. This pins frontmatter,
+# manifest-driven registration, shared parity-gate wiring, the supported
+# architecture/toolkit set, cross-skill duplication and explicit repo paths.
+add_test(NAME test_skill_docs
+         COMMAND "${LSX_PYTHON3}" "${PROJECT_SOURCE_DIR}/tools/test_skill_docs.py"
+         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+set_tests_properties(test_skill_docs PROPERTIES LABELS fast)
+set_tests_properties(test_skill_docs PROPERTIES TIMEOUT 120)
+
 # ── Path resolver self-test (host-only, label fast) ──────────────────────
 # tools/lsx_paths.py is the ONLY place a Python tool learns where a model
 # lives. The store is org-nested and split in two (source / artifact), so a
@@ -7925,14 +7937,16 @@ set_tests_properties(test_lsx_paths PROPERTIES TIMEOUT 120)
 # ── CTest build-rule coverage (host-only, label fast) ───────────────────────
 # A manifest can emit add_test without add_executable: the test is advertised,
 # then reports "Not Run" while looking covered. This audits the configured test
-# graph and requires every command that names a build-tree executable to have
-# one. The script self-tests a present file, a missing file and an outside-tree
-# command before it looks at this build.
+# graph and requires every command that names a build-tree executable to have a
+# build rule. It does NOT require the whole tree to be built: a fast-only tree
+# is valid, and CTest's JSON hides commands for unbuilt executables, so the
+# script reads CTestTestfile.cmake through CMake and checks the target graph.
 add_test(NAME test_ctest_build_rules
          COMMAND "${LSX_PYTHON3}"
                  "${PROJECT_SOURCE_DIR}/tools/test_ctest_build_rules.py"
                  --build-dir "${CMAKE_BINARY_DIR}"
                  --ctest "${CMAKE_CTEST_COMMAND}"
+                 --cmake "${CMAKE_COMMAND}"
          WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 set_tests_properties(test_ctest_build_rules PROPERTIES LABELS fast)
 set_tests_properties(test_ctest_build_rules PROPERTIES TIMEOUT 120)

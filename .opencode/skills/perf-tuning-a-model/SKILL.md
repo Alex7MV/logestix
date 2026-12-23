@@ -64,8 +64,8 @@ ninja -C build/linux-release-znver4-aocc lsxbenchmark
 `ncu` counters are unavailable on this box. Use `nsys`:
 
 ```bash
-nsys profile -t cuda --stats=false -o /tmp/p ./.../lsxbenchmark ... --max-gen 64
-nsys stats --report cuda_gpu_kern_sum,cuda_gpu_mem_time_sum --format table /tmp/p.nsys-rep
+nsys profile -t cuda --stats=false -o /mnt/fast_storage/tmp/p ./.../lsxbenchmark ... --max-gen 64
+nsys stats --report cuda_gpu_kern_sum,cuda_gpu_mem_time_sum --format table /mnt/fast_storage/tmp/p.nsys-rep
 ```
 
 - `--delay`/`--duration` capture windows silently produce **no report** here:
@@ -119,8 +119,8 @@ Budget test, in the model's existing test TU:
 
 ## Step 4 — micro-probes for kernel variants
 
-Standalone `.cu` probes under `/tmp/opencode/<model>perf/` comparing candidate
-kernels beat guessing.
+Standalone `.cu` probes under `/mnt/fast_storage/tmp/opencode/<model>perf/`
+(the fast scratch disk on this host) comparing candidate kernels beat guessing.
 
 - **Cross-check a probe against the real path before trusting it** — one probe
   grid bug inflated a variant's result by ~30%.
@@ -135,12 +135,9 @@ kernels beat guessing.
 
 ## Step 6 — verify
 
-- `test_<model>_selfcheck` — Paris ×3 bit-exact. This is the correctness gate
-  for any change touching the path.
-- Unit tests + `ctest --preset linux-debug -L fast`.
-- Re-measure E2E at `--max-gen 2048`, **twice**: agreement within ~1% is the
-  reproducibility evidence.
-- Gates and traps in full: see **Verifying a numeric change** below.
+Run the full checklist in **Verifying a numeric change** below: the model's
+selfcheck, the two-call `final_logits` determinism check, the fast guards, and
+two canonical-length E2E runs. A scheduling change must be numeric-neutral.
 
 ## Step 7 — record
 
@@ -175,8 +172,9 @@ edited by hand cannot supply them honestly.
   zeros = unavailable). The perf-baseline test rewrites a higher result
   automatically (`JudgePerf`) and flags a degradation beyond ~3%; TTFT and
   power are recorded but not yet gating.
-- One AGENTS.md line for the model + a findings section in the design doc
-  (profile tables, changes, rejected experiments, next levers).
+- The model report (`docs/model-reports/YYYY-MM-DD-<model-card-name>.md`) and
+  the generated `docs/MODELS.md` carry the model-level record; `AGENTS.md` is a
+  router and needs no per-model section.
 
 ## Running the perf test suite (ctest)
 
@@ -187,8 +185,8 @@ Two target families share the `perf` label and answer different questions:
 | `test_perf_baseline_*` | real-model t/s over 2048 tokens, one model per test | guards the committed `tests/perf/perf_baselines.json`; loads the full vault model (Kimi re-pins 544 GiB ≈ 5 min) |
 | `test_blackwell_perf_*` | kernel-level microbenchmarks | needs the weights they name, not a full model run |
 
-`ctest -L perf` is currently **15 tests** on Linux — a long, GPU-exclusive,
-disk-heavy run.
+`ctest -L perf` is a long, GPU-exclusive, disk-heavy run. List the current set
+with `ctest -N -L '^perf$'` rather than trusting a count written here.
 
 Rules that bite:
 
@@ -292,11 +290,6 @@ Then the traps:
 
 ## Lessons that cost GPU time
 
-- **Validate policy changes at 2048 tokens.** An LFU cache policy measured +15%
-  at 128 tokens and regressed to 3.7 t/s with early EOS at 2048 → reverted.
-- **Keep the reference faithful to the shipped code.** An unguarded LFU
-  simulator predicted a hit-rate gain the real same-batch-guarded policy never
-  delivered.
 - **Attribute before optimising.** Dequant was 71% of kernel time, but the wall
   was dominated by an un-overlapped H2D stream — a dequant-only fix would not
   have moved the number.

@@ -17,9 +17,9 @@ The engineering half is elsewhere:
 - `logestix-repo-map` — which file owns what.
 - `nvfp4-blackwell-conventions` — kernel rules, only if you have to change code.
 
-Machine-checked registries (`test_model_suite_guard`, `kPassports`, …) stay the
-source of truth for whether a model is complete; this skill is the operator's
-entry point.
+Machine-checked registries (`test_model_suite_guard`, `kModels` / `kTargets`, …)
+stay the source of truth for whether a model is complete; this skill is the
+operator's entry point.
 
 ## 1. The two stores, and the paths into them
 
@@ -68,7 +68,7 @@ Build first (perf numbers require Release; see `perf-tuning-a-model`):
 
 ```bash
 cmake --preset linux-debug && cmake --build --preset linux-debug            # fast tests
-cmake --build build/linux-release-znver4-aocc                               # perf reference
+cmake --build --preset linux-release-znver4-aocc                            # perf reference
 ```
 
 | app | purpose | canonical invocation |
@@ -172,10 +172,13 @@ developer-side checklist is `ingesting-a-model` § Definition of done):
 | 1 | the shared fast suite (guards included) | `ctest --preset linux-debug` |
 | 2 | the model's own row: convert/load/model/kernels/selfcheck/parity | `ctest --test-dir build/linux-release-znver4-aocc -L "^model-qwen3_6-35b-a3b$" -j 1` |
 | 3 | SelfCheck: Paris + ≥3 bit-exact cycles | same set — the `_selfcheck` target is part of the row |
-| 4 | FSI / CODE / DET goldens recorded and green | same set — one target per (model, gate) |
-| 5 | tool calling: native render + parse round-trip | the row's label, plus `ctest -R "<family>_tool_framing"` for the family target (two kinds of selector, so two filters) |
+| 4 | FSI / CODE / DET / MCP / TOOL goldens recorded and green | same set — one target per (model, gate) |
+| 5 | native tool render + parse (stage 4b) and TOOLSelfCheck | the row's label; a family framing target outside the row is `ctest -R "<family>_tool_framing"` |
 | 6 | perf baseline entry + perf-labelled target green (Release only) | `ctest --test-dir build/linux-release-znver4-aocc -R test_perf_baseline_<model>` |
 | 7 | no HIGH item open for the family | `docs/OPEN_TASKS.md` |
+
+Decision-scorer rows use DECSelfCheck (`dec`) in place of rows 3–5; see
+`test-lifecycle` § "Parity gate wiring".
 
 Stages 3–4 need real weights and `SKIP` (exit 4) without them: a green run
 that skipped every selfcheck is not acceptance, it is absence of evidence.
@@ -183,10 +186,10 @@ Steps 2–5 are enforced structurally by `test_model_suite_guard` (`Suites()`),
 which fails if a stage target is missing, unclaimed, or if a loader/model stage
 touches the vault.
 
-Rows 2–6 are all one `-R` over the model's manifest row, so the whole acceptance
+Rows 2–6 are all one `-L` over the model's manifest row, so the whole acceptance
 set is a single command in one build tree. Do not widen it to a label sweep:
-`linux-debug-inference` is 350 targets across 43 models and runs `-j1` under the
-GPU lock (see `test-lifecycle` § Running the suites).
+`linux-debug-inference` is hundreds of GPU-serialised targets (see
+`test-lifecycle` § Running the suites).
 
 ## 3. Engine lifecycle
 

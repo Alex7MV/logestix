@@ -5,15 +5,12 @@ description: Use when capturing, adding, running or debugging CODESelfCheck in l
 
 # CODESelfCheck (compiler-syntactic-strictness parity gate)
 
-
-> **Registration (2026-11-06):** the real-model target is still named
-> `test_<family>_{fsi,code,det}_selfcheck` and still runs one per (model, stage),
-> but its SOURCE is now the shared `tests/test_parity_gate.cpp`, compiled with
-> `LSX_GATE_MODEL` / `LSX_GATE_KIND`. Do **not** create a per-family gate file:
-> 105 of them were deleted because three shipped a SKIP naming a neighbour model,
-> and the model row (vault dir, SKIP text, declared debt) now comes from
-> `models/<org>/<model>.json`. See skill `ingesting-a-model` § "The manifest is the
-> only registry you write by hand".
+> **Registration:** CODE is a manifest-driven parity stage. Its real-model target
+> is `test_<family>_code_selfcheck`, built from the shared
+> `tests/test_parity_gate.cpp` with `LSX_GATE_MODEL` / `LSX_GATE_KIND=code`.
+> Follow `test-lifecycle` § "Parity gate wiring": one `lsx_add_parity_gate(...)`
+> build line plus `target_overrides` in `models/<org>/<model>.json`; do not
+> create a per-family gate file.
 
 ## Overview
 
@@ -37,24 +34,9 @@ recipes and observed outcomes are in `docs/CODE_SELFCHECK_FINDINGS.md`.
 
 ## Relationship to the ingestion protocol
 
-**REQUIRED SUB-SKILL:** `ingesting-a-model` (step 8, SelfCheck harness). CODE
-extends step 8; the CODE test is a **new** target, never the existing
+**REQUIRED SUB-SKILL:** `ingesting-a-model` (step 8, SelfCheck harness). CODE is
+a separate stage from SelfCheck and FSI, never an existing
 `test_<family>_selfcheck` or `test_<family>_fsi_selfcheck`.
-
-Adding/adopting a model means extending `ingesting-a-model`'s step 8 with the
-CODE row below, in the same commit as the model:
-
-| Guard (in `tests/`) | What to extend | Rule |
-|---|---|---|
-| `test_model_suite_guard.cpp` | `Suites()`: add a `"code"` stage target per model | CODE lifecycle stage exists; `SKIP_RETURN_CODE 4` on `code` targets |
-| `test_ctest_labels_guard.cpp` | label the new test `inference` | label in the same commit |
-| `test_code_naming_guard.cpp` | — | `code_selfcheck.*` has no family stem (not scanned); test files are not scanned |
-
-Do **not** add a new ctest label or lifecycle stage — `code` is a stage inside
-the existing `inference` label (see `test-lifecycle`).
-
-Full wiring is three files in the same commit: the golden, the test `.cpp`, and
-the `tests/CMakeLists.txt` target.
 
 ## Decoupling invariants (CODE vs SelfCheck vs FSI)
 
@@ -71,7 +53,7 @@ These are invariants, not guidelines. Violating one is a design regression.
 | Env gates | `LSX_SELFCHECK_EXPECT_HASH` | `LSX_FSI_GOLDEN_DIR` | `LSX_CODE_GOLDEN_DIR` |
 | CLI | `--selfcheck` | `--fsi-selfcheck` | `--code-selfcheck` |
 | Host unit test | `tests/test_model_runtime.cpp` | `tests/test_fsi_selfcheck.cpp` | `tests/test_code_selfcheck.cpp` |
-| Real-model test | `tests/test_<family>_selfcheck.cpp` | `tests/test_<family>_fsi_selfcheck.cpp` | `tests/test_<family>_code_selfcheck.cpp` |
+| Real-model test | `test_<family>_selfcheck` (shared driver) | `test_<family>_fsi_selfcheck` (shared driver) | `test_<family>_code_selfcheck` (shared driver) |
 
 **Exactness is the point.** Unlike FSI, CODE applies **no algebraic
 canonicalization**: `m=(l+(h-l)/2)` fails against `m=l+((h-l)/2)`. A
@@ -93,8 +75,8 @@ of truth. The C++ side never embeds the bodies — the golden carries the captur
 
 1. **Capture** the golden from the source safetensors model.
 2. **Commit** it under `tests/fixtures/code/<model_type>.json`.
-3. **Add** `tests/test_<family>_code_selfcheck.cpp` + its `tests/CMakeLists.txt`
-   target (label `inference`, `SKIP_RETURN_CODE 4`) and the suite-guard `code` row.
+3. **Wire** the manifest stage/override and the one `lsx_add_parity_gate(...)`
+   build line (`test-lifecycle` § "Parity gate wiring").
 4. **Run** the target on the converted model; a failure is a real finding to
    investigate, not to mask.
 
@@ -153,31 +135,15 @@ source; it still guards the converted path (e.g. GLM-5.3-Flash). See
   never emit EOS.
 - `raw` is diagnostic only.
 
-### 3. Test + CMake + guard
-
-- Copy the family's vault-path-helper **pattern** into a self-contained
-  `tests/test_<family>_code_selfcheck.cpp`; call only the `code::` harness — its header and implementation are
-  `libs/lsxcommon/include/lsxcommon/code_selfcheck.h` and
-  `libs/lsxcommon/src/code_selfcheck.cpp` (host-only, model-neutral: the
-  test owns the model and passes a `ModelRequest`; the harness never loads
-  weights itself).
-- Create the model with `cfg.fast_math_mode = kOff`.
-- `SKIP` when the converted model **or** the golden is absent.
-- CMake: `target_compile_definitions(... LSX_CODE_GOLDEN_DIR="${LSX_CODE_GOLDEN_DIR_FWD}")`,
-  `add_test`, `set_tests_properties(... SKIP_RETURN_CODE 4)` and add the name to
-  the `LABELS inference` list. Follow the existing CODE block in
-  `tests/CMakeLists.txt`.
-- `test_model_suite_guard.cpp::Suites()`: add the `"code"` stage entry.
-
-### 4. Run
+### 3. Run
 
 ```bash
 lsxbenchmark --model <vault-model-root> --code-selfcheck   # forces kOff
-ctest --test-dir build/linux-debug -R "<family>_code_selfcheck" -j 1
+ctest --test-dir build/linux-debug -L "^model-<sanitised id>$" -j 1
 LSX_CODE_GOLDEN_DIR=<dir> <test-binary>                    # ad-hoc golden
 ```
 
-`lsxbenchmark` takes `--model <root>` (the vault model directory, not a type);
+`lsxbenchmark` takes `--model <root>` (the artifact model directory, not a type);
 the type comes from the converted `model.index.json`. The CLI requires
 `LSX_CODE_GOLDEN_DIR` (directory with `<model_type>.json`) and returns 0 iff
 `all_passed`.
@@ -214,10 +180,11 @@ Implemented in `RunCodeCase`; unit-tested in `tests/test_code_selfcheck.cpp`.
 
 - Extending/changing `SelfCheck`, `RunParisSelfCheck` or `fsi::RunFsiSelfCheck`
   to "share" CODE work (violates every decoupling invariant).
-- Forgetting `SKIP_RETURN_CODE 4` (a missing weight/golden then fails instead of
-  skipping) or the `inference` label; forgetting the suite-guard `code` row.
-- Reusing `test_<family>_selfcheck.cpp` / `test_<family>_fsi_selfcheck.cpp` or
-  their targets for CODE.
+- Adding a per-family `test_<family>_code_selfcheck.cpp`, hand-writing
+  `add_test` / `set_tests_properties`, or editing `Suites()` instead of the
+  manifest + `lsx_add_parity_gate` (the registration is generated).
+- Reusing `test_<family>_selfcheck` / `test_<family>_fsi_selfcheck` or their
+  targets for CODE.
 - Encoding the prompt with the raw body because `chat_template.jinja` was not
   loaded (granite/gemma/nemotron/GLM/Qwen).
 - Expecting the prompt template to equal the golden for a captured model — the
@@ -237,6 +204,7 @@ Implemented in `RunCodeCase`; unit-tested in `tests/test_code_selfcheck.cpp`.
 
 ```bash
 ctest --preset linux-debug -R test_code_selfcheck                 # host unit tests (fast)
+ctest --test-dir build/linux-debug -L "^model-<sanitised id>$" -j 1  # this model
 ctest --preset linux-debug-inference -R "_code_selfcheck"         # EVERY model: infra only
 ctest --preset linux-debug -R "test_model_suite_guard|test_ctest_labels_guard"
 ```

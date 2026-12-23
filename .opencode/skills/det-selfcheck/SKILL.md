@@ -1,16 +1,16 @@
-# Skill: det-selfcheck
+---
+name: det-selfcheck
+description: Use when capturing, adding, running or debugging DETSelfCheck in logestix — the determinism stress-test plus near-tie golden gate, a separate Model Ingestion Protocol stage. Covers tools/det_capture.py, the tests/fixtures/det/<model>.json golden schema, the shared test_parity_gate KIND det target, lsxbenchmark --det-selfcheck, LSX_DET_GOLDEN_DIR and LSX_DET_STRESS_RUNS. Triggers - DET, det_selfcheck, --det-selfcheck, determinism gate, near-tie golden.
+---
 
 # DETSelfCheck (determinism stress-test + near-tie golden gate)
 
-
-> **Registration (2026-11-06):** the real-model target is still named
-> `test_<family>_{fsi,code,det}_selfcheck` and still runs one per (model, stage),
-> but its SOURCE is now the shared `tests/test_parity_gate.cpp`, compiled with
-> `LSX_GATE_MODEL` / `LSX_GATE_KIND`. Do **not** create a per-family gate file:
-> 105 of them were deleted because three shipped a SKIP naming a neighbour model,
-> and the model row (vault dir, SKIP text, declared debt) now comes from
-> `models/<org>/<model>.json`. See skill `ingesting-a-model` § "The manifest is the
-> only registry you write by hand".
+> **Registration:** DET is a manifest-driven parity stage. Its real-model target
+> is `test_<family>_det_selfcheck`, built from the shared
+> `tests/test_parity_gate.cpp` with `LSX_GATE_MODEL` / `LSX_GATE_KIND=det`.
+> Follow `test-lifecycle` § "Parity gate wiring": one `lsx_add_parity_gate(...)`
+> build line plus `target_overrides` in `models/<org>/<model>.json`; do not
+> create a per-family gate file.
 
 ## Overview
 
@@ -37,21 +37,9 @@ recipes and observed outcomes are in `docs/DET_SELFCHECK_FINDINGS.md`.
 
 ## Relationship to the ingestion protocol
 
-**REQUIRED SUB-SKILL:** `ingesting-a-model` (step 8, SelfCheck harness). DET
-extends step 8; the DET test is a **new** target, never an existing
+**REQUIRED SUB-SKILL:** `ingesting-a-model` (step 8, SelfCheck harness). DET is a
+separate stage from SelfCheck/FSI/CODE, never an existing
 `test_<family>_selfcheck`.
-
-| Guard (in `tests/`) | What to extend | Rule |
-|---|---|---|
-| `test_model_suite_guard.cpp` | `Suites()`: add a `"det"` stage per model | lifecycle stage exists; `SKIP_RETURN_CODE 4` on `det` targets |
-| `test_ctest_labels_guard.cpp` | label the new test `inference` | label in the same commit |
-| `test_code_naming_guard.cpp` | — | `det_selfcheck.*` has no family stem (not scanned); test files are not scanned |
-
-Do **not** add a new ctest label — `det` is a stage inside the existing
-`inference` label.
-
-Full wiring is three files in the same commit: the golden, the test `.cpp`, and
-the `tests/CMakeLists.txt` target.
 
 ## Decoupling invariants (DET vs SelfCheck/FSI/CODE)
 
@@ -66,7 +54,7 @@ These are invariants, not guidelines.
 | Env gates | `LSX_SELFCHECK_EXPECT_HASH` | `LSX_FSI_GOLDEN_DIR` | `LSX_CODE_GOLDEN_DIR` | `LSX_DET_GOLDEN_DIR` (+ `LSX_DET_STRESS_RUNS`) |
 | CLI | `--selfcheck` | `--fsi-selfcheck` | `--code-selfcheck` | `--det-selfcheck` |
 | Host unit test | `tests/test_model_runtime.cpp` | `tests/test_fsi_selfcheck.cpp` | `tests/test_code_selfcheck.cpp` | `tests/test_det_selfcheck.cpp` |
-| Real-model test | `test_<family>_selfcheck.cpp` | `test_<family>_fsi_selfcheck.cpp` | `test_<family>_code_selfcheck.cpp` | `test_<family>_det_selfcheck.cpp` |
+| Real-model test | `test_<family>_selfcheck` (shared driver) | `test_<family>_fsi_selfcheck` (shared driver) | `test_<family>_code_selfcheck` (shared driver) | `test_<family>_det_selfcheck` (shared driver) |
 | ctest stage | `selfcheck` | `fsi` | `code` | `det` |
 
 ## The DET prompt set
@@ -87,9 +75,8 @@ All cases use `kind: "token"`.
 
 1. **Capture** the golden from the source safetensors model.
 2. **Commit** it under `tests/fixtures/det/<model_type>.json`.
-3. **Add** `tests/test_<family>_det_selfcheck.cpp` + its `tests/CMakeLists.txt`
-   target (label `inference`, `SKIP_RETURN_CODE 4`) and the suite-guard `det`
-   row.
+3. **Wire** the manifest stage/override and the one `lsx_add_parity_gate(...)`
+   build line (`test-lifecycle` § "Parity gate wiring").
 4. **Run** the target on the converted model; a `deterministic=no` or a mismatch
    is a real finding to investigate, not to mask.
 
@@ -103,8 +90,8 @@ python tools/det_capture.py --template-golden \
     --model <dir> --type <t> --out <o>
 ```
 
-- Greedy (`do_sample=False`), `max_new_tokens` default 512 (matching FSI), frames
-  with `tokenizer.apply_chat_template(...)` when the tokenizer defines one.
+- Greedy (`do_sample=False`), `max_new_tokens` default 512, frames with
+  `tokenizer.apply_chat_template(...)` when the tokenizer defines one.
   Reasoning models whose chat template forces a `<think>` preamble (e.g.
   GLM-5.3-Flash) need a large budget or the answer is never reached and the
   extractor latches onto the reasoning (see
@@ -147,31 +134,16 @@ python tools/det_capture.py --template-golden \
 - `body` (optional) feeds the prompt-echo cut; `ignore_eos` (optional) forces the
   full token budget.
 
-### 3. Test + CMake + guard
-
-- Copy the family's vault-path-helper **pattern** into a self-contained
-  `tests/test_<family>_det_selfcheck.cpp`; call only the `det::` harness — its header and implementation are
-  `libs/lsxcommon/include/lsxcommon/det_selfcheck.h` and
-  `libs/lsxcommon/src/det_selfcheck.cpp` (host-only, model-neutral: the
-  test owns the model and passes a `ModelRequest`; the harness never loads
-  weights itself).
-- Create the model with `cfg.fast_math_mode = kOff`.
-- `SKIP` when the converted model **or** the golden is absent.
-- CMake: `target_compile_definitions(... LSX_DET_GOLDEN_DIR="${LSX_DET_GOLDEN_DIR_FWD}")`,
-  `add_test`, `set_tests_properties(... SKIP_RETURN_CODE 4)` and add the name to
-  the `LABELS inference` list.
-- `test_model_suite_guard.cpp::Suites()`: add the `"det"` stage entry.
-
-### 4. Run
+### 3. Run
 
 ```bash
 lsxbenchmark --model <vault-model-root> --det-selfcheck   # forces kOff
-ctest --test-dir build/linux-debug -R "_det_selfcheck" -j 1
+ctest --test-dir build/linux-debug -L "^model-<sanitised id>$" -j 1
 LSX_DET_STRESS_RUNS=5 LSX_DET_GOLDEN_DIR=<dir> <test-binary>
 ```
 
-`lsxbenchmark` takes `--model <root>` (the vault model directory); the type comes
-from the converted `model.index.json`.
+`lsxbenchmark` takes `--model <root>` (the artifact model directory); the type
+comes from the converted `model.index.json`.
 
 ## Extraction contract
 
@@ -193,8 +165,9 @@ assuming a kernel bug.
 
 - Extending/changing `SelfCheck`/FSI/CODE to "share" DET work (violates every
   decoupling invariant).
-- Forgetting `SKIP_RETURN_CODE 4` or the `inference` label; forgetting the
-  suite-guard `det` row.
+- Adding a per-family `test_<family>_det_selfcheck.cpp`, hand-writing
+  `add_test` / `set_tests_properties`, or editing `Suites()` instead of the
+  manifest + `lsx_add_parity_gate` (the registration is generated).
 - Encoding the prompt with the raw body because `chat_template.jinja` was not
   loaded.
 - Running the verifier at `kAuto`; DET compares token streams at `kOff`.
@@ -205,6 +178,7 @@ assuming a kernel bug.
 
 ```bash
 ctest --preset linux-debug -R test_det_selfcheck                 # host unit tests (fast)
+ctest --test-dir build/linux-debug -L "^model-<sanitised id>$" -j 1  # this model
 ctest --preset linux-debug-inference -R "_det_selfcheck"         # EVERY model: infra only
 ctest --preset linux-debug -R "test_model_suite_guard|test_ctest_labels_guard"
 python3 tools/det_capture.py --selftest

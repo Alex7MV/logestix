@@ -1,6 +1,6 @@
 ---
 name: nvfp4-blackwell-conventions
-description: Use when writing or reviewing CUDA/Blackwell kernels in logestix — NVFP4 matrix math, stream/async-pipeline design, shared-memory reductions, CCCL/cub/thrust choice, tile programming, CompileIQ tuning, alignment and occupancy, or zero-copy Arrow/simdjson/libzmq paths. Also covers the mandatory NVIDIA docs mirror discipline before changing NVFP4 codec semantics.
+description: Use when writing or reviewing CUDA/Blackwell kernels in logestix — NVFP4 matrix math, stream/async-pipeline design, shared-memory reductions, CCCL/cub/thrust choice, tile programming, CompileIQ tuning, alignment and occupancy, or zero-copy Arrow/simdjson/libzmq paths. Also covers the mandatory current-NVIDIA-docs discipline (via the nvidia-cuda-docs MCP) before changing NVFP4 codec semantics.
 ---
 
 # NVFP4 / Blackwell conventions
@@ -37,8 +37,9 @@ attribution, budget tests, baselines) is the `perf-tuning-a-model` skill.
 - Norms and biases are never quantized — they stay FP16/BF16.
 - The weight codec (E2M1 nibbles + per-16 E4M3 scales + `global_scale`) and
   the activation quantizer are shared contracts; changing codec semantics
-  (e.g. the e4-field zero check, the E4M3 encode rounding) requires updating
-  the NVIDIA mirror **and** a regression test in the same change.
+  (e.g. the e4-field zero check, the E4M3 encode rounding) requires re-reading
+  the current NVIDIA docs through the MCP and pinning the derived invariant
+  in code plus a regression test in the same change.
 - The NVFP4 block scale is the **complete E4M3FN value table** over the valid
   unsigned domain (bit 7 clear) — the hardware-native `.ue4m3` scale operand
   of the Blackwell `mma ... kind::mxf4nvf4.block_scale` path (PTX §9.7.17.10).
@@ -84,7 +85,9 @@ attribution, budget tests, baselines) is the `perf-tuning-a-model` skill.
   or sort loops unless you need extreme register tuning.
 - On MSVC, use thrust as the fallback (it uses CUB/cuDPP internally); draft
   reductions through shared memory because CUB is not MSVC-compatible.
-- `cub::BlockReduce` / `DeviceReduce` need CUDA 13.3+ on Linux — compile there.
+- `cub::BlockReduce` / `DeviceReduce` come from the toolkit's CCCL bundle
+  (band `[2.5.0, 3.6.0)`); on MSVC use thrust as the fallback when the CUB path
+  is unavailable.
 - **Tile C++ for compute kernels**: use tile programming instead of manual
   shared-memory staging and explicit TMA intrinsics; the compiler lays the
   tiles out for Blackwell.
@@ -194,7 +197,8 @@ Invalid __global__ write of size 4 bytes
 - Decoding a weight row without the table/tensor `global_scale`, or testing
   that kernel only with `global_scale = 1` (see the NVFP4 bullet above).
 - Quantizing norms/biases "for consistency".
-- Changing codec rounding and updating only the code, not the mirror + test.
+- Changing codec rounding and updating only the code, not the in-code invariant
+  and its regression test.
 - Assuming CUB works identically under MSVC.
 - Passing a `__device__` symbol to a kernel launch, or branching on one from
   host code — see the section above.

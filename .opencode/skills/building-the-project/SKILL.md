@@ -17,10 +17,12 @@ where the Windows toolchain lives, and where binaries land. Failure diagnosis
 ## Presets
 
 Configure presets: `linux-debug`, `linux-release`, `linux-release-znver4`
-(Zen 4 + LTO), `windows-debug`, `windows-release`. Every configure preset has a
-matching **test** preset; the base test preset filters the `fast` label, and a
-`-fast` / `-convert` / `-inference` / `-perf` suffix selects one label category
-(e.g. `linux-debug-convert`, `linux-release-znver4-perf`). See `test-lifecycle`.
+(Zen 4 + LTO), `linux-release-znver4-aocc` (AOCC host compiler),
+`linux-release-sm86` (GA102), `jetson-orin-release` (GA10B), `windows-debug`,
+`windows-release`. Every configure preset has a matching **test** preset; the
+base test preset filters the `fast` label, and a `-fast` / `-convert` /
+`-inference` / `-perf` suffix selects one label category (e.g.
+`linux-debug-convert`, `linux-release-znver4-perf`). See `test-lifecycle`.
 
 | need | preset |
 |---|---|
@@ -195,17 +197,18 @@ it makes CMake fail with a bare "Error: generator platform: x64".
 ## Toolchain minimums
 
 Tested versions; newer also work: CMake 3.25+ (tree used 4.2.3), GCC 15.2
-(Ubuntu 26.04), NVCC **13.5.37** on Linux (`/usr/local/cuda` → `cuda-13.5`, CCCL
-3.5.0 from the bundle; the *driver* is 13.4 / `615.71.09`, so the runtime runs in
-CUDA's minor-version-compatibility mode and APIs introduced after 13.4 exist in
-the headers but not in `libcuda.so` — check with
-`nm -D --defined-only $(readlink -f /usr/lib/x86_64-linux-gnu/libcuda.so.1)`
-before using one, and note that the family-specific arch targets must be verified
-on SASS because the driver cannot execute what the compiler can emit) /
-13.4.92 on Windows. CUDA Toolkit ≥13.2 (guard
-`test_cuda_toolkit_guard`, which pins the 13.2 floor and the 13.x major -- patch
-levels pass through it, plus the build-toolkit stamp below). The project is
-deliberately pinned to C++20 (NVCC also ships full C++23).
+(Ubuntu 26.04). The CUDA **runtime floor is 12.6** (`kMinCudaRuntime = 12060`):
+JetPack 6.2.1 on Orin is the low end, and the x86 workstation is validated on
+CUDA 13.5 (nvcc 13.5.37, CCCL 3.5.0). There is deliberately **no major pin**:
+the driver's major must equal the runtime's major, a minor skew is allowed, and
+`test_cuda_toolkit_guard` WARNs on skew but fails only on a major mismatch.
+CCCL is band-guarded to `[2.5.0, 3.6.0)`.
+
+Supported device targets are Blackwell `120`/`121` (plus the `f`/`a` suffixes)
+and Ampere **GA10x** `86` (RTX 3090) / `87` (Jetson Orin); `80`, `89` and `90`
+are refused. GA10x has no FP4/FP8 tensor cores, so its densest profile is
+`int8-w8a16`. The accepted set and suffix rule live in `cmake/LsxArch.cmake`.
+Windows uses CUDA 13.4 (V13.4.92) and VS 2026 as described above.
 
 **After a toolkit upgrade, wipe the build directory.** CUDA's headers carry
 package mtimes, so the new ones can be older than the objects already built and

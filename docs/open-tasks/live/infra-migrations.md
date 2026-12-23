@@ -278,12 +278,15 @@ would have registered each name twice (the generator's `add_test` plus the
 helper's), letting one manifest's label and timeout silently win.
 
 This is a general defect, not a qwen one. **CLOSED 2026-12-11** by
-`test_ctest_build_rules` (Python, label `fast`): it reads
-`ctest --show-only=json-v1`, audits every absolute command inside the build
-tree, and fails on a missing executable. Before looking at the build it proves
-non-vacuity on synthetic present/missing files and ignores an outside-tree
-command (`/bin/sh`) and a relative command. A floor of 500 audited commands
-keeps a broken parse from passing as "nothing missing".
+`test_ctest_build_rules` (Python, label `fast`): it reads the configured
+`CTestTestfile.cmake` graph through CMake (CTest's JSON hides `command` for an
+executable that has not been built) and the build target graph, audits every
+absolute command inside the build tree, and fails only when no build rule can
+produce that executable. An unbuilt target is counted, not failed, so a
+fast-only tree is a valid place to run the guard. Before looking at the build it
+proves non-vacuity on synthetic present/unbuilt/missing commands and ignores an
+outside-tree command (`/bin/sh`) and a relative command. A floor of 500 audited
+commands keeps a broken parse from passing as "nothing missing".
 
 Measured on this host after the qwen and gemma repairs: **845 Debug commands and
 814 Release commands, zero missing** in both trees. The historical "88 other

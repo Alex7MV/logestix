@@ -128,7 +128,7 @@ so do not "fix" a future mismatch by putting one of those on it.
 | how do I add one | skill **`ingesting-a-model`** |
 | how do I make it faster | skill **`perf-tuning-a-model`** |
 | labels, presets, test router | skill **`test-lifecycle`** |
-| FSI / CODE / DET checkpoint gates | skills **`fsi-selfcheck`**, **`code-selfcheck`**, **`det-selfcheck`** |
+| FSI / CODE / DET / DEC checkpoint gates | skills **`fsi-selfcheck`**, **`code-selfcheck`**, **`det-selfcheck`**; DECSelfCheck (decision rows) is documented in **`test-lifecycle`** § "Parity gate wiring" |
 | MCP / JSON-RPC 2.0 payload gate | skill **`mcp-selfcheck`** |
 | TOOL tool-use contract gate | skill **`tool-selfcheck`** |
 | host C++ style, logging, git | skill **`coding-conventions`** |
@@ -158,8 +158,9 @@ Everything derived from it is generated at configure time into
 `test_manifest_sync` (label `fast`) proves the compiled table equals the
 manifests, the committed `docs/MODELS.md` is current (`--check`) and no
 `tests/test_*.{cpp,cu}` file is unclaimed (`--strict`). Adding a model means
-adding a manifest row, a converter and its kernels — no registry, no CMake
-registration, no prose.
+adding a manifest row, a converter and its kernels — no hand-written registry
+and no hand-written `add_test`/ctest properties (the build-wiring line still
+lives in `tests/CMakeLists.txt`).
 
 Regenerate the catalogue after editing a manifest:
 
@@ -171,7 +172,10 @@ python3 tools/gen_model_manifest.py --docs docs/MODELS.md --root .
 
 Every model must satisfy: SelfCheck ("Paris", >= 3 bit-exact cycles), FSI, CODE,
 DET, MCP (`docs/SELFCHECK_MATRIX.md`), a native tool round-trip, and a seeded
-perf row at the canonical 2048-token protocol. **TOOLSelfCheck** is the unified
+perf row at the canonical 2048-token protocol. **Decision-scorer rows use
+DECSelfCheck (`dec`) instead of the generative gate set** (determinism,
+injection resistance, threshold arbitration, routing/permutation invariance;
+`docs/SELFCHECK_MATRIX.md` § "Decision models"). **TOOLSelfCheck** is the unified
 successor of the single `get_weather` round-trip: it checks schema
 disambiguation, exact argument types and tool-result loop closure, and is a
 required lifecycle stage for every generative row (`stages.tool`, skill
@@ -183,9 +187,9 @@ was never captured is declared debt in the manifest, and
 `mcp::RunMcpSelfCheck` (`--mcp-selfcheck`, `LSX_MCP_GOLDEN_DIR`) asks for the
 three JSON-RPC 2.0 payloads an agent harness emits and compares JSON DOCUMENTS,
 not bytes — its golden is protocol-defined, so key order is free and only the
-fields are gated. Every row declares the stage and has a target; `mcp` is in
-`kRequired` (operator directive, 2026-11-28 — it was a pilot only during the
-roll-out). A row whose framed prompt could not be captured declares
+fields are gated. Every generative row declares the stage and has a target;
+`mcp` is in `kRequired` (operator directive, 2026-11-28 — it was a pilot only
+during the roll-out). A row whose framed prompt could not be captured declares
 `golden_debt.mcp`, the same treatment the other parity gates get, so a gap is
 never silent. Skill **`mcp-selfcheck`**.
 
@@ -258,7 +262,7 @@ family's suite is complete and self-contained.
 - **Scope the tests to what you changed.** A model-local change (ingesting,
   porting, fixing one family) is verified with `ctest --preset linux-debug` (the
   parallel `fast` guards, ~3 min) plus that model's own targets:
-  `ctest --test-dir build/<preset> -R "<model_type>" -j 1`. The label **sweeps**
+  `ctest --test-dir build/<preset> -L "^model-<sanitised id>$" -j 1`. The label **sweeps**
   are for infrastructure work (shared kernel layer, schema, router, manifest
   generator): `linux-debug-inference` is 350 targets over 43 models and must run
   `-j1` because every device target holds `RESOURCE_LOCK "gpu"`, so a model
@@ -301,7 +305,7 @@ bump procedure (pin + guard + tables + re-check the after-fetch patches) is skil
 | 0. intake / triage | **`ingesting-a-model`** § Stage 0 | new family or sibling? geometry, tokenizer verdict, ballast, does it fit |
 | 1. ingestion | **`ingesting-a-model`** stages 1–8 | manifest → converter → NVFP4 → tokenizer bridge → 4b tool calling → kernels → sandbox → tests (stage 7, the token-translation passport, is retired) |
 | 2. build | **`building-the-project`**, `cuda-cmake-build-gotchas` | presets, toolchain, where binaries land, why the build breaks |
-| 3. correctness gates | **`test-lifecycle`**, `fsi-selfcheck`, `code-selfcheck`, `det-selfcheck`, `tool-selfcheck` | labels, targets, the parity/determinism/tool goldens |
+| 3. correctness gates | **`test-lifecycle`**, `fsi-selfcheck`, `code-selfcheck`, `det-selfcheck`, `mcp-selfcheck`, `tool-selfcheck` | labels, targets, the parity/determinism/tool goldens; DECSelfCheck for decision rows is in `test-lifecycle` |
 | 4. throughput | **`perf-tuning-a-model`** | attribute wall time, budget tests, baselines |
 | 5. launch + serve | **`running-a-model`** §2a/§2b | the ordered fast-launch runbook and the acceptance checklist |
 | 6. locating code / rules | **`logestix-repo-map`**, `nvfp4-blackwell-conventions`, `absl-in-cuda-cpp`, `coding-conventions` | which file owns what; kernel and host-C++ rules |

@@ -5,15 +5,12 @@ description: Use when capturing, adding, running or debugging FSISelfCheck in lo
 
 # FSISelfCheck (financial-services prompt-set parity gate)
 
-
-> **Registration (2026-11-06):** the real-model target is still named
-> `test_<family>_{fsi,code,det}_selfcheck` and still runs one per (model, stage),
-> but its SOURCE is now the shared `tests/test_parity_gate.cpp`, compiled with
-> `LSX_GATE_MODEL` / `LSX_GATE_KIND`. Do **not** create a per-family gate file:
-> 105 of them were deleted because three shipped a SKIP naming a neighbour model,
-> and the model row (vault dir, SKIP text, declared debt) now comes from
-> `models/<org>/<model>.json`. See skill `ingesting-a-model` § "The manifest is the
-> only registry you write by hand".
+> **Registration:** FSI is a manifest-driven parity stage. Its real-model target
+> is `test_<family>_fsi_selfcheck`, built from the shared
+> `tests/test_parity_gate.cpp` with `LSX_GATE_MODEL` / `LSX_GATE_KIND=fsi`.
+> Follow `test-lifecycle` § "Parity gate wiring": one `lsx_add_parity_gate(...)`
+> build line plus `target_overrides` in `models/<org>/<model>.json`; do not
+> create a per-family gate file.
 
 ## Overview
 
@@ -35,24 +32,8 @@ recipes and observed outcomes are in `docs/FSI_SELFCHECK_FINDINGS.md`.
 
 ## Relationship to the ingestion protocol
 
-**REQUIRED SUB-SKILL:** `ingesting-a-model` (step 8, SelfCheck harness). FSI
-extends step 8; the FSI test is a **new** target, never the existing
-`test_<family>_selfcheck`.
-
-Adding/adopting a model means extending `ingesting-a-model`'s step 8 with the
-FSI row below, in the same commit as the model:
-
-| Guard (in `tests/`) | What to extend | Rule |
-|---|---|---|
-| `test_model_suite_guard.cpp` | `Suites()`: add an `"fsi"` stage target per model | FSI lifecycle stage exists; `SKIP_RETURN_CODE 4` on `fsi` targets |
-| `test_ctest_labels_guard.cpp` | label the new test `inference` | label in the same commit |
-| `test_code_naming_guard.cpp` | — | `fsi_selfcheck.*` has no family stem (not scanned); test files are not scanned |
-
-Do **not** add a new ctest label or lifecycle stage — `fsi` is a stage inside the
-existing `inference` label (see `test-lifecycle`).
-
-Full wiring is three files in the same commit: the golden, the test `.cpp`, and
-the `tests/CMakeLists.txt` target.
+**REQUIRED SUB-SKILL:** `ingesting-a-model` (step 8, SelfCheck harness). FSI is a
+separate stage from SelfCheck, never the existing `test_<family>_selfcheck`.
 
 ## Decoupling invariants (FSI vs SelfCheck)
 
@@ -69,7 +50,7 @@ These are invariants, not guidelines. Violating one is a design regression.
 | Env gates | `LSX_SELFCHECK_EXPECT_HASH` | `LSX_FSI_GOLDEN_DIR` only |
 | CLI | `--selfcheck` | `--fsi-selfcheck` |
 | Host unit test | `tests/test_model_runtime.cpp` | `tests/test_fsi_selfcheck.cpp` |
-| Real-model test | `tests/test_<family>_selfcheck.cpp` | `tests/test_<family>_fsi_selfcheck.cpp` |
+| Real-model test | `test_<family>_selfcheck` (shared driver) | `test_<family>_fsi_selfcheck` (shared driver) |
 
 ## The FSI prompt set
 
@@ -87,8 +68,8 @@ truth. The C++ side never embeds the bodies — the golden carries the captured
 
 1. **Capture** the golden from the source safetensors model.
 2. **Commit** it under `tests/fixtures/fsi/<model_type>.json`.
-3. **Add** `tests/test_<family>_fsi_selfcheck.cpp` + its `tests/CMakeLists.txt`
-   target (label `inference`, `SKIP_RETURN_CODE 4`) and the suite-guard `fsi` row.
+3. **Wire** the manifest stage/override and the one `lsx_add_parity_gate(...)`
+   build line (`test-lifecycle` § "Parity gate wiring").
 4. **Run** the target on the converted model; a failure is a real finding to
    investigate, not to mask.
 
@@ -203,31 +184,15 @@ captured raws still hold 12/7/37 answer channels in 512 tokens) — the
 first-complete rule above is what makes the repetition harmless, and a longer
 budget is not a substitute for it (R21's 1024-token retry burned 1.5 h).
 
-### 3. Test + CMake + guard
-
-- Copy the family's vault-path-helper **pattern** into a self-contained
-  `tests/test_<family>_fsi_selfcheck.cpp`; call only the `fsi::` harness — its header and implementation are
-  `libs/lsxcommon/include/lsxcommon/fsi_selfcheck.h` and
-  `libs/lsxcommon/src/fsi_selfcheck.cpp` (host-only, model-neutral: the
-  test owns the model and passes a `ModelRequest`; the harness never loads
-  weights itself).
-- Create the model with `cfg.fast_math_mode = kOff`.
-- `SKIP` when the converted model **or** the golden is absent.
-- CMake: `target_compile_definitions(... LSX_FSI_GOLDEN_DIR="${LSX_FSI_GOLDEN_DIR_FWD}")`,
-  `add_test`, `set_tests_properties(... SKIP_RETURN_CODE 4)` and add the name to
-  the `LABELS inference` list. Follow the existing FSI block in
-  `tests/CMakeLists.txt`.
-- `test_model_suite_guard.cpp::Suites()`: add the `"fsi"` stage entry.
-
-### 4. Run
+### 3. Run
 
 ```bash
 lsxbenchmark --model <vault-model-root> --fsi-selfcheck   # model type from the dir; forces kOff
-ctest --test-dir build/linux-debug -R "<family>_fsi_selfcheck" -j 1
+ctest --test-dir build/linux-debug -L "^model-<sanitised id>$" -j 1
 LSX_FSI_GOLDEN_DIR=<dir> <test-binary>                    # ad-hoc golden
 ```
 
-`lsxbenchmark` takes `--model <root>` (the vault model directory, not a
+`lsxbenchmark` takes `--model <root>` (the artifact model directory, not a
 type); the type comes from the converted `model.index.json`.
 
 ## Extraction / canonicalization contract
@@ -257,9 +222,10 @@ correctly. If a case fails this way, inspect `raw` before assuming a kernel bug.
 
 - Extending/changing `SelfCheck` or `RunParisSelfCheck` to "share" FSI work
   (violates every decoupling invariant).
-- Forgetting `SKIP_RETURN_CODE 4` (a missing weight/golden then fails instead of
-  skipping) or the `inference` label; forgetting the suite-guard `fsi` row.
-- Reusing `test_<family>_selfcheck.cpp` or its target for FSI.
+- Adding a per-family `test_<family>_fsi_selfcheck.cpp`, hand-writing
+  `add_test` / `set_tests_properties`, or editing `Suites()` instead of the
+  manifest + `lsx_add_parity_gate` (the registration is generated).
+- Reusing `test_<family>_selfcheck` or its target for FSI.
 - Encoding the prompt with the raw body because `chat_template.jinja` was not
   loaded (granite/gemma/nemotron/GLM/Qwen).
 - Expecting the prompt template to equal the golden — the golden is the source
@@ -274,6 +240,7 @@ correctly. If a case fails this way, inspect `raw` before assuming a kernel bug.
 
 ```bash
 ctest --preset linux-debug -R test_fsi_selfcheck                 # host unit tests (fast)
+ctest --test-dir build/linux-debug -L "^model-<sanitised id>$" -j 1  # this model
 ctest --preset linux-debug-inference -R "_fsi_selfcheck"         # EVERY model: infra only
 ctest --preset linux-debug -R "test_model_suite_guard|test_ctest_labels_guard"
 ```

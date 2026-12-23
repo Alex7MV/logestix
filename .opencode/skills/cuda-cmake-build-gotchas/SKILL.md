@@ -100,15 +100,20 @@ not duplicated here.
 
 ## CUDA codegen
 
-- Architectures: `${LSX_CUDA_ARCH}` = `120;121` (Blackwell only; one definition
-  in the root `CMakeLists.txt`). Hopper/Ada/Ampere are deliberately unsupported —
-  there is no backward compatibility. The value is EXPANDED by
-  `lsx_cuda_gencode_flags()` into `--generate-code=arch=compute_N,code=[compute_N,sm_N]`
-  and every device target sets `CUDA_ARCHITECTURES OFF`; never hand the variable
-  to that property (below). `-DLSX_CUDA_ARCH=120f;121f` switches to CUDA's
-  family-specific targets — available since 13.5 and measured **neutral** on this
-  hardware (every NVFP4 decode path is weight-streaming bound), kept as a
-  one-variable experiment, not a default.
+- Architectures: `${LSX_CUDA_ARCH}` defaults to `120;121` on the x86
+  workstation, and the accepted set is `120`, `121`, `120f`, `121f` (Blackwell
+  consumer) plus `86`, `87` (Ampere **GA10x**). `80`, `89` and `90` are refused;
+  GA10x carries no `f`/`a` suffix. The `linux-release-sm86` and
+  `jetson-orin-release` presets pin `86` / `87`. One definition lives in the
+  root `CMakeLists.txt`; the validator and its suffix rule live in
+  `cmake/LsxArch.cmake`. The value is EXPANDED by `lsx_cuda_gencode_flags()`
+  into `--generate-code=arch=compute_N,code=[compute_N,sm_N]` and every device
+  target sets `CUDA_ARCHITECTURES OFF`; never hand the variable to that property
+  (below). `-DLSX_CUDA_ARCH=120f;121f` switches to CUDA's family-specific
+  targets — available since 13.5 and measured **neutral** on this hardware
+  (every NVFP4 decode path is weight-streaming bound), kept as a one-variable
+  experiment, not a default. The CUDA runtime floor is **12.6** (JetPack 6.2.1
+  on Orin); there is no major pin.
 - A toolkit upgrade does not invalidate the build directory on its own: CUDA's
   headers carry *package* mtimes, so the new ones can be OLDER than the existing
   objects. The root `CMakeLists.txt` records the toolkit in
@@ -116,8 +121,9 @@ not duplicated here.
   whose stamp disagrees, and `test_cuda_toolkit_guard` (label `fast`) catches a
   tree that was already mixed. After a toolkit swap: `rm -rf build/<preset>`.
 - `--extended-lambda` is required for `__host__ __device__` thrust lambdas.
-- `cub::BlockReduce` / `cub::DeviceReduce` need CUDA 13.3+ on Linux; on MSVC
-  use thrust as the fallback (thrust uses CUB internally).
+- `cub::BlockReduce` / `cub::DeviceReduce` come from the toolkit's CCCL bundle
+  (band `[2.5.0, 3.6.0)`); on MSVC use thrust as the fallback (thrust uses CUB
+  internally).
 
 ## Host-only TUs that touch CUDA-surface headers
 
