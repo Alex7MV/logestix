@@ -99,6 +99,11 @@ const PerfModel kMedgemma26B = {
     2048};
 const PerfModel kGlmFlash = {
     "glm-5.3-flash", "The capital of France is", 2048};
+// GLM-5.4: 26 prelude + 2 x 28 loop + 24 coda = 106 layer applications per
+// token; the routed experts are streamed from the mmap store, so the row is
+// the family's loop-aware decode measurement at the canonical protocol.
+const PerfModel kGlmLoop = {
+    "glm-5.4", "The capital of France is", 2048};
 // Feynman-0-Flash: the GLM-5.3-Flash sibling (same glm5_next tower geometry,
 // BF16 merged-LoRA source → NVFP4 artifact), so the canonical 2048-token
 // essay-style protocol and the same short prompt as its parent row.
@@ -735,6 +740,11 @@ TEST_CASE("perf baseline: medgemma-2-26b-a4b-it", "[perf]")
 TEST_CASE("perf baseline: glm-5.3-flash", "[perf]")
 {
     RunPerfModel(kGlmFlash);
+}
+
+TEST_CASE("perf baseline: glm-5.4", "[perf]")
+{
+    RunPerfModel(kGlmLoop);
 }
 
 TEST_CASE("perf baseline: feynman-0-flash", "[perf]")

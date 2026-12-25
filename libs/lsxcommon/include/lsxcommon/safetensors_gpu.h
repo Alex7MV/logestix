@@ -41,6 +41,17 @@ bool quantize_tensor_gpu(const uint8_t *raw_data, int64_t numel,
 // schema: the caller stores it as the same record with a ".res" name suffix and
 // the decode adds it with acc=true. `numel`/`shape` describe the SOURCE tensor;
 // `raw_data` is its original dtype.
+// Dequantizes an MXFP8 tensor (E4M3 payload + one UE8M0 scale per 32 values,
+// scale grid [rows, cols/32]) into BF16 (row-major, 2 bytes/element). The
+// conversion is exact for E4M3 x 2^e on the BF16 grid and is used by the
+// converters that have to reshape a source projection before re-quantizing
+// (GLM-5.4 splits kv_b into the absorbed Wk^T/Wv planes).
+arrow::Status DequantMxfp8ToBf16Gpu(const std::vector<uint8_t> &fp8,
+                                     const std::vector<int64_t> &shape,
+                                     const std::vector<uint8_t> &e8m0,
+                                     const std::vector<int64_t> &e8m0_shape,
+                                     std::vector<uint8_t> &bf16);
+
 bool quantize_residual_tensor_gpu(const uint8_t *raw_data, int64_t numel,
                                   const std::string &dtype,
                                   const std::vector<int64_t> &tensor_shape,
@@ -50,6 +61,19 @@ bool quantize_residual_tensor_gpu(const uint8_t *raw_data, int64_t numel,
                                   std::vector<uint8_t> &packed,
                                   std::vector<uint8_t> &scales_e4m3,
                                   float &global_scale);
+
+// MXFP8 form of the residual plane: `raw_data` is the E4M3 payload and
+// `e8m0_scales` its per-32 exponent companion, so the source value is
+// restored before subtracting dequant(base). Same residual codec and schema
+// as quantize_residual_tensor_gpu.
+bool quantize_residual_tensor_gpu_scaled(
+    const uint8_t *raw_data, int64_t numel, const std::string &dtype,
+    const std::vector<int64_t> &tensor_shape, const uint8_t *e8m0_scales,
+    const std::vector<int64_t> &e8m0_scale_shape,
+    const std::vector<uint8_t> &base_packed,
+    const std::vector<uint8_t> &base_scales, float base_global_scale,
+    std::vector<uint8_t> &packed, std::vector<uint8_t> &scales_e4m3,
+    float &global_scale);
 
 }
 } // namespace lsxcommon

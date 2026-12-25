@@ -2352,7 +2352,59 @@ target_include_directories(test_glm_moe_flash_convert PRIVATE
 lsx_copy_arrow_dlls(test_glm_moe_flash_convert ARROW_ONLY)
 
 
-# ── Feynman-0-Flash converter test (sibling of GLM-5.3-Flash; BF16 source) ──
+# ── GLM-5.4 (loop architecture) converter test ──────────────────────────
+add_executable(test_glm_moe_loop_convert test_glm_moe_loop_convert.cpp)
+target_include_directories(test_glm_moe_loop_convert PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_glm_moe_loop_convert PRIVATE
+    LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1)
+target_link_libraries(test_glm_moe_loop_convert PRIVATE
+    lsxcommon simdjson::simdjson Catch2::Catch2WithMain)
+lsx_copy_arrow_dlls(test_glm_moe_loop_convert ARROW_ONLY)
+
+
+# ── GLM-5.4 loader/model tests (synthetic converted fixture) ────────────
+add_executable(test_glm_moe_loop_loader test_glm_moe_loop_loader.cpp)
+target_include_directories(test_glm_moe_loop_loader PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_glm_moe_loop_loader PRIVATE
+    LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1)
+target_link_libraries(test_glm_moe_loop_loader PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+lsx_copy_arrow_dlls(test_glm_moe_loop_loader ARROW_ONLY)
+
+add_executable(test_glm_moe_loop_model test_glm_moe_loop_model.cpp)
+target_include_directories(test_glm_moe_loop_model PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_glm_moe_loop_model PRIVATE
+    LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_link_libraries(test_glm_moe_loop_model PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+lsx_copy_arrow_dlls(test_glm_moe_loop_model ARROW_ONLY)
+
+add_executable(test_glm_moe_loop_tool_framing test_glm_moe_loop_tool_framing.cpp)
+target_include_directories(test_glm_moe_loop_tool_framing PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_glm_moe_loop_tool_framing PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_link_libraries(test_glm_moe_loop_tool_framing PRIVATE
+    lsxcommon Catch2::Catch2WithMain)
+lsx_copy_arrow_dlls(test_glm_moe_loop_tool_framing ARROW_ONLY)
+
+# ── GLM-5.4 absorbed-MLA head GEMV parity ───────────────────────────────
+lsx_add_cuda_test(NAME test_glm_moe_loop_kernels
+    NO_TEST
+    FMAD_OFF
+    INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}"
+    EXE_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}"
+    DEFINE "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+    ENV "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1")
+
 add_executable(test_glm_moe_feynman_convert test_glm_moe_feynman_convert.cpp)
 target_include_directories(test_glm_moe_feynman_convert PRIVATE
     "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -7597,6 +7649,10 @@ add_executable(test_deepseek_moe_v41_selfcheck test_selfcheck_driver.cpp)
 target_include_directories(test_deepseek_moe_v41_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_deepseek_moe_v41_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
 target_compile_definitions(test_deepseek_moe_v41_selfcheck PRIVATE "LSX_SELFCHECK_MODEL=\"deepseek-v4.1-flash\"")
+add_executable(test_glm_moe_loop_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_glm_moe_loop_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_glm_moe_loop_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_glm_moe_loop_selfcheck PRIVATE "LSX_SELFCHECK_MODEL=\"glm-5.4\"")
 add_executable(test_deepseek_moe_v41_1017_selfcheck test_selfcheck_driver.cpp)
 target_include_directories(test_deepseek_moe_v41_1017_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_deepseek_moe_v41_1017_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
@@ -8195,6 +8251,11 @@ lsx_add_parity_gate(NAME test_inkling_moe_varloop_tool_selfcheck MODEL tml-d24-v
 lsx_add_parity_gate(NAME test_alice_moe_tool_selfcheck MODEL alice-foundation-80b-a3b KIND tool)
 lsx_add_parity_gate(NAME test_glm_moe_tool_selfcheck MODEL glm-5.2 KIND tool)
 lsx_add_parity_gate(NAME test_glm_moe_flash_tool_selfcheck MODEL glm-5.3-flash KIND tool)
+lsx_add_parity_gate(NAME test_glm_moe_loop_fsi_selfcheck MODEL glm-5.4 KIND fsi)
+lsx_add_parity_gate(NAME test_glm_moe_loop_code_selfcheck MODEL glm-5.4 KIND code)
+lsx_add_parity_gate(NAME test_glm_moe_loop_det_selfcheck MODEL glm-5.4 KIND det)
+lsx_add_parity_gate(NAME test_glm_moe_loop_mcp_selfcheck MODEL glm-5.4 KIND mcp)
+lsx_add_parity_gate(NAME test_glm_moe_loop_tool_selfcheck MODEL glm-5.4 KIND tool)
 
 # ── ZONOS3-Small SuperBPE tokenizer bridge (source tokenizer; SKIPs when absent) ──
 add_executable(test_zonos_tokenizer test_zonos_tokenizer.cpp)

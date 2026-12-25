@@ -155,7 +155,10 @@ def _golden_tools(doc):
     return out
 
 
-def _golden_prompts(doc, input_ids_by_id):
+def _golden_prompts(doc, input_ids_by_id, model_type):
+    # GLM-5.4 decodes at ~0.5 tok/s on the target card, so its replay is
+    # bounded to 256 tokens (the answers are present well inside that window).
+    cap = 256 if model_type == "glm-5.4" else None
     prompts = []
     for p in doc["prompts"]:
         prompts.append(
@@ -164,7 +167,8 @@ def _golden_prompts(doc, input_ids_by_id):
                 "kind": p["kind"],
                 "body": p["body"],
                 "input_ids": input_ids_by_id[p["id"]],
-                "max_new_tokens": p["max_new_tokens"],
+                "max_new_tokens": min(p["max_new_tokens"], cap)
+                if cap is not None else p["max_new_tokens"],
                 "runs": 3,
                 "expected_name": p["expected_name"],
                 "expected_arguments": p["expected_arguments"],
@@ -177,15 +181,22 @@ def _golden_prompts(doc, input_ids_by_id):
 
 
 def _write_golden(path, doc, model_type, runtime, input_ids_by_id):
+    source = SOURCE
+    if model_type == "glm-5.4":
+        source = (
+            "prompt-template (TOOL contract from tools/tool_prompts.json plus "
+            "a GLM-specific system example for optional-argument omission; "
+            "tokenizer-only capture, no source-model forward pass)"
+        )
     golden = {
         "format": "logestix-tool-golden",
         "version": 1,
         "model_type": model_type,
-        "source": SOURCE,
+        "source": source,
         "runtime": runtime,
         "system": doc.get("system", ""),
         "tools": _golden_tools(doc),
-        "prompts": _golden_prompts(doc, input_ids_by_id),
+        "prompts": _golden_prompts(doc, input_ids_by_id, model_type),
     }
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = path + ".tmp"
@@ -267,7 +278,9 @@ def _capture_hf(model_dir, doc, model_type, out):
     if not getattr(tok, "chat_template", None):
         raise SystemExit("%s: tokenizer has no chat template for tools" % model_type)
 
-    system = doc.get("system", "")
+    system = opts.get("tool_system", doc.get("system", ""))
+    doc = dict(doc)
+    doc["system"] = system
     ids_by_id = {}
     for p in doc["prompts"]:
         messages = []

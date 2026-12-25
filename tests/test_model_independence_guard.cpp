@@ -318,6 +318,7 @@ TEST_CASE("every consumer model asserts its own fast-math policy per Infer",
                                     // (Qwen4ModelBase carries Infer for both)
         "qwen_moe_v4_model.cpp",    // qwen4-35b-a3b (passport + wire only)
         "glm_moe_flash_model.cpp",  // glm-5.3-flash + feynman-0-flash (sibling pair)
+        "glm_moe_loop_model.cpp",   // glm-5.4 (Loop Transformer)
         "kimi_moe_model.cpp",       // kimi-k2.7-code (TC batch, 100 t/s round)
         "deepseek_moe_model.cpp",   // deepseek-v4-flash (family-scoped toggle)
         "deepseek_moe_pro_model.cpp",  // deepseek-v4-pro-0813
@@ -381,7 +382,9 @@ TEST_CASE("glm-5.3-flash calls the neutral NVFP4 layer directly",
     // gone (it was a pure passthrough, the same shape as qwen_reduce.cuh), so
     // the rule is now stated directly: no lsxcommon::qwen GEMM entry point.
     for (const char *f : {"glm_moe_flash_inference.cu",
-                          "glm_moe_flash_model.cpp"}) {
+                          "glm_moe_flash_model.cpp",
+                          "glm_moe_loop_inference.cu",
+                          "glm_moe_loop_model.cpp"}) {
         const std::string text = ReadFile(kSrcDir / f);
         INFO(f << " must not call a qwen-namespaced GEMM entry point");
         REQUIRE(text.find("qwen::RunLsxNvfp4Gemm") == std::string::npos);
@@ -610,6 +613,8 @@ TEST_CASE("KV cache layout goes through the shared geometry", "[guard][fast]")
          "structural: one THREAD per head, not one block - a warp-of-heads has a different coalescing trade-off and needs its own analysis"},
         {"glm_moe_flash_inference.cu",
          "structural: same one-thread-per-head blocking as glm"},
+        {"glm_moe_loop_inference.cu",
+         "structural: compressed MLA latent cache [effective_bank][pos][576]; there is no per-head dimension to permute"},
         {"lsx_attn_inference.cu",
          "pending: migrates to the shared geometry when its decode attention is next touched"},
         {"gemma_moe_inference.cu",

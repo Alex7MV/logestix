@@ -58,6 +58,7 @@ TEST_CASE("forge cli: every family flag maps to its own pipeline",
 {
     const std::pair<const char *, Pipeline> kCases[] = {
         {"glm", Pipeline::kGlm},
+        {"glmloop", Pipeline::kGlmLoop},
         {"kimi", Pipeline::kKimi},
         {"kimi_k3", Pipeline::kKimiK3},
         {"kimi_k31_pro", Pipeline::kKimiK31Pro},
@@ -91,6 +92,7 @@ TEST_CASE("forge cli: every family flag maps to its own pipeline",
         CAPTURE(name);
         Flags f = Base();
         if (std::string(name) == "glm") f.glm = true;
+        else if (std::string(name) == "glmloop") f.glmloop = true;
         else if (std::string(name) == "kimi") f.kimi = true;
         else if (std::string(name) == "kimi_k3") f.kimi_k3 = true;
         else if (std::string(name) == "kimi_k31_pro") f.kimi_k31_pro = true;

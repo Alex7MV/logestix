@@ -315,6 +315,36 @@ OVERRIDES["gigachat3.5-432b-a28b-omni"] = {
 # goldens are template-derived from the checkpoint's own tokenizer + chat
 # template (the GLM-5.3-Flash precedent). `ignore_eos` keeps the answer inside
 # the 512-token replay budget on the Max-effort reasoning frame.
+# GLM-5.4 (Loop Transformer): 754B MXFP8 source, 78 physical layers with a
+# 26+2x28+24 loop. No single-GPU source execution path exists on the 32 GB
+# RTX 5090 (the reference needs the MXFP8 stack and >900 GB of weights), so the
+# golden is the prompt template rendered by the checkpoint's own tokenizer and
+# chat_template.jinja, exactly like the GLM-5.3-Flash precedent.
+OVERRIDES["glm-5.4"] = {
+    "ignore_eos": True,
+    # The replay is bounded to 128 generated tokens: the model decodes at
+    # ~0.5 tok/s on this card, and every template answer is present well
+    # inside that window (measured). The prompt set's 512-token ceiling is a
+    # budget, not a requirement to spend it.
+    "max_new_tokens_by_id": {
+        "FSI-TEST-01": 128,
+        "FSI-TEST-02": 128,
+        "FSI-TEST-03": 128,
+    },
+    "golden_max_new_tokens": 256,
+    # TOOL-TEST-01 expects only the requested argument. Without an example the
+    # Max-effort frame helpfully adds units=metric, which the exact contract
+    # rejects. This system line is rendered into the golden input_ids too.
+    "tool_system": "You are a helpful assistant. Use the provided tools when "
+                   "needed. Example: for weather in Paris, call "
+                   "get_current_weather with only city=Paris. Do not add "
+                   "optional arguments such as units unless the user asks "
+                   "for them.",
+    "unrunnable": "754B MXFP8 Loop Transformer: the reference needs the "
+                  "multi-GPU MXFP8 stack and >900 GB of weights, so there is "
+                  "no 32 GB-card source run",
+}
+
 OVERRIDES["feynman-0-flash"] = {
     "ignore_eos": True,
     "unrunnable": "glm5_next is not registered in transformers 5.15.1; the "

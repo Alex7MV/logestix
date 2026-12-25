@@ -175,7 +175,8 @@ def capture(model, model_type, out, max_new_tokens, only=None, resume=False):
             "kind": p["kind"],
             "anchor": p["anchor"],
             "input_ids": [int(i) for i in ids],
-            "max_new_tokens": max_new_tokens,
+            "max_new_tokens": int(
+                opts.get("golden_max_new_tokens", max_new_tokens)),
             "ignore_eos": bool(opts.get("ignore_eos")),
         }
         if opts.get("answer_channel"):

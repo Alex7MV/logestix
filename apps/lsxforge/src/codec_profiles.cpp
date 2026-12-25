@@ -43,6 +43,7 @@ const char *PipelineLabel(Pipeline p)
     case Pipeline::kDeepseekV41: return "deepseek-v41";
     case Pipeline::kDeepseekPro: return "deepseek-pro";
     case Pipeline::kGlm: return "glm";
+    case Pipeline::kGlmLoop: return "glm-loop";
     case Pipeline::kGlmFlash: return "glm-flash";
     case Pipeline::kKimi: return "kimi";
     case Pipeline::kKimiK3: return "kimi-k3";
@@ -111,6 +112,7 @@ PipelineKind PipelineKindOf(Pipeline p)
     case Pipeline::kDeepseekV41:
     case Pipeline::kDeepseekPro:
     case Pipeline::kGlm:
+    case Pipeline::kGlmLoop:
     case Pipeline::kGlmFlash:
     case Pipeline::kKimi:
     case Pipeline::kKimiK3:

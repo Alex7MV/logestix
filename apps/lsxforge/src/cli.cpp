@@ -78,6 +78,7 @@ Resolution ResolvePipeline(const Flags &flags)
             {"--qwen35moe", {Pipeline::kQwen35Moe, flags.qwen35moe}},
             {"--qwen", {Pipeline::kQwenDense, flags.qwen}},
             {"--glm", {Pipeline::kGlm, flags.glm}},
+            {"--glmloop", {Pipeline::kGlmLoop, flags.glmloop}},
             {"--kimi", {Pipeline::kKimi, flags.kimi}},
             {"--kimi_k3", {Pipeline::kKimiK3, flags.kimi_k3}},
             {"--kimi_k31_pro",

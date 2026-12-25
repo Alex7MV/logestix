@@ -7,6 +7,7 @@
 #include <arrow/gpu/cuda_api.h>
 
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
 
 #include <cstring>
 #include <cstdint>
@@ -117,7 +118,14 @@ __global__ void convert_kernel(const uint8_t *__restrict__ input,
     }
 }
 
-// One thread reduces one 16-element block sequentially (grid-stride over
+__global__ void f32_to_bf16_kernel(const float *__restrict__ input,
+                                   uint16_t *__restrict__ output, int64_t n)
+{
+    int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (; i < n; i += stride)
+        output[i] = __bfloat16_as_ushort(__float2bfloat16_rn(input[i]));
+}
 // blocks). The previous version launched 16-thread blocks — ~786k micro-blocks
 // for a 12.6M-element expert matrix, capping occupancy at ≤25% of Blackwell's
 // per-SM thread budget and drowning the 4-instruction payload in scheduling
@@ -521,6 +529,80 @@ __global__ void subtract_dequant_kernel(float *__restrict__ x,
     }
 }
 
+// ── MXFP8 (E4M3 + UE8M0/32) -> BF16 ─────────────────────────────────────────
+arrow::Status DequantMxfp8ToBf16Gpu(const std::vector<uint8_t> &fp8,
+                                    const std::vector<int64_t> &shape,
+                                    const std::vector<uint8_t> &e8m0,
+                                    const std::vector<int64_t> &e8m0_shape,
+                                    std::vector<uint8_t> &bf16)
+{
+    if (shape.size() != 2 || e8m0_shape.size() != 2)
+        return arrow::Status::Invalid("MXFP8 tensor and scales must be 2-D");
+    const int64_t rows = shape[0], cols = shape[1];
+    const int64_t sr = e8m0_shape[0], sc = e8m0_shape[1];
+    if (rows <= 0 || cols <= 0 || sr <= 0 || sc <= 0)
+        return arrow::Status::Invalid("empty MXFP8 tensor");
+    if (rows % sr != 0 || cols % sc != 0)
+        return arrow::Status::Invalid("MXFP8 scale grid does not tile ",
+                                      rows, "x", cols, " by ", sr, "x", sc);
+    const int64_t numel = rows * cols;
+    if (static_cast<int64_t>(fp8.size()) != numel)
+        return arrow::Status::Invalid("MXFP8 payload size mismatch");
+    if (static_cast<int64_t>(e8m0.size()) != sr * sc)
+        return arrow::Status::Invalid("MXFP8 scale size mismatch");
+
+    uint8_t *d_raw = nullptr;
+    uint8_t *d_scales = nullptr;
+    float *d_f32 = nullptr;
+    uint16_t *d_out = nullptr;
+    cudaStream_t stream = nullptr;
+    auto cleanup = [&] {
+        if (stream) cudaStreamSynchronize(stream);
+        cudaFree(d_raw);
+        cudaFree(d_scales);
+        cudaFree(d_f32);
+        cudaFree(d_out);
+        if (stream) cudaStreamDestroy(stream);
+    };
+    if (cudaStreamCreate(&stream) != cudaSuccess ||
+        cudaMalloc(&d_raw, fp8.size()) != cudaSuccess ||
+        cudaMalloc(&d_scales, e8m0.size()) != cudaSuccess ||
+        cudaMalloc(&d_f32, static_cast<size_t>(numel) * sizeof(float)) !=
+            cudaSuccess ||
+        cudaMalloc(&d_out, static_cast<size_t>(numel) * sizeof(uint16_t)) !=
+            cudaSuccess) {
+        cleanup();
+        return arrow::Status::OutOfMemory("MXFP8 dequant allocation failed");
+    }
+    if (cudaMemcpyAsync(d_raw, fp8.data(), fp8.size(), cudaMemcpyHostToDevice,
+                        stream) != cudaSuccess ||
+        cudaMemcpyAsync(d_scales, e8m0.data(), e8m0.size(),
+                        cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        cleanup();
+        return arrow::Status::IOError("MXFP8 H2D failed");
+    }
+    convert_kernel<<<512, 256, 0, stream>>>(d_raw, d_f32, numel, 1, d_scales,
+                                            cols, sc, rows / sr, cols / sc);
+    if (cudaGetLastError() != cudaSuccess) {
+        cleanup();
+        return arrow::Status::ExecutionError("MXFP8 convert kernel failed");
+    }
+    f32_to_bf16_kernel<<<512, 256, 0, stream>>>(d_f32, d_out, numel);
+    if (cudaGetLastError() != cudaSuccess) {
+        cleanup();
+        return arrow::Status::ExecutionError("BF16 convert kernel failed");
+    }
+    bf16.resize(static_cast<size_t>(numel) * 2);
+    if (cudaMemcpyAsync(bf16.data(), d_out, bf16.size(),
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        cleanup();
+        return arrow::Status::IOError("MXFP8 dequant D2H failed");
+    }
+    cleanup();
+    return arrow::Status::OK();
+}
+
 bool quantize_residual_tensor_gpu(const uint8_t *raw_data, int64_t numel,
                                   const std::string &dtype,
                                   const std::vector<int64_t> &tensor_shape,
@@ -588,6 +670,96 @@ bool quantize_residual_tensor_gpu(const uint8_t *raw_data, int64_t numel,
 
     // Same codec, same schema: the F32 residual goes through the ordinary
     // quantizer so both planes are interchangeable to every consumer.
+    return quantize_tensor_gpu(residual.data(), numel, "F32", nullptr,
+                               tensor_shape, {}, packed, scales_e4m3,
+                               global_scale);
+}
+
+bool quantize_residual_tensor_gpu_scaled(
+    const uint8_t *raw_data, int64_t numel, const std::string &dtype,
+    const std::vector<int64_t> &tensor_shape, const uint8_t *e8m0_scales,
+    const std::vector<int64_t> &e8m0_scale_shape,
+    const std::vector<uint8_t> &base_packed,
+    const std::vector<uint8_t> &base_scales, float base_global_scale,
+    std::vector<uint8_t> &packed, std::vector<uint8_t> &scales_e4m3,
+    float &global_scale)
+{
+    if (numel <= 0 || base_packed.empty() || base_scales.empty() ||
+        e8m0_scales == nullptr)
+        return false;
+    if (dtype != "F8_E4M3") return false;
+    if (tensor_shape.size() != 2 || e8m0_scale_shape.size() != 2)
+        return false;
+    const int64_t rows = tensor_shape[0], cols = tensor_shape[1];
+    const int64_t sr = e8m0_scale_shape[0], sc = e8m0_scale_shape[1];
+    if (rows <= 0 || cols <= 0 || sr <= 0 || sc <= 0 || rows % sr != 0 ||
+        cols % sc != 0)
+        return false;
+
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreate(&stream) != cudaSuccess) return false;
+    uint8_t *d_raw = nullptr;
+    uint8_t *d_e8m0 = nullptr;
+    float *d_f32 = nullptr;
+    uint8_t *d_bp = nullptr;
+    uint8_t *d_bs = nullptr;
+    auto cleanup = [&]() {
+        if (d_raw) cudaFree(d_raw);
+        if (d_e8m0) cudaFree(d_e8m0);
+        if (d_f32) cudaFree(d_f32);
+        if (d_bp) cudaFree(d_bp);
+        if (d_bs) cudaFree(d_bs);
+        cudaStreamSynchronize(stream);
+        cudaStreamDestroy(stream);
+    };
+    const int64_t scale_numel = sr * sc;
+    if (cudaMalloc(reinterpret_cast<void **>(&d_raw),
+                   static_cast<size_t>(numel)) != cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void **>(&d_e8m0),
+                   static_cast<size_t>(scale_numel)) != cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void **>(&d_f32),
+                   static_cast<size_t>(numel) * sizeof(float)) !=
+            cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void **>(&d_bp), base_packed.size()) !=
+            cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void **>(&d_bs), base_scales.size()) !=
+            cudaSuccess) {
+        cleanup();
+        return false;
+    }
+    const bool ok_copy =
+        cudaMemcpyAsync(d_raw, raw_data, static_cast<size_t>(numel),
+                        cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+        cudaMemcpyAsync(d_e8m0, e8m0_scales,
+                        static_cast<size_t>(scale_numel),
+                        cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+        cudaMemcpyAsync(d_bp, base_packed.data(), base_packed.size(),
+                        cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+        cudaMemcpyAsync(d_bs, base_scales.data(), base_scales.size(),
+                        cudaMemcpyHostToDevice, stream) == cudaSuccess;
+    if (!ok_copy) {
+        cleanup();
+        return false;
+    }
+    convert_kernel<<<512, 256, 0, stream>>>(d_raw, d_f32, numel, 1, d_e8m0,
+                                            cols, sc, rows / sr, cols / sc);
+    if (cudaGetLastError() != cudaSuccess) {
+        cleanup();
+        return false;
+    }
+    subtract_dequant_kernel<<<512, 256, 0, stream>>>(d_f32, d_bp, d_bs,
+                                                     base_global_scale, numel);
+    if (cudaGetLastError() != cudaSuccess) {
+        cleanup();
+        return false;
+    }
+    std::vector<uint8_t> residual(static_cast<size_t>(numel) * sizeof(float));
+    const bool ok_read =
+        cudaMemcpyAsync(residual.data(), d_f32, residual.size(),
+                        cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+        cudaStreamSynchronize(stream) == cudaSuccess;
+    cleanup();
+    if (!ok_read || cudaGetLastError() != cudaSuccess) return false;
     return quantize_tensor_gpu(residual.data(), numel, "F32", nullptr,
                                tensor_shape, {}, packed, scales_e4m3,
                                global_scale);

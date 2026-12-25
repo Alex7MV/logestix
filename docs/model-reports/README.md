@@ -174,4 +174,5 @@ only thing the row could tell you.
 | Muse-Glimmer-1.5-30B | `2026-12-19-Muse-Glimmer-1.5-30B.md` |
 | NVIDIA-Nemotron-Labs-Cascade-3-30B-A3B | `2026-12-21-Nemotron-Labs-Cascade-3-30B-A3B.md` |
 | ZONOS3-Small | `2026-12-23-ZONOS3-Small-nvfp4.md` |
+| GLM-5.4 | `2026-12-25-GLM-5.4.md` |
 

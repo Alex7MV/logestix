@@ -246,6 +246,21 @@ OVERRIDES["gigachat3.5-432b-a28b-omni"] = {
 # Feynman-0-Flash: GLM-5.3-Flash sibling whose glm5_next class is not in
 # transformers 5.15.1; template-derived from the checkpoint's own tokenizer +
 # chat_template.jinja (GLM-5.3-Flash precedent).
+# GLM-5.4 (Loop Transformer): 754B MXFP8 source, 78 physical layers with a
+# 26+2x28+24 loop. No single-GPU source execution path exists on the 32 GB
+# RTX 5090 (the reference needs the MXFP8 stack and >900 GB of weights), so the
+# golden is the prompt template rendered by the checkpoint's own tokenizer and
+# chat_template.jinja, exactly like the GLM-5.3-Flash precedent.
+OVERRIDES["glm-5.4"] = {
+    "ignore_eos": True,
+    # Bounded replay budget: see the FSI override comment. The prompt set's
+    # 512-token ceiling is not a requirement to spend it.
+    "golden_max_new_tokens": 128,
+    "unrunnable": "754B MXFP8 Loop Transformer: the reference needs the "
+                  "multi-GPU MXFP8 stack and >900 GB of weights, so there is "
+                  "no 32 GB-card source run",
+}
+
 OVERRIDES["feynman-0-flash"] = {
     "ignore_eos": True,
     "unrunnable": "glm5_next is not registered in transformers 5.15.1; the "
@@ -564,6 +579,7 @@ def template_golden(model, model_type, out, max_new_tokens):
     opts = dict(GENERIC)
     opts.update(OVERRIDES.get(model_type, {}))
     opts["max_new_tokens"] = max_new_tokens
+    max_new_tokens = int(opts.get("golden_max_new_tokens", max_new_tokens))
     tok = _load_tokenizer(model, opts)
     if opts.get("chat_template"):
         tok.chat_template = opts["chat_template"]

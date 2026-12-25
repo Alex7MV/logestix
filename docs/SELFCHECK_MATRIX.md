@@ -94,11 +94,11 @@ because it fails when a registered target is missing.
      do not edit. `--check --strict` fails on drift; regenerate with
      `python3 tools/gen_model_manifest.py --matrix docs/SELFCHECK_MATRIX.md --root .`. -->
 
-64 models: 63 generative_llm, 1 decision_scorer.
+65 models: 64 generative_llm, 1 decision_scorer.
 
 | verification_class | required gates | models |
 |---|---|---|
-| generative_llm | selfcheck, fsi, code, det, mcp, tool | 63 |
+| generative_llm | selfcheck, fsi, code, det, mcp, tool | 64 |
 | decision_scorer | dec | 1 |
 
 | model | verification_class | SelfCheck | FSI | CODE | DET | MCP | TOOL | DEC | preferred profile gates |
@@ -124,6 +124,7 @@ because it fails when a registered target is missing.
 | gigachat4-708b-a41b | generative_llm | pass | declared | declared | declared | declared | declared | — | selfcheck=pass |
 | glm-5.2 | generative_llm | declared | debt | debt | debt | debt | debt | — | — |
 | glm-5.3-flash | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| glm-5.4 | generative_llm | pass | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass, tool=pass |
 | granite-4.2-30b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
 | granite-switch-4.1-30b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
 | granite-switch-4.1-8b | generative_llm | pass | pass | pass | fail | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=fail, mcp=pass |

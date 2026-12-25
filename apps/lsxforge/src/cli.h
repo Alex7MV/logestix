@@ -25,6 +25,7 @@ enum class Pipeline {
     kDeepseekV41,
     kDeepseekPro,
     kGlm,
+    kGlmLoop,
     kKimi,
     kKimiK3,
     kKimiK31Pro,
@@ -94,6 +95,7 @@ struct Flags {
     bool deepseek_pro = false;
     bool run = false;
     bool glm = false;
+    bool glmloop = false;
     bool kimi = false;
     bool kimi_k3 = false;
     bool kimi_k31_pro = false;

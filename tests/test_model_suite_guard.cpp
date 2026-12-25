@@ -750,6 +750,7 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
     static const std::vector<ToolRow> kTooling = {
         {"glm-5.2", {}},
         {"glm-5.3-flash", {"test_glm_flash_tool_framing"}},
+        {"glm-5.4", {"test_glm_moe_loop_tool_framing"}},
         // Feynman-0-Flash: the GLM-5.3-Flash (glm5_next) tower re-trained with a
         // merged rank-32 LoRA. Its chat_template.jinja renders byte-identical
         // frames to the parent on the served conversation surface (measured

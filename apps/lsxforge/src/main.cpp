@@ -63,6 +63,7 @@
 #include "lsxcommon/qwen_moe_exp_convert.h"
 #include "lsxcommon/qwen_moe_v4_convert.h"
 #include "lsxcommon/glm_moe_convert.h"
+#include "lsxcommon/glm_moe_loop_convert.h"
 #include "lsxcommon/kimi_moe_convert.h"
 #include "lsxcommon/qwen_dense_convert.h"
 #include "lsxcommon/granite_dense_convert.h"
@@ -118,6 +119,7 @@ ABSL_FLAG(bool, repack_shared, false, "re-pack shared experts into shared_expert
 ABSL_FLAG(bool, repack_experts, false, "re-pack routed experts (fp4 passthrough)");
 ABSL_FLAG(std::string, tokenizer, "", "build tokenizer Arrow files from tokenizer.json");
 ABSL_FLAG(bool, glm, false, "GLM-5.2 conversion pipeline");
+ABSL_FLAG(bool, glmloop, false, "GLM-5.4 (Loop Transformer) conversion pipeline");
 ABSL_FLAG(bool, kimi, false, "Kimi-K2.7-Code conversion pipeline");
 ABSL_FLAG(bool, qwen, false, "Qwen3.5 conversion pipeline");
 ABSL_FLAG(bool, qwen35moe, false, "Qwen3.5-35B-A3B MoE conversion pipeline");
@@ -313,6 +315,7 @@ int main(int argc, char* argv[]) {
     if (!absl::GetFlag(FLAGS_tokenizer).empty())
         input_path = absl::GetFlag(FLAGS_tokenizer);
     bool glm = absl::GetFlag(FLAGS_glm);
+    bool glmloop = absl::GetFlag(FLAGS_glmloop);
     bool kimi = absl::GetFlag(FLAGS_kimi);
     bool qwen = absl::GetFlag(FLAGS_qwen);
     bool qwen35moe = absl::GetFlag(FLAGS_qwen35moe);
@@ -445,6 +448,7 @@ int main(int argc, char* argv[]) {
     flags.deepseek_pro = absl::GetFlag(FLAGS_deepseek_pro);
     flags.run = !absl::GetFlag(FLAGS_run).empty();
     flags.glm = glm;
+    flags.glmloop = glmloop;
     flags.kimi = kimi;
     flags.qwen = qwen;
     flags.qwen35moe = qwen35moe;
@@ -1105,7 +1109,7 @@ int main(int argc, char* argv[]) {
             // tokenizer_kind 7.
             tok_policy.pretokenizer = 5;
         }
-        if (flags.glm || flags.glmflash || flags.phi || flags.granite_switch) {
+        if (flags.glm || flags.glmloop || flags.glmflash || flags.phi || flags.granite_switch) {
             // GLM / phi-4 / Granite-Switch: one stage, digit groups of <= 3,
             // standalone contraction. tokenizer_kind 8.
             tok_policy.pretokenizer = 6;
@@ -1183,6 +1187,19 @@ int main(int argc, char* argv[]) {
             return finish(1);
         }
         lsxcommon::log::info(absl::StrFormat("Tokenizer Arrow files complete -> %s", pinned_dir.string()));
+        return finish(0);
+    }
+
+    case lsxforge::Pipeline::kGlmLoop: {
+        lsxcommon::log::info("GLM-5.4 (Loop Transformer) pipeline");
+        auto st = lsxcommon::glm_moe_loop::ConvertGlmLoopModel(input_path,
+                                                               output_path);
+        if (!st.ok()) {
+            lsxcommon::log::error("GLM-5.4 conversion failed: " +
+                                  st.ToString());
+            return finish(1);
+        }
+        lsxcommon::log::info("GLM-5.4 conversion complete");
         return finish(0);
     }
 

@@ -1,0 +1,193 @@
+{
+  "model_type": "glm-5.4",
+  "display_name": "GLM-5.4",
+  "family": "glm",
+  "variant": "loop",
+  "model_class": "GlmLoopModel",
+  "verification_class": "generative_llm",
+  "model_header": "glm_moe_loop_model.h",
+  "passport": "libs/lsxcommon/src/glm_moe_loop_constants.h",
+  "namespace": "lsxcommon::glm_moe_loop::frozen",
+  "format_tag": "",
+  "forge_flag": "--glmloop",
+  "tokenizer_kind": 8,
+  "vault": {
+    "org": "zai-org",
+    "dir": "GLM-5.4",
+    "env": "LSX_TEST_GLM_5_4_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "built",
+      "artifact": {
+        "sha256": "75611804da09b338d8697ec0f5a8e811557c584ec44b08a7bd1715c17b75a02c",
+        "bytes": 2554088,
+        "tree_bytes": 430463974928,
+        "planes": 19359,
+        "store": "zai-org/GLM-5.4/nvfp4"
+      },
+      "codecs": [
+        "bf16",
+        "f32",
+        "nvfp4"
+      ],
+      "codec_mask": 35,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 12089,
+          "text": "Paris",
+          "logits_hash": "1d34b8a803bc6a4f",
+          "date": "2026-12-25"
+        },
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-25"
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-25"
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-25"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-25"
+        },
+        "tool": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-25"
+        }
+      }
+    }
+  },
+  "lifecycle_tu": [
+    "glm_moe_loop_model.cpp",
+    "glm_moe_loop_inference.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_glm_moe_loop_convert"
+    ],
+    "load": [
+      "test_glm_moe_loop_loader"
+    ],
+    "model": [
+      "test_glm_moe_loop_model",
+      "test_glm_moe_loop_tool_framing"
+    ],
+    "kernels": [
+      "test_glm_moe_loop_kernels"
+    ],
+    "selfcheck": [
+      "test_glm_moe_loop_selfcheck"
+    ],
+    "fsi": [
+      "test_glm_moe_loop_fsi_selfcheck"
+    ],
+    "code": [
+      "test_glm_moe_loop_code_selfcheck"
+    ],
+    "det": [
+      "test_glm_moe_loop_det_selfcheck"
+    ],
+    "mcp": [
+      "test_glm_moe_loop_mcp_selfcheck"
+    ],
+    "tool": [
+      "test_glm_moe_loop_tool_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_glm_5_4"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_glm_5_4",
+    "timeout": 10800
+  },
+  "target_overrides": {
+    "test_glm_moe_loop_convert": {
+      "label": "convert",
+      "timeout": 120,
+      "skip": false,
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_glm_moe_loop_loader": {
+      "label": "inference",
+      "skip": false,
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_glm_moe_loop_model": {
+      "label": "inference",
+      "skip": false,
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_glm_moe_loop_tool_framing": {
+      "label": "fast",
+      "skip": false,
+      "env": []
+    },
+    "test_glm_moe_loop_kernels": {
+      "label": "inference",
+      "resource_lock": "gpu",
+      "skip": false,
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_glm_moe_loop_selfcheck": {
+      "form": "selfcheck"
+    },
+    "test_glm_moe_loop_fsi_selfcheck": {
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_glm_moe_loop_code_selfcheck": {
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_glm_moe_loop_det_selfcheck": {
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_glm_moe_loop_mcp_selfcheck": {
+      "form": "parity",
+      "kind": "mcp"
+    },
+    "test_glm_moe_loop_tool_selfcheck": {
+      "timeout": 10800,
+      "form": "parity",
+      "kind": "tool"
+    }
+  },
+  "auto_path_determinism": false,
+  "cooperative_cancel": true,
+  "selfcheck_frame_prompt": false,
+  "selfcheck_max_gen": 2,
+  "selfcheck_bit_exact": true,
+  "report": "docs/model-reports/2026-12-25-GLM-5.4.md",
+  "notes": "Loop Transformer: 26 prelude + 2 x 28 shared loop + 24 coda (106 applications), MLA + DSA, MXFP8 source -> NVFP4 with residual resident planes.",
+  "source_class": {
+    "model_type": "glm_loop",
+    "architectures": "GlmLoopForConditionalGeneration"
+  }
+}

@@ -22,6 +22,9 @@ add_library(lsxcommon STATIC
     src/deepseek_moe_v41_model.cpp
     src/generation_cli.cpp
     src/glm_moe_convert.cpp
+    src/glm_moe_loop_convert.cpp
+    src/glm_moe_loop_load.cpp
+    src/glm_moe_loop_model.cpp
     src/glm_moe_flash_convert.cpp
     src/glm_moe_flash_fp8.cpp
     src/glm_moe_flash_load.cpp
@@ -350,6 +353,7 @@ add_library(lsxcommon_glm_cu OBJECT
     src/glm_moe_inference.cu
     src/glm_moe_load.cu
     src/glm_moe_flash_inference.cu
+    src/glm_moe_loop_inference.cu
 )
 set_target_properties(lsxcommon_glm_cu PROPERTIES
     CUDA_ARCHITECTURES OFF
