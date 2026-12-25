@@ -109,6 +109,16 @@ const float *E4M3ScaleTable();  // [256], index 0..127 meaningful; 128..255 = sa
 // mismatch. `x_len` must equal p.cols.
 bool RowDot(const Proj &p, const float *x, int x_len, int row, float *out);
 
+// KP-sliced form of RowDot for the streaming GEMV route:
+//   * split the row into `kp` equal K slices;
+//   * run the same 32-lane/two-chain dot on each slice with global_scale=1;
+//   * sum the slice partials in ascending order, then apply the tensor
+//     global scale once (the lsx_nvfp4_gemv_kernel order).
+// This is the host counterpart of the KP-sliced device GEMV used by the
+// scalar/kOff routed-expert path. `kp == 1` is exactly RowDot.
+bool RowDotLsxGemv(const Proj &p, const float *x, int x_len, int row, int kp,
+                   float *out);
+
 // Exact replication of the shared batched routed-GEMV device kernel
 // (moe_gemv_w13_batch_kernel / moe_gemv_down_batch_kernel, whose per-row math
 // is nvfp4_gemv_math.cuh::GemvDotRow with a KP-way split of the K axis):

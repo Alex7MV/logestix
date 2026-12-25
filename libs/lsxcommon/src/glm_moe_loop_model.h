@@ -25,6 +25,9 @@ public:
     }
     const VramProfile &VramRequirements() const override { return vram_; }
 
+    bool HybridPlacementActive() const { return hybrid_ != nullptr; }
+    std::int64_t HostExpertsComputed() const;
+
     bool BuildPromptInputIds(const ArrowTokenizerDb &tok,
                              std::string_view raw_prompt,
                              std::vector<int32_t> &out_ids) const override;
@@ -41,6 +44,7 @@ private:
     glm_moe_loop::LoopPinnedWeights pw_;
     moe::MoEExpertStore experts_;
     gpu::ExpertDeviceCache cache_;
+    glm_moe_loop::GlmLoopHybrid *hybrid_ = nullptr;
     VramProfile vram_;
     std::uint64_t resident_bytes_ = 0;
 };

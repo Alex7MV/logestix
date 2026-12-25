@@ -420,7 +420,8 @@ int EnsureMoEExpertResident(MoEExpertStore &store, int layer, int eid,
 // Loads every experts/layer_<l>/exp_<e>.arrow under
 // <model_path>/logestix/ into pinned host memory. Strict errors.
 bool LoadMoEExpertStore(const std::string &model_path,
-                            lsxcommon::moe::MoEExpertStore &store, std::string &error);
+                            lsxcommon::moe::MoEExpertStore &store,
+                            std::string &error, size_t max_open = 0);
 
 // Allocates the LRU device cache sized to the largest expert payload.
 bool AllocateMoEExpertCache(moe::MoEExpertStore &store, int slots,

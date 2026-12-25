@@ -104,6 +104,11 @@ const PerfModel kGlmFlash = {
 // the family's loop-aware decode measurement at the canonical protocol.
 const PerfModel kGlmLoop = {
     "glm-5.4", "The capital of France is", 2048};
+// Same model/protocol with the routed experts computed on the host. The
+// host path is bit-exact to the kOff scalar route; the perf row measures the
+// DDR5 placement separately from the PCIe-streamed canonical row.
+const PerfModel kGlmLoopCpuMoe = {
+    "glm-5.4", "The capital of France is", 2048};
 // Feynman-0-Flash: the GLM-5.3-Flash sibling (same glm5_next tower geometry,
 // BF16 merged-LoRA source → NVFP4 artifact), so the canonical 2048-token
 // essay-style protocol and the same short prompt as its parent row.
@@ -745,6 +750,18 @@ TEST_CASE("perf baseline: glm-5.3-flash", "[perf]")
 TEST_CASE("perf baseline: glm-5.4", "[perf]")
 {
     RunPerfModel(kGlmLoop);
+}
+
+TEST_CASE("perf baseline: glm-5.4-cpu-moe", "[perf]")
+{
+    if (!lsxcommon::exec::ActiveExecPlan().cpu_avx512_expert_gemv)
+        SKIP("no AVX-512 expert path on this host");
+#ifdef _WIN32
+    _putenv_s("LSX_CPU_MOE", "all-cpu");
+#else
+    setenv("LSX_CPU_MOE", "all-cpu", 1);
+#endif
+    RunPerfModel(kGlmLoopCpuMoe, {"cpu-moe"});
 }
 
 TEST_CASE("perf baseline: feynman-0-flash", "[perf]")

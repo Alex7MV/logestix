@@ -444,6 +444,47 @@ float RefGemvRowDot(const Proj &p, const std::vector<float> &x, int row, int kp)
 
 } // namespace
 
+TEST_CASE("cpu moe: the KP-sliced row dot matches per-slice composition")
+{
+    for (int kp : {1, 2, 4, 8}) {
+        std::vector<uint8_t> pk, sc;
+        const auto p = MakeProj(4, 256, 7u + static_cast<std::uint32_t>(kp), pk,
+                                sc);
+        std::vector<float> x(256);
+        for (int k = 0; k < 256; ++k)
+            x[static_cast<std::size_t>(k)] = __half2float(__float2half(
+                0.02f * static_cast<float>((k * 11) % 19) - 0.17f));
+        const int slice = 256 / kp;
+        for (int r = 0; r < 4; ++r) {
+            float got = 0.0f;
+            REQUIRE(lsxcommon::cpu::moe::RowDotLsxGemv(p, x.data(), 256, r, kp,
+                                                       &got));
+            float want = 0.0f;
+            for (int s = 0; s < kp; ++s) {
+                auto part = p;
+                part.packed = p.packed +
+                              static_cast<std::size_t>(r) * (256 / 2) +
+                              static_cast<std::size_t>(s) * (slice / 2);
+                part.scales = p.scales +
+                              static_cast<std::size_t>(r) * (256 / 16) +
+                              static_cast<std::size_t>(s) * (slice / 16);
+                part.rows = 1;
+                part.cols = slice;
+                part.global_scale = 1.0f;
+                float v = 0.0f;
+                REQUIRE(lsxcommon::cpu::moe::RowDot(
+                    part, x.data() + static_cast<std::size_t>(s) * slice,
+                    slice, 0, &v));
+                want += v;
+            }
+            want *= p.global_scale;
+            INFO("kp=" << kp << " row=" << r << " got=" << got
+                        << " want=" << want);
+            REQUIRE(got == want);
+        }
+    }
+}
+
 TEST_CASE("cpu moe: the KP shuffle dot is the device batched-GEMV reduction")
 {
     // cols=4096 with kp=1/2/4/8 exercises the AVX-512 lane-vector path at

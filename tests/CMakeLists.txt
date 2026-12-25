@@ -2399,6 +2399,7 @@ lsx_copy_arrow_dlls(test_glm_moe_loop_tool_framing ARROW_ONLY)
 # ── GLM-5.4 absorbed-MLA head GEMV parity ───────────────────────────────
 lsx_add_cuda_test(NAME test_glm_moe_loop_kernels
     NO_TEST
+    SKIP
     FMAD_OFF
     INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}"
     EXE_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}"

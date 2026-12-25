@@ -5,6 +5,8 @@
 #include "lsxcommon/model_runtime.h"
 #include "lsxcommon/prompt_framing.h"
 #include "lsxcommon/tool_format.h"
+#include "lsxcommon/hybrid_policy.h"
+#include "lsxcommon/exec_dispatch.h"
 #include "lsxnetwork/json_escape.h"
 
 #include <absl/strings/str_cat.h>
@@ -13,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace lsxcommon {
@@ -22,6 +25,22 @@ using lsxnetwork::json::JsonEscape;
 const std::string GlmLoopModel::kType = "glm-5.4";
 
 namespace {
+
+bool HostExpertsWanted()
+{
+    const hybrid::Mode mode = hybrid::ParseMode(std::getenv("LSX_CPU_MOE"));
+    return hybrid::ShouldStartHybrid(
+        mode, /*auto_host_experts=*/true,
+        exec::ActiveExecPlan().cpu_avx512_expert_gemv);
+}
+
+size_t HostExpertStoreMaxOpen()
+{
+    return HostExpertsWanted()
+               ? static_cast<size_t>(glm_moe_loop::frozen::kLayers) *
+                     glm_moe_loop::frozen::kExperts
+               : 0;
+}
 
 constexpr const char *kGlmLoopSentinels[] = {
     "[gMASK]",       "<sop>",         "<|system|>",
@@ -266,6 +285,11 @@ std::vector<ToolCall> ParseGlmLoopToolCalls(std::string_view text)
 GlmLoopModel::GlmLoopModel(ModelInitConfig cfg) : ModelBase(std::move(cfg)) {}
 GlmLoopModel::~GlmLoopModel() { Unload(); }
 
+std::int64_t GlmLoopModel::HostExpertsComputed() const
+{
+    return glm_moe_loop::GlmLoopHostExperts(hybrid_);
+}
+
 bool GlmLoopModel::Load()
 {
     Unload();
@@ -280,7 +304,10 @@ bool GlmLoopModel::Load()
     }
     experts_.experts.first_moe_layer = pw_.top.first_dense;
     experts_.experts.zero_pad_expert_names = false;
-    if (!moe::LoadMoEExpertStore(cfg_.model_path, experts_, error)) {
+    const size_t host_max_open = HostExpertStoreMaxOpen();
+    const bool host_wanted = host_max_open != 0;
+    if (!moe::LoadMoEExpertStore(cfg_.model_path, experts_, error,
+                                 host_max_open)) {
         log::error("[glm-5.4] expert store load failed: " + error);
         return AbortLoad();
     }
@@ -318,6 +345,18 @@ bool GlmLoopModel::Load()
     }
 
     if (!AcquirePermanentWeights(pw_.resident_bytes)) return AbortLoad();
+    if (host_wanted) {
+        std::string why;
+        hybrid_ = glm_moe_loop::CreateGlmLoopHybrid(pw_, experts_, &cache_,
+                                                    &why);
+        if (hybrid_ == nullptr) {
+            log::error("[glm-5.4] host expert backend failed: " + why);
+            return AbortLoad();
+        }
+        log::info("[glm-5.4] host expert backend on: " +
+                  std::to_string(exec::ActiveExecPlan().cpu_threads_default) +
+                  " threads");
+    }
     vram_ = pw_.top.vram;
     resident_bytes_ = pw_.resident_bytes + cache_.DeviceBytes();
     log::info(absl::StrCat("[glm-5.4] loaded: resident=", resident_bytes_,
@@ -350,7 +389,7 @@ gpu::InferenceResult GlmLoopModel::Infer(const ModelRequest &req)
         return glm_moe_loop::RunGlmLoopGeneration(
             stream(), pw_, experts_, cache_, req.input_ids,
             req.max_gen_tokens, eos, req.ignore_eos, gen,
-            sample::SamplerFor(req.sampling), &gs);
+            sample::SamplerFor(req.sampling), &gs, hybrid_);
     });
     if (err != cudaSuccess || !gen.ok) {
         r.error_msg = runtime::CombineGenError(err, gen.error_msg);
@@ -382,6 +421,8 @@ gpu::InferenceResult GlmLoopModel::SelfCheckGenerative(const ModelRequest &req)
 
 void GlmLoopModel::TeardownWeights()
 {
+    glm_moe_loop::FreeGlmLoopHybrid(hybrid_);
+    hybrid_ = nullptr;
     moe::FreeMoEExpertCache(cache_);
     experts_.Free();
     pw_.Free();

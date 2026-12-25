@@ -1987,7 +1987,8 @@ void MoEExpertRuntime::Free()
 // ── Routed-expert store: load + device cache ────────────────────────────────
 
 bool LoadMoEExpertStore(const std::string &model_path,
-                            MoEExpertStore &store, std::string &error)
+                            MoEExpertStore &store, std::string &error,
+                            size_t max_open)
 {
     namespace fs = std::filesystem;
     store.Free();
@@ -2052,7 +2053,7 @@ bool LoadMoEExpertStore(const std::string &model_path,
     // max_open IS the host-memory knob now: peak mapped bytes ~ max_open x
     // expert size (and warm-up cost scales with it). Overridable so an operator
     // can trade RSS against re-mapping churn without a rebuild.
-    db.max_open = kMoEExpertMaxOpen;
+    db.max_open = max_open ? max_open : kMoEExpertMaxOpen;
     if (const char *env = std::getenv("LSX_MOE_EXPERT_MAX_OPEN")) {
         const long v = std::atol(env);
         if (v > 0) db.max_open = static_cast<size_t>(v);

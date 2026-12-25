@@ -333,11 +333,11 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - format not declared, forge `--glmloop`
 - tokenizer kind 8
 - store `zai-org/GLM-5.4` (env `LSX_TEST_GLM_5_4_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs bf16|f32|nvfp4, sha256 `75611804da09…`, selfcheck pass, fsi pass, code pass, det pass, mcp pass, tool pass
-- lifecycle TUs: `glm_moe_loop_model.cpp`, `glm_moe_loop_inference.cu`
+- lifecycle TUs: `glm_moe_loop_model.cpp`, `glm_moe_loop_inference.cu`, `glm_moe_loop_inference_moe.cpp`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes; tool: yes; dec: no
-- perf: 0.98 t/s (r3, 2026-12-25)
+- perf: 5.57 t/s (cpu-moe, 2026-12-25)
 - report: `docs/model-reports/2026-12-25-GLM-5.4.md`
-- notes: Loop Transformer: 26 prelude + 2 x 28 shared loop + 24 coda (106 applications), MLA + DSA, MXFP8 source -> NVFP4 with residual resident planes.
+- notes: Loop Transformer: 26 prelude + 2 x 28 shared loop + 24 coda (106 applications), MLA + DSA, MXFP8 -> NVFP4 with residual resident planes. Exact host-CPU routed experts (auto/all-cpu) from the 768 GB host store; bit-exact to kOff.
 
 ## granite-4.2-30b
 

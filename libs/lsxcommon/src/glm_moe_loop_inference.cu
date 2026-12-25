@@ -2,13 +2,18 @@
 
 #include "glm_moe_loop_constants.h"
 #include "lsxcommon/log.h"
+#include "lsxcommon/exec_dispatch.h"
+#include "lsxcommon/hybrid_policy.h"
 #include "nvfp4_codec.h"
 
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_format.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -442,13 +447,13 @@ cudaError_t RunLayer(Scratch &s, const LoopPinnedWeights &pw,
                      moe::MoEExpertStore &experts,
                      gpu::ExpertDeviceCache &cache, int layer, int bank,
                      int prefix_bank, int pos, cudaStream_t stream,
-                     std::string &error);
+                     std::string &error, GlmLoopHybrid *hybrid);
 
 cudaError_t RunMoeBlock(Scratch &s, const LoopPinnedWeights &pw,
                         moe::MoEExpertStore &experts,
                         gpu::ExpertDeviceCache &cache, int layer,
-                        cudaStream_t stream, std::string &error)
-{
+                        cudaStream_t stream, std::string &error,
+                        GlmLoopHybrid *hybrid) {
     const auto &lw = pw.layers[static_cast<size_t>(layer)];
     const int H = s.hidden;
     const int I = s.moe_inter;
@@ -459,27 +464,47 @@ cudaError_t RunMoeBlock(Scratch &s, const LoopPinnedWeights &pw,
                                                      s.router_logits, E, H);
     GLM_LOOP_CUDA_CHECK(cudaGetLastError());
     std::vector<float> logits(static_cast<size_t>(E));
-    GLM_LOOP_CUDA_CHECK(cudaMemcpyAsync(logits.data(), s.router_logits,
-                                        static_cast<size_t>(E) * sizeof(float),
-                                        cudaMemcpyDeviceToHost, stream));
-    GLM_LOOP_CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<float> bias_host;
+    const float *bias = nullptr;
+    if (hybrid != nullptr) {
+        if (lw.d_router_bias) bias_host.resize(static_cast<size_t>(E));
+        GLM_LOOP_CUDA_CHECK(cudaMemcpyAsync(
+            logits.data(), s.router_logits,
+            static_cast<size_t>(E) * sizeof(float), cudaMemcpyDeviceToHost,
+            stream));
+        if (lw.d_router_bias) {
+            GLM_LOOP_CUDA_CHECK(cudaMemcpyAsync(
+                bias_host.data(), lw.d_router_bias,
+                static_cast<size_t>(E) * sizeof(float),
+                cudaMemcpyDeviceToHost, stream));
+        }
+        GLM_LOOP_CUDA_CHECK(cudaMemcpyAsync(
+            hybrid->h_x, s.mlpn, static_cast<size_t>(H) * sizeof(__half),
+            cudaMemcpyDeviceToHost, stream));
+        GLM_LOOP_CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (lw.d_router_bias) bias = bias_host.data();
+    } else {
+        GLM_LOOP_CUDA_CHECK(cudaMemcpyAsync(
+            logits.data(), s.router_logits,
+            static_cast<size_t>(E) * sizeof(float), cudaMemcpyDeviceToHost,
+            stream));
+        GLM_LOOP_CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (lw.d_router_bias) {
+            bias_host.resize(static_cast<size_t>(E));
+            GLM_LOOP_CUDA_CHECK(cudaMemcpyAsync(
+                bias_host.data(), lw.d_router_bias,
+                static_cast<size_t>(E) * sizeof(float),
+                cudaMemcpyDeviceToHost, stream));
+            GLM_LOOP_CUDA_CHECK(cudaStreamSynchronize(stream));
+            bias = bias_host.data();
+        }
+    }
     std::vector<int> order(static_cast<size_t>(E));
     for (int e = 0; e < E; ++e) order[static_cast<size_t>(e)] = e;
     std::vector<float> score(static_cast<size_t>(E));
     for (int e = 0; e < E; ++e) {
         const float z = logits[static_cast<size_t>(e)];
         score[static_cast<size_t>(e)] = 1.0f / (1.0f + std::exp(-z));
-    }
-    const float *bias = nullptr;
-    std::vector<float> bias_host;
-    if (lw.d_router_bias) {
-        bias_host.resize(static_cast<size_t>(E));
-        GLM_LOOP_CUDA_CHECK(cudaMemcpyAsync(
-            bias_host.data(), lw.d_router_bias,
-            static_cast<size_t>(E) * sizeof(float), cudaMemcpyDeviceToHost,
-            stream));
-        GLM_LOOP_CUDA_CHECK(cudaStreamSynchronize(stream));
-        bias = bias_host.data();
     }
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
         const float ka = score[static_cast<size_t>(a)] +
@@ -501,6 +526,32 @@ cudaError_t RunMoeBlock(Scratch &s, const LoopPinnedWeights &pw,
         slots[static_cast<size_t>(k)].coeff =
             slots[static_cast<size_t>(k)].coeff / (sum + 1e-20f) *
             pw.top.routed_scaling;
+
+    auto pair = [&](const LsxNvfp4Weight &b, const LsxNvfp4Weight &r,
+                    const __half *x, __half *y, int n, int k) {
+        return RunGlmLoopGemmPair(stream, x, b, r, y, 1, k, n, false);
+    };
+
+    if (hybrid != nullptr) {
+        // Queue the shared expert first: the GPU runs it while the host pool
+        // computes the routed experts out of DDR5.
+        cudaError_t e = pair(lw.sh_gate, lw.sh_gate_res, s.mlpn, s.gate, I, H);
+        if (e != cudaSuccess) return e;
+        e = pair(lw.sh_up, lw.sh_up_res, s.mlpn, s.up, I, H);
+        if (e != cudaSuccess) return e;
+        swiglu_kernel<<<(I + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+            s.gate, s.up, s.gate, I);
+        GLM_LOOP_CUDA_CHECK(cudaGetLastError());
+        e = pair(lw.sh_down, lw.sh_down_res, s.gate, s.shared, H, I);
+        if (e != cudaSuccess) return e;
+        e = RunGlmLoopRoutedExperts(hybrid, stream, layer, slots.data(), K,
+                                    hybrid->h_x, s.mlpn, s.routed_acc, error);
+        if (e != cudaSuccess) return e;
+        moe_combine_kernel<<<(H + kThreads - 1) / kThreads, kThreads, 0,
+                             stream>>>(s.routed_acc, s.shared, s.hid, H);
+        return cudaGetLastError();
+    }
+
     GLM_LOOP_CUDA_CHECK(cudaMemsetAsync(s.routed_acc, 0,
                                         static_cast<size_t>(H) * sizeof(float),
                                         stream));
@@ -511,10 +562,6 @@ cudaError_t RunMoeBlock(Scratch &s, const LoopPinnedWeights &pw,
 
     // Shared expert (no gate): gate/up -> SwiGLU -> down -> add to the routed
     // accumulator and the residual stream.
-    auto pair = [&](const LsxNvfp4Weight &b, const LsxNvfp4Weight &r,
-                    const __half *x, __half *y, int n, int k) {
-        return RunGlmLoopGemmPair(stream, x, b, r, y, 1, k, n, false);
-    };
     cudaError_t e = pair(lw.sh_gate, lw.sh_gate_res, s.mlpn, s.gate, I, H);
     if (e != cudaSuccess) return e;
     e = pair(lw.sh_up, lw.sh_up_res, s.mlpn, s.up, I, H);
@@ -559,7 +606,7 @@ cudaError_t RunLayer(Scratch &s, const LoopPinnedWeights &pw,
                      moe::MoEExpertStore &experts,
                      gpu::ExpertDeviceCache &cache, int layer, int bank,
                      int prefix_bank, int pos, cudaStream_t stream,
-                     std::string &error)
+                     std::string &error, GlmLoopHybrid *hybrid)
 {
     const auto &lw = pw.layers[static_cast<size_t>(layer)];
     const int H = s.hidden;
@@ -657,7 +704,8 @@ cudaError_t RunLayer(Scratch &s, const LoopPinnedWeights &pw,
                                                s.mlpn, H, pw.top.rms_eps);
     GLM_LOOP_CUDA_CHECK(cudaGetLastError());
     if (lw.d_router_gate)
-        return RunMoeBlock(s, pw, experts, cache, layer, stream, error);
+        return RunMoeBlock(s, pw, experts, cache, layer, stream, error,
+                           hybrid);
     return RunDenseBlock(s, pw, layer, stream);
 }
 
@@ -665,7 +713,7 @@ cudaError_t ForwardToken(Scratch &s, const LoopPinnedWeights &pw,
                          moe::MoEExpertStore &experts,
                          gpu::ExpertDeviceCache &cache, int pos, int32_t token,
                          bool need_head, cudaStream_t stream,
-                         std::string &error)
+                         std::string &error, GlmLoopHybrid *hybrid)
 {
     const int H = s.hidden;
     GLM_LOOP_CUDA_CHECK(cudaMemcpyAsync(s.token, &token, sizeof(token),
@@ -681,7 +729,7 @@ cudaError_t ForwardToken(Scratch &s, const LoopPinnedWeights &pw,
     const int loop_end = prelude + loop_layers;
     for (int l = 0; l < prelude; ++l) {
         const cudaError_t e = RunLayer(s, pw, experts, cache, l, l, -1, pos,
-                                       stream, error);
+                                       stream, error, hybrid);
         if (e != cudaSuccess) return e;
     }
     for (int cycle = 0; cycle < cycles; ++cycle) {
@@ -694,7 +742,7 @@ cudaError_t ForwardToken(Scratch &s, const LoopPinnedWeights &pw,
             const int prefix =
                 cycle == 0 ? -1 : l;  // cycle 0's bank for this physical layer
             const cudaError_t e = RunLayer(s, pw, experts, cache, l, bank,
-                                           prefix, pos, stream, error);
+                                           prefix, pos, stream, error, hybrid);
             if (e != cudaSuccess) return e;
         }
         const int gate_idx = std::min(cycle, 1);
@@ -706,7 +754,7 @@ cudaError_t ForwardToken(Scratch &s, const LoopPinnedWeights &pw,
     for (int l = loop_end; l < pw.top.layers; ++l) {
         const int bank = l + (cycles - 1) * loop_layers;
         const cudaError_t e = RunLayer(s, pw, experts, cache, l, bank, -1, pos,
-                                       stream, error);
+                                       stream, error, hybrid);
         if (e != cudaSuccess) return e;
     }
     if (need_head) {
@@ -724,6 +772,344 @@ cudaError_t ForwardToken(Scratch &s, const LoopPinnedWeights &pw,
 
 }  // namespace
 
+namespace {
+
+__global__ void glm_loop_silu_table_kernel(float *__restrict__ out)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 65536) return;
+    const uint16_t bits = static_cast<uint16_t>(i);
+    const float g = __half2float(__ushort_as_half(bits));
+    out[i] = __fdiv_rn(g, __fadd_rn(1.0f, expf(-g)));
+}
+
+__global__ void glm_loop_seam_swiglu_kernel(const __half *__restrict__ gate,
+                                            const __half *__restrict__ up,
+                                            __half *out, int n, float limit)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = __half2float(gate[i]);
+    float u = __half2float(up[i]);
+    if (limit > 0.0f) {
+        g = fminf(g, limit);
+        u = fmaxf(fminf(u, limit), -limit);
+    }
+    out[i] = __float2half((g / (1.0f + expf(-g))) * u);
+}
+
+__global__ void glm_loop_seam_weighted_sum_kernel(
+    const __half *__restrict__ rows, const float *__restrict__ coeffs, int count,
+    int n, float *__restrict__ out)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float acc = 0.0f;
+    for (int k = 0; k < count; ++k)
+        acc += coeffs[k] * __half2float(rows[static_cast<size_t>(k) * n + i]);
+    out[i] = acc;
+}
+
+cudaError_t GlmLoopSeamGatedAct(cudaStream_t stream, const __half *gate,
+                                const __half *up, int n, float limit,
+                                __half *out)
+{
+    if (n <= 0 || gate == nullptr || up == nullptr || out == nullptr)
+        return cudaErrorInvalidValue;
+    glm_loop_seam_swiglu_kernel<<<(n + kThreads - 1) / kThreads, kThreads, 0,
+                                  stream>>>(gate, up, out, n, limit);
+    return cudaGetLastError();
+}
+
+cudaError_t GlmLoopSeamWeightedSum(cudaStream_t stream, const __half *rows,
+                                   const float *coeffs, int count, int n,
+                                   float *out)
+{
+    if (count <= 0 || n <= 0 || rows == nullptr || coeffs == nullptr ||
+        out == nullptr)
+        return cudaErrorInvalidValue;
+    glm_loop_seam_weighted_sum_kernel<<<(n + kThreads - 1) / kThreads,
+                                         kThreads, 0, stream>>>(rows, coeffs,
+                                                               count, n, out);
+    return cudaGetLastError();
+}
+
+}  // namespace
+
+const float *GlmLoopSiluTable(std::string *error)
+{
+    static float *table = nullptr;
+    if (table != nullptr) return table;
+    constexpr int kN = 65536;
+    float *d_table = nullptr;
+    float *h_table = nullptr;
+    auto fail = [&](const char *what) {
+        if (h_table != nullptr) cudaFreeHost(h_table);
+        if (d_table != nullptr) cudaFree(d_table);
+        if (error != nullptr)
+            *error = std::string("silu table: ") + what + ": " +
+                     cudaGetErrorString(cudaGetLastError());
+        return static_cast<const float *>(nullptr);
+    };
+    if (cudaMalloc(reinterpret_cast<void **>(&d_table),
+                   static_cast<std::size_t>(kN) * sizeof(float)) !=
+        cudaSuccess)
+        return fail("device allocation failed");
+    glm_loop_silu_table_kernel<<<kN / 256, 256>>>(d_table);
+    if (cudaGetLastError() != cudaSuccess) return fail("kernel failed");
+    if (cudaHostAlloc(reinterpret_cast<void **>(&h_table),
+                      static_cast<std::size_t>(kN) * sizeof(float),
+                      cudaHostAllocDefault) != cudaSuccess)
+        return fail("host allocation failed");
+    if (cudaMemcpy(h_table, d_table,
+                   static_cast<std::size_t>(kN) * sizeof(float),
+                   cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaDeviceSynchronize() != cudaSuccess)
+        return fail("device-to-host copy failed");
+    cudaFree(d_table);
+    table = h_table;
+    return table;
+}
+
+float GlmLoopHostSwiGLU(float g, float u, float limit)
+{
+    if (limit > 0.0f) {
+        g = std::fmin(g, limit);
+        u = std::fmax(std::fmin(u, limit), -limit);
+    }
+    return (g / (1.0f + std::exp(-g))) * u;
+}
+
+cpu::moe::RoutedMoeSpec GlmLoopHybridSpec(const LoopConfig &top)
+{
+    cpu::moe::RoutedMoeSpec spec;
+    spec.shape.in = top.hidden;
+    spec.shape.inter = top.moe_inter;
+    spec.shape.out = top.hidden;
+    spec.shape.act = cpu::moe::Activation::kSiluGated;
+    spec.shape.swiglu_limit = 0.0f;
+    // Start with the device-order dot (RowDotShuffle) so the host path is a
+    // bit-exact candidate for the scalar/kOff device route; RowDotFast is a
+    // measured alternative, not the default.
+    spec.shape.fast_dot = false;
+    spec.shape.shuffle_dot = true;
+    spec.shape.shuffle_kp_up =
+        cpu::moe::BatchGemvKp(top.hidden, top.moe_inter);
+    spec.shape.shuffle_kp_down =
+        cpu::moe::BatchGemvKp(top.moe_inter, top.hidden);
+    spec.shape.gated_act_host = &GlmLoopHostSwiGLU;
+    spec.topk = top.top_k;
+    spec.experts_per_layer = top.experts;
+    spec.gated_act = &GlmLoopSeamGatedAct;
+    spec.weighted_sum = &GlmLoopSeamWeightedSum;
+    return spec;
+}
+
+bool GlmLoopResolvePlacement(void *user, int layer, int id,
+                             cpu::moe::Placement *out)
+{
+    const auto *ctx = static_cast<const GlmLoopPlacementCtx *>(user);
+    if (ctx == nullptr || ctx->store == nullptr || out == nullptr ||
+        ctx->hidden <= 0 || ctx->moe_inter <= 0 || ctx->num_experts <= 0)
+        return false;
+    const moe::MoEExpertStore &store = *ctx->store;
+    if (layer < 0 || layer >= store.num_layers || id < 0 ||
+        id >= ctx->num_experts ||
+        static_cast<size_t>(layer) >= store.records.size())
+        return false;
+    const auto &recs = store.records[static_cast<size_t>(layer)];
+    if (static_cast<size_t>(id) >= recs.size()) return false;
+    const size_t flat = static_cast<size_t>(layer) *
+                            static_cast<size_t>(store.num_experts) +
+                        static_cast<size_t>(id);
+    if (flat >= store.experts.entries.size()) return false;
+    const moe::MoEExpertEntry &e = store.experts.entries[flat];
+    if (e.host_w1 == nullptr || e.host_w3 == nullptr ||
+        e.host_w2 == nullptr || e.host_w1_scales == nullptr ||
+        e.host_w3_scales == nullptr || e.host_w2_scales == nullptr)
+        return false;
+
+    const int H = ctx->hidden;
+    const int I = ctx->moe_inter;
+    out->view.gate = {e.host_w1, e.host_w1_scales, e.w1_global_scale, I, H};
+    out->view.up = {e.host_w3, e.host_w3_scales, e.w3_global_scale, I, H};
+    out->view.down = {e.host_w2, e.host_w2_scales, e.w2_global_scale, H, I};
+    out->view.bytes = e.w1_bytes + e.w3_bytes + e.w2_bytes +
+                      e.w1_scales_bytes + e.w3_scales_bytes +
+                      e.w2_scales_bytes;
+    out->on_device = false;
+    out->device_slot = -1;
+    out->device = cpu::moe::DeviceView{};
+
+    if (ctx->cache != nullptr && ctx->cache->slots > 0) {
+        const int slot = ctx->cache->Peek(static_cast<int>(flat));
+        if (slot >= 0) {
+            const auto &r = recs[static_cast<size_t>(id)];
+            const uint8_t *pack =
+                ctx->cache->d_pack +
+                static_cast<int64_t>(slot) * ctx->cache->pack_stride;
+            const uint8_t *scale =
+                ctx->cache->d_scale +
+                static_cast<int64_t>(slot) * ctx->cache->scale_stride;
+            out->on_device = true;
+            out->device_slot = slot;
+            out->device.gate_packed = pack;
+            out->device.gate_scales = scale;
+            out->device.up_packed = pack + r.w1_bytes;
+            out->device.up_scales = scale + r.s1_bytes;
+            out->device.down_packed = pack + r.w1_bytes + r.w3_bytes;
+            out->device.down_scales = scale + r.s1_bytes + r.s3_bytes;
+            out->device.gate_global_scale = r.gs1;
+            out->device.up_global_scale = r.gs3;
+            out->device.down_global_scale = r.gs2;
+        }
+    }
+    return true;
+}
+
+void FreeGlmLoopHybrid(GlmLoopHybrid *h)
+{
+    if (h == nullptr) return;
+    if (h->ctx != nullptr) cpu::moe::FreeHybridContext(h->ctx);
+    if (h->h_x != nullptr) cudaFreeHost(h->h_x);
+    if (h->h_routed != nullptr) cudaFreeHost(h->h_routed);
+    delete h;
+}
+
+std::int64_t GlmLoopHostExperts(const GlmLoopHybrid *h)
+{
+    if (h == nullptr || h->ctx == nullptr) return 0;
+    return cpu::moe::HybridStats(h->ctx).experts_cpu;
+}
+
+GlmLoopHybrid *CreateGlmLoopHybrid(const LoopPinnedWeights &pw,
+                                   moe::MoEExpertStore &store,
+                                   gpu::ExpertDeviceCache *cache,
+                                   std::string *why)
+{
+    auto reason = [&](const char *r) {
+        if (why != nullptr) *why = r;
+        return static_cast<GlmLoopHybrid *>(nullptr);
+    };
+    const hybrid::Mode mode = hybrid::ParseMode(std::getenv("LSX_CPU_MOE"));
+    if (mode == hybrid::Mode::kOff)
+        return reason("LSX_CPU_MOE=off");
+    if (mode == hybrid::Mode::kAllGpu)
+        return reason("LSX_CPU_MOE=all-gpu");
+    const exec::ExecPlan &plan = exec::ActiveExecPlan();
+    if (!hybrid::ShouldStartHybrid(mode, /*auto_host_experts=*/true,
+                                   plan.cpu_avx512_expert_gemv))
+        return reason("host AVX-512 expert path unavailable");
+    if (pw.top.hidden <= 0 || pw.top.moe_inter <= 0 || pw.top.top_k <= 0 ||
+        pw.top.top_k > 16 || pw.top.experts <= 0)
+        return reason("bad GLM-5.4 hybrid geometry");
+
+    const size_t need = static_cast<size_t>(store.num_layers) *
+                        static_cast<size_t>(store.num_experts);
+    if (store.experts.entries.size() < need)
+        return reason("host expert store is not fully mapped");
+    const int first_moe = std::max(0, store.experts.first_moe_layer);
+    for (int l = first_moe; l < store.num_layers; ++l) {
+        for (int e = 0; e < store.num_experts; ++e) {
+            const auto &v = store.experts.entries[static_cast<size_t>(l) *
+                                                      store.num_experts +
+                                                  e];
+            if (v.host_w1 == nullptr || v.host_w3 == nullptr ||
+                v.host_w2 == nullptr || v.host_w1_scales == nullptr ||
+                v.host_w3_scales == nullptr || v.host_w2_scales == nullptr)
+                return reason("host expert view is not resident");
+        }
+    }
+
+    auto *h = new GlmLoopHybrid();
+    h->spec = GlmLoopHybridSpec(pw.top);
+    h->placement = GlmLoopPlacementCtx{&store, cache, pw.top.hidden,
+                                       pw.top.moe_inter, pw.top.experts};
+    std::string err;
+    h->silu = GlmLoopSiluTable(&err);
+    if (h->silu == nullptr) {
+        if (why != nullptr) *why = err;
+        delete h;
+        return nullptr;
+    }
+    if (!cpu::moe::InitHybridContext(&h->ctx, plan.cpu_threads_default,
+                                     pw.top.top_k, h->spec, &err)) {
+        if (why != nullptr)
+            *why = err.empty() ? "hybrid context init failed" : err;
+        delete h;
+        return nullptr;
+    }
+    cpu::moe::SetHybridCpuBudget(h->ctx, -1);
+    cpu::moe::SetHybridMode(h->ctx, false, mode == hybrid::Mode::kAllCpu);
+    if (cudaHostAlloc(reinterpret_cast<void **>(&h->h_x),
+                      static_cast<size_t>(pw.top.hidden) * sizeof(__half),
+                      cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(reinterpret_cast<void **>(&h->h_routed),
+                      static_cast<size_t>(pw.top.hidden) * sizeof(float),
+                      cudaHostAllocDefault) != cudaSuccess) {
+        if (why != nullptr) *why = "hybrid handoff pin failed";
+        FreeGlmLoopHybrid(h);
+        return nullptr;
+    }
+    return h;
+}
+
+cudaError_t RunGlmLoopRoutedExperts(
+    GlmLoopHybrid *h, cudaStream_t stream, int layer,
+    const moe::MoERoutedSlot *h_slots, int K, const __half *h_x,
+    const __half *d_x, float *d_routed, std::string &error)
+{
+    (void)d_x;
+    if (h == nullptr || h->ctx == nullptr || h_slots == nullptr ||
+        h_x == nullptr || d_routed == nullptr || K != h->spec.topk || K > 16 ||
+        h->silu == nullptr)
+        return cudaErrorInvalidValue;
+
+    std::array<cpu::moe::ExpertView, 16> views{};
+    std::array<float, 16> coeffs{};
+    std::int64_t bytes = 0;
+    for (int k = 0; k < K; ++k) {
+        cpu::moe::Placement pl;
+        if (!GlmLoopResolvePlacement(&h->placement, layer, h_slots[k].eid,
+                                     &pl) ||
+            !pl.view.Valid()) {
+            if (error.empty())
+                error = "host expert view unavailable at layer " +
+                        std::to_string(layer) + " id " +
+                        std::to_string(h_slots[k].eid);
+            return cudaErrorInvalidValue;
+        }
+        views[static_cast<std::size_t>(k)] = pl.view;
+        coeffs[static_cast<std::size_t>(k)] = h_slots[k].coeff;
+        bytes += pl.view.bytes;
+        h->h_ids[static_cast<std::size_t>(k)] = h_slots[k].eid;
+        h->h_coeff[static_cast<std::size_t>(k)] = h_slots[k].coeff;
+    }
+
+    cpu::ThreadPool *pool = cpu::moe::HybridPool(h->ctx);
+    if (pool == nullptr) return cudaErrorInvalidValue;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!GlmLoopHostRoutedFfn(*pool, views.data(), coeffs.data(), K,
+                              h->spec.shape.in, h->spec.shape.inter, h_x,
+                              h->silu, h->scratch, h->h_routed, nullptr)) {
+        if (error.empty()) error = "host routed FFN failed";
+        return cudaErrorInvalidValue;
+    }
+    const cudaError_t e = cudaMemcpyAsync(
+        d_routed, h->h_routed,
+        static_cast<std::size_t>(h->spec.shape.out) * sizeof(float),
+        cudaMemcpyHostToDevice, stream);
+    if (e != cudaSuccess) return e;
+
+    auto &stats = cpu::moe::HybridStats(h->ctx);
+    stats.layers += 1;
+    stats.experts_cpu += K;
+    stats.cpu_bytes += bytes;
+    stats.cpu_ms += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    return cudaSuccess;
+}
 cudaError_t RunGlmLoopGemmPair(cudaStream_t stream, const __half *x,
                                const LsxNvfp4Weight &base,
                                const LsxNvfp4Weight &res, __half *y, int seq,
@@ -770,9 +1156,11 @@ cudaError_t RunGlmLoopGeneration(
     const std::vector<int32_t> &prompt, int max_new,
     const std::vector<int> &eos_ids, bool ignore_eos,
     GlmLoopGenerationResult &result, sample::ISampler &sampler,
-    const GenerationStream *gs)
+    const GenerationStream *gs, GlmLoopHybrid *hybrid)
 {
     result = GlmLoopGenerationResult{};
+    if (hybrid != nullptr && hybrid->ctx != nullptr)
+        cpu::moe::HybridStats(hybrid->ctx).Reset();
     const int P = static_cast<int>(prompt.size());
     if (P <= 0 || max_new <= 0)
         return cudaErrorInvalidValue;
@@ -812,7 +1200,7 @@ cudaError_t RunGlmLoopGeneration(
     int last_pos = P - 1;
     for (int pos = 0; pos < P; ++pos) {
         e = ForwardToken(s, pw, experts, cache, pos, prompt[static_cast<size_t>(pos)],
-                         pos == P - 1, stream, step_error);
+                         pos == P - 1, stream, step_error, hybrid);
         if (e != cudaSuccess) {
             result.error_msg = step_error.empty() ? cudaGetErrorString(e)
                                                   : step_error;
@@ -866,7 +1254,7 @@ cudaError_t RunGlmLoopGeneration(
         if (step + 1 >= max_new) break;
         last_pos = P + step;
         e = ForwardToken(s, pw, experts, cache, last_pos, tok, true, stream,
-                         step_error);
+                         step_error, hybrid);
         if (e != cudaSuccess) {
             result.error_msg = step_error.empty() ? cudaGetErrorString(e)
                                                   : step_error;

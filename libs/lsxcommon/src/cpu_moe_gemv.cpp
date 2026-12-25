@@ -280,19 +280,23 @@ float HalfBitsToFloat(std::uint16_t h)
 // IDENTICAL to the one-chunk form on all 2048 rows of that plane before it was
 // adopted — the order of every add is untouched, only the interleaving changes.
 //
-// Grouping by 8 measured SLOWER (3.44 G element/s) than grouping by 4: the
-// larger group spills the product staging and the lane accumulators. Four is the
-// register-fitting point, not a tuning knob.
+// Grouping by 8 measured SLOWER (3.44 G element/s) than grouping by 4 for the
+// single-row DotAvx512 path: the larger group spills the product staging and
+// the lane accumulators. Four is the register-fitting point for that path.
+// The KP-sliced RowDotLsxGemv below uses its own group-8 instantiation because
+// its slices are shorter and the measured trade-off is different; both are
+// bit-identical to the scalar per-lane order.
 constexpr int kChunkGroup = 4;   // 4 * 32 = one 128-element stride
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float DotAvx512(
+template <int kGroup>
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float DotAvx512T(
     const std::uint8_t *packed, const std::uint8_t *scales, float global_scale,
     const float *x, int cols)
 {
     // K % 32 != 0 is outside the device's expert-batch contract (and
-    // K % (32 * kChunkGroup) is what the grouped walk needs); defer to the
+    // K % (32 * kGroup) is what the grouped walk needs); defer to the
     // scalar path rather than summing zero chunks or a partial group.
-    if (cols % (32 * kChunkGroup) != 0)
+    if (cols % (32 * kGroup) != 0)
         return DotDeviceOrder(packed, scales, global_scale, x, cols);
 
     const __m512 lut = _mm512_loadu_ps(T().e2m1);
@@ -301,10 +305,10 @@ __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float DotAvx512(
 
     float lane0[32] = {0};
     float lane1[32] = {0};
-    alignas(64) float prod[kChunkGroup][32];
+    alignas(64) float prod[kGroup][32];
 
-    for (int c = 0; c < chunks; c += kChunkGroup) {
-        for (int j = 0; j < kChunkGroup; ++j) {
+    for (int c = 0; c < chunks; c += kGroup) {
+        for (int j = 0; j < kGroup; ++j) {
             const int base = (c + j) * 32;
             const __m128i raw = _mm_loadu_si128(
                 reinterpret_cast<const __m128i *>(packed + (base >> 1)));
@@ -329,7 +333,7 @@ __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float DotAvx512(
         // lanes are consecutive and never wrap inside the array.
         float *p0 = lane0 + (c & 31);
         float *p1 = lane1 + (c & 31);
-        for (int j = 0; j < kChunkGroup; ++j) {
+        for (int j = 0; j < kGroup; ++j) {
             for (int e = 0; e < 32; e += 2) {
                 p0[j] += prod[j][e];
                 p1[j] += prod[j][e + 1];
@@ -343,6 +347,21 @@ __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float DotAvx512(
         for (int i = 0; i < off; ++i) a[i] += a[i + off];
     return a[0] * global_scale;
 }
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float DotAvx512(
+    const std::uint8_t *packed, const std::uint8_t *scales, float global_scale,
+    const float *x, int cols)
+{
+    return DotAvx512T<kChunkGroup>(packed, scales, global_scale, x, cols);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float
+DotAvx512LsxGemv(const std::uint8_t *packed, const std::uint8_t *scales,
+                 float global_scale, const float *x, int cols)
+{
+    return DotAvx512T<8>(packed, scales, global_scale, x, cols);
+}
+
 #endif
 
 } // namespace
@@ -447,6 +466,42 @@ bool RowDot(const Proj &p, const float *x, int x_len, int row, float *out)
     }
 #endif
     *out = DotDeviceOrder(p.packed + rb, p.scales + rs, p.global_scale, x, p.cols);
+    return true;
+}
+
+bool RowDotLsxGemv(const Proj &p, const float *x, int x_len, int row, int kp,
+                   float *out)
+{
+    if (out == nullptr) return false;
+    if (!Validate(p, x, x_len, row)) return false;
+    if (kp < 1 || (p.cols % (kp * 32)) != 0) return false;
+    if (kp == 1) return RowDot(p, x, x_len, row, out);
+
+    const int slice = p.cols / kp;
+    const std::size_t row_pack =
+        static_cast<std::size_t>(row) * static_cast<std::size_t>(p.cols) / 2;
+    const std::size_t row_scale =
+        static_cast<std::size_t>(row) * static_cast<std::size_t>(p.cols) / 16;
+    float total = 0.0f;
+    for (int s = 0; s < kp; ++s) {
+        const std::uint8_t *pk = p.packed + row_pack +
+                                 static_cast<std::size_t>(s) * (slice / 2);
+        const std::uint8_t *sc = p.scales + row_scale +
+                                 static_cast<std::size_t>(s) * (slice / 16);
+        const float *xs = x + static_cast<std::size_t>(s) * slice;
+        float v = 0.0f;
+#if defined(LSX_CPU_MOE_X86)
+        if (Avx512Available()) {
+            v = DotAvx512LsxGemv(pk, sc, 1.0f, xs, slice);
+        } else {
+            v = DotDeviceOrder(pk, sc, 1.0f, xs, slice);
+        }
+#else
+        v = DotDeviceOrder(pk, sc, 1.0f, xs, slice);
+#endif
+        total += v;
+    }
+    *out = total * p.global_scale;
     return true;
 }
 

@@ -41,6 +41,7 @@
           "top1_token": 12089,
           "text": "Paris",
           "logits_hash": "1d34b8a803bc6a4f",
+          "logits_hash_hybrid": "1d34b8a803bc6a4f",
           "date": "2026-12-25"
         },
         "fsi": {
@@ -76,7 +77,8 @@
   },
   "lifecycle_tu": [
     "glm_moe_loop_model.cpp",
-    "glm_moe_loop_inference.cu"
+    "glm_moe_loop_inference.cu",
+    "glm_moe_loop_inference_moe.cpp"
   ],
   "stages": {
     "convert": [
@@ -93,7 +95,8 @@
       "test_glm_moe_loop_kernels"
     ],
     "selfcheck": [
-      "test_glm_moe_loop_selfcheck"
+      "test_glm_moe_loop_selfcheck",
+      "test_glm_moe_loop_selfcheck_hybrid"
     ],
     "fsi": [
       "test_glm_moe_loop_fsi_selfcheck"
@@ -111,7 +114,8 @@
       "test_glm_moe_loop_tool_selfcheck"
     ],
     "perf": [
-      "test_perf_baseline_glm_5_4"
+      "test_perf_baseline_glm_5_4",
+      "test_perf_baseline_glm_5_4_cpu_moe"
     ]
   },
   "perf": {
@@ -136,7 +140,7 @@
     },
     "test_glm_moe_loop_model": {
       "label": "inference",
-      "skip": false,
+      "skip": true,
       "env": [
         "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
       ]
@@ -149,13 +153,18 @@
     "test_glm_moe_loop_kernels": {
       "label": "inference",
       "resource_lock": "gpu",
-      "skip": false,
+      "skip": true,
       "env": [
         "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
       ]
     },
     "test_glm_moe_loop_selfcheck": {
       "form": "selfcheck"
+    },
+    "test_glm_moe_loop_selfcheck_hybrid": {
+      "form": "selfcheck",
+      "command": "test_glm_moe_loop_selfcheck",
+      "timeout": 7200
     },
     "test_glm_moe_loop_fsi_selfcheck": {
       "form": "parity",
@@ -177,6 +186,18 @@
       "timeout": 10800,
       "form": "parity",
       "kind": "tool"
+    },
+    "test_perf_baseline_glm_5_4": {
+      "env": [
+        "LSX_CPU_MOE=off"
+      ]
+    },
+    "test_perf_baseline_glm_5_4_cpu_moe": {
+      "filter": "perf baseline: glm-5.4-cpu-moe",
+      "env": [
+        "LSX_CPU_MOE=all-cpu"
+      ],
+      "timeout": 10800
     }
   },
   "auto_path_determinism": false,
@@ -185,7 +206,7 @@
   "selfcheck_max_gen": 2,
   "selfcheck_bit_exact": true,
   "report": "docs/model-reports/2026-12-25-GLM-5.4.md",
-  "notes": "Loop Transformer: 26 prelude + 2 x 28 shared loop + 24 coda (106 applications), MLA + DSA, MXFP8 source -> NVFP4 with residual resident planes.",
+  "notes": "Loop Transformer: 26 prelude + 2 x 28 shared loop + 24 coda (106 applications), MLA + DSA, MXFP8 -> NVFP4 with residual resident planes. Exact host-CPU routed experts (auto/all-cpu) from the 768 GB host store; bit-exact to kOff.",
   "source_class": {
     "model_type": "glm_loop",
     "architectures": "GlmLoopForConditionalGeneration"

@@ -5,6 +5,7 @@
 
 #include "lsxcommon/glm_moe_loop_convert.h"
 #include "lsxcommon/glm_moe_loop_load.h"
+#include "lsxcommon/lsx_moe_inference.h"
 
 #include <cuda_runtime.h>
 
@@ -72,4 +73,33 @@ TEST_CASE("glm-5.4 loader uploads resident planes and geometry",
 
     pw.Free();
     CHECK(cudaStreamDestroy(stream) == cudaSuccess);
+}
+
+TEST_CASE("glm-5.4 host store sizing keeps every expert mapped",
+          "[loader][glm_loop][cpu_moe]")
+{
+    const fs::path src = fs::temp_directory_path() / "glm_loop_host_store_src";
+    const fs::path out = fs::temp_directory_path() / "glm_loop_host_store_out";
+    fs::remove_all(src);
+    fs::remove_all(out);
+    glmlooptest::BuildSyntheticCheckpoint(src);
+    auto st = lsxcommon::glm_moe_loop::ConvertGlmLoopModel(src.string(), out);
+    INFO(st.ToString());
+    REQUIRE(st.ok());
+
+    lsxcommon::moe::MoEExpertStore store;
+    store.experts.first_moe_layer = 1;
+    std::string error;
+    REQUIRE(lsxcommon::moe::LoadMoEExpertStore(out.string(), store, error, 12));
+    CHECK(store.experts.max_open == 12);
+    for (int l = 1; l < 3; ++l) {
+        for (int e = 0; e < 4; ++e) {
+            const size_t idx = static_cast<size_t>(l * 4 + e);
+            REQUIRE(idx < store.experts.entries.size());
+            CHECK(store.experts.entries[idx].host_w1 != nullptr);
+            CHECK(store.experts.entries[idx].host_w3 != nullptr);
+            CHECK(store.experts.entries[idx].host_w2 != nullptr);
+        }
+    }
+    store.Free();
 }

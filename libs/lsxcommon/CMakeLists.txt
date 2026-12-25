@@ -25,6 +25,7 @@ add_library(lsxcommon STATIC
     src/glm_moe_loop_convert.cpp
     src/glm_moe_loop_load.cpp
     src/glm_moe_loop_model.cpp
+    src/glm_moe_loop_inference_moe.cpp
     src/glm_moe_flash_convert.cpp
     src/glm_moe_flash_fp8.cpp
     src/glm_moe_flash_load.cpp
