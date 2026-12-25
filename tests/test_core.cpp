@@ -431,8 +431,14 @@ TEST_CASE("pinned dependency versions", "[dependencies][versions]") {
 
     // simdjson
     STATIC_REQUIRE(simdjson::SIMDJSON_VERSION_MAJOR == 5);
-    STATIC_REQUIRE(simdjson::SIMDJSON_VERSION_MINOR == 3);
+    STATIC_REQUIRE(simdjson::SIMDJSON_VERSION_MINOR == 5);
     STATIC_REQUIRE(simdjson::SIMDJSON_VERSION_REVISION == 0);
+
+    // FlatBuffers
+    STATIC_REQUIRE(FLATBUFFERS_VERSION_MAJOR == 26);
+    STATIC_REQUIRE(FLATBUFFERS_VERSION_MINOR == 12);
+    STATIC_REQUIRE(FLATBUFFERS_VERSION_REVISION == 11);
+    REQUIRE(std::string_view(flatbuffers::FLATBUFFERS_VERSION()) == "26.12.11");
 
     // Catch2
     STATIC_REQUIRE(CATCH_VERSION_MAJOR == 3);
@@ -440,7 +446,7 @@ TEST_CASE("pinned dependency versions", "[dependencies][versions]") {
     STATIC_REQUIRE(CATCH_VERSION_PATCH == 1);
 
     // cpp-httplib (FetchContent, host-only HTTP). Pin enforced here.
-    STATIC_REQUIRE(std::string_view(CPPHTTPLIB_VERSION) == "0.69.0");
+    STATIC_REQUIRE(std::string_view(CPPHTTPLIB_VERSION) == "0.72.0");
 
     // NVIDIA CCCL — no longer vendored: it comes from the CUDA toolkit bundle
     // (<toolkit-include>/cccl). The validated band is defined once in the root

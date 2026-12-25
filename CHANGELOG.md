@@ -66,6 +66,15 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Changed
 
+- Bumped simdjson v5.3.0 -> v5.5.0 (submodule `third_party/simdjson`, commit
+  `a4d43ea3…`), FlatBuffers v25.12.19 -> v26.12.11 (submodule
+  `third_party/flatbuffers`, commit `2dd7856f…`) and cpp-httplib v0.69.0 ->
+  v0.72.0 (FetchContent pin `v0.72.0`, commit `57330276…`). The version guard now
+  asserts all three; FlatBuffers is newly covered by both header macros and the
+  linked library's `FLATBUFFERS_VERSION()` string, so a stale gitlink cannot pass
+  unnoticed. License texts are unchanged. TDD: the new expectations failed first
+  on the old pins, then passed after the bump.
+
 - Bumped Apache Arrow 26.0.1 -> 27.0.0 (FetchContent pin
   `apache-arrow-27.0.0`; bundled xsimd moves to 14.3.0, Boost stays
   1.92.0). Arrow 27's `ARROW_ASSIGN_OR_RAISE` uses a GNU statement

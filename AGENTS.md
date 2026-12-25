@@ -280,17 +280,17 @@ family's suite is complete and self-contained.
 |---|---|---|---|
 | Apache Arrow | 27.0.0 | FetchContent (BUNDLED) | Shared (`arrow.dll`) |
 | spdlog | 1.17.0 | FetchContent | Header-only |
-| FlatBuffers | v25.12.19 | submodule | Static |
+| FlatBuffers | v26.12.11 | submodule | Static |
 | libzmq | v4.3.5 | submodule | Static |
-| simdjson | v5.3.0 | submodule | Static (`.lib`) |
+| simdjson | v5.5.0 | submodule | Static (`.lib`) |
 | NVIDIA CUDA-Q | 0.17.0 | submodule | Source-only; optional `lsxcudaq` adapter (not built by default) |
 | NVIDIA CCCL | toolkit bundle, band 3.2.x–3.5.x | `<include>/cccl` | Header-only |
 | abseil-cpp | 20260817.0 | FetchContent (LTS) | Header-only + static |
 | Catch2 | v3.16.1 | FetchContent (test only) | Header-only |
-| cpp-httplib | v0.69.0 | FetchContent (host HTTP) | Header-only |
+| cpp-httplib | v0.72.0 | FetchContent (host HTTP) | Header-only |
 
 Pins are enforced by `tests/test_core.cpp` → `TEST_CASE("pinned dependency
-versions")` (no guard for flatbuffers/libzmq). CCCL is deliberately not pinned:
+versions")` (no guard for libzmq). CCCL is deliberately not pinned:
 it is band-guarded at configure time and in `test_core.cpp`, so a toolkit bump
 outside the validated window fails configure. The source-only CUDA-Q submodule
 pin is guarded by `tests/test_infrastructure_guard.cpp`; SDK CMake markers are

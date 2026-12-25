@@ -159,7 +159,7 @@ two of them are machine-enforced.
 1. **The pin.**
    - FetchContent (root `CMakeLists.txt`) `GIT_TAG`: Arrow
      (`apache-arrow-27.0.0`), spdlog (`v1.17.0`), abseil (`20260817.0`), Catch2
-     (`v3.16.1`).
+     (`v3.16.1`), cpp-httplib (`v0.72.0`).
    - Submodules under `third_party/`: flatbuffers, libzmq, simdjson — move the
      gitlink (`git -C third_party/<dep> checkout <tag>`) and commit the updated
      submodule pointer.
@@ -169,10 +169,12 @@ two of them are machine-enforced.
      moves CCCL outside the band fails configure; widen the band only after
      re-validating (fast suite + a device selfcheck).
 2. **The guard** — `tests/test_core.cpp` → `TEST_CASE("pinned dependency
-   versions")` asserts Arrow / spdlog / simdjson / Catch2 / abseil with
-   `STATIC_REQUIRE` (abseil through `ABSL_LTS_RELEASE_VERSION`, which exists
-   only on LTS tags — a non-LTS pin fails to compile by design), so a bump
-   without updating it either fails to compile or fails the test. `flatbuffers`,
+   versions")` asserts Arrow / spdlog / simdjson / FlatBuffers / Catch2 /
+   cpp-httplib / abseil with `STATIC_REQUIRE` (abseil through
+   `ABSL_LTS_RELEASE_VERSION`, which exists only on LTS tags — a non-LTS pin
+   fails to compile by design), so a bump without updating it either fails to
+   compile or fails the test. FlatBuffers additionally checks the linked
+   library's `FLATBUFFERS_VERSION()` string, so header/library skew is visible.
    `libzmq` and the system cuBLAS are **not** guarded — check those by hand.
    The same goes for **NCCL** (`libnccl2`/`libnccl-dev`, 2.32.6 as of
    2026-11-11): it is a system package nothing links, so an upgrade is verified

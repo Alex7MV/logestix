@@ -64,14 +64,14 @@ Blackwell and the RTX 5090, and to **AMD** for the EPYC 9V74 host.
 |---|---|---|---|
 | Apache Arrow | 27.0.0 | FetchContent (BUNDLED) | Shared (`arrow.dll`) |
 | spdlog | 1.17.0 | FetchContent | Header-only |
-| FlatBuffers | v25.12.19 | submodule (`third_party/flatbuffers`) | Static |
+| FlatBuffers | v26.12.11 | submodule (`third_party/flatbuffers`) | Static |
 | libzmq | v4.3.5 | submodule (`third_party/libzmq`) | Static |
-| simdjson | v5.3.0 | submodule (`third_party/simdjson`) | Static (`.lib`) |
+| simdjson | v5.5.0 | submodule (`third_party/simdjson`) | Static (`.lib`) |
 | NVIDIA CUDA-Q | 0.17.0 | prebuilt binary SDK (`install_cuda_quantum_cu13.x86_64`) + submodule (`third_party/cuda-quantum`) | Optional `lsxcudaq` adapter, not built by default; Bell/GHZ parity verified on an RTX 3090 |
 | NVIDIA CCCL | from CUDA Toolkit (band 2.5.0–3.5.x) | CUDA Toolkit bundle (`<include>/cccl`) | Header-only |
 | abseil-cpp | 20260817.0 | FetchContent (LTS August 2026) | Header-only + static libs |
 | Catch2 | v3.16.1 | FetchContent (test only) | Header-only |
-| cpp-httplib | v0.69.0 | FetchContent (host-only HTTP) | Header-only |
+| cpp-httplib | v0.72.0 | FetchContent (host-only HTTP) | Header-only |
 
 The compiled dependency pins are enforced by `tests/test_core.cpp` →
 `TEST_CASE("pinned dependency versions")`; the bump procedure is skill
