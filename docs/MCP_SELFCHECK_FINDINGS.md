@@ -1,15 +1,16 @@
 # MCPSelfCheck — capture and parity findings
 
-- **Date**: 2026-11-28
+- **Date**: 2026-11-28 (Nibbling result: 2026-12-26)
 - **Scope**: MCPSelfCheck
   (`docs/superpowers/specs/2026-11-28-mcp-selfcheck-design.md`)
 - **Status**: mechanism complete, and (operator directive, 2026-11-28) a
-  **required lifecycle stage** with the same standing as SelfCheck/FSI/CODE/DET:
-  all 48 manifest rows declare the stage and have a target, 39 goldens are
-  captured, and 9 rows declare `golden_debt.mcp` because their source directory
-  is an empty placeholder and no artifact exists. Three rows have run on real
-  weights — `microsoft/phi-4/nvfp4`, `Qwen/Qwen3.5-9B/nvfp4` and
-  `google/gemma-4-12B-it/nvfp4` — all 3/3 byte-exact. See "Rollout" below.
+  **required lifecycle stage** with the same standing as SelfCheck/FSI/CODE/DET.
+  As of 2026-12-26, all 65 generative manifest rows declare the stage and have
+  a target: 56 goldens are committed, and 9 rows declare `golden_debt.mcp`
+  because their source directory is an empty placeholder and no artifact exists.
+  Four rows have run on real weights — `microsoft/phi-4/nvfp4`,
+  `Qwen/Qwen3.5-9B/nvfp4`, `google/gemma-4-12B-it/nvfp4` and
+  `baselabs/nibbling/nvfp4` — all 3/3. See "Rollout" below.
 
 The gate is **protocol-defined**, and that is its one real departure from
 FSI/CODE/DET: JSON-RPC 2.0 fixes the payload, so `expected` comes from
@@ -49,6 +50,16 @@ model" stays measurable without becoming a verdict.
 
 So the gate is neither vacuous (a one-token protocol error is caught and named)
 nor a layout lottery (a legitimate re-keying is not).
+
+## Nibbling result — 2026-12-26
+
+`test_inkling_moe_nibbling_mcp_selfcheck` on the `nvfp4` artifact, RTX 5090,
+`linux-release-znver4-aocc`, passed all three cases 3/3 with `exact=true`.
+The gate took 588.83 s. Nibbling emits a reasoning preamble and then the
+minified payload; the extractor compares the JSON document and the extracted
+payload itself is byte-exact, while the surrounding reasoning text is not gated.
+The golden is protocol-defined and tokenizer-only: no source-model forward pass
+was run.
 
 ## Capture feasibility
 

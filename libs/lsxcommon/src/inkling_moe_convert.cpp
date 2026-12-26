@@ -160,6 +160,8 @@ InklingConvertTopology ParseInklingConfig(const std::string &input_dir)
     GetInt(text, "sliding_window_size", top.sliding_window_size);
     GetInt(text, "sconv_kernel_size", top.conv_kernel);
     GetInt(text, "n_layers_per_attn_res_block", top.attn_res_block);
+    if (top.attn_res_block == 0)
+        GetInt(text, "n_layers_per_attnres_block", top.attn_res_block);
     GetInt(text, "n_routed_experts", top.num_experts);
     GetInt(text, "num_experts_per_tok", top.num_experts_per_tok);
     // The checkpoint calls the MoE width `intermediate_size` (HF maps it onto
@@ -275,6 +277,17 @@ ParsedInklingTensor ClassifyInklingTensor(const std::string &name)
 {
     ParsedInklingTensor p;
     const std::string_view n(name);
+    if (n.substr(0, 6) != "model.") {
+        // The Nibbling MTP sidecar stores its tensors at the root with these
+        // names. Keep this an explicit allowlist: an unrelated root tensor is
+        // still Unknown and must fail conversion rather than vanish as ballast.
+        const bool mtp =
+            n == "fuse_weight" || n == "mask_embed" || n == "norm.weight" ||
+            n.substr(0, 7) == "layers." || n.substr(0, 12) == "markov_head." ||
+            n.substr(0, 4) == "mtp.";
+        p.kind = mtp ? InklingTensorKind::Mtp : InklingTensorKind::Unknown;
+        return p;
+    }
     if (n.substr(0, sizeof(kVisualScope) - 1) == kVisualScope) {
         p.kind = InklingTensorKind::Vision;
         return p;
@@ -325,6 +338,57 @@ ParsedInklingTensor ClassifyInklingTensor(const std::string &name)
     if (!ParseLayerIndex(tail.substr(0, dot), layer)) return p;
     tail = tail.substr(dot + 1);
     p.layer = layer;
+
+    // Nibbling's per-expert layout: mlp.experts.<E>.<leaf>. The fused
+    // w13/w2 names used by Inkling-2-Small fall through to the table below.
+    const std::string_view ep = "mlp.experts.";
+    if (tail.substr(0, ep.size()) == ep) {
+        const std::string_view et = tail.substr(ep.size());
+        if (et == "w13.outer_scale_denominator") {
+            p.kind = InklingTensorKind::ExpertW13Denom;
+            return p;
+        }
+        if (et == "w2.outer_scale_denominator") {
+            p.kind = InklingTensorKind::ExpertW2Denom;
+            return p;
+        }
+        const size_t edot = et.find('.');
+        int expert = -1;
+        if (edot != std::string_view::npos &&
+            ParseLayerIndex(et.substr(0, edot), expert)) {
+            const std::string_view leaf = et.substr(edot + 1);
+            p.expert = expert;
+            if (leaf == "w1.weight") {
+                p.kind = InklingTensorKind::ExpertW13;
+                p.component = 0;
+            } else if (leaf == "w3.weight") {
+                p.kind = InklingTensorKind::ExpertW13;
+                p.component = 1;
+            } else if (leaf == "w2.weight") {
+                p.kind = InklingTensorKind::ExpertW2;
+                p.component = 2;
+            } else if (leaf == "w1.scale") {
+                p.kind = InklingTensorKind::ExpertW13Scale;
+                p.component = 0;
+            } else if (leaf == "w3.scale") {
+                p.kind = InklingTensorKind::ExpertW13Scale;
+                p.component = 1;
+            } else if (leaf == "w2.scale") {
+                p.kind = InklingTensorKind::ExpertW2Scale;
+                p.component = 2;
+            } else if (leaf == "w1.amax") {
+                p.kind = InklingTensorKind::ExpertW13Amax;
+                p.component = 0;
+            } else if (leaf == "w2.amax") {
+                p.kind = InklingTensorKind::ExpertW2Amax;
+                p.component = 2;
+            } else {
+                p.expert = -1;
+                p.component = -1;
+            }
+            if (p.expert >= 0) return p;
+        }
+    }
 
     struct Entry {
         std::string_view name;
@@ -393,6 +457,23 @@ bool InklingTensorIsPinnedNvfp4(InklingTensorKind)
     // to FP16 on device, which is lossless for their magnitude range) and the
     // routed experts exactly as shipped (byte-verbatim NVFP4).
     return false;
+}
+
+bool NibblingDenseTensorIsNvfp4(InklingTensorKind kind)
+{
+    switch (kind) {
+    case InklingTensorKind::Wq:
+    case InklingTensorKind::Wk:
+    case InklingTensorKind::Wv:
+    case InklingTensorKind::Wo:
+    case InklingTensorKind::Wr:
+    case InklingTensorKind::AttnGate:
+    case InklingTensorKind::KSConvProj:
+    case InklingTensorKind::VSConvProj:
+        return true;
+    default:
+        return false;
+    }
 }
 
 namespace {
@@ -523,8 +604,9 @@ std::vector<float> ToF32(const std::vector<uint8_t> &data, const std::string &dt
 
 }  // namespace
 
-arrow::Status ConvertInklingModel(const std::string &input_dir,
-                                  const std::string &output_root)
+arrow::Status ConvertInklingModelImpl(const std::string &input_dir,
+                                     const std::string &output_root,
+                                     const InklingConvertOptions &opts)
 {
     InklingConvertTopology top = ParseInklingConfig(input_dir);
     if (!top.error_msg.empty())
@@ -552,6 +634,9 @@ arrow::Status ConvertInklingModel(const std::string &input_dir,
             case InklingTensorKind::Vision:
                 ++top.skipped_visual_tensors;
                 continue;
+            case InklingTensorKind::Mtp:
+                ++top.skipped_mtp_tensors;
+                continue;
             case InklingTensorKind::Unknown:
                 return arrow::Status::Invalid(
                     "unrecognized tensor in the inkling2 checkpoint: ", t.name);
@@ -566,6 +651,9 @@ arrow::Status ConvertInklingModel(const std::string &input_dir,
             if (p.layer >= top.num_layers && p.layer >= 0)
                 return arrow::Status::Invalid("layer index out of range: ",
                                               t.name);
+            if (p.expert >= top.num_experts)
+                return arrow::Status::Invalid("expert index out of range: ",
+                                              t.name);
             SourceTensor st;
             st.shard = &shard;
             st.info = &t;
@@ -574,23 +662,55 @@ arrow::Status ConvertInklingModel(const std::string &input_dir,
     }
 
     // Cross-check the expert codec split against the observed weight dtypes.
-    for (int l = 0; l < top.num_layers; ++l) {
-        const std::string key = absl::StrFormat(
-            "model.llm.layers.%d.mlp.experts.w13_weight", l);
-        auto it = weights.find(key);
-        if (it == weights.end())
-            return arrow::Status::Invalid("missing routed experts for layer ", l);
-        const std::string &dt = it->second.info->dtype;
-        const bool nvfp4 = (dt == "U8");
-        if (!nvfp4 && dt != "F8_E4M3")
-            return arrow::Status::Invalid(absl::StrFormat(
-                "layer %d routed experts have unsupported dtype %s", l, dt));
-        if (top.expert_nvfp4[static_cast<size_t>(l)] != nvfp4)
-            return arrow::Status::Invalid(absl::StrFormat(
-                "layer %d expert codec mismatch: hf_quant_config says %s, "
-                "tensor dtype is %s",
-                l, top.expert_nvfp4[static_cast<size_t>(l)] ? "nvfp4" : "mxfp8",
-                dt.c_str()));
+    if (opts.per_expert_source) {
+        for (int l = 0; l < top.num_layers; ++l) {
+            for (int e = 0; e < top.num_experts; ++e) {
+                for (const char *leaf : {"w1.weight", "w3.weight", "w2.weight"}) {
+                    const std::string key = absl::StrFormat(
+                        "model.llm.layers.%d.mlp.experts.%d.%s", l, e, leaf);
+                    auto it = weights.find(key);
+                    if (it == weights.end())
+                        return arrow::Status::Invalid(
+                            "missing per-expert tensor: ", key);
+                    const std::string &dt = it->second.info->dtype;
+                    const bool nvfp4 = (dt == "U8");
+                    if (!nvfp4 && dt != "F8_E4M3")
+                        return arrow::Status::Invalid(absl::StrFormat(
+                            "layer %d expert %d %s has unsupported dtype %s",
+                            l, e, leaf, dt));
+                    if (top.expert_nvfp4[static_cast<size_t>(l)] != nvfp4)
+                        return arrow::Status::Invalid(absl::StrFormat(
+                            "layer %d expert %d %s codec mismatch: "
+                            "hf_quant_config says %s, tensor dtype is %s",
+                            l, e, leaf,
+                            top.expert_nvfp4[static_cast<size_t>(l)]
+                                ? "nvfp4"
+                                : "mxfp8",
+                            dt.c_str()));
+                }
+            }
+        }
+    } else {
+        for (int l = 0; l < top.num_layers; ++l) {
+            const std::string key = absl::StrFormat(
+                "model.llm.layers.%d.mlp.experts.w13_weight", l);
+            auto it = weights.find(key);
+            if (it == weights.end())
+                return arrow::Status::Invalid("missing routed experts for layer ",
+                                              l);
+            const std::string &dt = it->second.info->dtype;
+            const bool nvfp4 = (dt == "U8");
+            if (!nvfp4 && dt != "F8_E4M3")
+                return arrow::Status::Invalid(absl::StrFormat(
+                    "layer %d routed experts have unsupported dtype %s", l, dt));
+            if (top.expert_nvfp4[static_cast<size_t>(l)] != nvfp4)
+                return arrow::Status::Invalid(absl::StrFormat(
+                    "layer %d expert codec mismatch: hf_quant_config says %s, "
+                    "tensor dtype is %s",
+                    l,
+                    top.expert_nvfp4[static_cast<size_t>(l)] ? "nvfp4" : "mxfp8",
+                    dt.c_str()));
+        }
     }
 
     const fs::path base = fs::path(output_root);
@@ -623,6 +743,34 @@ arrow::Status ConvertInklingModel(const std::string &input_dir,
         if (p.kind == InklingTensorKind::AttnQuery)
             out_name = absl::StrFormat("model.llm.attn_res.attn_queries.%d",
                                        p.layer);
+
+        if (opts.dense_nvfp4 && NibblingDenseTensorIsNvfp4(p.kind)) {
+            DenseNvfp4Record base_rec;
+            base_rec.name = out_name;
+            base_rec.shape = st.info->shape;
+            base_rec.dtype = "NVFP4";
+            const int64_t numel = st.info->numel();
+            if (!QuantizeSlice(data.data(), numel, st.info->dtype, base_rec))
+                return arrow::Status::IOError("NVFP4 quantization failed: ",
+                                              name);
+            nvfp4_by_layer[p.layer].push_back(base_rec);
+            if (opts.dense_residual) {
+                DenseNvfp4Record res;
+                res.name = out_name + ".res";
+                res.shape = st.info->shape;
+                res.dtype = "NVFP4";
+                if (!gpu::quantize_residual_tensor_gpu(
+                        data.data(), numel, st.info->dtype, st.info->shape,
+                        base_rec.packed, base_rec.scales,
+                        base_rec.global_scale, res.packed, res.scales,
+                        res.global_scale))
+                    return arrow::Status::IOError(
+                        "residual NVFP4 quantization failed: ", name);
+                nvfp4_by_layer[p.layer].push_back(std::move(res));
+            }
+            ++pinned_count;
+            continue;
+        }
 
         if (!InklingTensorIsPinnedNvfp4(p.kind)) {
             TensorRecord r;
@@ -658,6 +806,143 @@ arrow::Status ConvertInklingModel(const std::string &input_dir,
     const int H = top.hidden_size;
     int experts_written = 0;
     for (int l = 0; l < top.num_layers; ++l) {
+        if (opts.per_expert_source) {
+            const bool nvfp4 = top.expert_nvfp4[static_cast<size_t>(l)];
+            if (!nvfp4 && !opts.requantize_mxfp8_experts)
+                return arrow::Status::Invalid(
+                    "per-expert MXFP8 passthrough is not supported for layer ",
+                    l);
+            const fs::path dir = experts_dir / absl::StrCat("layer_", l);
+            fs::create_directories(dir);
+
+            auto read_required = [&](const std::string &key,
+                                     std::vector<uint8_t> &out) -> bool {
+                auto it = weights.find(key);
+                if (it == weights.end()) return false;
+                out = ReadTensorData(input_dir, *it->second.shard,
+                                     *it->second.info);
+                return !out.empty();
+            };
+
+            float denom13 = 2688.0f;
+            float denom2 = 2688.0f;
+            if (nvfp4) {
+                std::vector<uint8_t> d13;
+                std::vector<uint8_t> d2;
+                if (!read_required(
+                        absl::StrFormat(
+                            "model.llm.layers.%d.mlp.experts.w13."
+                            "outer_scale_denominator",
+                            l),
+                        d13) ||
+                    !read_required(
+                        absl::StrFormat(
+                            "model.llm.layers.%d.mlp.experts.w2."
+                            "outer_scale_denominator",
+                            l),
+                        d2))
+                    return arrow::Status::Invalid(
+                        "missing per-expert outer scale denominator for layer ",
+                        l);
+                const auto v13 = ToF32(d13, "F32");
+                const auto v2 = ToF32(d2, "F32");
+                if (v13.empty() || v2.empty())
+                    return arrow::Status::Invalid(
+                        "bad per-expert outer scale denominator for layer ", l);
+                denom13 = v13[0];
+                denom2 = v2[0];
+                if (!(denom13 > 0.0f) || !(denom2 > 0.0f))
+                    return arrow::Status::Invalid(
+                        "non-positive per-expert outer scale denominator: ", l);
+            }
+
+            for (int e = 0; e < E; ++e) {
+                const std::string prefix = absl::StrFormat(
+                    "model.llm.layers.%d.mlp.experts.%d", l, e);
+                PackedExpert pe;
+                if (nvfp4) {
+                    std::vector<uint8_t> w1;
+                    std::vector<uint8_t> w3;
+                    std::vector<uint8_t> w2;
+                    std::vector<uint8_t> s1;
+                    std::vector<uint8_t> s3;
+                    std::vector<uint8_t> s2;
+                    std::vector<uint8_t> a1;
+                    std::vector<uint8_t> a2;
+                    if (!read_required(prefix + ".w1.weight", w1) ||
+                        !read_required(prefix + ".w3.weight", w3) ||
+                        !read_required(prefix + ".w2.weight", w2) ||
+                        !read_required(prefix + ".w1.scale", s1) ||
+                        !read_required(prefix + ".w3.scale", s3) ||
+                        !read_required(prefix + ".w2.scale", s2) ||
+                        !read_required(prefix + ".w1.amax", a1) ||
+                        !read_required(prefix + ".w2.amax", a2))
+                        return arrow::Status::Invalid(
+                            "missing per-expert NVFP4 tensor: ", prefix);
+                    const auto av1 = ToF32(a1, "F32");
+                    const auto av2 = ToF32(a2, "F32");
+                    if (av1.empty() || av2.empty())
+                        return arrow::Status::Invalid(
+                            "bad per-expert amax: ", prefix);
+                    pe.w1_packed = std::move(w1);
+                    pe.w3_packed = std::move(w3);
+                    pe.w2_packed = std::move(w2);
+                    pe.w1_scales = std::move(s1);
+                    pe.w3_scales = std::move(s3);
+                    pe.w2_scales = std::move(s2);
+                    pe.w1_global_scale = av1[0] / denom13;
+                    // The release has no w3.amax: gate and up share the
+                    // fused w13 scale, so w3 inherits w1's global scale.
+                    pe.w3_global_scale = pe.w1_global_scale;
+                    pe.w2_global_scale = av2[0] / denom2;
+                    pe.dtype = "NVFP4";
+                } else {
+                    auto quantize_one = [&](const char *leaf,
+                                            std::vector<uint8_t> &packed,
+                                            std::vector<uint8_t> &scales,
+                                            float &global_scale) -> bool {
+                        const std::string wkey = prefix + "." + leaf;
+                        const std::string skey =
+                            prefix + "." +
+                            std::string(leaf).substr(
+                                0, std::string(leaf).find('.')) +
+                            ".scale";
+                        auto wit = weights.find(wkey);
+                        auto sit = weights.find(skey);
+                        if (wit == weights.end() || sit == weights.end())
+                            return false;
+                        auto wdata = ReadTensorData(
+                            input_dir, *wit->second.shard, *wit->second.info);
+                        auto sdata = ReadTensorData(
+                            input_dir, *sit->second.shard, *sit->second.info);
+                        if (wdata.empty() || sdata.empty()) return false;
+                        return gpu::quantize_tensor_gpu(
+                            wdata.data(), wit->second.info->numel(), "F8_E4M3",
+                            sdata.data(), wit->second.info->shape,
+                            sit->second.info->shape, packed, scales,
+                            global_scale);
+                    };
+                    if (!quantize_one("w1.weight", pe.w1_packed,
+                                      pe.w1_scales, pe.w1_global_scale) ||
+                        !quantize_one("w3.weight", pe.w3_packed,
+                                      pe.w3_scales, pe.w3_global_scale) ||
+                        !quantize_one("w2.weight", pe.w2_packed,
+                                      pe.w2_scales, pe.w2_global_scale))
+                        return arrow::Status::IOError(
+                            "MXFP8->NVFP4 expert quantization failed: ",
+                            prefix);
+                    pe.dtype = "NVFP4";
+                }
+                pe.w1_shape = {I, H};
+                pe.w2_shape = {H, I};
+                pe.w3_shape = {I, H};
+                ARROW_RETURN_NOT_OK(
+                    WriteExpertArrow(ExpertArrowPath(base, l, e), pe));
+                ++experts_written;
+            }
+            continue;
+        }
+
         const std::string w13_key =
             absl::StrFormat("model.llm.layers.%d.mlp.experts.w13_weight", l);
         const std::string w2_key =
@@ -893,9 +1178,24 @@ arrow::Status ConvertInklingModel(const std::string &input_dir,
     // ── VRAM profile ──────────────────────────────────────────────────────
     std::vector<VramTensorInfo> vram_tensors;
     VramTensorPolicy policy;
-    policy.is_nvfp4 = [](const std::string &name) {
-        return InklingTensorIsPinnedNvfp4(ClassifyInklingTensor(name).kind);
-    };
+    if (opts.dense_nvfp4) {
+        policy.is_nvfp4 = [](const std::string &name) {
+            const auto kind = ClassifyInklingTensor(name).kind;
+            return NibblingDenseTensorIsNvfp4(kind) ||
+                   InklingTensorIsPinnedNvfp4(kind);
+        };
+        if (opts.dense_residual) {
+            policy.has_residual = [](const std::string &name) {
+                return NibblingDenseTensorIsNvfp4(
+                    ClassifyInklingTensor(name).kind);
+            };
+        }
+    } else {
+        policy.is_nvfp4 = [](const std::string &name) {
+            return InklingTensorIsPinnedNvfp4(
+                ClassifyInklingTensor(name).kind);
+        };
+    }
     // Every routed-expert tensor (weights AND their amax/denominator/scale
     // companions) belongs to the routed class; leaving the companions resident
     // inflates the estimate by the whole per-16 scale plane (~30 GiB here).
@@ -917,7 +1217,9 @@ arrow::Status ConvertInklingModel(const std::string &input_dir,
     for (const auto &shard : model.shards)
         for (const auto &t : shard.tensors) {
             auto p = ClassifyInklingTensor(t.name);
-            if (p.kind == InklingTensorKind::Vision) continue;
+            if (p.kind == InklingTensorKind::Vision ||
+                p.kind == InklingTensorKind::Mtp)
+                continue;
             VramTensorInfo ti;
             ti.name = t.name;
             ti.numel = t.numel();
@@ -967,7 +1269,7 @@ arrow::Status ConvertInklingModel(const std::string &input_dir,
         // `InklingMoeModel::kType`. Without the key, path auto-detection fails
         // with "cannot autodetect model type" for a perfectly complete tree --
         // which is how every other family in the vault writes it.
-        j << "  \"model\": \"Inkling-2-Small\",\n";
+        j << "  \"model\": \"" << opts.model_card << "\",\n";
         // The architecture the SOURCE declares (`inkling2`), kept for humans and
         // for a future re-verification against the checkpoint's own config.
         j << "  \"source_model_type\": \"" << top.model_type << "\",\n";
@@ -1009,7 +1311,10 @@ arrow::Status ConvertInklingModel(const std::string &input_dir,
           << "\",\n";
         j << "  \"skipped_visual_tensors\": " << top.skipped_visual_tensors
           << ",\n";
-        j << "  \"skipped_mtp_tensors\": 0,\n";
+        j << "  \"skipped_mtp_tensors\": " << top.skipped_mtp_tensors
+          << ",\n";
+        if (opts.residual_index)
+            j << "  \"residual\": true,\n";
         j << "  \"total_pinned_tensors\": " << top.total_pinned_tensors << ",\n";
         j << "  \"total_experts\": " << experts_written << ",\n";
         int_array("full_layers", top.full_layers, true);
@@ -1040,6 +1345,26 @@ arrow::Status ConvertInklingModel(const std::string &input_dir,
         "NVFP4 requantized",
         nvfp4_layers, top.num_layers - nvfp4_layers));
     return arrow::Status::OK();
+}
+
+arrow::Status ConvertInklingModel(const std::string &input_dir,
+                                 const std::string &output_root)
+{
+    return ConvertInklingModelImpl(input_dir, output_root,
+                                   InklingConvertOptions{});
+}
+
+arrow::Status ConvertNibblingModel(const std::string &input_dir,
+                                  const std::string &output_root)
+{
+    InklingConvertOptions opts;
+    opts.per_expert_source = true;
+    opts.dense_nvfp4 = true;
+    opts.dense_residual = true;
+    opts.requantize_mxfp8_experts = true;
+    opts.model_card = "Nibbling";
+    opts.residual_index = true;
+    return ConvertInklingModelImpl(input_dir, output_root, opts);
 }
 
 }  // namespace lsxcommon::inkling

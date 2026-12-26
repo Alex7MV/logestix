@@ -919,6 +919,11 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         // `<|content_invoke_tool_json|>{"name":…,"args":{…}}`, and the round-trip
         // is 49 framing assertions on a synthetic fixture.
         {"inkling-2-small", {"test_inkling_moe_tool_framing"}},
+        // Nibbling ships its own codec (inkling_moe_nibbling_tool_format.cpp)
+        // transcribed from baselabs/nibbling's chat_template.jinja: sorted-key
+        // tool declarations, the function name in the call header, tool-result
+        // name resolution through tool_call_id, and tool_choice instructions.
+        {"nibbling", {"test_inkling_moe_nibbling_tool_framing"}},
         // Inkling base has its OWN codec (inkling_moe_base_tool_format.cpp):
         // the same marker family, but the tool-result header carries the tool
         // name — verified against the base checkpoint's chat_template.jinja.

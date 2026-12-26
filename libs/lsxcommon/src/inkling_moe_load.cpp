@@ -3,6 +3,7 @@
 #include "lsxcommon/config_json.h"
 
 #include "inkling_moe_constants.h"
+#include "inkling_moe_nibbling_constants.h"
 
 #include "lsxcommon/log.h"
 #include "lsxcommon/schema.h"
@@ -20,7 +21,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <string_view>
+
+#include "fast_load_internal.h"
 
 namespace lsxcommon::inkling {
 namespace {
@@ -178,6 +182,18 @@ bool InklingTopologyMatchesFrozen(const InklingTopology &top)
            top.moe_intermediate == frozen::kMoeIntermediate &&
            top.shared_experts == frozen::kSharedExperts &&
            static_cast<int>(top.full_layers.size()) == frozen::kFullLayerCount;
+}
+
+bool NibblingTopologyMatchesFrozen(const InklingTopology &top)
+{
+    // Semantic identity is checked even under the synthetic-geometry escape:
+    // the synthetic fixture must still be a Nibbling fixture.
+    if (top.source_model_type != nibbling::frozen::kSourceModelType)
+        return false;
+    if (top.log_scaling_n_floor != nibbling::frozen::kLogScaleFloor)
+        return false;
+    if (SyntheticGeometryAllowed()) return true;
+    return InklingTopologyMatchesFrozen(top);
 }
 
 namespace {
@@ -370,6 +386,15 @@ void FreeInklingPinnedWeights(InklingPinnedWeights &pw)
             if (w->d) cudaFree(w->d);
             *w = InklingDenseF16{};
         }
+        for (auto *w : {&l.wq_nvfp4, &l.wk_nvfp4, &l.wv_nvfp4, &l.wo_nvfp4,
+                        &l.wr_nvfp4, &l.attn_gate_nvfp4,
+                        &l.ksconv_proj_nvfp4, &l.vsconv_proj_nvfp4,
+                        &l.wq_res, &l.wk_res, &l.wv_res, &l.wo_res,
+                        &l.wr_res, &l.attn_gate_res, &l.ksconv_proj_res,
+                        &l.vsconv_proj_res}) {
+            w->Free();
+            *w = lsx_nvfp4::LsxNvfp4Weight{};
+        }
         release(l.attn_norm);
         release(l.q_in_norm);
         release(l.k_in_norm);
@@ -541,6 +566,7 @@ bool LoadInklingPinnedWeights(const std::string &root, InklingPinnedWeights &pw,
     // ── per layer ───────────────────────────────────────────────────────────
     pw.layers.resize(static_cast<size_t>(top.num_layers));
     std::uint64_t resident = 0;
+    std::unique_ptr<fastload::PinnedStagingRing> nv_ring;
     for (int l = 0; l < top.num_layers; ++l) {
         InklingLayerWeights &lw = pw.layers[static_cast<size_t>(l)];
         lw.full = top.IsFull(l);
@@ -552,19 +578,84 @@ bool LoadInklingPinnedWeights(const std::string &root, InklingPinnedWeights &pw,
                                        raw.status().ToString()));
             return false;
         }
-        if (!RequireDenseF16(*raw, l, "attn.wq_du.weight", lw.wq, stream, "wq") ||
-            !RequireDenseF16(*raw, l, "attn.wk_dv.weight", lw.wk, stream, "wk") ||
-            !RequireDenseF16(*raw, l, "attn.wv_dv.weight", lw.wv, stream, "wv") ||
-            !RequireDenseF16(*raw, l, "attn.wo_ud.weight", lw.wo, stream, "wo") ||
-            !RequireDenseF16(*raw, l, "attn.wr_du.weight", lw.wr, stream, "wr") ||
-            !RequireDenseF16(*raw, l, "attn.gate_attn.weight", lw.attn_gate,
-                             stream, "attn gate"))
+        const fs::path nv_path =
+            pinned / absl::StrFormat("layer_%d_nvfp4.arrow", l);
+        const bool have_nv_file = fs::exists(nv_path);
+        DenseNvfp4BatchViews nv;
+        if (have_nv_file) {
+            auto nv_res = LoadDenseNvfp4BatchViews(nv_path);
+            if (!nv_res.ok()) {
+                log::error(absl::StrFormat("[inkling_load] %s: %s",
+                                           nv_path.string(),
+                                           nv_res.status().ToString()));
+                return false;
+            }
+            nv = std::move(*nv_res);
+        }
+        auto dense_or_nv = [&](const char *name, InklingDenseF16 &f16,
+                               lsx_nvfp4::LsxNvfp4Weight &base_w,
+                               lsx_nvfp4::LsxNvfp4Weight &res_w,
+                               const char *tag) -> bool {
+            if (have_nv_file) {
+                const auto *base_view =
+                    fastload::FindNvfp4Suffix(nv, name);
+                if (base_view != nullptr) {
+                    if (!nv_ring) {
+                        nv_ring =
+                            std::make_unique<fastload::PinnedStagingRing>();
+                        if (!nv_ring->ok()) {
+                            log::error("[inkling_load] pinned staging ring "
+                                       "allocation failed");
+                            return false;
+                        }
+                    }
+                    std::string err;
+                    if (fastload::UploadNvfp4Weight(base_view, base_w, stream,
+                                                    *nv_ring, resident,
+                                                    &err) != cudaSuccess) {
+                        log::error(absl::StrFormat(
+                            "[inkling_load] %s NVFP4 upload failed: %s", name,
+                            err));
+                        return false;
+                    }
+                    const std::string res_name =
+                        std::string(name) + ".res";
+                    const auto *res_view =
+                        fastload::FindNvfp4Suffix(nv, res_name);
+                    if (res_view != nullptr &&
+                        fastload::UploadNvfp4Weight(res_view, res_w, stream,
+                                                    *nv_ring, resident,
+                                                    &err) != cudaSuccess) {
+                        log::error(absl::StrFormat(
+                            "[inkling_load] %s residual upload failed: %s",
+                            res_name, err));
+                        return false;
+                    }
+                    return true;
+                }
+            }
+            return RequireDenseF16(*raw, l, name, f16, stream, tag);
+        };
+        if (!dense_or_nv("attn.wq_du.weight", lw.wq, lw.wq_nvfp4, lw.wq_res,
+                         "wq") ||
+            !dense_or_nv("attn.wk_dv.weight", lw.wk, lw.wk_nvfp4, lw.wk_res,
+                         "wk") ||
+            !dense_or_nv("attn.wv_dv.weight", lw.wv, lw.wv_nvfp4, lw.wv_res,
+                         "wv") ||
+            !dense_or_nv("attn.wo_ud.weight", lw.wo, lw.wo_nvfp4, lw.wo_res,
+                         "wo") ||
+            !dense_or_nv("attn.wr_du.weight", lw.wr, lw.wr_nvfp4, lw.wr_res,
+                         "wr") ||
+            !dense_or_nv("attn.gate_attn.weight", lw.attn_gate,
+                         lw.attn_gate_nvfp4, lw.attn_gate_res, "attn gate"))
             return false;
         if (lw.full &&
-            (!RequireDenseF16(*raw, l, "attn.k_sconv.weight_proj",
-                              lw.ksconv_proj, stream, "k conv proj") ||
-             !RequireDenseF16(*raw, l, "attn.v_sconv.weight_proj",
-                              lw.vsconv_proj, stream, "v conv proj")))
+            (!dense_or_nv("attn.k_sconv.weight_proj", lw.ksconv_proj,
+                          lw.ksconv_proj_nvfp4, lw.ksconv_proj_res,
+                          "k conv proj") ||
+             !dense_or_nv("attn.v_sconv.weight_proj", lw.vsconv_proj,
+                          lw.vsconv_proj_nvfp4, lw.vsconv_proj_res,
+                          "v conv proj")))
             return false;
         for (const auto &w : {lw.wq, lw.wk, lw.wv, lw.wo, lw.wr, lw.attn_gate,
                               lw.ksconv_proj, lw.vsconv_proj})

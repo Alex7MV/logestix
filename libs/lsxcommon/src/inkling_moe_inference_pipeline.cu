@@ -50,15 +50,6 @@ std::string LayerTag(const char *what, int layer)
     return absl::StrFormat("%s l%d", what, layer);
 }
 
-// One dense projection of a single token row. The dense weights are FP16 (the
-// release's own precision); only the routed experts are NVFP4.
-cudaError_t Proj(cudaStream_t stream, const InklingDenseF16 &w, const __half *x,
-                 __half *y)
-{
-    if (w.d == nullptr) return cudaErrorInvalidValue;
-    return RunInklingMatVecF16ToHalf(stream, w.d, x, y, w.rows, w.cols);
-}
-
 // The eight staged experts of one layer: three pointer planes plus the two
 // global-scale classes the checkpoint carries (gate/up share w13's amax).
 struct ExpertStage {
@@ -73,6 +64,24 @@ struct ExpertStage {
 };
 
 }  // namespace
+
+cudaError_t RunInklingDenseProjection(
+    cudaStream_t stream, const InklingDenseF16 &f16,
+    const lsx_nvfp4::LsxNvfp4Weight &base,
+    const lsx_nvfp4::LsxNvfp4Weight &res, const __half *x, __half *y)
+{
+    if (base.d_packed) {
+        auto e = lsx_nvfp4::RunLsxNvfp4Gemm(
+            stream, x, base.d_packed, base.d_scales, base.global_scale, y, 1,
+            base.cols, base.rows, false);
+        if (e != cudaSuccess || !res.d_packed) return e;
+        return lsx_nvfp4::RunLsxNvfp4Gemm(
+            stream, x, res.d_packed, res.d_scales, res.global_scale, y, 1,
+            res.cols, res.rows, true);
+    }
+    if (f16.d == nullptr) return cudaErrorInvalidValue;
+    return RunInklingMatVecF16ToHalf(stream, f16.d, x, y, f16.rows, f16.cols);
+}
 
 float InklingLogScaleTau(const InklingTopology &top, int pos)
 {
@@ -554,19 +563,24 @@ cudaError_t Forward(cudaStream_t stream, const InklingPinnedWeights &pw,
             if (e != cudaSuccess) return fail("attn norm", e);
             qsrc = ksrc = vsrc = ws.hh;
         }
-        e = Proj(stream, lw.wq, qsrc, ws.q);
+        e = RunInklingDenseProjection(stream, lw.wq, lw.wq_nvfp4, lw.wq_res,
+                                      qsrc, ws.q);
         if (e != cudaSuccess) return fail("wq", e);
-        e = Proj(stream, lw.wk, ksrc, ws.kv_key);
+        e = RunInklingDenseProjection(stream, lw.wk, lw.wk_nvfp4, lw.wk_res,
+                                      ksrc, ws.kv_key);
         if (e != cudaSuccess) return fail("wk", e);
-        e = Proj(stream, lw.wv, vsrc, ws.kv_val);
+        e = RunInklingDenseProjection(stream, lw.wv, lw.wv_nvfp4, lw.wv_res,
+                                      vsrc, ws.kv_val);
         if (e != cudaSuccess) return fail("wv", e);
         // The relative states ([heads*d_rel]) get their OWN buffer: `conv_out`
         // is recycled by the k/v convolutions in step (c), so parking them
         // there reads a convolution result as the position bias (a defect that
         // compiles, runs, and answers confidently with the wrong tokens).
-        e = Proj(stream, lw.wr, qsrc, ws.o_out);
+        e = RunInklingDenseProjection(stream, lw.wr, lw.wr_nvfp4, lw.wr_res,
+                                      qsrc, ws.o_out);
         if (e != cudaSuccess) return fail("wr", e);
-        e = Proj(stream, lw.attn_gate, qsrc, ws.attn_gate);
+        e = RunInklingDenseProjection(stream, lw.attn_gate, lw.attn_gate_nvfp4,
+                                      lw.attn_gate_res, qsrc, ws.attn_gate);
         if (e != cudaSuccess) return fail("attn gate", e);
         e = RunInklingMatVecF16(stream, lw.sink_proj, qsrc, ws.sink, heads, H);
         if (e != cudaSuccess) return fail("sink proj", e);
@@ -583,11 +597,18 @@ cudaError_t Forward(cudaStream_t stream, const InklingPinnedWeights &pw,
             if (full) {
                 const InklingDenseF16 &proj_w =
                     pass == 0 ? lw.ksconv_proj : lw.vsconv_proj;
+                const auto &proj_nvfp4 = pass == 0 ? lw.ksconv_proj_nvfp4
+                                                   : lw.vsconv_proj_nvfp4;
+                const auto &proj_res = pass == 0 ? lw.ksconv_proj_res
+                                                 : lw.vsconv_proj_res;
                 float *proj_out = pass == 0 ? ws.proj_k : ws.proj_v;
                 float *dyn = pass == 0 ? ws.taps_k : ws.taps_v;
                 const float *static_w =
                     pass == 0 ? lw.kconv_static : lw.vconv_static;
-                e = Proj(stream, proj_w, pass == 0 ? ksrc : vsrc, ws.conv_out);
+                e = RunInklingDenseProjection(stream, proj_w, proj_nvfp4,
+                                              proj_res,
+                                              pass == 0 ? ksrc : vsrc,
+                                              ws.conv_out);
                 if (e != cudaSuccess)
                     return fail(pass == 0 ? "k conv proj" : "v conv proj", e);
                 e = RunInklingHalfToF32(stream, ws.conv_out, proj_out,
@@ -668,7 +689,8 @@ cudaError_t Forward(cudaStream_t stream, const InklingPinnedWeights &pw,
         stage = LayerTag("attn_out", l);
         e = RunInklingGateMul(stream, ws.attn_o, ws.attn_gate, ws.attn_o, q_dim);
         if (e != cudaSuccess) return fail("output gate", e);
-        e = Proj(stream, lw.wo, ws.attn_o, ws.o_out);
+        e = RunInklingDenseProjection(stream, lw.wo, lw.wo_nvfp4, lw.wo_res,
+                                      ws.attn_o, ws.o_out);
         if (e != cudaSuccess) return fail("wo", e);
         e = RunInklingShortConv(stream, ws.o_out,
                                 lw.conv_state + 2 * kconv * kv_dim, lw.attn_conv_w,

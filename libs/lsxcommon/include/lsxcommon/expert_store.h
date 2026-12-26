@@ -913,9 +913,15 @@ struct ExpertStore {
         }
         if (pick == stage_slots.size()) {
             pick = stage_cursor % stage_slots.size();
+            // Count the wait BEFORE blocking: a test (or a future async
+            // telemetry path) must be able to observe that this thread is
+            // about to wait. Incrementing after the synchronise also made the
+            // hazard test timing-dependent on whether the DMA had already
+            // retired before the second EnqueueStage call.
+            std::atomic_ref<int64_t>(stage_stats.ring_waits)
+                .fetch_add(1, std::memory_order_relaxed);
             const cudaError_t w = cudaEventSynchronize(stage_slots[pick].ev);
             if (w != cudaSuccess) (void)cudaGetLastError();
-            ++stage_stats.ring_waits;
         }
         // The previous occupant is gone from this slot.
         if (stage_slots[pick].last_idx >= 0 &&

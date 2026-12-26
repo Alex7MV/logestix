@@ -70,6 +70,7 @@ struct ChatRequest {
     std::vector<ChatInputMessage> messages;
     std::vector<ChatToolDef> tools;
     std::string tool_choice;
+    bool parallel_tool_calls = true;
     bool stream = false;
     int max_tokens = 0;
     std::vector<std::string> stop;

@@ -1,6 +1,6 @@
 # TOOLSelfCheck — the tool-use contract gate
 
-- **Date**: 2026-12-22
+- **Date**: 2026-12-22 (Nibbling result: 2026-12-26)
 - **Scope**: `docs/superpowers/specs/2026-12-22-tool-selfcheck-design.md`,
   `tools/tool_prompts.json`, `tools/tool_capture.py`,
   `libs/lsxcommon/{include/lsxcommon,src}/tool_selfcheck.{h,cpp}`
@@ -93,6 +93,23 @@ tool use and irrelevant to loop closure, so the case now requires a valid call
 to `get_current_weather` but does not gate its optional arguments. TOOL-TEST-01
 and TOOL-TEST-02 remain exact about keys and types.
 
+## Nibbling result — 2026-12-26
+
+`test_inkling_moe_nibbling_tool_selfcheck` on the `nvfp4` artifact, RTX 5090,
+`linux-release-znver4-aocc`, `FastMathMode::kOff`, three runs per case:
+
+| case | result |
+|---|---|
+| TOOL-TEST-01 | `get_weather_alerts {"city":"Paris"}` — PASS, deterministic |
+| TOOL-TEST-02 | `get_hourly_forecast {"city":"Paris","hours":12,"units":"metric"}` — PASS, deterministic |
+| TOOL-TEST-03 | first call `get_current_weather {"city":"Paris"}`, tool result returned, final answer EOS-terminated with no repeated call — PASS, deterministic |
+
+The gate took 3206.29 s. The first run added optional `units=metric` to
+TOOL-TEST-01. The golden therefore carries a Nibbling-specific system example
+that requires only requested arguments; the expected calls are unchanged. The
+final TOOL-TEST-03 answer was `The current weather in Paris is sunny with a
+temperature of 18°C.`.
+
 ## Wiring
 
 - `tools/tool_prompts.json` — the single prompt/tool contract.
@@ -123,8 +140,7 @@ checkpoint/tokenizer is unavailable declare `golden_debt.tool`; rows with a
 checkpoint carry a tokenizer-only golden. `test_model_suite_guard` has `tool`
 in `kRequired`, so dropping the stage fails like dropping `selfcheck`.
 
-The first measured real-weight row is `mistral-5-nano-95b`; the other rows are
-wired but were not part of this model-local verification. Capture coverage is
-47 tokenizer-only goldens; 15 rows declare `golden_debt.tool` (13 empty
-source-store placeholders and the two DeepSeek rows whose tokenizer has no
-chat template for tools).
+The measured real-weight rows are `mistral-5-nano-95b` and `nibbling`; the
+other rows are wired but were not part of these model-local verifications.
+Capture coverage is 50 tokenizer-only goldens; 15 rows declare
+`golden_debt.tool` in their manifests.

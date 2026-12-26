@@ -26,7 +26,7 @@ std::regex SchemeRegex()
 {
     const std::string fam    = "(?:glm|qwen|gemma|kimi|deepseek|nemotron|gigachat|ornith|granite|mimo|phi|dory|alice|xing|mistral|minimax|hy|flint|ling|beam|step|inkling|muse|cosmos|mellum|ergo|zaya|zonos)";
     const std::string type   = "(?:moe|dense)";
-    const std::string var    = "(?:27b|15|12b|31b|37b|708b|8b|e4b|med2|flash|feynman|36|v41|pro|nvfp4|switch|simulmt|large4|nano|k3|ultra|base|loop|varloop|1017|1214|v4|omni|cascade)";
+    const std::string var    = "(?:27b|15|12b|31b|37b|708b|8b|e4b|med2|flash|feynman|36|v41|pro|nvfp4|switch|simulmt|large4|nano|k3|ultra|base|loop|varloop|1017|1214|v4|omni|cascade|nibbling)";
     const std::string subsys = "(?:attn|csa|head|moe|pipeline|exp|indexer)";
     const std::string tail   =
         "(?:convert"
@@ -103,6 +103,7 @@ bool AllowedCommon(const std::string& stem)
         "hy_moe_flash_tool_format",    // Hy4-flash Hunyuan <｜hy_*｜> + <arg_key> codec
         "zaya_moe_tool_format",       // ZAYA <zyphra_tool_call> codec
         "zonos_moe_tool_format",      // ZONOS3 chat-v1 + bare-JSON tool codec
+        "inkling_moe_nibbling_tool_format",  // Nibbling Inkling2 chat/tool codec
     };
     return std::find(kAllowed.begin(), kAllowed.end(), stem) != kAllowed.end();
 }
@@ -303,6 +304,18 @@ TEST_CASE("naming guard accepts inkling_moe_varloop_* stems", "[naming][guard]")
     CHECK(m("inkling_moe_loop_model"));
     CHECK_FALSE(m("inkling_moe_varloop"));
     CHECK_FALSE(m("inkling_varloop_model"));
+}
+
+TEST_CASE("naming guard accepts inkling_moe_nibbling_* stems", "[naming][guard]")
+{
+    auto m = [](const std::string &s) {
+        return std::regex_match(s, SchemeRegex());
+    };
+    CHECK(m("inkling_moe_nibbling_constants"));
+    CHECK(m("inkling_moe_nibbling_convert"));
+    CHECK(m("inkling_moe_nibbling_load"));
+    CHECK(m("inkling_moe_nibbling_model"));
+    CHECK(AllowedCommon("inkling_moe_nibbling_tool_format"));
 }
 
 TEST_CASE("naming guard accepts deepseek_moe_pro_* stems", "[naming][guard]")

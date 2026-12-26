@@ -134,6 +134,16 @@ struct InklingLayerWeights {
     // BF16 in the checkpoint, FP16 on device (lossless for these magnitudes).
     InklingDenseF16 wq, wk, wv, wo, wr, attn_gate;
     InklingDenseF16 ksconv_proj, vsconv_proj;  // full layers only
+    // Optional resident NVFP4 encoding (Nibbling). Exactly one of the FP16
+    // pair above or the NVFP4 base below is populated per artifact.
+    lsx_nvfp4::LsxNvfp4Weight wq_nvfp4, wk_nvfp4, wv_nvfp4, wo_nvfp4;
+    lsx_nvfp4::LsxNvfp4Weight wr_nvfp4, attn_gate_nvfp4;
+    lsx_nvfp4::LsxNvfp4Weight ksconv_proj_nvfp4, vsconv_proj_nvfp4;
+    // Second NVFP4 plane (residual w - dequant(base)); null on a 4-bit-only
+    // or FP16 tree.
+    lsx_nvfp4::LsxNvfp4Weight wq_res, wk_res, wv_res, wo_res, wr_res;
+    lsx_nvfp4::LsxNvfp4Weight attn_gate_res;
+    lsx_nvfp4::LsxNvfp4Weight ksconv_proj_res, vsconv_proj_res;
     // Norms (FP16 weights, never quantized).
     __half *attn_norm = nullptr;    // sliding layers
     __half *q_in_norm = nullptr;    // full layers
@@ -193,6 +203,11 @@ arrow::Status LoadInklingTopology(const std::string &model_path,
 // Cross-checks the loaded index against the frozen passport (relaxed under
 // LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY).
 bool InklingTopologyMatchesFrozen(const InklingTopology &top);
+
+// Nibbling's passport: same geometry, but the source class and the 8192
+// log-scaling floor are semantic identity and are checked even under the
+// synthetic-geometry escape.
+bool NibblingTopologyMatchesFrozen(const InklingTopology &top);
 
 // Uploads the pinned plane. Returns false on any missing/short tensor (a
 // partially loaded model is never left behind).

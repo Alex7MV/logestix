@@ -4,8 +4,11 @@
 #include <arrow/api.h>
 #include <cuda_runtime.h>
 #include <cstdlib>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "lsxcommon/expert_store.h"
@@ -22,6 +25,22 @@ struct FixtureEntry {
 };
 
 using Store = lsxcommon::gpu::expert_store::ExpertStore<FixtureEntry>;
+
+// A host callback that blocks its stream until the test releases it. Unlike a
+// timed ballast (memset), this makes "the first DMA is still in flight" a
+// deterministic condition: the copy cannot execute until release is stored.
+struct StreamGate {
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+};
+
+void CUDART_CB HoldStreamUntilReleased(void *opaque)
+{
+    auto *gate = static_cast<StreamGate *>(opaque);
+    gate->entered.store(true, std::memory_order_release);
+    while (!gate->release.load(std::memory_order_acquire))
+        std::this_thread::yield();
+}
 
 // `distinct` gives each EXPERT its own packed bytes (0x10 + flat index), which
 // the staging hazard test needs: with identical payloads, a ring that refills a
@@ -290,13 +309,17 @@ TEST_CASE("ExpertStore staging ring never refills a slot under an in-flight DMA"
     //
     //  1. the `distinct` fixture — with identical payloads the corruption is
     //     byte-identical and invisible;
-    //  2. the stream kept busy BEFORE the first stage, so the first DMA is
-    //     provably still pending when the second EnqueueStage runs. Without this
-    //     the copies (32 bytes) finish in microseconds and the host never
-    //     observes a pending slot, so a ring with no check at all passed.
+    //  2. the stream is blocked by a host callback until the test releases it,
+    //     so the first DMA is provably still pending when the second
+    //     EnqueueStage runs. Without this the copies (32 bytes) finish in
+    //     microseconds and the host never observes a pending slot, so a ring
+    //     with no check at all passed.
     //
-    // Both were found by doctoring the implementation and watching this case
-    // stay green, which is exactly what a hazard test must not do.
+    // The wait counter is incremented before the host blocks in
+    // cudaEventSynchronize, so the test can observe the wait, release the
+    // callback and avoid a deadlock. Both the fixture and the gate were found
+    // by doctoring the implementation and watching this case stay green, which
+    // is exactly what a hazard test must not do.
     Store s;
     s.num_layers = 2;
     s.experts_per_layer = 2;
@@ -318,20 +341,48 @@ TEST_CASE("ExpertStore staging ring never refills a slot under an in-flight DMA"
     REQUIRE(cudaMalloc(reinterpret_cast<void **>(&dev0), total) == cudaSuccess);
     REQUIRE(cudaMalloc(reinterpret_cast<void **>(&dev1), total) == cudaSuccess);
 
-    // Keep the stream busy ahead of the first stage: the DMA recorded for
-    // expert 0 cannot execute until this memset retires, so the slot's event is
-    // genuinely pending when expert 1 is enqueued.
-    void *ballast = nullptr;
-    const size_t ballast_bytes = size_t{512} << 20;   // 512 MiB
-    REQUIRE(cudaMalloc(&ballast, ballast_bytes) == cudaSuccess);
-    for (int i = 0; i < 8; ++i)
-        REQUIRE(cudaMemsetAsync(ballast, i, ballast_bytes, stream) ==
-                cudaSuccess);
-
+    // Block the stream with a host callback. The first stage's DMA is now
+    // provably still pending when the second stage asks for the same slot;
+    // a timed memset ballast does not guarantee that under host load.
+    StreamGate gate;
+    REQUIRE(cudaLaunchHostFunc(stream, HoldStreamUntilReleased, &gate) ==
+            cudaSuccess);
     REQUIRE(s.EnqueueStage(static_cast<size_t>(FlatIdx(0, 0)), dev0, off,
                            stream));
-    REQUIRE(s.EnqueueStage(static_cast<size_t>(FlatIdx(0, 1)), dev1, off,
-                           stream));
+    CHECK(s.stage_stats.ring_waits == 0);  // the first slot is free
+    const auto gate_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!gate.entered.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < gate_deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool gate_entered = gate.entered.load(std::memory_order_acquire);
+    if (!gate_entered) gate.release.store(true, std::memory_order_release);
+    REQUIRE(gate_entered);
+
+    std::atomic<bool> second_done{false};
+    bool second_ok = false;
+    std::thread second([&] {
+        second_ok = s.EnqueueStage(static_cast<size_t>(FlatIdx(0, 1)), dev1,
+                                   off, stream);
+        second_done.store(true, std::memory_order_release);
+    });
+    bool wait_observed = false;
+    const auto wait_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < wait_deadline) {
+        if (std::atomic_ref<int64_t>(s.stage_stats.ring_waits)
+                .load(std::memory_order_relaxed) > 0) {
+            wait_observed = true;
+            break;
+        }
+        if (second_done.load(std::memory_order_acquire)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    gate.release.store(true, std::memory_order_release);
+    second.join();
+    CHECK(wait_observed);  // the second stage had to wait for the first DMA
+    REQUIRE(second_ok);
+
     s.AwaitStage(static_cast<size_t>(FlatIdx(0, 0)), stream);
     s.AwaitStage(static_cast<size_t>(FlatIdx(0, 1)), stream);
 
@@ -344,7 +395,6 @@ TEST_CASE("ExpertStore staging ring never refills a slot under an in-flight DMA"
     CHECK(got1[static_cast<size_t>(off[0])] == 0x11);  // expert 1's
     CHECK(s.stage_stats.ring_waits > 0);               // slot was recycled
 
-    cudaFree(ballast);
     cudaFree(dev0);
     cudaFree(dev1);
     cudaStreamDestroy(stream);

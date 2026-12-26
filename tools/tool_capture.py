@@ -188,6 +188,12 @@ def _write_golden(path, doc, model_type, runtime, input_ids_by_id):
             "a GLM-specific system example for optional-argument omission; "
             "tokenizer-only capture, no source-model forward pass)"
         )
+    elif model_type == "nibbling":
+        source = (
+            "prompt-template (TOOL contract from tools/tool_prompts.json plus "
+            "a Nibbling-specific system example for optional-argument "
+            "omission; tokenizer-only capture, no source-model forward pass)"
+        )
     golden = {
         "format": "logestix-tool-golden",
         "version": 1,

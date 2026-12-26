@@ -418,6 +418,7 @@ TEST_CASE("openai endpoint: parses tools and assistant tool_calls",
       "tools":[{"type":"function","function":{"name":"get_weather",
                 "description":"d","parameters":{"type":"object"}}}],
       "tool_choice":"auto",
+      "parallel_tool_calls":false,
       "messages":[
         {"role":"user","content":"weather?"},
         {"role":"assistant","content":null,"tool_calls":[
@@ -434,6 +435,7 @@ TEST_CASE("openai endpoint: parses tools and assistant tool_calls",
     CHECK(req.tools[0].name == "get_weather");
     CHECK(req.tools[0].parameters_json == R"({"type":"object"})");
     CHECK(req.tool_choice == "auto");
+    CHECK_FALSE(req.parallel_tool_calls);
     REQUIRE(req.messages.size() == 3u);
     REQUIRE(req.messages[1].tool_calls.size() == 1u);
     CHECK(req.messages[1].tool_calls[0].name == "get_weather");

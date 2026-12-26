@@ -20,7 +20,9 @@ constexpr const char* kJson = "application/json; charset=utf-8";
 
 lsxcommon::ChatConversation BuildConversation(
     const std::vector<lsxnetwork::ChatInputMessage>& messages,
-    const std::vector<lsxnetwork::ChatToolDef>& tools) {
+    const std::vector<lsxnetwork::ChatToolDef>& tools,
+    const std::string& tool_choice,
+    int parallel_tool_calls) {
     lsxcommon::ChatConversation conv;
     for (const auto& m : messages) {
         lsxcommon::ChatMessage cm;
@@ -33,12 +35,15 @@ lsxcommon::ChatConversation BuildConversation(
     }
     for (const auto& t : tools)
         conv.tools.push_back({t.name, t.description, t.parameters_json});
+    conv.tool_choice = tool_choice;
+    conv.parallel_tool_calls = parallel_tool_calls;
     return conv;
 }
 
 lsxcommon::ChatConversation BuildConversation(const lsxnetwork::ChatRequest& req) {
     lsxcommon::ChatConversation conv =
-        BuildConversation(req.messages, req.tools);
+        BuildConversation(req.messages, req.tools, req.tool_choice,
+                          req.parallel_tool_calls ? 1 : 0);
     conv.adapter_name = req.adapter_name;
     return conv;
 }
@@ -706,7 +711,7 @@ void ChatBridge::RegisterRoutes() {
             return;
         }
         const lsxcommon::ChatConversation conv =
-            BuildConversation(req.messages, req.tools);
+            BuildConversation(req.messages, req.tools, req.tool_choice, -1);
         std::vector<std::int32_t> input_ids;
         if (!framer_.EncodeConversation(rt->cfg.model_path, conv, input_ids)) {
             r.status = 500;
@@ -745,7 +750,7 @@ void ChatBridge::RegisterRoutes() {
                 return nullptr;
             }
             const lsxcommon::ChatConversation conv =
-                BuildConversation(req.messages, req.tools);
+                BuildConversation(req.messages, req.tools, req.tool_choice, -1);
             std::vector<std::int32_t> input_ids;
             if (!framer_.EncodeConversation(rt->cfg.model_path, conv, input_ids)) {
                 head.status = 500;

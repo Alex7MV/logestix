@@ -266,6 +266,11 @@ simdjson::error_code OpenAiEndpoint::ParseChatRequest(const char* data,
     if (auto tc = root["tool_choice"].get_string();
         tc.error() == simdjson::SUCCESS)
         out.tool_choice.assign(tc.value_unsafe());
+    if (auto pc = root["parallel_tool_calls"].get_bool();
+        pc.error() == simdjson::SUCCESS)
+        out.parallel_tool_calls = pc.value_unsafe();
+    else if (pc.error() != simdjson::NO_SUCH_FIELD)
+        return pc.error();
     return simdjson::SUCCESS;
 }
 

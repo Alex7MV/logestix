@@ -1,0 +1,200 @@
+{
+  "model_type": "nibbling",
+  "display_name": "Nibbling",
+  "family": "inkling",
+  "variant": "nibbling",
+  "model_class": "InklingMoeNibblingModel",
+  "verification_class": "generative_llm",
+  "model_header": "inkling_moe_nibbling_model.h",
+  "passport": "libs/lsxcommon/src/inkling_moe_nibbling_constants.h",
+  "namespace": "lsxcommon::inkling::nibbling::frozen",
+  "format_tag": "logestix-nibbling-nvfp4",
+  "forge_flag": "--nibbling",
+  "tokenizer_kind": 2,
+  "vault": {
+    "org": "baselabs",
+    "dir": "nibbling",
+    "env": "LSX_TEST_NIBBLING_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "built",
+      "artifact": {
+        "sha256": "1433b7232d2e9a256abe366fca892353f259add51536a6410fdc15f047d55858",
+        "bytes": 2445064,
+        "tree_bytes": 339502556054,
+        "planes": 18531,
+        "store": "baselabs/nibbling/nvfp4",
+        "target": "nvidia:sm_120"
+      },
+      "codecs": [
+        "f32",
+        "bf16",
+        "nvfp4"
+      ],
+      "codec_mask": 35,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 200001,
+          "text": "The user asks \"The capital of France is\". This is a simple factual question. Need answer: Paris. Need final concise. Ensure",
+          "logits_hash": "6134d5a7c9941f9d",
+          "date": "2026-12-26",
+          "device": "RTX 5090 32 GB (sm_120), CUDA 13.5",
+          "note": "Reasoning post-train: top1_token is the `<|message_model|>` marker; `Paris` appears inside the 32-token answer window (`answer_window=32`, `substring_match=true`). Three bit-exact cycles."
+        },
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-26",
+          "note": "Template-derived golden (the 594B source cannot run on this 32 GiB card), not source parity. Final answer isolated with `answer_start_token_id=200004` and `prefer_last_answer`; budgets 1024/768/512. Expected answers unchanged."
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-26",
+          "note": "Template-derived golden (`--template-golden`, 512), not source parity."
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-26",
+          "note": "Template-defined canonical expected; three deterministic runs per case."
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-26",
+          "note": "Protocol-defined JSON-RPC 2.0 payloads, tokenizer-only capture; exact JSON documents."
+        },
+        "tool": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-26",
+          "note": "Contract-defined tokenizer-only capture. A Nibbling-specific system example requires omitting unrequested optional arguments; expected calls unchanged."
+        }
+      }
+    }
+  },
+  "lifecycle_tu": [
+    "inkling_moe_nibbling_model.cpp",
+    "inkling_moe_inference_pipeline.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_inkling_moe_nibbling_convert"
+    ],
+    "load": [
+      "test_inkling_moe_nibbling_loader"
+    ],
+    "model": [
+      "test_inkling_moe_nibbling_constants",
+      "test_inkling_moe_nibbling_model",
+      "test_inkling_moe_nibbling_tool_framing"
+    ],
+    "kernels": [
+      "test_inkling_moe_nibbling_kernels"
+    ],
+    "selfcheck": [
+      "test_inkling_moe_nibbling_selfcheck"
+    ],
+    "fsi": [
+      "test_inkling_moe_nibbling_fsi_selfcheck"
+    ],
+    "code": [
+      "test_inkling_moe_nibbling_code_selfcheck"
+    ],
+    "det": [
+      "test_inkling_moe_nibbling_det_selfcheck"
+    ],
+    "mcp": [
+      "test_inkling_moe_nibbling_mcp_selfcheck"
+    ],
+    "tool": [
+      "test_inkling_moe_nibbling_tool_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_nibbling"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_nibbling",
+    "timeout": 7200
+  },
+  "target_overrides": {
+    "test_inkling_moe_nibbling_convert": {
+      "timeout": 300,
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_inkling_moe_nibbling_loader": {
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_inkling_moe_nibbling_model": {
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_inkling_moe_nibbling_tool_framing": {
+      "label": "fast",
+      "env": []
+    },
+    "test_inkling_moe_nibbling_constants": {
+      "label": "fast",
+      "env": []
+    },
+    "test_inkling_moe_nibbling_kernels": {
+      "resource_lock": "gpu"
+    },
+    "test_inkling_moe_nibbling_selfcheck": {
+      "form": "selfcheck",
+      "timeout": 3600
+    },
+    "test_inkling_moe_nibbling_fsi_selfcheck": {
+      "form": "parity",
+      "kind": "fsi",
+      "timeout": 3600
+    },
+    "test_inkling_moe_nibbling_code_selfcheck": {
+      "form": "parity",
+      "kind": "code",
+      "timeout": 3600
+    },
+    "test_inkling_moe_nibbling_det_selfcheck": {
+      "form": "parity",
+      "kind": "det",
+      "timeout": 3600
+    },
+    "test_inkling_moe_nibbling_mcp_selfcheck": {
+      "form": "parity",
+      "kind": "mcp"
+    },
+    "test_inkling_moe_nibbling_tool_selfcheck": {
+      "form": "parity",
+      "kind": "tool",
+      "timeout": 3600
+    }
+  },
+  "auto_path_determinism": false,
+  "golden_debt": {},
+  "cooperative_cancel": true,
+  "selfcheck_max_gen": 32,
+  "selfcheck_bit_exact": true,
+  "selfcheck_frame_prompt": true,
+  "convert_residual_plane": true,
+  "source_class": {
+    "model_type": "inkling2_mm_model",
+    "architectures": "Inkling2ForConditionalGeneration"
+  },
+  "report": "docs/model-reports/2026-12-26-Nibbling.md",
+  "notes": "Nibbling: Inkling-2 post-train, per-expert source, all-NVFP4 experts, resident dense NVFP4 base+residual, log floor 8192. FSI/CODE/DET goldens are template-derived; the 594B source cannot run on this 32 GiB card."
+}

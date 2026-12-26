@@ -354,6 +354,7 @@ TEST_CASE("every consumer model asserts its own fast-math policy per Infer",
         // markers: the list is hand-written, so a family that landed without
         // touching it was never checked. Found while adding the looped sibling.
         "inkling_moe_model.cpp",       // inkling-2-small (rel-bank + AttnRes MoE)
+        "inkling_moe_nibbling_model.cpp",  // nibbling (same tower, 8192 floor)
         "inkling_moe_loop_model.cpp",  // inkling-2-mini (the looped SAME tower)
         // tml-d24-varloop-research: the same tower with is_varloop (a runtime
         // pass count). Its own class and passport; the pipeline TU is the

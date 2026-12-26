@@ -94,6 +94,7 @@ const char *PipelineLabel(Pipeline p)
     case Pipeline::kInklingBase: return "inkling-base";
     case Pipeline::kInklingLoop: return "inkling-loop";
     case Pipeline::kInklingVarloop: return "inkling-varloop";
+    case Pipeline::kNibbling: return "nibbling";
     case Pipeline::kMuse: return "muse";
     case Pipeline::kGeneric: return "generic";
     case Pipeline::kError: break;
@@ -153,6 +154,7 @@ PipelineKind PipelineKindOf(Pipeline p)
     case Pipeline::kInklingBase:
     case Pipeline::kInklingLoop:
     case Pipeline::kInklingVarloop:
+    case Pipeline::kNibbling:
     case Pipeline::kZaya:
     case Pipeline::kZonos:
         return PipelineKind::kZayaMoe;

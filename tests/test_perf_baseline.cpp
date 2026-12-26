@@ -123,6 +123,10 @@ const PerfModel kGlm52 = {
 // other row.
 const PerfModel kInkling = {
     "inkling-2-small", "The capital of France is", 2048};
+// Nibbling: same 594B/17B-active tower, all-NVFP4 experts and resident
+// NVFP4 base+residual dense projections.
+const PerfModel kNibbling = {
+    "nibbling", "The capital of France is", 2048};
 // Inkling base: 28B active of 952B, so the per-token expert read dominates
 // and the expected band is low (~0.5-1.5 t/s, read-bound like the sibling).
 const PerfModel kInklingBase = {
@@ -789,6 +793,11 @@ TEST_CASE("perf baseline: feynman-0-flash-cpu-moe", "[perf]")
 TEST_CASE("perf baseline: inkling-2-small", "[perf]")
 {
     RunPerfModel(kInkling);
+}
+
+TEST_CASE("perf baseline: nibbling", "[perf]")
+{
+    RunPerfModel(kNibbling);
 }
 
 TEST_CASE("perf baseline: inkling", "[perf]")

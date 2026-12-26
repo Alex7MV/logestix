@@ -88,6 +88,7 @@ Resolution ResolvePipeline(const Flags &flags)
             {"--inkling_loop", {Pipeline::kInklingLoop, flags.inkling_loop}},
             {"--inkling_varloop",
              {Pipeline::kInklingVarloop, flags.inkling_varloop}},
+            {"--nibbling", {Pipeline::kNibbling, flags.nibbling}},
             {"--muse", {Pipeline::kMuse, flags.muse}},
             {"--ergo", {Pipeline::kErgo, flags.ergo}},
         };

@@ -36,6 +36,11 @@ struct ChatConversation {
     // Optional embedded-adapter selector (Granite Switch `adapter_name`).
     // Families without embedded adapters ignore it.
     std::string adapter_name;
+    // Nibbling tool-choice surface. `tool_choice` is "" / "auto" / "none" /
+    // "required" or a function name; `parallel_tool_calls` is -1 when the
+    // client did not say (the template default is true), 0 for false, 1 true.
+    std::string tool_choice;
+    int parallel_tool_calls = -1;
 };
 
 }  // namespace lsxcommon

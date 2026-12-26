@@ -116,6 +116,16 @@ struct InklingGenerationResult {
     double total_ms = 0.0;
 };
 
+// One resident dense projection. A Nibbling artifact supplies an NVFP4 base
+// plane and (optionally) a second NVFP4 residual plane; the base GEMV writes
+// `y`, then the residual GEMV accumulates into the same buffer (acc=true).
+// An Inkling-2-Small artifact supplies only the FP16 weight, so the same call
+// falls back to the FP16 GEMV. Exactly one encoding is populated per tree.
+cudaError_t RunInklingDenseProjection(
+    cudaStream_t stream, const InklingDenseF16 &f16,
+    const lsx_nvfp4::LsxNvfp4Weight &base,
+    const lsx_nvfp4::LsxNvfp4Weight &res, const __half *x, __half *y);
+
 // Decodes `input_ids` and then up to `max_gen_tokens` tokens. `forbidden_id`
 // (when >= 0) is masked out of the first step's logits, which is how the FSI /
 // CODE prompt sets pin a frame the model must not answer with.

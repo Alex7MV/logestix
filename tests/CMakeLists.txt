@@ -707,6 +707,10 @@ target_compile_definitions(test_inkling_moe_varloop_det_selfcheck PRIVATE
 add_executable(test_inkling_moe_constants test_inkling_moe_constants.cpp)
 target_link_libraries(test_inkling_moe_constants PRIVATE lsxcommon
     Catch2::Catch2WithMain)
+add_executable(test_inkling_moe_nibbling_constants
+    test_inkling_moe_nibbling_constants.cpp)
+target_link_libraries(test_inkling_moe_nibbling_constants PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
 add_executable(test_inkling_moe_convert test_inkling_moe_convert.cpp)
 # The index writer's `model` key is asserted against `InklingMoeModel::kType`,
 # so the test needs the family header (it lives next to the model TU).
@@ -714,6 +718,77 @@ target_include_directories(test_inkling_moe_convert PRIVATE
     ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
 target_link_libraries(test_inkling_moe_convert PRIVATE lsxcommon
     simdjson::simdjson Catch2::Catch2WithMain)
+
+add_executable(test_inkling_moe_nibbling_convert
+    test_inkling_moe_nibbling_convert.cpp)
+target_include_directories(test_inkling_moe_nibbling_convert PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_link_libraries(test_inkling_moe_nibbling_convert PRIVATE lsxcommon
+    simdjson::simdjson Catch2::Catch2WithMain)
+
+add_executable(test_inkling_moe_nibbling_loader
+    test_inkling_moe_nibbling_loader.cpp)
+target_include_directories(test_inkling_moe_nibbling_loader PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_link_libraries(test_inkling_moe_nibbling_loader PRIVATE lsxcommon
+    simdjson::simdjson Catch2::Catch2WithMain)
+
+add_executable(test_inkling_moe_nibbling_tool_framing
+    test_inkling_moe_nibbling_tool_framing.cpp)
+target_include_directories(test_inkling_moe_nibbling_tool_framing PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_compile_definitions(test_inkling_moe_nibbling_tool_framing PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_link_libraries(test_inkling_moe_nibbling_tool_framing PRIVATE lsxcommon
+    arrow_shared Catch2::Catch2WithMain)
+
+add_executable(test_inkling_moe_nibbling_model
+    test_inkling_moe_nibbling_model.cpp)
+target_include_directories(test_inkling_moe_nibbling_model PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_link_libraries(test_inkling_moe_nibbling_model PRIVATE lsxcommon
+    lsxstorage simdjson::simdjson Catch2::Catch2WithMain)
+
+# Nibbling lifecycle gates (shared drivers).
+add_executable(test_inkling_moe_nibbling_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_inkling_moe_nibbling_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_inkling_moe_nibbling_selfcheck PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+target_compile_definitions(test_inkling_moe_nibbling_selfcheck PRIVATE
+    "LSX_SELFCHECK_MODEL=\"nibbling\"")
+
+add_executable(test_inkling_moe_nibbling_fsi_selfcheck test_parity_gate.cpp)
+target_include_directories(test_inkling_moe_nibbling_fsi_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_inkling_moe_nibbling_fsi_selfcheck PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+target_compile_definitions(test_inkling_moe_nibbling_fsi_selfcheck PRIVATE
+    "LSX_GATE_MODEL=\"nibbling\"" "LSX_GATE_KIND=\"fsi\""
+    "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/fsi\"")
+
+add_executable(test_inkling_moe_nibbling_code_selfcheck test_parity_gate.cpp)
+target_include_directories(test_inkling_moe_nibbling_code_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_inkling_moe_nibbling_code_selfcheck PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+target_compile_definitions(test_inkling_moe_nibbling_code_selfcheck PRIVATE
+    "LSX_GATE_MODEL=\"nibbling\"" "LSX_GATE_KIND=\"code\""
+    "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/code\"")
+
+add_executable(test_inkling_moe_nibbling_det_selfcheck test_parity_gate.cpp)
+target_include_directories(test_inkling_moe_nibbling_det_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_inkling_moe_nibbling_det_selfcheck PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+target_compile_definitions(test_inkling_moe_nibbling_det_selfcheck PRIVATE
+    "LSX_GATE_MODEL=\"nibbling\"" "LSX_GATE_KIND=\"det\""
+    "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/det\"")
+
+lsx_add_parity_gate(NAME test_inkling_moe_nibbling_mcp_selfcheck
+                    MODEL nibbling KIND mcp)
+lsx_add_parity_gate(NAME test_inkling_moe_nibbling_tool_selfcheck
+                    MODEL nibbling KIND tool)
 
 add_executable(test_inkling_moe_loader test_inkling_moe_loader.cpp)
 # Canonical model resolution: the test reads its checkpoint/artifact path from
@@ -6682,6 +6757,31 @@ add_executable(test_inkling_moe_kernels)
 set_target_properties(test_inkling_moe_kernels PROPERTIES LINKER_LANGUAGE CXX)
 target_link_libraries(test_inkling_moe_kernels PRIVATE test_inkling_cu lsxcommon
     Catch2::Catch2WithMain)
+
+# ── Nibbling resident NVFP4 base+residual projection ──
+add_library(test_inkling_nibbling_cu OBJECT
+    test_inkling_moe_nibbling_kernels.cu
+)
+set_target_properties(test_inkling_nibbling_cu PROPERTIES
+    CUDA_SEPARABLE_COMPILATION OFF
+    CUDA_ARCHITECTURES OFF
+)
+target_compile_options(test_inkling_nibbling_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:${LSX_CUDA_GENCODE_FLAGS}>)
+target_compile_options(test_inkling_nibbling_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda;-fmad=false>)
+target_include_directories(test_inkling_nibbling_cu PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/include"
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_link_libraries(test_inkling_nibbling_cu PRIVATE Catch2::Catch2WithMain
+    lsx_dep_includes arrow_shared)
+add_executable(test_inkling_moe_nibbling_kernels)
+set_target_properties(test_inkling_moe_nibbling_kernels PROPERTIES
+    LINKER_LANGUAGE CXX)
+target_link_libraries(test_inkling_moe_nibbling_kernels PRIVATE
+    test_inkling_nibbling_cu lsxcommon Catch2::Catch2WithMain)
 
 
 # ── Flint SelfCheck (real weights; SKIPs when the vault is absent) ──

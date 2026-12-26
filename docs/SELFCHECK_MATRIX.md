@@ -75,15 +75,20 @@ debt was captured from the source text tower at `reasoning_strength: low` — th
 chat template's own switch, which makes the answer channel the canonical formula
 — one prompt per run, and the converted model reproduces all three answers;
 CODE/DET came from the same oracle the day before),
+extended **2026-12-26** (Nibbling: the Inkling-2-Small post-train with a
+per-expert source layout, all-NVFP4 routed experts and resident dense NVFP4
+base + residual planes; SelfCheck Paris ×3 `6134d5a7c9941f9d`, FSI/CODE/DET/MCP/TOOL
+3/3, template-derived FSI/CODE/DET because the 594B source cannot run on this
+32 GiB card; measured on CUDA 13.5, see `docs/model-reports/2026-12-26-Nibbling.md`),
 on the reference host (RTX 5090, CUDA 13.4, `linux-release-znver4-aocc`),
 one test at a time (GPU exclusivity). Commit at capture: `f38fba84`;
 GigaChat row measured on `feat/model-GigaChat3.5-432B-A28B-Reasoning`;
 `kimi-k3.1-pro` row measured 2026-11-05 on `feat/kimi-k31-pro` (tree converted
 that day; SelfCheck green, the parity sweep declared debt — §1 and
 `docs/OPEN_TASKS.md` §R17).
-
 This is a **measurement**, not a policy. The machine-checked registry is the
-source of truth for which target covers which model and stage:`tests/test_model_suite_guard.cpp::Suites()` (model passport -> stage ->
+source of truth for which target covers which model and stage:
+`tests/test_model_suite_guard.cpp::Suites()` (model passport -> stage ->
 ctest target). A row here can go stale; the registry cannot drift silently,
 because it fails when a registered target is missing.
 
@@ -94,11 +99,11 @@ because it fails when a registered target is missing.
      do not edit. `--check --strict` fails on drift; regenerate with
      `python3 tools/gen_model_manifest.py --matrix docs/SELFCHECK_MATRIX.md --root .`. -->
 
-65 models: 64 generative_llm, 1 decision_scorer.
+66 models: 65 generative_llm, 1 decision_scorer.
 
 | verification_class | required gates | models |
 |---|---|---|
-| generative_llm | selfcheck, fsi, code, det, mcp, tool | 64 |
+| generative_llm | selfcheck, fsi, code, det, mcp, tool | 65 |
 | decision_scorer | dec | 1 |
 
 | model | verification_class | SelfCheck | FSI | CODE | DET | MCP | TOOL | DEC | preferred profile gates |
@@ -155,6 +160,7 @@ because it fails when a registered target is missing.
 | nemotron-3.5-lightning-30b-a3b-nvfp4 | generative_llm | declared | debt | debt | debt | declared | declared | — | — |
 | nemotron-labs-cascade-3-30b-a3b | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
 | nemotron-ultra-550b-a55b | generative_llm | pass | declared | declared | declared | declared | declared | — | selfcheck=pass |
+| nibbling | generative_llm | pass | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass, tool=pass |
 | ornith-1.5-35b-a3b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
 | phi-4 | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
 | qwen3.5-35b-a3b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
@@ -169,6 +175,10 @@ because it fails when a registered target is missing.
 | zaya1.5-8b-diffusion | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
 | zonos3-small | generative_llm | pass | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass, tool=pass |
 <!-- END GENERATED verification-summary -->
+
+
+
+
 
 
 
@@ -290,6 +300,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | **kimi-k3** | PASS (x3, `5c1e227265d6a27b`, framed) | not run (template golden) | not run (template golden) | not run (template golden) | **debt** (§2) |
 | **kimi-k3.1-pro** | PASS (x3, `98ec1bbb372c9181`, framed) | not run (debt: ~1.1 h/case) | not run (debt) | not run (debt) | — |
 | **inkling-2-small** | PASS (x3, `323d30463a3d2b72`, framed) | 3/3 (template) | 3/3 (template) | 3/3 | — |
+| **nibbling** | PASS (x3, `6134d5a7c9941f9d`, framed, 32-token answer window) | 3/3 (template; `answer_start_token_id=200004`, budgets 1024/768/512) | 3/3 (template) | 3/3 (template; `deterministic=true`) | 3/3 (exact) |
 | **inkling** (base) | PASS (x3, framed, inline-reasoning) | 3/3 (template) | 3/3 (template) | 3/3 | — |
 | **inkling-2-mini** | PASS (x3, `12e684ecd27e40d7`, framed) | 3/3 (source) | 3/3 (source) | 3/3 | — |
 | **tml-d24-varloop-research** | PASS (x3, `98a2c3c532c9b013`, framed, 3 passes) | 3/3 (source) | 3/3 (source) | **2/3** (DET-02: source AND engine resolve the prompt echo `DET-Validation-Core-02`, so both extract `DET`) | — |
@@ -307,6 +318,11 @@ one in a ctest summary, which is why the debt rows are called out below.
   state the pilot-era "absent stage" used to hide: the gate is wired, its input
   exists, and the artifact is what is missing. Running `ctest -R "_mcp_selfcheck"`
   after converting a row moves it to `3/3` — no code change.
+- **Nibbling's TOOL cell is in the dedicated table below.** Its golden is
+  contract-defined and tokenizer-only, with a Nibbling-specific system example
+  that requires omitting unrequested optional arguments; the first real run
+  added `units=metric` to TOOL-01, and the recapture fixed the prompt, not the
+  expected call.
 - **All 37 SelfCheck targets were re-run serially on 2026-11-07, after the probe
   was restored** (120 min, `-j1`, one GPU). The list is
   `tools/gen_model_manifest.py --print-selfcheck-targets`, derived from the
@@ -531,6 +547,16 @@ one in a ctest summary, which is why the debt rows are called out below.
   and the converter split it in half, which cost the model its knowledge
   (perplexity 12 881 -> 30.4 after the fix). See
   `docs/model-reports/2026-11-15-Inkling-2-Small.md`.
+- **Nibbling** (2026-12-26) is the Inkling-2-Small post-train with a
+  per-expert source layout, all-NVFP4 routed experts (including layers 40–47
+  requantized from MXFP8) and resident dense NVFP4 base + residual planes.
+  SelfCheck is 3× bit-exact (`6134d5a7c9941f9d`) with top-1 `200001` (the
+  `<|message_model|>` marker) and `Paris` inside the 32-token answer window;
+  FSI/CODE/DET are template-derived because the 594B source cannot run on this
+  32 GiB card. FSI uses `answer_start_token_id=200004` and measured budgets
+  1024/768/512; TOOL uses a Nibbling-specific system example to omit
+  unrequested optional arguments. See
+  `docs/model-reports/2026-12-26-Nibbling.md`.
 - **Inkling (base)** is green on all four gates with **template-derived**
   FSI/CODE/DET goldens (952B pure-BF16 source, not runnable locally). The SAME
   row-interleave defect recurred on the routed `w13_weight` (the release
@@ -635,25 +661,29 @@ one in a ctest summary, which is why the debt rows are called out below.
 | phi-4 (`microsoft/phi-4/nvfp4`) | PASS | PASS | PASS | yes — the payload is fenced in a ```json block and otherwise identical |
 | qwen3.5-9b (`Qwen/Qwen3.5-9B/nvfp4`) | PASS | PASS | PASS | yes — emitted bare, no fence |
 | gemma-4-12b-it (`google/gemma-4-12B-it/nvfp4`) | PASS | PASS | PASS | yes — emitted bare, no fence |
+| nibbling (`baselabs/nibbling/nvfp4`) | PASS | PASS | PASS | yes — extracted minified payload is byte-exact; the surrounding reasoning text is not gated |
 
-All three models reproduce the committed template exactly, which is why the
+The first three rows reproduce the committed template exactly, which is why the
 byte-exactness flag is `yes` on both even though they disagree on fencing: the
 flag compares the extracted payload, not the surrounding stream. A re-keyed
 golden still passes with the flag `no`, and a one-token protocol error fails and
 names the field (`error.code: -32601 != -32602`).
+
+Nibbling's row is the same contract with a reasoning preamble: the extracted
+JSON documents are exact, while the surrounding stream is not gated.
 
 ### 1b. TOOL contract verdicts (measured 2026-12-22)
 
 | model (artifact) | TOOL-TEST-01 | TOOL-TEST-02 | TOOL-TEST-03 | determinism |
 |---|---|---|---|---|
 | mistral-5-nano-95b (`mistralai/NemoChonk-Nano-95B-A7B-Preview/nvfp4`) | PASS — `get_weather_alerts {"city":"Paris"}` | PASS — `get_hourly_forecast {"city":"Paris","hours":12,"units":"metric"}` | PASS — tool result returned, final answer EOS-terminated, no repeated call | 3/3 runs per case, token-identical |
+| nibbling (`baselabs/nibbling/nvfp4`) | PASS — `get_weather_alerts {"city":"Paris"}` | PASS — `get_hourly_forecast {"city":"Paris","hours":12,"units":"metric"}` | PASS — tool result returned, final answer EOS-terminated, no repeated call | 3/3 runs per case, token-identical |
 
 TOOL-TEST-01/02 are exact about keys and JSON types; TOOL-TEST-03 gates loop
 closure, so its first call may carry the optional `units` argument. The stage
 is required for every generative model; the legacy single-`get_weather` hook
-is removed. 47 goldens are committed; 15 rows carry `golden_debt.tool` (13
-empty source placeholders and two DeepSeek tokenizers without a tool chat
-template).
+is removed. 50 goldens are committed; 15 rows carry `golden_debt.tool`
+(declared in their manifests).
 
 ## 2. Converted tree present, **no committed golden** — declared debt (FSI/CODE/DET SKIP or measured red)
 

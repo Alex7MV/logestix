@@ -352,6 +352,36 @@ OVERRIDES["feynman-0-flash"] = {
                   "executed by the installed stack",
 }
 
+# Nibbling is a reasoning post-train: it emits the assistant marker and an
+# inline chain before the answer. At the generic 512-token budget FSI-01/02
+# were cut mid-reasoning, and the default first-anchor extraction latched onto
+# a formula in that chain. The expected templates are unchanged; the capture
+# records the measured budget and last-answer extraction contract.
+OVERRIDES["nibbling"] = {
+    "max_new_tokens_by_id": {
+        "FSI-TEST-01": 1024,
+        "FSI-TEST-02": 768,
+        "FSI-TEST-03": 512,
+    },
+    # Nibbling's final answer is a `content_text` block; the generated marker
+    # is special and disappears from decoded text, so the verifier tails the
+    # token ids after the LAST 200004 instead of reading the reasoning block.
+    "answer_start_token_id": 200004,
+    "prefer_last_answer": True,
+    # TOOL-TEST-01 asks for alerts without naming a unit system. Nibbling's
+    # first run added the optional `units=metric`, which the exact-argument
+    # contract rejects. The example is part of the prompt, not the expected
+    # answer; it is the same remedy the GLM-5.4 row uses.
+    "tool_system": "You are a helpful assistant. Use the provided tools when "
+                   "needed. Example: for weather alerts in Paris, call "
+                   "get_weather_alerts with only city=Paris. Do not add "
+                   "optional arguments such as units unless the user asks "
+                   "for them.",
+    "unrunnable": "594B per-expert NVFP4+MXFP8 source cannot be executed on "
+                  "this 32 GiB card; template-derived golden, with extraction "
+                  "and budgets measured from the converted engine",
+}
+
 GENERIC = {"trust_remote_code": True, "max_new_tokens": 512,
            "device": None, "dtype": None, "enable_thinking": False,
            "device_map": None, "loader": None, "system": None,
@@ -380,6 +410,18 @@ def _apply_answer_start(case, opts):
     marker = opts.get("answer_start_token_id")
     if marker is not None:
         case["answer_start_token_id"] = int(marker)
+    return case
+
+
+def _apply_extraction(case, opts):
+    """Apply the model's answer-extraction contract to a golden case.
+
+    This never changes `expected`. It records that an inline-reasoning model
+    states its final answer last, so the C++ extractor must scan from the end
+    instead of letting a formula in the reasoning chain shadow it.
+    """
+    if opts.get("prefer_last_answer"):
+        case["prefer_last_answer"] = True
     return case
 
 _QWEN4_NGRAM_ROWS = 2500012  # rows per PLE n-gram shard (128 shards)
@@ -669,6 +711,13 @@ def selftest():
     assert _case_max_new_tokens(
         {"max_new_tokens_by_id": {"FSI-TEST-01": 2048}},
         "FSI-TEST-02", 512) == 512, "per-case budget default"
+    # Inline-reasoning models can opt into the same last-answer extraction the
+    # C++ gate supports; this changes WHERE the answer is read, never WHAT is
+    # expected, and must be emitted into the golden to be reproducible.
+    assert _apply_extraction({"id": "FSI-TEST-01"}, {}) == {"id": "FSI-TEST-01"}
+    assert _apply_extraction({"id": "FSI-TEST-01"},
+                             {"prefer_last_answer": True}) == {
+        "id": "FSI-TEST-01", "prefer_last_answer": True}
     print("fsi selftest OK: pv=%.6f arb=%.6f" % (v1, v2))
 
 
@@ -794,7 +843,7 @@ def capture_from_template(tok, opts, prompts, model, model_type, out,
                 "expected": got, "raw": p["expected"]}
         if opts.get("ignore_eos"):
             case["ignore_eos"] = True
-        cases.append(_apply_answer_start(case, opts))
+        cases.append(_apply_extraction(_apply_answer_start(case, opts), opts))
     golden = {
         "format": "logestix-fsi-golden", "version": 1,
         "model_type": model_type,
@@ -1287,7 +1336,7 @@ def capture_case(tok, lm, opts, p, max_new_tokens, torch):
     case["raw"] = raw
     print("[fsi-capture] %s gen=%d tokens, raw=%d chars"
           % (p["id"], len(gen), len(raw)), file=sys.stderr, flush=True)
-    return case, None
+    return _apply_extraction(_apply_answer_start(case, opts), opts), None
 
 
 def main():

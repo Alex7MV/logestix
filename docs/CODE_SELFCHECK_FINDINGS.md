@@ -32,6 +32,7 @@ was run for each of them. Results on the converted model at `kOff`:
 | Qwen3.8-Flash-Next | PASS | source-captured (`qwen4_exp`), committed | **PASS 3/3** |
 | GLM-5.3-Flash | PASS | template-derived (`--template-golden`, 512), committed | **PASS 3/3** |
 | Inkling-2-Small | PASS | template-derived (`--template-golden`, 512), committed — source is 594B with its own NVFP4/MXFP8 stack and 500 GB of aggregated VRAM, so it cannot be executed here | **PASS 3/3** |
+| Nibbling | PASS | template-derived (`--template-golden`, 512), committed — the 594B per-expert NVFP4+MXFP8 source cannot be executed on this 32 GiB card | **PASS 3/3** |
 | granite-4.2-30b | PASS | source-captured (not committed) | **FAIL 1/3** (CODE-01) |
 | phi-4 | PASS | source-captured, committed | **PASS 3/3** |
 | Inkling-2-Mini | PASS | source-captured (`inkling_loop`, 512), committed — the sibling's 594B source cannot run here, but Mini's 18 GiB BF16 tower does, so this row is the model's own answer | **PASS 3/3** |
@@ -78,6 +79,7 @@ python tools/code_capture.py --model /mnt/llm_models/models/GLM-5.3-Flash \
 | DeepSeek-V4-Flash | not capturable locally — FP8 149 G does not fit the 32 GB GPU |
 | DeepSeek-V4.1-Flash | not capturable — ships its own inference stack (`deepseek_v41` unknown) |
 | GigaChat3.5-432B | template-derived golden committed 2026-10-31 (FP8 416 G, multi-GPU vendor stack; BF16 body > host RAM); converted **PASS 3/3** |
+| Nibbling | not capturable locally (594B per-expert NVFP4+MXFP8 source, 32 GiB card); template-derived golden committed 2026-12-26; converted **PASS 3/3** |
 | GLM-5.2, Kimi-K2.7-Code | source absent from the vault |
 | Qwen3.5-35B-A3B | captured from the source (transformers 5.15.1, 2026-10-04); converted **PASS 3/3** — verified 2026-11-04, replacing the stale "source absent from the vault" note (the source and its 19 GB converted tree have been in the vault since 2026-10-01) |
 

@@ -76,12 +76,17 @@ enum class InklingTensorKind {
     ExpertW2Amax,     // mlp.experts.w2_weight_amax         [E]
     ExpertW2Denom,    // mlp.experts.w2_weight_outer_scale_denominator [1]
     // ballast (stripped + counted)
+    Mtp,              // mtp.safetensors (fuse_weight, layers.*, markov_head.*)
     Vision,           // model.visual.*
 };
 
 struct ParsedInklingTensor {
     InklingTensorKind kind = InklingTensorKind::Unknown;
     int layer = -1;
+    // Per-expert source layout (Nibbling): expert index and component
+    // (0 = w1/gate, 1 = w3/up, 2 = w2/down). -1 for fused tensors.
+    int expert = -1;
+    int component = -1;
 };
 
 // config.json (+ hf_quant_config.json for the codec split) parsed into the
@@ -127,6 +132,7 @@ struct InklingConvertTopology {
     std::vector<bool> expert_nvfp4;
     // counters
     int skipped_visual_tensors = 0;
+    int skipped_mtp_tensors = 0;
     int total_pinned_tensors = 0;
     std::string error_msg;
 };
@@ -137,9 +143,35 @@ ParsedInklingTensor ClassifyInklingTensor(const std::string &name);
 // Dense weights uploaded as NVFP4 for the whole session.
 bool InklingTensorIsPinnedNvfp4(InklingTensorKind kind);
 
+// Nibbling's resident dense projections: the only tensors that receive an
+// NVFP4 base plane plus a second NVFP4 residual plane.
+bool NibblingDenseTensorIsNvfp4(InklingTensorKind kind);
+
+// Conversion knobs. Defaults reproduce the Inkling-2-Small converter exactly.
+struct InklingConvertOptions {
+    bool per_expert_source = false;
+    bool dense_nvfp4 = false;
+    bool dense_residual = false;
+    bool requantize_mxfp8_experts = false;
+    std::string model_card = "Inkling-2-Small";
+    bool residual_index = false;
+};
+
 // Converts the checkpoint into the logestix-inkling-2-small layout under
 // <output_root>/logestix.
 arrow::Status ConvertInklingModel(const std::string &input_dir,
+                                  const std::string &output_root);
+
+// Options-driven implementation shared by the Inkling-2-Small and Nibbling
+// entry points.
+arrow::Status ConvertInklingModelImpl(const std::string &input_dir,
+                                     const std::string &output_root,
+                                     const InklingConvertOptions &opts);
+
+// Nibbling converter: per-expert source layout, all routed experts emitted as
+// NVFP4 (including the MXFP8 source layers), resident dense projections as
+// NVFP4 base + residual, and the Nibbling model/card identity.
+arrow::Status ConvertNibblingModel(const std::string &input_dir,
                                   const std::string &output_root);
 
 }  // namespace lsxcommon::inkling

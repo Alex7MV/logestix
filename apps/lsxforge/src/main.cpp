@@ -197,6 +197,10 @@ ABSL_FLAG(bool, inkling_varloop, false,
           "TML-d24-varloop-research (inkling2_loop with is_varloop: the same "
           "tower and mixed NVFP4/MXFP8 expert source, pass count chosen at "
           "inference time from 1..5) conversion pipeline");
+ABSL_FLAG(bool, nibbling, false,
+          "Nibbling (baselabs/nibbling: Inkling-2 post-train, per-expert "
+          "source layout, all-NVFP4 experts, resident dense NVFP4 "
+          "base+residual) conversion pipeline");
 ABSL_FLAG(bool, muse, false,
           "Muse-Glimmer-30B (dense gated attention, NoPE full layers, "
           "centered norms, pure-BF16 source) conversion pipeline");
@@ -348,6 +352,7 @@ int main(int argc, char* argv[]) {
     bool inkling_base = absl::GetFlag(FLAGS_inkling_base);
     bool inkling_loop = absl::GetFlag(FLAGS_inkling_loop);
     bool inkling_varloop = absl::GetFlag(FLAGS_inkling_varloop);
+    bool nibbling = absl::GetFlag(FLAGS_nibbling);
     bool muse = absl::GetFlag(FLAGS_muse);
     bool alice = absl::GetFlag(FLAGS_alice);
     bool xing = absl::GetFlag(FLAGS_xing);
@@ -486,6 +491,7 @@ int main(int argc, char* argv[]) {
     flags.inkling_base = inkling_base;
     flags.inkling_loop = inkling_loop;
     flags.inkling_varloop = inkling_varloop;
+    flags.nibbling = nibbling;
     flags.muse = muse;
     flags.alice = alice;
     flags.xing = xing;
@@ -1387,6 +1393,20 @@ int main(int argc, char* argv[]) {
             return finish(1);
         }
         lsxcommon::log::info("TML-d24-varloop-research conversion complete");
+        return finish(0);
+    }
+
+    case lsxforge::Pipeline::kNibbling: {
+        lsxcommon::log::info(
+            "Nibbling pipeline (logestix-nibbling-nvfp4 layout)");
+        auto st = lsxcommon::inkling::ConvertNibblingModel(input_path,
+                                                           output_path);
+        if (!st.ok()) {
+            lsxcommon::log::error(absl::StrFormat(
+                "Nibbling conversion failed: %s", st.ToString()));
+            return finish(1);
+        }
+        lsxcommon::log::info("Nibbling conversion complete");
         return finish(0);
     }
 
