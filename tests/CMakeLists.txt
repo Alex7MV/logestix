@@ -6545,6 +6545,69 @@ target_compile_definitions(test_ling_moe_convert PRIVATE
 target_link_libraries(test_ling_moe_convert PRIVATE lsxcommon
     Catch2::Catch2WithMain)
 
+# ── Ling-3.3-flash frozen passport guard (host-only, label fast) ──
+add_executable(test_ling_moe_flash_constants test_ling_moe_flash_constants.cpp)
+target_include_directories(test_ling_moe_flash_constants PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../libs/lsxcommon/src)
+target_compile_definitions(test_ling_moe_flash_constants PRIVATE
+    "LSX_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+target_link_libraries(test_ling_moe_flash_constants PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Ling-3.3-flash numeric kernels (host-reference parity) ──
+add_executable(test_ling_moe_flash_kernels test_ling_moe_flash_kernels.cpp)
+target_include_directories(test_ling_moe_flash_kernels PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../libs/lsxcommon/src
+    ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_ling_moe_flash_kernels PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Ling-3.3-flash loader (synthetic converted tree; no vault) ──
+add_executable(test_ling_moe_flash_loader test_ling_moe_flash_loader.cpp)
+target_include_directories(test_ling_moe_flash_loader PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../libs/lsxcommon/src)
+target_compile_definitions(test_ling_moe_flash_loader PRIVATE
+    "LSX_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+target_link_libraries(test_ling_moe_flash_loader PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Ling-3.3-flash model stage (synthetic converted tree; lifecycle) ──
+add_executable(test_ling_moe_flash_model test_ling_moe_flash_model.cpp)
+target_include_directories(test_ling_moe_flash_model PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../libs/lsxcommon/src)
+target_compile_definitions(test_ling_moe_flash_model PRIVATE
+    "LSX_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+target_link_libraries(test_ling_moe_flash_model PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Ling-3.3-flash native chat/tool codec (synthetic tokenizer fixture) ──
+add_executable(test_ling_moe_flash_tool_framing
+    test_ling_moe_flash_tool_framing.cpp)
+target_compile_definitions(test_ling_moe_flash_tool_framing PRIVATE
+    "TOKENIZER_TEST_DATA_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/data\"")
+target_link_libraries(test_ling_moe_flash_tool_framing PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Ling-3.3-flash tokenizer parity (source tokenizer; SKIPs when absent) ──
+add_executable(test_ling_moe_flash_tokenizer_parity
+    test_ling_moe_flash_tokenizer_parity.cpp)
+target_include_directories(test_ling_moe_flash_tokenizer_parity PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_ling_moe_flash_tokenizer_parity PRIVATE lsxstorage)
+target_compile_definitions(test_ling_moe_flash_tokenizer_parity PRIVATE
+    "LSX_LING_FLASH_FIXTURE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/ling-3.3-flash\"")
+target_link_libraries(test_ling_moe_flash_tokenizer_parity PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+# ── Ling-3.3-flash converter (synthetic checkpoint; label convert) ──
+add_executable(test_ling_moe_flash_convert test_ling_moe_flash_convert.cpp)
+target_include_directories(test_ling_moe_flash_convert PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../libs/lsxcommon/src)
+target_compile_definitions(test_ling_moe_flash_convert PRIVATE
+    "LSX_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+target_link_libraries(test_ling_moe_flash_convert PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
 # ── Flint converter (synthetic checkpoint; label convert, bounded TIMEOUT) ──
 add_executable(test_flint_moe_convert test_flint_moe_convert.cpp)
 target_include_directories(test_flint_moe_convert PRIVATE
@@ -7400,6 +7463,31 @@ target_link_libraries(test_kimi_k3_det_selfcheck PRIVATE lsxcommon Catch2::Catch
 target_compile_definitions(test_kimi_k3_det_selfcheck PRIVATE
     "LSX_GATE_MODEL=\"kimi-k3\"" "LSX_GATE_KIND=\"det\""
     "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/det\"")
+lsx_add_parity_gate(NAME test_ling_moe_flash_mcp_selfcheck MODEL ling-3.3-flash KIND mcp)
+lsx_add_parity_gate(NAME test_ling_moe_flash_tool_selfcheck MODEL ling-3.3-flash KIND tool)
+add_executable(test_ling_moe_flash_fsi_selfcheck test_parity_gate.cpp)
+target_include_directories(test_ling_moe_flash_fsi_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_ling_moe_flash_fsi_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_ling_moe_flash_fsi_selfcheck PRIVATE
+    "LSX_GATE_MODEL=\"ling-3.3-flash\"" "LSX_GATE_KIND=\"fsi\""
+    "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/fsi\"")
+add_executable(test_ling_moe_flash_code_selfcheck test_parity_gate.cpp)
+target_include_directories(test_ling_moe_flash_code_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_ling_moe_flash_code_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_ling_moe_flash_code_selfcheck PRIVATE
+    "LSX_GATE_MODEL=\"ling-3.3-flash\"" "LSX_GATE_KIND=\"code\""
+    "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/code\"")
+add_executable(test_ling_moe_flash_det_selfcheck test_parity_gate.cpp)
+target_include_directories(test_ling_moe_flash_det_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_ling_moe_flash_det_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_ling_moe_flash_det_selfcheck PRIVATE
+    "LSX_GATE_MODEL=\"ling-3.3-flash\"" "LSX_GATE_KIND=\"det\""
+    "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/det\"")
+add_executable(test_ling_moe_flash_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_ling_moe_flash_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_ling_moe_flash_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_ling_moe_flash_selfcheck PRIVATE
+    "LSX_SELFCHECK_MODEL=\"ling-3.3-flash\"")
 add_executable(test_ling_moe_fsi_selfcheck test_parity_gate.cpp)
 target_include_directories(test_ling_moe_fsi_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_ling_moe_fsi_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)

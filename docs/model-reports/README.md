@@ -176,4 +176,5 @@ only thing the row could tell you.
 | ZONOS3-Small | `2026-12-23-ZONOS3-Small-nvfp4.md` |
 | GLM-5.4 | `2026-12-25-GLM-5.4.md` |
 | Nibbling | `2026-12-26-Nibbling.md` |
+| Ling-3.3-flash | `2026-12-27-Ling-3.3-flash.md` |
 

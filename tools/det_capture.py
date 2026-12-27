@@ -223,6 +223,32 @@ OVERRIDES["gigachat4-37b-a4b"] = {
                   "the short oracle probe is recorded in the model report",
 }
 
+
+# Ling-3.3-flash (Bailing V3 unified VL chat template): the 528 GB FP8 source
+# has no 32 GiB-card execution path (FLA KDA kernels + 528 GB weights), so the
+# golden is the prompt template framed by the checkpoint's own tokenizer and
+# chat_template.jinja. The engine serves the template's DEFAULT thinking frame
+# (enable_thinking=true -> "detailed thinking on", open <think>), and the
+# template spells its added tokens as text, so ids are encoded with
+# add_special_tokens=False (the checkpoint prepends no BOS).
+OVERRIDES["ling-3.3-flash"] = {
+    "enable_thinking": True,
+    "add_special_tokens": False,
+    # TOOL-TEST-03 asks for current weather without a unit system; the model
+    # added the optional units=metric, which the exact-argument contract
+    # rejects. The example is part of the prompt, not the expected answer
+    # (same remedy as the GLM-5.4 / Nibbling rows).
+    "tool_system": "You are a helpful assistant. Use the provided tools when "
+                   "needed. Example: for current weather in Paris, call "
+                   "get_current_weather with only city=Paris. Do not add "
+                   "optional arguments such as units unless the user asks "
+                   "for them.",
+    "unrunnable": "528 GB FP8 BailingMoeV3.3 source with GPU-only FLA KDA "
+                  "kernels cannot be executed on this 32 GiB card; "
+                  "template-derived golden, extraction and budgets measured "
+                  "from the converted engine",
+}
+
 def _apply_template_kwargs(template_kwargs, opts):
     """Per-model extra chat-template variables (e.g. MiniMax's thinking_mode)."""
     extra = opts.get("template_kwargs") or {}

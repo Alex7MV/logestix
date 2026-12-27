@@ -99,11 +99,11 @@ because it fails when a registered target is missing.
      do not edit. `--check --strict` fails on drift; regenerate with
      `python3 tools/gen_model_manifest.py --matrix docs/SELFCHECK_MATRIX.md --root .`. -->
 
-66 models: 65 generative_llm, 1 decision_scorer.
+67 models: 66 generative_llm, 1 decision_scorer.
 
 | verification_class | required gates | models |
 |---|---|---|
-| generative_llm | selfcheck, fsi, code, det, mcp, tool | 65 |
+| generative_llm | selfcheck, fsi, code, det, mcp, tool | 66 |
 | decision_scorer | dec | 1 |
 
 | model | verification_class | SelfCheck | FSI | CODE | DET | MCP | TOOL | DEC | preferred profile gates |
@@ -143,6 +143,7 @@ because it fails when a registered target is missing.
 | kimi-k3 | generative_llm | declared | declared | declared | declared | debt | debt | — | — |
 | kimi-k3.1-pro | generative_llm | declared | declared | declared | declared | declared | debt | — | — |
 | ling | generative_llm | declared | debt | debt | debt | debt | debt | — | — |
+| ling-3.3-flash | generative_llm | pass | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass, tool=pass |
 | medgemma-2-26b-a4b-it | generative_llm | pass | fail | pass | pass | pass | declared | — | selfcheck=pass, fsi=fail, code=pass, det=pass, mcp=pass |
 | medgemma-2-e4b-it | generative_llm | pass | pass | pass | fail | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=fail, mcp=pass |
 | mellum2-12b-a2.5b-thinking | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
@@ -175,6 +176,9 @@ because it fails when a registered target is missing.
 | zaya1.5-8b-diffusion | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
 | zonos3-small | generative_llm | pass | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass, tool=pass |
 <!-- END GENERATED verification-summary -->
+
+
+
 
 
 

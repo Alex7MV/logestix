@@ -220,6 +220,10 @@ add_library(lsxcommon STATIC
     src/ling_moe_load.cpp
     src/ling_moe_model.cpp
     src/ling_moe_tool_format.cpp
+    src/ling_moe_flash_convert.cpp
+    src/ling_moe_flash_load.cpp
+    src/ling_moe_flash_model.cpp
+    src/ling_moe_flash_tool_format.cpp
     src/beam_moe_convert.cpp
     src/beam_moe_load.cpp
     src/beam_moe_model.cpp
@@ -770,6 +774,32 @@ target_link_libraries(lsxcommon_ling_cu
     lsx_dep_includes
 )
 
+# Ling-3.3-flash (BailingMoeV3.3): FP8 dequant + sparse-MLA/indexer/KDA
+# decode. -fmad=false: the router selects the expert set, the indexer selects
+# the sparse block set, and the kOff gates compare final_logits bits.
+add_library(lsxcommon_ling_flash_cu OBJECT
+    src/ling_moe_flash_dequant.cu
+    src/ling_moe_flash_kernels.cu
+    src/ling_moe_flash_inference.cu
+)
+set_target_properties(lsxcommon_ling_flash_cu PROPERTIES
+    CUDA_ARCHITECTURES OFF
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON
+)
+target_compile_options(lsxcommon_ling_flash_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:${LSX_CUDA_GENCODE_FLAGS}>)
+target_compile_options(lsxcommon_ling_flash_cu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda;-fmad=false>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<PLATFORM_ID:Windows>>:-Xcompiler=/utf-8>
+)
+target_include_directories(lsxcommon_ling_flash_cu PRIVATE ${LSXCOMMON_CU_INCLUDES})
+target_compile_definitions(lsxcommon_ling_flash_cu PRIVATE ${LSXCOMMON_CU_DEFS})
+target_link_libraries(lsxcommon_ling_flash_cu
+    "${CUDA_CUDART_LIBRARY}"
+    lsx_dep_includes
+)
+
 # Step-5-Preview: FP8 expert dequant (converter), partial-RoPE/windowed GQA
 # attention, clamped SwiGLU and the sigmoid+bias router. -fmad=false: the
 # router coefficients and the routed accumulation decide the expert set / the
@@ -1204,6 +1234,7 @@ target_link_libraries(lsxcommon PUBLIC lsxcommon_cu lsxcommon_glm_cu
     lsxcommon_inkling_base_cu
     lsxcommon_beam_cu
     lsxcommon_ling_cu
+    lsxcommon_ling_flash_cu
     lsxcommon_step_cu
     lsxcommon_muse_cu
     lsxcommon_mellum_cu

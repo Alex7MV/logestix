@@ -68,6 +68,7 @@ enum class Pipeline {
     kFlint,
     kMellum,
     kLing,
+    kLingFlash,
     kBeam,
     kStep,
     kInkling,
@@ -139,6 +140,7 @@ struct Flags {
     bool flint = false;
     bool mellum = false;
     bool ling = false;
+    bool ling_flash = false;
     bool beam = false;
     bool step = false;
     bool inkling = false;

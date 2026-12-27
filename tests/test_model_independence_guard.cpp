@@ -207,6 +207,7 @@ TEST_CASE("each passport defines its geometry in its own namespace or class",
          "namespace frozen {"},
         {"alice_moe_constants.h", "namespace frozen {"},
         {"ling_moe_constants.h", "namespace frozen {"},
+        {"ling_moe_flash_constants.h", "namespace frozen {"},
         {"beam_moe_constants.h", "namespace frozen {"},
         {"kimi_moe_k3_constants.h", "namespace frozen {"},
         {"kimi_moe_pro_constants.h", "namespace frozen {"},
@@ -345,6 +346,7 @@ TEST_CASE("every consumer model asserts its own fast-math policy per Infer",
         "hy_moe_simulmt_model.cpp",    // hy-simulmt-30b-a3b (same text backbone)
         "flint_moe_model.cpp",         // flint (hybrid sink/SWA/no-RoPE MoE)
         "ling_moe_model.cpp",          // ling (KDA + gated MLA + 512-expert MoE)
+        "ling_moe_flash_model.cpp",    // ling-3.3-flash (KDA + sparse MLA + indexer)
         "beam_moe_model.cpp",          // beam (gated GQA SWA/NoPE + 256-expert MoE)
         "step_moe_model.cpp",          // step-5-preview (GQA + DSA + 352-expert MoE)
         "kimi_moe_k3_model.cpp",       // kimi-k3 (KDA + gated NoPE MLA + LatentMoE)

@@ -907,6 +907,9 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         // proves render+parse on the checkpoint's own added_tokens.
         {"mellum2-12b-a2.5b-thinking", {"test_mellum_moe_tool_framing"}},
         {"ling", {"test_ling_tool_framing"}},
+        // Ling-3.3-flash ships its own codec (ling_moe_flash_tool_format.cpp)
+        // transcribed from the checkpoint's chat_template.jinja.
+        {"ling-3.3-flash", {"test_ling_moe_flash_tool_framing"}},
         {"beam", {"test_beam_tool_framing"}},
         {"step-5-preview", {"test_step_moe_tool_framing"}},
         {"kimi-k3", {"test_kimi_k3_tool_framing"}},

@@ -48,6 +48,7 @@
 #include "lsxcommon/zaya_moe_convert.h"
 #include "lsxcommon/zonos_moe_convert.h"
 #include "lsxcommon/ling_moe_convert.h"
+#include "lsxcommon/ling_moe_flash_convert.h"
 #include "lsxcommon/minimax_moe_convert.h"
 #include "lsxcommon/minimax_moe_flash_convert.h"
 
@@ -228,6 +229,9 @@ ABSL_FLAG(bool, zonos, false,
 ABSL_FLAG(bool, ling, false,
           "Ling-3.1-flash (63 KDA + 9 gated MLA + 512-expert MoE) conversion "
           "pipeline");
+ABSL_FLAG(bool, ling_flash, false,
+          "Ling-3.3-flash (63 KDA + 9 sparse absorbed-MLA/indexer + 512-expert "
+          "MoE) conversion pipeline");
 ABSL_FLAG(bool, beam, false,
           "Beam-1.0-501B-A23B (gated GQA SWA/NoPE + 256-expert MoE) conversion "
           "pipeline");
@@ -371,6 +375,7 @@ int main(int argc, char* argv[]) {
     bool zaya = absl::GetFlag(FLAGS_zaya);
     bool zonos = absl::GetFlag(FLAGS_zonos);
     bool ling = absl::GetFlag(FLAGS_ling);
+    bool ling_flash = absl::GetFlag(FLAGS_ling_flash);
     bool beam = absl::GetFlag(FLAGS_beam);
     bool step = absl::GetFlag(FLAGS_step);
     const std::string run_prompt = lsxcommon::cli::ResolveGenerationPrompt(absl::GetFlag(FLAGS_run));
@@ -510,6 +515,7 @@ int main(int argc, char* argv[]) {
     flags.zaya = zaya;
     flags.zonos = zonos;
     flags.ling = ling;
+    flags.ling_flash = ling_flash;
     flags.beam = beam;
     flags.step = step;
     flags.generic = absl::GetFlag(FLAGS_generic);
@@ -1143,7 +1149,7 @@ int main(int argc, char* argv[]) {
             // Gemma-4: raw-text BPE from tokenizer.json (kind 11).
             tok_policy.pretokenizer = 9;
         }
-        if (flags.ling) {
+        if (flags.ling || flags.ling_flash) {
             // Ling: one letter run with an optional prefix, ONE digit per
             // number word, apostrophe contractions and a punctuation run.
             // tokenizer_kind 5.
@@ -1596,6 +1602,23 @@ int main(int argc, char* argv[]) {
             return finish(1);
         }
         lsxcommon::log::info("Ling conversion complete");
+        return finish(0);
+    }
+
+    case lsxforge::Pipeline::kLingFlash: {
+        lsxcommon::log::info(
+            "Ling-3.3-flash pipeline (logestix-ling-flash-nvfp4 layout)");
+        lsxcommon::ling_flash::LingFlashConvertOptions opts;
+        if (const auto ident = lsxforge::ModelIdentityFor(input_path))
+            opts.residual_plane = ident->convert_residual_plane;
+        auto st = lsxcommon::ling_flash::ConvertLingFlashModel(
+            input_path, output_path, opts);
+        if (!st.ok()) {
+            lsxcommon::log::error(absl::StrFormat(
+                "Ling-3.3-flash conversion failed: %s", st.ToString()));
+            return finish(1);
+        }
+        lsxcommon::log::info("Ling-3.3-flash conversion complete");
         return finish(0);
     }
 

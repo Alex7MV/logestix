@@ -93,6 +93,7 @@ bool AllowedCommon(const std::string& stem)
         "hy_moe_tool_format",         // Hy-Memory <|User|>/<arg_key> XML codec
         "flint_moe_tool_format",      // Flint inline ChatML + <arg_key> XML codec
         "ling_moe_tool_format",       // Ling <role> framing + <tool_call> XML
+        "ling_moe_flash_tool_format", // Ling-3.3 <role> framing + <tool_call> XML
         "beam_moe_tool_format",       // Beam Harmony-XML codec
         "step_moe_tool_format",       // Step-5 ChatML + <tool_call> XML codec
         "kimi_moe_k3_tool_format",    // Kimi-K3 XTML chat/tool codec

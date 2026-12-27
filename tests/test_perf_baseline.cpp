@@ -296,6 +296,10 @@ const PerfModel kHy4Flash = {
     "hy4-flash", "The capital of France is", 2048};
 const PerfModel kLing = {
     "ling", "The capital of France is", 2048};
+// Ling-3.3-flash: the sparse-MLA/indexer sibling of Ling-3.1 with resident
+// base+residual NVFP4 dense planes. Same canonical 2048-token protocol.
+const PerfModel kLingFlash = {
+    "ling-3.3-flash", "The capital of France is", 2048};
 // Mellum2-12B-A2.5B-Thinking: the canonical 2048-token protocol. The row is
 // seeded by RUNNING this target, never by editing the JSON.
 const PerfModel kMellum = {
@@ -1130,6 +1134,11 @@ TEST_CASE("perf baseline: hy4-flash", "[perf]")
 TEST_CASE("perf baseline: ling", "[perf]")
 {
     RunPerfModel(kLing);
+}
+
+TEST_CASE("perf baseline: ling-3.3-flash", "[perf]")
+{
+    RunPerfModel(kLingFlash);
 }
 
 // Zyphra/ZAYA1.5-8B-Diffusion (AR text backbone of the hybrid AR+diffusion

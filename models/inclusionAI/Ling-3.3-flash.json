@@ -1,0 +1,222 @@
+{
+  "model_type": "ling-3.3-flash",
+  "display_name": "Ling-3.3-flash",
+  "family": "ling",
+  "variant": "flash",
+  "model_class": "LingFlashMoeModel",
+  "verification_class": "generative_llm",
+  "model_header": "ling_moe_flash_model.h",
+  "passport": "libs/lsxcommon/src/ling_moe_flash_constants.h",
+  "namespace": "lsxcommon::ling_flash::frozen",
+  "format_tag": "logestix-ling-flash-nvfp4",
+  "forge_flag": "--ling_flash",
+  "tokenizer_kind": 5,
+  "vault": {
+    "org": "inclusionAI",
+    "dir": "Ling-3.3-flash",
+    "env": "LSX_TEST_LING_3_3_FLASH_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "built",
+      "artifact": {
+        "sha256": "bdc7ab892663a5b359d53b6d3e4e75fb0d80c5847b24f2dbe3d4e0610d951e12",
+        "bytes": 4630352,
+        "tree_bytes": 327989147390,
+        "planes": 35099,
+        "store": "inclusionAI/Ling-3.3-flash/nvfp4",
+        "target": "nvidia:sm_120"
+      },
+      "codecs": [
+        "f32",
+        "bf16",
+        "nvfp4"
+      ],
+      "codec_mask": 35,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 1672,
+          "text": "We need to answer: The capital of France is Paris. Simple.",
+          "logits_hash": "d1dded64a56d6872",
+          "date": "2026-12-27",
+          "device": "RTX 5090 32 GB (sm_120), CUDA 13.5",
+          "note": "Open <think> template frame; the model reasons then answers. `Paris` appears in the reasoning window (answer_window=96, substring_match=true). Three bit-exact cycles at kOff."
+        },
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-27",
+          "note": "Template-derived golden (the 528 GB FP8 source cannot run on this 32 GiB card), not source parity. Budgets 1024/1024/512 (the model reasons inside the template's open <think> block)."
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-27",
+          "note": "Template-derived golden, not source parity."
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-27",
+          "note": "Template-defined canonical expected; three deterministic runs per case."
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-27",
+          "note": "Protocol-defined JSON-RPC 2.0 payloads, tokenizer-only capture; exact JSON documents."
+        },
+        "tool": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-27",
+          "note": "Contract-defined tokenizer-only capture; a model-specific system example omits unrequested optional arguments."
+        }
+      }
+    }
+  },
+  "lifecycle_tu": [
+    "ling_moe_flash_model.cpp",
+    "ling_moe_flash_inference.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_ling_moe_flash_convert"
+    ],
+    "load": [
+      "test_ling_moe_flash_loader",
+      "test_ling_moe_flash_tokenizer_parity"
+    ],
+    "model": [
+      "test_ling_moe_flash_constants",
+      "test_ling_moe_flash_model",
+      "test_ling_moe_flash_tool_framing"
+    ],
+    "kernels": [
+      "test_ling_moe_flash_kernels"
+    ],
+    "selfcheck": [
+      "test_ling_moe_flash_selfcheck"
+    ],
+    "fsi": [
+      "test_ling_moe_flash_fsi_selfcheck"
+    ],
+    "code": [
+      "test_ling_moe_flash_code_selfcheck"
+    ],
+    "det": [
+      "test_ling_moe_flash_det_selfcheck"
+    ],
+    "mcp": [
+      "test_ling_moe_flash_mcp_selfcheck"
+    ],
+    "tool": [
+      "test_ling_moe_flash_tool_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_ling_flash"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_ling_flash",
+    "timeout": 7200,
+    "resource_lock": "gpu"
+  },
+  "target_overrides": {
+    "test_ling_moe_flash_constants": {
+      "label": "fast",
+      "env": []
+    },
+    "test_ling_moe_flash_convert": {
+      "label": "convert",
+      "timeout": 120,
+      "resource_lock": "gpu",
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_ling_moe_flash_loader": {
+      "label": "fast",
+      "resource_lock": "gpu",
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_ling_moe_flash_model": {
+      "label": "inference",
+      "timeout": 900,
+      "resource_lock": "gpu",
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_ling_moe_flash_kernels": {
+      "label": "fast",
+      "resource_lock": "gpu",
+      "env": []
+    },
+    "test_ling_moe_flash_tokenizer_parity": {
+      "label": "fast",
+      "env": []
+    },
+    "test_ling_moe_flash_tool_framing": {
+      "label": "fast",
+      "env": []
+    },
+    "test_ling_moe_flash_selfcheck": {
+      "timeout": 7200,
+      "resource_lock": "gpu",
+      "form": "selfcheck"
+    },
+    "test_ling_moe_flash_fsi_selfcheck": {
+      "timeout": 7200,
+      "resource_lock": "gpu",
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_ling_moe_flash_code_selfcheck": {
+      "timeout": 7200,
+      "resource_lock": "gpu",
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_ling_moe_flash_det_selfcheck": {
+      "timeout": 7200,
+      "resource_lock": "gpu",
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_ling_moe_flash_mcp_selfcheck": {
+      "form": "parity",
+      "kind": "mcp"
+    },
+    "test_ling_moe_flash_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
+    }
+  },
+  "auto_path_determinism": false,
+  "cooperative_cancel": true,
+  "selfcheck_frame_prompt": true,
+  "selfcheck_max_gen": 256,
+  "selfcheck_bit_exact": true,
+  "convert_residual_plane": true,
+  "source_class": {
+    "model_type": "bailing_moe_v3_vl",
+    "architectures": "BailingMoeV3VLForConditionalGeneration"
+  },
+  "golden_debt": {},
+  "report": "docs/model-reports/2026-12-27-Ling-3.3-flash.md",
+  "notes": "Ling-3.3-flash: sparse absorbed-MLA + CSA-indexer sibling of Ling-3.1 (63 KDA + 9 sparse MLA, 68 MoE x 512 experts, theta 20M, SwiGLU clamp 10.0 on layers 64..71, no MTP), resident dense NVFP4 base+residual (630 planes). FSI/CODE/DET goldens template-derived (528 GB source not runnable here).",
+  "aliases": [
+    "ling-3.3-flash"
+  ]
+}
