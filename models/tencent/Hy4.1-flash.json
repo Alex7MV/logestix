@@ -1,0 +1,219 @@
+{
+  "model_type": "hy4.1-flash",
+  "display_name": "hy4.1-flash",
+  "family": "hy",
+  "variant": "41",
+  "model_class": "Hy41FlashModel",
+  "verification_class": "generative_llm",
+  "model_header": "hy_moe_flash_model.h",
+  "passport": "libs/lsxcommon/src/hy_moe_flash_41_constants.h",
+  "namespace": "lsxcommon::hy41",
+  "format_tag": "logestix-hy4-nvfp4",
+  "forge_flag": "--hy4_flash",
+  "tokenizer_kind": 13,
+  "vault": {
+    "org": "tencent",
+    "dir": "Hy4.1-flash",
+    "env": "LSX_TEST_HY4_1_FLASH_ROOT"
+  },
+  "preferred_profile": "nvfp4",
+  "profiles": {
+    "nvfp4": {
+      "status": "built",
+      "artifact": {
+        "sha256": "7d025c547d9c91570848aa1e4f886eef94bd58ce0fb6f27ef82ca796e8d03532",
+        "bytes": 2781568,
+        "tree_bytes": 92142186525,
+        "planes": 21079,
+        "store": "tencent/Hy4.1-flash/nvfp4",
+        "target": "nvidia:sm_120"
+      },
+      "codecs": [
+        "f32",
+        "bf16",
+        "nvfp4"
+      ],
+      "codec_mask": 35,
+      "target": "nvidia:sm_120",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 802,
+          "text": "The capital of France is **Paris**.",
+          "logits_hash": "3fafcae3edfb0393",
+          "date": "2026-12-27",
+          "device": "RTX 5090 32 GB (sm_120), CUDA 13.5",
+          "note": "Framed no_think probe, kOff, 8-token budget; resident dense base+residual NVFP4 planes (538 residual records). Three bit-exact cycles."
+        },
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-27",
+          "note": "Template-derived golden (canonical answers from tools/fsi_prompts.json; ids from the checkpoint's chat_template.jinja). The source runs (hy4_flash_reference.py) but 512-token decode is O(n^2) ~6 min/step."
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2026-12-27",
+          "note": "Template-derived golden, not source parity."
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-27",
+          "note": "Template-defined canonical expected; three deterministic runs per case."
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2026-12-27",
+          "note": "Protocol-defined JSON-RPC 2.0 payloads, tokenizer-only capture; exact JSON documents."
+        },
+        "tool": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2026-12-27",
+          "note": "Contract-defined tokenizer-only capture; exact arguments, tool-result loop closed (final turn EOS-terminated)."
+        }
+      }
+    }
+  },
+  "convert_residual_plane": true,
+  "lifecycle_tu": [
+    "hy_moe_flash_model.cpp",
+    "hy_moe_flash_inference_pipeline.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_hy_moe_flash_41_convert"
+    ],
+    "load": [
+      "test_hy_moe_flash_loader",
+      "test_hy_moe_flash_41_tokenizer_parity"
+    ],
+    "model": [
+      "test_hy_moe_flash_41_model",
+      "test_hy_moe_flash_41_constants",
+      "test_hy_moe_flash_41_tool_framing"
+    ],
+    "kernels": [
+      "test_hy_moe_flash_kernels",
+      "test_hy_moe_flash_41_eos"
+    ],
+    "selfcheck": [
+      "test_hy_moe_flash_41_selfcheck"
+    ],
+    "fsi": [
+      "test_hy_moe_flash_41_fsi_selfcheck"
+    ],
+    "code": [
+      "test_hy_moe_flash_41_code_selfcheck"
+    ],
+    "det": [
+      "test_hy_moe_flash_41_det_selfcheck"
+    ],
+    "mcp": [
+      "test_hy_moe_flash_41_mcp_selfcheck"
+    ],
+    "tool": [
+      "test_hy_moe_flash_41_tool_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_hy4_1_flash"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_hy4_1_flash",
+    "timeout": 3600,
+    "resource_lock": "gpu"
+  },
+  "target_overrides": {
+    "test_hy_moe_flash_41_constants": {
+      "label": "fast",
+      "env": []
+    },
+    "test_hy_moe_flash_41_convert": {
+      "label": "convert",
+      "timeout": 120,
+      "resource_lock": "gpu",
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_hy_moe_flash_loader": {
+      "label": "fast",
+      "resource_lock": "gpu"
+    },
+    "test_hy_moe_flash_41_tokenizer_parity": {
+      "label": "fast",
+      "env": [],
+      "source": "test_hy_moe_flash_tokenizer_parity.cpp"
+    },
+    "test_hy_moe_flash_41_model": {
+      "label": "fast",
+      "timeout": 300,
+      "resource_lock": "gpu"
+    },
+    "test_hy_moe_flash_41_tool_framing": {
+      "label": "fast",
+      "env": []
+    },
+    "test_hy_moe_flash_kernels": {
+      "resource_lock": "gpu"
+    },
+    "test_hy_moe_flash_41_eos": {
+      "label": "fast",
+      "env": []
+    },
+    "test_hy_moe_flash_41_selfcheck": {
+      "timeout": 3600,
+      "resource_lock": "gpu",
+      "form": "selfcheck"
+    },
+    "test_hy_moe_flash_41_fsi_selfcheck": {
+      "timeout": 3600,
+      "resource_lock": "gpu",
+      "form": "parity",
+      "kind": "fsi"
+    },
+    "test_hy_moe_flash_41_code_selfcheck": {
+      "timeout": 3600,
+      "resource_lock": "gpu",
+      "form": "parity",
+      "kind": "code"
+    },
+    "test_hy_moe_flash_41_det_selfcheck": {
+      "timeout": 7200,
+      "resource_lock": "gpu",
+      "form": "parity",
+      "kind": "det"
+    },
+    "test_hy_moe_flash_41_mcp_selfcheck": {
+      "form": "parity",
+      "kind": "mcp"
+    },
+    "test_hy_moe_flash_41_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
+    }
+  },
+  "auto_path_determinism": true,
+  "cooperative_cancel": true,
+  "aliases": [
+    "hy4.1-flash"
+  ],
+  "notes": "Sibling of hy4-flash: identical geometry/tokenizer, re-trained weights, DFly2.1 drafter +4 cut tensors. Resident dense NVFP4 base+residual planes (538). SelfCheck Paris x3 3fafcae3edfb0393, FSI/CODE/DET/MCP/TOOL 3/3; goldens template-derived.",
+  "selfcheck_max_gen": 8,
+  "selfcheck_bit_exact": true,
+  "selfcheck_frame_prompt": true,
+  "source_class": {
+    "model_type": "hy_v4_flash",
+    "architectures": "HYV4FlashForConditionalGeneration"
+  },
+  "report": "docs/model-reports/2026-12-27-Hy4.1-flash.md"
+}

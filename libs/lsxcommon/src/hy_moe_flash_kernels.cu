@@ -248,7 +248,8 @@ __global__ void mla_qk_project_kernel(const __half *__restrict__ q,
                                       const uint8_t *__restrict__ w,
                                       const uint8_t *__restrict__ sw, float gs,
                                       int heads, int nope, int kv_lora,
-                                      int q_stride, float *__restrict__ qk)
+                                      int q_stride, float *__restrict__ qk,
+                                      bool acc_in)
 {
     const int h = blockIdx.x;
     if (h >= heads) return;
@@ -257,7 +258,7 @@ __global__ void mla_qk_project_kernel(const __half *__restrict__ q,
     // q is [heads][qk_head] with the nope lanes first: head h's nope block is at
     // h*q_stride, and q_stride is the FULL qk_head width (nope + rope).
     const __half *qh = q + static_cast<size_t>(h) * q_stride;
-    float acc = 0.0f;
+    float acc = acc_in ? qk[static_cast<size_t>(h) * kv_lora + d] : 0.0f;
     for (int r = 0; r < nope; ++r) {
         const size_t row = static_cast<size_t>(h) * nope + r;
         const uint8_t byte = w[row * (kv_lora / 2) + (d >> 1)];
@@ -340,7 +341,8 @@ __global__ void mla_value_project_kernel(const float *__restrict__ acc,
                                          const uint8_t *__restrict__ w,
                                          const uint8_t *__restrict__ sw,
                                          float gs, int heads, int v_head,
-                                         int kv_lora, __half *__restrict__ out)
+                                         int kv_lora, __half *__restrict__ out,
+                                         bool acc_in)
 {
     const int h = blockIdx.x;
     if (h >= heads) return;
@@ -348,7 +350,7 @@ __global__ void mla_value_project_kernel(const float *__restrict__ acc,
     if (i >= v_head) return;
     const size_t row = static_cast<size_t>(h) * v_head + i;
     const float *a = acc + static_cast<size_t>(h) * kv_lora;
-    float acc_f = 0.0f;
+    float acc_f = acc_in ? __half2float(out[row]) : 0.0f;
     for (int d = 0; d < kv_lora; ++d) {
         const uint8_t byte = w[row * (kv_lora / 2) + (d >> 1)];
         const uint8_t sb = sw[row * (kv_lora / 16) + (d >> 4)];
@@ -707,15 +709,50 @@ cudaError_t RunGatedScale(__half *x, const __half *gate, int n,
     return cudaGetLastError();
 }
 
+cudaError_t RunHy4DenseProjection(
+    cudaStream_t stream, const __half *x,
+    const lsx_nvfp4::LsxNvfp4Weight &base,
+    const lsx_nvfp4::LsxNvfp4Weight &residual, __half *y, int K, int N)
+{
+    cudaError_t e = lsx_nvfp4::RunLsxNvfp4Gemm(
+        stream, x, base.d_packed, base.d_scales, base.global_scale, y, 1, K, N,
+        false);
+    if (e != cudaSuccess || residual.d_packed == nullptr) return e;
+    return lsx_nvfp4::RunLsxNvfp4Gemm(stream, x, residual.d_packed,
+                                      residual.d_scales, residual.global_scale,
+                                      y, 1, K, N, true);
+}
+
+cudaError_t RunHy4DenseProjectionF32(
+    cudaStream_t stream, const __half *x,
+    const lsx_nvfp4::LsxNvfp4Weight &base,
+    const lsx_nvfp4::LsxNvfp4Weight &residual, float *y, int K, int N)
+{
+    cudaError_t e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVF32(
+        stream, x, base.d_packed, base.d_scales, base.global_scale, y, K, N,
+        false);
+    if (e != cudaSuccess || residual.d_packed == nullptr) return e;
+    return lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVF32(
+        stream, x, residual.d_packed, residual.d_scales, residual.global_scale,
+        y, K, N, true);
+}
+
 cudaError_t RunMlaQkProject(const __half *q, const lsx_nvfp4::LsxNvfp4Weight &w,
                             int heads, int nope, int q_stride, float *qk,
-                            cudaStream_t stream)
+                            cudaStream_t stream,
+                            const lsx_nvfp4::LsxNvfp4Weight *residual)
 {
     if (heads <= 0 || nope <= 0) return cudaSuccess;
     if (!w.d_packed || !w.d_scales) return cudaErrorInvalidValue;
     mla_qk_project_kernel<<<heads, w.cols, 0, stream>>>(
         q, w.d_packed, w.d_scales, w.global_scale, heads, nope, w.cols, q_stride,
-        qk);
+        qk, false);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess || residual == nullptr || !residual->d_packed)
+        return e;
+    mla_qk_project_kernel<<<heads, w.cols, 0, stream>>>(
+        q, residual->d_packed, residual->d_scales, residual->global_scale,
+        heads, nope, w.cols, q_stride, qk, true);
     return cudaGetLastError();
 }
 
@@ -737,13 +774,20 @@ cudaError_t RunMlaSinkSoftmax(const float *qk, const __half *q_all,
 cudaError_t RunMlaValueProject(const float *acc,
                                const lsx_nvfp4::LsxNvfp4Weight &w, int heads,
                                int v_head, int kv_lora, __half *out,
-                               cudaStream_t stream)
+                               cudaStream_t stream,
+                               const lsx_nvfp4::LsxNvfp4Weight *residual)
 {
     if (heads <= 0 || v_head <= 0) return cudaSuccess;
     if (!w.d_packed || !w.d_scales) return cudaErrorInvalidValue;
     mla_value_project_kernel<<<heads, v_head, 0, stream>>>(
         acc, w.d_packed, w.d_scales, w.global_scale, heads, v_head, kv_lora,
-        out);
+        out, false);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess || residual == nullptr || !residual->d_packed)
+        return e;
+    mla_value_project_kernel<<<heads, v_head, 0, stream>>>(
+        acc, residual->d_packed, residual->d_scales, residual->global_scale,
+        heads, v_head, kv_lora, out, true);
     return cudaGetLastError();
 }
 

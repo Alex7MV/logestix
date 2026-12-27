@@ -29,6 +29,12 @@
 #ifndef LSX_HY4_FIXTURE_DIR
 #define LSX_HY4_FIXTURE_DIR "tests/fixtures/hy4"
 #endif
+#ifndef LSX_HY4_MODEL_TYPE
+#define LSX_HY4_MODEL_TYPE "hy4-flash"
+#endif
+#ifndef LSX_HY4_ROOT_ENV
+#define LSX_HY4_ROOT_ENV "LSX_TEST_HY4_FLASH_ROOT"
+#endif
 
 namespace {
 
@@ -77,9 +83,9 @@ std::vector<Case> LoadCases()
 // `<artifact root>/<org>/<model>/<profile>` — and the row's own env override wins.
 std::filesystem::path ConvertedRoot()
 {
-    if (const char *env = std::getenv("LSX_TEST_HY4_FLASH_ROOT"))
+    if (const char *env = std::getenv(LSX_HY4_ROOT_ENV))
         return std::filesystem::path(env);
-    return std::filesystem::path(manifest_query::ConvertedDirFor("hy4-flash"));
+    return std::filesystem::path(manifest_query::ConvertedDirFor(LSX_HY4_MODEL_TYPE));
 }
 
 } // namespace
@@ -89,7 +95,8 @@ TEST_CASE("hy4 tokenizer: the bridge reproduces the reference ids",
 {
     const auto pinned = ConvertedRoot() / "pinned";
     if (!std::filesystem::exists(pinned / "tokenizer_vocab.arrow"))
-        SKIP("converted Hy4-flash tokenizer absent at " + pinned.string());
+        SKIP(std::string("converted ") + LSX_HY4_MODEL_TYPE +
+             " tokenizer absent at " + pinned.string());
 
     const auto cases = LoadCases();
     REQUIRE(cases.size() >= 30);

@@ -897,6 +897,10 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         // <tool_calls:opensource> + <arg_key>/<arg_value>) from the
         // checkpoint's chat_template.jinja; the host target proves render+parse.
         {"hy4-flash", {"test_hy_moe_flash_tool_framing"}},
+        // Hy4.1-flash ships the same Hunyuan frame with consecutive tool
+        // responses clustered into one tool turn; its own host target pins the
+        // template-specific behaviours.
+        {"hy4.1-flash", {"test_hy_moe_flash_41_tool_framing"}},
         {"hy-simulmt-30b-a3b", {"test_hy_moe_simulmt_tool_framing"}},
         {"flint", {"test_flint_moe_tool_framing"}},
         // Mellum2 ships a native ChatML codec (mellum_moe_tool_format.cpp)

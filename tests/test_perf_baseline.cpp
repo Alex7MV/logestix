@@ -294,6 +294,10 @@ const PerfModel kFlint = {
 // harness" means.
 const PerfModel kHy4Flash = {
     "hy4-flash", "The capital of France is", 2048};
+// Hy4.1-flash: the re-trained sibling of Hy4-flash (same tower, resident dense
+// NVFP4 base+residual planes). Same canonical 2048-token protocol.
+const PerfModel kHy41Flash = {
+    "hy4.1-flash", "The capital of France is", 2048};
 const PerfModel kLing = {
     "ling", "The capital of France is", 2048};
 // Ling-3.3-flash: the sparse-MLA/indexer sibling of Ling-3.1 with resident
@@ -1129,6 +1133,11 @@ TEST_CASE("perf baseline: flint", "[perf]")
 TEST_CASE("perf baseline: hy4-flash", "[perf]")
 {
     RunPerfModel(kHy4Flash);
+}
+
+TEST_CASE("perf baseline: hy4.1-flash", "[perf]")
+{
+    RunPerfModel(kHy41Flash);
 }
 
 TEST_CASE("perf baseline: ling", "[perf]")

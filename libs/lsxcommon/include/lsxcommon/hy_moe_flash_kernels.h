@@ -93,7 +93,8 @@ cudaError_t RunGatedScale(__half *x, const __half *gate, int n,
 // reads every head after the first from the wrong offset.
 cudaError_t RunMlaQkProject(const __half *q, const lsx_nvfp4::LsxNvfp4Weight &w,
                             int heads, int nope, int q_stride, float *qk,
-                            cudaStream_t stream);
+                            cudaStream_t stream,
+                            const lsx_nvfp4::LsxNvfp4Weight *residual = nullptr);
 
 // Sink softmax over the visible latent rows. For each head h:
 //   s[t] = scale * (qk[h] . latent[t][0..kv_lora) + q_rope[h] . latent[t][kv_lora..))
@@ -112,7 +113,8 @@ cudaError_t RunMlaSinkSoftmax(const float *qk, const __half *q_all,
 cudaError_t RunMlaValueProject(const float *acc,
                                const lsx_nvfp4::LsxNvfp4Weight &w, int heads,
                                int v_head, int kv_lora, __half *out,
-                               cudaStream_t stream);
+                               cudaStream_t stream,
+                               const lsx_nvfp4::LsxNvfp4Weight *residual = nullptr);
 
 // Visible-position list for a sliding-window layer: [max(0,p-window+1), p].
 cudaError_t RunWindowPositions(int32_t *pos, int window, int p,
@@ -145,6 +147,20 @@ cudaError_t RunIndexSelectGroups(const float *scores, int n_complete, int ratio,
                                  int topk, int tail_start, int n_tail,
                                  int32_t *out, int n_pad, unsigned char *used,
                                  cudaStream_t stream);
+
+// Resident dense projection: y = x @ base^T (+ x @ residual^T when present).
+// The residual plane is a second NVFP4 GEMV accumulated into the same buffer
+// (base rounds to FP16 first, then the residual dot adds and rounds once).
+cudaError_t RunHy4DenseProjection(
+    cudaStream_t stream, const __half *x,
+    const lsx_nvfp4::LsxNvfp4Weight &base,
+    const lsx_nvfp4::LsxNvfp4Weight &residual, __half *y, int K, int N);
+
+// Same pair writing F32 (indexer query / head-weight projections).
+cudaError_t RunHy4DenseProjectionF32(
+    cudaStream_t stream, const __half *x,
+    const lsx_nvfp4::LsxNvfp4Weight &base,
+    const lsx_nvfp4::LsxNvfp4Weight &residual, float *y, int K, int N);
 
 // ── Vocabulary ─────────────────────────────────────────────────────────────
 cudaError_t RunEmbedLookup(const __half *embed, int vocab, int hidden,

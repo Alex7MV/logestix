@@ -162,6 +162,8 @@ TEST_CASE("each passport defines its geometry in its own namespace or class",
     const absl::btree_map<std::string, std::string> owner = {
         {"../include/lsxcommon/glm_moe_load.h", "namespace glm {"},
         {"glm_moe_flash_constants.h", "namespace frozen {"},
+        {"hy_moe_flash_constants.h", "namespace hy4 {"},
+        {"hy_moe_flash_41_constants.h", "namespace hy41 {"},
         {"glm_moe_feynman_constants.h", "namespace frozen {"},
         {"../include/lsxcommon/deepseek_moe_constants.h", "namespace deepseek {"},
         {"deepseek_moe_v41_constants.h", "namespace deepseek_v41 {"},
@@ -344,6 +346,7 @@ TEST_CASE("every consumer model asserts its own fast-math policy per Infer",
         "minimax_moe_flash_model.cpp", // minimax-m3.1-flash (MSA throughout)
         "hy_moe_model.cpp",            // hy-memory-30b-a3b (GQA + sigmoid router MoE)
         "hy_moe_simulmt_model.cpp",    // hy-simulmt-30b-a3b (same text backbone)
+        "hy_moe_flash_model.cpp",      // hy4-flash + hy4.1-flash sibling pair
         "flint_moe_model.cpp",         // flint (hybrid sink/SWA/no-RoPE MoE)
         "ling_moe_model.cpp",          // ling (KDA + gated MLA + 512-expert MoE)
         "ling_moe_flash_model.cpp",    // ling-3.3-flash (KDA + sparse MLA + indexer)

@@ -73,10 +73,21 @@ struct DeferredCounts {
     int64_t dfly = 0;
 };
 
-// The converter. `input_path` is the vendor tree, `output_path` the tree the
-// artifact lands under (`<output_path>/logestix/...`).
+struct Hy4ConvertOptions {
+    // Emit a second resident NVFP4 plane (`<name>.res`, w - dequant(base)) on
+    // every resident dense matrix (never on routed experts or raw tensors).
+    bool residual_plane = false;
+    // Identity stamped into model.index.json. Empty keeps the parent defaults
+    // (CardNameFor(input_path) / "hy4-flash"); the Hy4.1 sibling passes its own.
+    std::string model_name;
+    std::string model_type;
+};
+
+// The converter. `input_path` is the vendor tree, `output_path` the artifact
+// profile directory (`<output_path>/model.index.json`, pinned/, experts/).
 arrow::Status ConvertHy4FlashModel(const std::string &input_path,
-                                   const std::string &output_path);
+                                   const std::string &output_path,
+                                   const Hy4ConvertOptions &options = {});
 
 // Reads config.json and derives the per-layer shape table without touching any
 // weights. Exposed for the classifier test and the loader's cross-check.

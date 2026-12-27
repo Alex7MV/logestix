@@ -16,12 +16,27 @@
 namespace lsxcommon {
 
 const std::string Hy4FlashModel::kType = hy4::kType;
+const std::string Hy41FlashModel::kType = hy41::kType;
 
-Hy4FlashModel::Hy4FlashModel(ModelInitConfig cfg) : ModelBase{std::move(cfg)} {}
+Hy4BackboneModel::Hy4BackboneModel(ModelInitConfig cfg,
+                                   const std::string &type)
+    : ModelBase{std::move(cfg)}, type_(type)
+{
+}
 
-Hy4FlashModel::~Hy4FlashModel() { Unload(); }
+Hy4FlashModel::Hy4FlashModel(ModelInitConfig cfg)
+    : Hy4BackboneModel{std::move(cfg), kType}
+{
+}
 
-void Hy4FlashModel::TeardownWeights()
+Hy41FlashModel::Hy41FlashModel(ModelInitConfig cfg)
+    : Hy4BackboneModel{std::move(cfg), kType}
+{
+}
+
+Hy4BackboneModel::~Hy4BackboneModel() { Unload(); }
+
+void Hy4BackboneModel::TeardownWeights()
 {
     scratch_.Free();
     session_.Free();
@@ -33,7 +48,7 @@ void Hy4FlashModel::TeardownWeights()
     TeardownContext();
 }
 
-bool Hy4FlashModel::Load()
+bool Hy4BackboneModel::Load()
 {
     Unload();  // idempotent re-load support
     if (!BeginLoad(cfg_.model_path)) return false;
@@ -57,10 +72,10 @@ bool Hy4FlashModel::Load()
     }
     // One card name per artifact: the registry id and the index must agree, or
     // a tree converted from a different recipe would decode as this model.
-    if (!hy4::gpu::MatchesModelType(top, kType)) {
+    if (!hy4::gpu::MatchesModelType(top, type_)) {
         log::error(absl::StrFormat(
             "[hy4-model] index names card '%s' which folds to '%s', not '%s'",
-            top.model, hy4::gpu::NormalizeCardName(top.model), kType));
+            top.model, hy4::gpu::NormalizeCardName(top.model), type_));
         return AbortLoad();
     }
     // Frozen-geometry passport cross-check (Model Ingestion Protocol step 3).
@@ -114,7 +129,7 @@ bool Hy4FlashModel::Load()
     return true;
 }
 
-gpu::InferenceResult Hy4FlashModel::Infer(const ModelRequest &req)
+gpu::InferenceResult Hy4BackboneModel::Infer(const ModelRequest &req)
 {
     // Model independence: assert THIS model's fast-math policy for the call.
     const lsx_nvfp4::LsxFastMathScope fm_scope(EffectiveFastMathMode(cfg_));
@@ -179,7 +194,7 @@ gpu::InferenceResult Hy4FlashModel::Infer(const ModelRequest &req)
     return r;
 }
 
-gpu::InferenceResult Hy4FlashModel::SelfCheckGenerative(const ModelRequest &req)
+gpu::InferenceResult Hy4BackboneModel::SelfCheckGenerative(const ModelRequest &req)
 {
     // The checkpoint reasons before it answers when the template asks it to, but
     // the engine serves `no_think` by default, so the control answer lands in
@@ -193,7 +208,7 @@ gpu::InferenceResult Hy4FlashModel::SelfCheckGenerative(const ModelRequest &req)
     return runtime::RunParisSelfCheck(*this, req, opts);
 }
 
-bool Hy4FlashModel::BuildPromptInputIds(const ArrowTokenizerDb &tok,
+bool Hy4BackboneModel::BuildPromptInputIds(const ArrowTokenizerDb &tok,
                                         std::string_view raw_prompt,
                                         std::vector<int32_t> &out_ids) const
 {
@@ -207,7 +222,7 @@ bool Hy4FlashModel::BuildPromptInputIds(const ArrowTokenizerDb &tok,
     return prompt::EncodeRawPrompt(tok, raw_prompt, out_ids);
 }
 
-bool Hy4FlashModel::BuildConversationInputIds(const ArrowTokenizerDb &tok,
+bool Hy4BackboneModel::BuildConversationInputIds(const ArrowTokenizerDb &tok,
                                               const ChatConversation &conv,
                                               std::vector<int32_t> &out_ids) const
 {
@@ -220,7 +235,7 @@ bool Hy4FlashModel::BuildConversationInputIds(const ArrowTokenizerDb &tok,
     return BuildPromptInputIds(tok, text, out_ids);
 }
 
-bool Hy4FlashModel::ParseToolCalls(const ArrowTokenizerDb &tok,
+bool Hy4BackboneModel::ParseToolCalls(const ArrowTokenizerDb &tok,
                                   const std::vector<int32_t> &gen_tokens,
                                   std::vector<ToolCall> &out_calls) const
 {

@@ -599,11 +599,9 @@ struct Dumper {
                 dumper.H(absl::StrFormat("l%d_attn_in", lay).c_str(),
                          scratch.x, kHidden, stream);
             if (e == cudaSuccess)
-                e = lsx_nvfp4::RunLsxNvfp4Gemm(stream, scratch.x,
-                                               lw.attn.q_a.d_packed,
-                                               lw.attn.q_a.d_scales,
-                                               lw.attn.q_a.global_scale, scratch.qr,
-                                               1, kHidden, kQLora);
+                e = RunHy4DenseProjection(stream, scratch.x, lw.attn.q_a,
+                                          lw.attn.q_a_res, scratch.qr, kHidden,
+                                          kQLora);
             if (e == cudaSuccess)
                 e = RunRmsNormHalf(scratch.qr, lw.attn.d_q_norm, kQLora, kRmsEps,
                                    stream);
@@ -611,24 +609,17 @@ struct Dumper {
                 dumper.H(absl::StrFormat("l%d_q_resid", lay).c_str(),
                          scratch.qr, kQLora, stream);
             if (e == cudaSuccess)
-                e = lsx_nvfp4::RunLsxNvfp4Gemm(stream, scratch.qr,
-                                               lw.attn.q_b.d_packed,
-                                               lw.attn.q_b.d_scales,
-                                               lw.attn.q_b.global_scale, scratch.q,
-                                               1, kQLora, q_dim);
+                e = RunHy4DenseProjection(stream, scratch.qr, lw.attn.q_b,
+                                          lw.attn.q_b_res, scratch.q, kQLora,
+                                          q_dim);
             if (e == cudaSuccess)
-                e = lsx_nvfp4::RunLsxNvfp4Gemm(stream, scratch.x,
-                                               lw.attn.kv_a.d_packed,
-                                               lw.attn.kv_a.d_scales,
-                                               lw.attn.kv_a.global_scale,
-                                               scratch.kv, 1, kHidden,
-                                               kKvLora + kQkRope);
+                e = RunHy4DenseProjection(stream, scratch.x, lw.attn.kv_a,
+                                          lw.attn.kv_a_res, scratch.kv, kHidden,
+                                          kKvLora + kQkRope);
             if (e == cudaSuccess)
-                e = lsx_nvfp4::RunLsxNvfp4Gemm(stream, scratch.x,
-                                               lw.attn.gate.d_packed,
-                                               lw.attn.gate.d_scales,
-                                               lw.attn.gate.global_scale,
-                                               scratch.gate, 1, kHidden, q_dim);
+                e = RunHy4DenseProjection(stream, scratch.x, lw.attn.gate,
+                                          lw.attn.gate_res, scratch.gate,
+                                          kHidden, q_dim);
             if (e == cudaSuccess)
                 dumper.H(absl::StrFormat("l%d_gate", lay).c_str(),
                          scratch.gate, q_dim, stream);
@@ -718,10 +709,9 @@ struct Dumper {
                 const int slot = step % kPoolRatio;
 
                 // 1. This token's key: token_key_projection then its norm.
-                cudaError_t ie = lsx_nvfp4::RunLsxNvfp4Gemm(
-                    stream, scratch.x, iw.tok.d_packed, iw.tok.d_scales,
-                    iw.tok.global_scale, group_keys + slot * kIndexHeadDim, 1,
-                    kHidden, kIndexHeadDim);
+                cudaError_t ie = RunHy4DenseProjection(
+                    stream, scratch.x, iw.tok, iw.tok_res,
+                    group_keys + slot * kIndexHeadDim, kHidden, kIndexHeadDim);
                 if (ie == cudaSuccess)
                     ie = RunRmsNormHalf(group_keys + slot * kIndexHeadDim,
                                         iw.d_token_key_norm, kIndexHeadDim,
@@ -753,14 +743,13 @@ struct Dumper {
                 //    w[h]     = head_weight_projection[h] . x          (fp32)
                 const int n_tail = (step + 1) % kPoolRatio;
                 if (n_complete > 0) {
-                    if (lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVF32(
-                            stream, scratch.qr, iw.q.d_packed, iw.q.d_scales,
-                            iw.q.global_scale, scratch.idx_q, kQLora,
-                            kIndexNHeads * kIndexHeadDim) != cudaSuccess ||
-                        lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVF32(
-                            stream, scratch.x, iw.hw.d_packed, iw.hw.d_scales,
-                            iw.hw.global_scale, scratch.idx_wh, kHidden,
-                            kIndexNHeads) != cudaSuccess ||
+                    if (RunHy4DenseProjectionF32(
+                            stream, scratch.qr, iw.q, iw.q_res, scratch.idx_q,
+                            kQLora, kIndexNHeads * kIndexHeadDim) !=
+                            cudaSuccess ||
+                        RunHy4DenseProjectionF32(
+                            stream, scratch.x, iw.hw, iw.hw_res, scratch.idx_wh,
+                            kHidden, kIndexNHeads) != cudaSuccess ||
                         RunIndexGroupScores(scratch.idx_q, scratch.idx_wh,
                                             pooled_keys, n_complete, kIndexNHeads,
                                             kIndexHeadDim,
@@ -820,7 +809,8 @@ struct Dumper {
 
             // Scores and the softmax-weighted latent sum.
             e = RunMlaQkProject(scratch.q, lw.attn.kv_b, heads, kQkNope,
-                                kQkHead, scratch.qk, stream);
+                                kQkHead, scratch.qk, stream,
+                                &lw.attn.kv_b_res);
             if (e == cudaSuccess)
                 e = RunMlaSinkSoftmax(
                     scratch.qk, scratch.q, kQkHead, kQkNope, session.d_latent +
@@ -839,19 +829,17 @@ struct Dumper {
             }
             if (e == cudaSuccess)
                 e = RunMlaValueProject(scratch.acc, lw.attn.kv_b_value, heads,
-                                       kVHead, kKvLora, scratch.o, stream);
+                                       kVHead, kKvLora, scratch.o, stream,
+                                       &lw.attn.kv_b_value_res);
             if (e == cudaSuccess)
                 dumper.H(absl::StrFormat("l%d_o", lay).c_str(), scratch.o,
                          static_cast<int64_t>(heads) * kVHead, stream);
             if (e == cudaSuccess)
                 e = RunGatedScale(scratch.o, scratch.gate, q_dim, stream);
             if (e == cudaSuccess)
-                e = lsx_nvfp4::RunLsxNvfp4Gemm(stream, scratch.o,
-                                               lw.attn.o.d_packed,
-                                               lw.attn.o.d_scales,
-                                               lw.attn.o.global_scale,
-                                               scratch.attn_out, 1, q_dim,
-                                               kHidden);
+                e = RunHy4DenseProjection(stream, scratch.o, lw.attn.o,
+                                          lw.attn.o_res, scratch.attn_out,
+                                          q_dim, kHidden);
             if (e == cudaSuccess)
                 dumper.H(absl::StrFormat("l%d_o_proj", lay).c_str(),
                          scratch.attn_out, kHidden, stream);
@@ -902,21 +890,17 @@ struct Dumper {
             }
 
             if (!lw.shape.is_moe) {
-                e = lsx_nvfp4::RunLsxNvfp4Gemm(stream, scratch.x,
-                                               lw.d_gate.d_packed,
-                                               lw.d_gate.d_scales,
-                                               lw.d_gate.global_scale, scratch.d_gu,
-                                               1, kHidden, kDenseIntermediate);
+                e = RunHy4DenseProjection(stream, scratch.x, lw.d_gate,
+                                          lw.d_gate_res, scratch.d_gu, kHidden,
+                                          kDenseIntermediate);
                 if (e == cudaSuccess)
                     dumper.H(absl::StrFormat("l%d_d_gate", lay).c_str(),
                              scratch.d_gu, kDenseIntermediate, stream);
                 if (e == cudaSuccess)
-                    e = lsx_nvfp4::RunLsxNvfp4Gemm(stream, scratch.x,
-                                                   lw.d_up.d_packed,
-                                                   lw.d_up.d_scales,
-                                                   lw.d_up.global_scale,
-                                                   scratch.d_gu + kDenseIntermediate,
-                                                   1, kHidden, kDenseIntermediate);
+                    e = RunHy4DenseProjection(
+                        stream, scratch.x, lw.d_up, lw.d_up_res,
+                        scratch.d_gu + kDenseIntermediate, kHidden,
+                        kDenseIntermediate);
                 if (e == cudaSuccess)
                     dumper.H(absl::StrFormat("l%d_d_up", lay).c_str(),
                              scratch.d_gu + kDenseIntermediate,
@@ -926,12 +910,10 @@ struct Dumper {
                                        scratch.d_act, kDenseIntermediate,
                                        kSwigluLimit, stream);
                 if (e == cudaSuccess)
-                    e = lsx_nvfp4::RunLsxNvfp4Gemm(stream, scratch.d_act,
-                                                   lw.d_down.d_packed,
-                                                   lw.d_down.d_scales,
-                                                   lw.d_down.global_scale,
-                                                   scratch.ffn_out, 1,
-                                                   kDenseIntermediate, kHidden);
+                    e = RunHy4DenseProjection(stream, scratch.d_act,
+                                              lw.d_down, lw.d_down_res,
+                                              scratch.ffn_out,
+                                              kDenseIntermediate, kHidden);
                 if (e == cudaSuccess)
                     dumper.H(absl::StrFormat("l%d_mlp_raw", lay).c_str(),
                              scratch.ffn_out, kHidden, stream);
@@ -957,12 +939,9 @@ struct Dumper {
                                       stream);
                 // LatentMoE: the experts read and write the 1536-wide latent.
                 if (e == cudaSuccess)
-                    e = lsx_nvfp4::RunLsxNvfp4Gemm(stream, scratch.x,
-                                                   lw.r_down.d_packed,
-                                                   lw.r_down.d_scales,
-                                                   lw.r_down.global_scale,
-                                                   scratch.lat, 1, kHidden,
-                                                   kLatent);
+                    e = RunHy4DenseProjection(stream, scratch.x, lw.r_down,
+                                              lw.r_down_res, scratch.lat,
+                                              kHidden, kLatent);
                 if (e == cudaSuccess)
                     e = cudaMemsetAsync(scratch.moe_acc, 0, kLatent * 4, stream) ==
                                 cudaSuccess
@@ -1068,25 +1047,19 @@ struct Dumper {
                 e = RunCastF32ToHalf(scratch.moe_acc, scratch.lat, kLatent,
                                      stream);
                 if (e == cudaSuccess)
-                    e = lsx_nvfp4::RunLsxNvfp4Gemm(stream, scratch.lat,
-                                                   lw.r_up.d_packed,
-                                                   lw.r_up.d_scales,
-                                                   lw.r_up.global_scale,
-                                                   scratch.ffn_out, 1, kLatent,
-                                                   kHidden);
+                    e = RunHy4DenseProjection(stream, scratch.lat, lw.r_up,
+                                              lw.r_up_res, scratch.ffn_out,
+                                              kLatent, kHidden);
                 // Shared expert reads the FULL-width block input.
                 if (e == cudaSuccess)
-                    e = lsx_nvfp4::RunLsxNvfp4Gemm(stream, scratch.x,
-                                                   lw.s_gate.d_packed,
-                                                   lw.s_gate.d_scales,
-                                                   lw.s_gate.global_scale,
-                                                   scratch.s_gu, 1, kHidden,
-                                                   kSharedIntermediate);
+                    e = RunHy4DenseProjection(stream, scratch.x, lw.s_gate,
+                                              lw.s_gate_res, scratch.s_gu,
+                                              kHidden, kSharedIntermediate);
                 if (e == cudaSuccess)
-                    e = lsx_nvfp4::RunLsxNvfp4Gemm(
-                        stream, scratch.x, lw.s_up.d_packed, lw.s_up.d_scales,
-                        lw.s_up.global_scale, scratch.s_gu + kSharedIntermediate,
-                        1, kHidden, kSharedIntermediate);
+                    e = RunHy4DenseProjection(
+                        stream, scratch.x, lw.s_up, lw.s_up_res,
+                        scratch.s_gu + kSharedIntermediate, kHidden,
+                        kSharedIntermediate);
                 if (e == cudaSuccess)
                     e = RunSwigluClamp(scratch.s_gu,
                                        scratch.s_gu + kSharedIntermediate,
@@ -1097,12 +1070,10 @@ struct Dumper {
                     e = RunCastHalfToF32(scratch.ffn_out, scratch.agg, kHidden,
                                          stream);
                 if (e == cudaSuccess)
-                    e = lsx_nvfp4::RunLsxNvfp4Gemm(stream, scratch.s_act,
-                                                   lw.s_down.d_packed,
-                                                   lw.s_down.d_scales,
-                                                   lw.s_down.global_scale,
-                                                   scratch.ffn_out, 1,
-                                                   kSharedIntermediate, kHidden);
+                    e = RunHy4DenseProjection(stream, scratch.s_act,
+                                              lw.s_down, lw.s_down_res,
+                                              scratch.ffn_out,
+                                              kSharedIntermediate, kHidden);
                 if (e == cudaSuccess)
                     e = RunAccumulateScaled(scratch.ffn_out, scratch.agg, kHidden,
                                             1.0f, stream);
@@ -1230,11 +1201,10 @@ struct Dumper {
                     return result;
                 }
             }
-            bool stop = false;
-            if (!ignore_eos)
-                for (int id : eos_ids)
-                    if (id == next) stop = true;
-            if (stop) break;
+            if (Hy4StopsOnEos(next, eos_ids, ignore_eos)) {
+                result.eos_terminated = true;
+                break;
+            }
         }
     }
 

@@ -327,11 +327,34 @@ std::string RenderHy4ConversationText(const ChatConversation &conv,
     const bool has_tools = !conv.tools.empty();
     std::string text;
 
+    // chat_template.jinja's `merge_tool_responses`: consecutive tool messages
+    // become ONE tool turn whose body is the list of tool responses.
+    struct Turn {
+        const ChatMessage *msg = nullptr;                 // non-tool turn
+        std::vector<const ChatMessage *> tool_results;    // tool cluster
+    };
+    std::vector<Turn> turns;
+    for (const auto &m : conv.messages) {
+        if (m.role == "tool") {
+            if (!turns.empty() && !turns.back().tool_results.empty()) {
+                turns.back().tool_results.push_back(&m);
+            } else {
+                Turn t;
+                t.tool_results.push_back(&m);
+                turns.push_back(std::move(t));
+            }
+        } else {
+            Turn t;
+            t.msg = &m;
+            turns.push_back(std::move(t));
+        }
+    }
+
     // The template synthesizes a leading system turn when the caller supplies
     // none, carrying the tools block and the reasoning-mode marker.
-    bool has_leading_system = false;
-    if (!conv.messages.empty() && conv.messages.front().role == "system")
-        has_leading_system = true;
+    const bool has_leading_system =
+        !turns.empty() && turns.front().msg != nullptr &&
+        turns.front().msg->role == "system";
     if (!has_leading_system) {
         text += kStart;
         text += "system";
@@ -343,60 +366,97 @@ std::string RenderHy4ConversationText(const ChatConversation &conv,
         text += kEnd;
     }
 
-    // The template attaches the tools block to the LEADING system turn. When the
-    // caller supplied none, the synthesized turn above already carries it, so
-    // nothing is pending here.
-    bool tools_pending = has_tools && has_leading_system;
-    for (const auto &m : conv.messages) {
+    // Tool-call ids of the preceding assistant turn: the template reorders a
+    // following tool cluster to follow them when the counts match and each id
+    // matches exactly one result.
+    std::vector<std::string> prev_tool_call_ids;
+    bool last_is_assistant = false;
+    for (size_t idx = 0; idx < turns.size(); ++idx) {
+        const Turn &t = turns[idx];
+        if (!t.tool_results.empty()) {
+            std::vector<const ChatMessage *> ordered = t.tool_results;
+            if (!prev_tool_call_ids.empty() &&
+                prev_tool_call_ids.size() == t.tool_results.size()) {
+                std::vector<const ChatMessage *> res;
+                bool matched = true;
+                for (const auto &id : prev_tool_call_ids) {
+                    int count = 0;
+                    const ChatMessage *hit = nullptr;
+                    for (const ChatMessage *tm : t.tool_results)
+                        if (tm->tool_call_id == id) {
+                            ++count;
+                            hit = tm;
+                        }
+                    if (count != 1) {
+                        matched = false;
+                        break;
+                    }
+                    res.push_back(hit);
+                }
+                if (matched) ordered = std::move(res);
+            }
+            text += kStart;
+            text += "tool";
+            text += kMiddle;
+            for (const ChatMessage *tm : ordered) {
+                text += kToolResponseBegin;
+                text += HunyuanText(tm->content);
+                text += kToolResponseEnd;
+            }
+            text += kEnd;
+            prev_tool_call_ids.clear();
+            last_is_assistant = false;
+            continue;
+        }
+        const ChatMessage &m = *t.msg;
         if (m.role == "system") {
             text += kStart;
             text += "system";
             text += kMiddle;
-            if (tools_pending) {
-                AppendToolsPrompt(conv.tools, text);
-                tools_pending = false;
+            if (has_leading_system && idx == 0) {
+                if (has_tools) AppendToolsPrompt(conv.tools, text);
+                if (has_tools && !m.content.empty()) text += "\n\n";
+                text += HunyuanText(m.content);
+                text += kReasoningMode;
+                text += "reasoning_effort:";
+                text += no_think ? "no_think" : "high";
+            } else {
+                text += HunyuanText(m.content);
             }
-            text += HunyuanText(m.content);
-            if (has_tools && !m.content.empty()) text += "\n\n";
-            text += kReasoningMode;
-            text += "reasoning_effort:";
-            text += no_think ? "no_think" : "high";
             text += kEnd;
+            prev_tool_call_ids.clear();
         } else if (m.role == "user") {
             text += kStart;
             text += "user";
             text += kMiddle;
-            if (tools_pending) {
-                AppendToolsPrompt(conv.tools, text);
-                tools_pending = false;
-            }
             text += HunyuanText(m.content);
             text += kEnd;
+            prev_tool_call_ids.clear();
         } else if (m.role == "assistant") {
             text += kStart;
             text += "assistant";
             text += kMiddle;
-            // History turns carry an empty think block unless the caller
-            // replayed reasoning inside `content`.
-            if (no_think || m.content.rfind(kThinkBegin, 0) != 0) {
-                text += kThinkBegin;
-                text += kThinkEnd;
-            }
+            // ChatMessage carries no reasoning field, so the template's
+            // reasoning_text is empty and it always emits the empty think block.
+            text += kThinkBegin;
+            text += kThinkEnd;
             text += m.content;
             if (!m.tool_calls.empty()) {
                 text += kToolCallsBegin;
                 for (const auto &call : m.tool_calls)
                     AppendToolCallText(call, text);
                 text += kToolCallsEnd;
+                std::vector<std::string> ids;
+                bool complete = true;
+                for (const auto &call : m.tool_calls) {
+                    if (call.id.empty()) complete = false;
+                    else ids.push_back(call.id);
+                }
+                prev_tool_call_ids = complete ? std::move(ids)
+                                              : std::vector<std::string>{};
+            } else {
+                prev_tool_call_ids.clear();
             }
-            text += kEnd;
-        } else if (m.role == "tool") {
-            text += kStart;
-            text += "tool";
-            text += kMiddle;
-            text += kToolResponseBegin;
-            text += HunyuanText(m.content);
-            text += kToolResponseEnd;
             text += kEnd;
         } else {
             text += kStart;
@@ -404,10 +464,12 @@ std::string RenderHy4ConversationText(const ChatConversation &conv,
             text += kMiddle;
             text += HunyuanText(m.content);
             text += kEnd;
+            prev_tool_call_ids.clear();
         }
+        last_is_assistant = m.role == "assistant";
     }
 
-    if (add_generation_prompt) {
+    if (add_generation_prompt && !last_is_assistant) {
         text += kStart;
         text += "assistant";
         text += kMiddle;
@@ -524,7 +586,7 @@ bool ParseHy4ToolCalls(const ArrowTokenizerDb &tok,
     // perfectly well formed.
     const std::string decoded =
         runtime::DecodeGeneratedText(tok, gen_tokens);
-    if (decoded.empty()) return false;
+    if (decoded.empty()) return true;
     auto calls = ParseHy4ToolCallText(decoded);
     if (!calls.empty()) {
         out_calls = std::move(calls);
@@ -533,7 +595,11 @@ bool ParseHy4ToolCalls(const ArrowTokenizerDb &tok,
     out_calls = tools::ParseToolCallsText(decoded);
     if (!out_calls.empty()) return true;
     out_calls = tools::ParseBareToolCallJson(decoded);
-    return !out_calls.empty();
+    // The contract (model.h default, shared TOOLSelfCheck): returning true with
+    // an empty out_calls is "parsed, there is no tool call". A plain-text
+    // answer — e.g. the final turn after a tool result in TOOL-TEST-03 — is a
+    // well-formed response, not a parse failure.
+    return true;
 }
 
 } // namespace hy4

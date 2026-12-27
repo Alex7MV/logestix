@@ -43,8 +43,8 @@ fs::path WriteIndex(int layers, const std::string &format,
       << " \"index_n_heads\": 16, \"index_head_dim\": 128, \"index_topk\": 2048,"
       << " \"bos_token_id\": 120000, \"eos_token_id\": 120025,"
       << " \"pad_token_id\": 120002,"
-      << " \"vram\": {\"pinned_bytes\": 0, \"expert_bytes\": 0, \"kv_bytes\": 0,"
-      << " \"workspace_bytes\": 0, \"total_bytes\": 0},"
+      << " \"vram\": {\"min_bytes\": 1024, \"optimal_bytes\": 2048,"
+      << " \"max_bytes\": 4096, \"context_tokens\": 8192},"
       << " \"deferred\": {\"engram\": 28, \"vision\": 266, \"dfly\": 74},"
       << " \"layers\": [";
     for (int l = 0; l < layers; ++l) {

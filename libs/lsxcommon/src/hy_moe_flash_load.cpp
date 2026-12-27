@@ -188,6 +188,25 @@ cudaError_t UploadNvfp4Named(const DenseNvfp4BatchViews &views,
     return cudaSuccess;
 }
 
+// Uploads the resident base plane and, when the tree carries the second
+// resident NVFP4 plane (`<name>.res`), its residual companion. A legacy
+// 4-bit-only tree leaves `residual` null (the decode skips the accumulate pass).
+cudaError_t UploadNvfp4PairNamed(const DenseNvfp4BatchViews &views,
+                                 std::string_view name, int rows, int cols,
+                                 lsx_nvfp4::LsxNvfp4Weight &base,
+                                 lsx_nvfp4::LsxNvfp4Weight &residual,
+                                 cudaStream_t stream, std::uint64_t &bytes,
+                                 std::string &error)
+{
+    cudaError_t e =
+        UploadNvfp4Named(views, name, rows, cols, base, stream, bytes, error);
+    if (e != cudaSuccess) return e;
+    const std::string res_name = std::string(name) + ".res";
+    if (FindNvfp4(views, res_name) == nullptr) return cudaSuccess;
+    return UploadNvfp4Named(views, res_name, rows, cols, residual, stream,
+                            bytes, error);
+}
+
 // simdjson readers for the index document.
 template <typename Obj>
 int GetInt(Obj &o, const char *k, int dflt)
@@ -266,6 +285,15 @@ Topology LoadTopology(const std::string &model_path)
         top.deferred_engram = GetInt(deferred, "engram", 0);
         top.deferred_vision = GetInt(deferred, "vision", 0);
         top.deferred_dfly = GetInt(deferred, "dfly", 0);
+    }
+    top.residual_planes = 0;
+    {
+        int64_t rp = 0;
+        if (root["residual_planes"].get_int64().get(rp) == simdjson::SUCCESS)
+            top.residual_planes = rp;
+        bool res = false;
+        if (root["residual"].get_bool().get(res) == simdjson::SUCCESS)
+            top.has_residual = res;
     }
 
     simdjson::ondemand::array layers;
@@ -416,15 +444,25 @@ namespace {
 void FreeLayer(LayerWeights &lw)
 {
     lw.attn.q_a.Free();
+    lw.attn.q_a_res.Free();
     lw.attn.q_b.Free();
+    lw.attn.q_b_res.Free();
     lw.attn.kv_a.Free();
+    lw.attn.kv_a_res.Free();
     lw.attn.kv_b.Free();
+    lw.attn.kv_b_res.Free();
     lw.attn.kv_b_value.Free();
+    lw.attn.kv_b_value_res.Free();
     lw.attn.o.Free();
+    lw.attn.o_res.Free();
     lw.attn.gate.Free();
+    lw.attn.gate_res.Free();
     lw.attn.indexer.q.Free();
+    lw.attn.indexer.q_res.Free();
     lw.attn.indexer.tok.Free();
+    lw.attn.indexer.tok_res.Free();
     lw.attn.indexer.hw.Free();
+    lw.attn.indexer.hw_res.Free();
     cudaFree(lw.attn.d_q_norm);
     cudaFree(lw.attn.d_kv_norm);
     cudaFree(lw.attn.d_post_proj_norm);
@@ -443,16 +481,24 @@ void FreeLayer(LayerWeights &lw)
     cudaFree(lw.d_input_norm);
     cudaFree(lw.d_post_attn_norm);
     lw.d_gate.Free();
+    lw.d_gate_res.Free();
     lw.d_up.Free();
+    lw.d_up_res.Free();
     lw.d_down.Free();
+    lw.d_down_res.Free();
     cudaFree(lw.d_post_fc2_norm);
     cudaFree(lw.d_router);
     cudaFree(lw.d_router_bias);
     lw.s_gate.Free();
+    lw.s_gate_res.Free();
     lw.s_up.Free();
+    lw.s_up_res.Free();
     lw.s_down.Free();
+    lw.s_down_res.Free();
     lw.r_down.Free();
+    lw.r_down_res.Free();
     lw.r_up.Free();
+    lw.r_up_res.Free();
     cudaFree(lw.d_combine_norm);
     lw = LayerWeights{};
 }
@@ -551,10 +597,11 @@ bool LoadHy4Weights(const std::string &model_path, const Topology &topo,
             return UploadF32Named(*raw, leaf_name(leaf), elems, dst, stream,
                                   bytes, error);
         };
-        auto upw = [&](std::string_view leaf, int rows, int cols,
-                       lsx_nvfp4::LsxNvfp4Weight &w) {
-            return UploadNvfp4Named(*dense, leaf_name(leaf), rows, cols, w,
-                                    stream, bytes, error);
+        auto upwr = [&](std::string_view leaf, int rows, int cols,
+                        lsx_nvfp4::LsxNvfp4Weight &w,
+                        lsx_nvfp4::LsxNvfp4Weight &res) {
+            return UploadNvfp4PairNamed(*dense, leaf_name(leaf), rows, cols, w,
+                                        res, stream, bytes, error);
         };
 
         e = up("input_layernorm.weight", kHidden,
@@ -583,26 +630,29 @@ bool LoadHy4Weights(const std::string &model_path, const Topology &topo,
 
         // Attention.
         if (e == cudaSuccess)
-            e = upw("self_attn.q_a_proj.weight", kQLora, kHidden,
-                    lw.attn.q_a);
+            e = upwr("self_attn.q_a_proj.weight", kQLora, kHidden,
+                     lw.attn.q_a, lw.attn.q_a_res);
         if (e == cudaSuccess)
-            e = upw("self_attn.q_b_proj.weight", heads * kQkHead,
-                    kQLora, lw.attn.q_b);
+            e = upwr("self_attn.q_b_proj.weight", heads * kQkHead,
+                     kQLora, lw.attn.q_b, lw.attn.q_b_res);
         if (e == cudaSuccess)
-            e = upw("self_attn.kv_a_proj_with_mqa.weight",
-                    kKvLora + kQkRope, kHidden, lw.attn.kv_a);
+            e = upwr("self_attn.kv_a_proj_with_mqa.weight",
+                     kKvLora + kQkRope, kHidden, lw.attn.kv_a,
+                     lw.attn.kv_a_res);
         if (e == cudaSuccess)
-            e = upw("self_attn.kv_b_proj.weight", heads * kQkNope, kKvLora,
-                    lw.attn.kv_b);
+            e = upwr("self_attn.kv_b_proj.weight", heads * kQkNope, kKvLora,
+                     lw.attn.kv_b, lw.attn.kv_b_res);
         if (e == cudaSuccess)
-            e = upw("self_attn.kv_b_proj.weight.value", heads * kVHead, kKvLora,
-                    lw.attn.kv_b_value);
+            e = upwr("self_attn.kv_b_proj.weight.value", heads * kVHead,
+                     kKvLora, lw.attn.kv_b_value,
+                     lw.attn.kv_b_value_res);
         if (e == cudaSuccess)
-            e = upw("self_attn.o_proj.weight", kHidden,
-                    heads * kVHead, lw.attn.o);
+            e = upwr("self_attn.o_proj.weight", kHidden,
+                     heads * kVHead, lw.attn.o, lw.attn.o_res);
         if (e == cudaSuccess)
-            e = upw("self_attn.linear_gate.weight",
-                    heads * kVHead, kHidden, lw.attn.gate);
+            e = upwr("self_attn.linear_gate.weight",
+                     heads * kVHead, kHidden, lw.attn.gate,
+                     lw.attn.gate_res);
         if (e == cudaSuccess)
             e = up("self_attn.q_a_layernorm.weight", kQLora,
                    &lw.attn.d_q_norm);
@@ -619,14 +669,15 @@ bool LoadHy4Weights(const std::string &model_path, const Topology &topo,
 
         if (e == cudaSuccess && lw.shape.is_dsa) {
             IndexerWeights &iw = lw.attn.indexer;
-            e = upw("self_attn.compressed_indexer.query_projection.weight",
-                    kIndexNHeads * kIndexHeadDim, kQLora, iw.q);
+            e = upwr("self_attn.compressed_indexer.query_projection.weight",
+                     kIndexNHeads * kIndexHeadDim, kQLora, iw.q,
+                     iw.q_res);
             if (e == cudaSuccess)
-                e = upw("self_attn.compressed_indexer.token_key_projection.weight",
-                        kIndexHeadDim, kHidden, iw.tok);
+                e = upwr("self_attn.compressed_indexer.token_key_projection.weight",
+                         kIndexHeadDim, kHidden, iw.tok, iw.tok_res);
             if (e == cudaSuccess)
-                e = upw("self_attn.compressed_indexer.head_weight_projection.weight",
-                        kIndexNHeads, kHidden, iw.hw);
+                e = upwr("self_attn.compressed_indexer.head_weight_projection.weight",
+                         kIndexNHeads, kHidden, iw.hw, iw.hw_res);
             if (e == cudaSuccess)
                 e = upf("self_attn.compressed_indexer.key_value_projection.weight",
                         kIndexHeadDim * kIndexHeadDim, &iw.d_key_value);
@@ -647,14 +698,14 @@ bool LoadHy4Weights(const std::string &model_path, const Topology &topo,
 
         // FFN: dense (layer 0) or LatentMoE.
         if (e == cudaSuccess && !lw.shape.is_moe) {
-            e = upw("mlp.gate_proj.weight", kDenseIntermediate,
-                    kHidden, lw.d_gate);
+            e = upwr("mlp.gate_proj.weight", kDenseIntermediate,
+                     kHidden, lw.d_gate, lw.d_gate_res);
             if (e == cudaSuccess)
-                e = upw("mlp.up_proj.weight", kDenseIntermediate,
-                        kHidden, lw.d_up);
+                e = upwr("mlp.up_proj.weight", kDenseIntermediate,
+                         kHidden, lw.d_up, lw.d_up_res);
             if (e == cudaSuccess)
-                e = upw("mlp.down_proj.weight", kHidden,
-                        kDenseIntermediate, lw.d_down);
+                e = upwr("mlp.down_proj.weight", kHidden,
+                         kDenseIntermediate, lw.d_down, lw.d_down_res);
             if (e == cudaSuccess)
                 e = up("mlp.post_fc2_norm.weight", kHidden,
                        &lw.d_post_fc2_norm);
@@ -667,20 +718,23 @@ bool LoadHy4Weights(const std::string &model_path, const Topology &topo,
                 e = upf("mlp.gate.e_score_correction_bias",
                         kNumRouted, &lw.d_router_bias);
             if (e == cudaSuccess)
-                e = upw("mlp.shared_experts.gate_proj.weight",
-                        kSharedIntermediate, kHidden, lw.s_gate);
+                e = upwr("mlp.shared_experts.gate_proj.weight",
+                         kSharedIntermediate, kHidden, lw.s_gate,
+                         lw.s_gate_res);
             if (e == cudaSuccess)
-                e = upw("mlp.shared_experts.up_proj.weight",
-                        kSharedIntermediate, kHidden, lw.s_up);
+                e = upwr("mlp.shared_experts.up_proj.weight",
+                         kSharedIntermediate, kHidden, lw.s_up,
+                         lw.s_up_res);
             if (e == cudaSuccess)
-                e = upw("mlp.shared_experts.down_proj.weight",
-                        kHidden, kSharedIntermediate, lw.s_down);
+                e = upwr("mlp.shared_experts.down_proj.weight",
+                         kHidden, kSharedIntermediate, lw.s_down,
+                         lw.s_down_res);
             if (e == cudaSuccess)
-                e = upw("mlp.routed_expert_down_proj.weight",
-                        kLatent, kHidden, lw.r_down);
+                e = upwr("mlp.routed_expert_down_proj.weight",
+                         kLatent, kHidden, lw.r_down, lw.r_down_res);
             if (e == cudaSuccess)
-                e = upw("mlp.routed_expert_up_proj.weight",
-                        kHidden, kLatent, lw.r_up);
+                e = upwr("mlp.routed_expert_up_proj.weight",
+                         kHidden, kLatent, lw.r_up, lw.r_up_res);
             if (e == cudaSuccess)
                 e = up("mlp.combine_output_norm.weight", kHidden,
                        &lw.d_combine_norm);

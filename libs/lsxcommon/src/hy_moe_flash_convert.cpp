@@ -409,6 +409,9 @@ std::string JoinInts(const std::vector<int> &v)
     return out;
 }
 
+// Set once per conversion for the VramTensorPolicy `has_residual` probe.
+bool g_residual_policy = false;
+
 std::string CardNameFor(const std::string &input_path)
 {
     const fs::path p(input_path);
@@ -420,7 +423,10 @@ std::string CardNameFor(const std::string &input_path)
 arrow::Status WriteIndex(const Config &c, const std::vector<LayerShape> &shapes,
                          int64_t total_pinned, int64_t total_experts,
                          const VramProfile &vram, const DeferredCounts &cuts,
-                         const std::string &card_name, const fs::path &log_root)
+                         const std::string &card_name,
+                         const std::string &model_type,
+                         int64_t residual_planes, bool residual,
+                         const fs::path &log_root)
 {
     std::ofstream f(log_root / "model.index.json");
     if (!f) return arrow::Status::IOError("cannot create model.index.json");
@@ -428,7 +434,7 @@ arrow::Status WriteIndex(const Config &c, const std::vector<LayerShape> &shapes,
     f << "{\n";
     f << "  \"layout\": 2,\n";
     f << "  \"model\": \"" << card_name << "\",\n";
-    f << "  \"model_type\": \"" << frozen::kType << "\",\n";
+    f << "  \"model_type\": \"" << model_type << "\",\n";
     f << "  \"num_layers\": " << c.layers << ",\n";
     f << "  \"experts_per_layer\": " << c.experts << ",\n";
     f << "  \"total_pinned_tensors\": " << total_pinned << ",\n";
@@ -472,6 +478,8 @@ arrow::Status WriteIndex(const Config &c, const std::vector<LayerShape> &shapes,
     f << "  \"deferred\": {\"engram\": " << cuts.engram
       << ", \"vision\": " << cuts.vision << ", \"dfly\": " << cuts.dfly
       << "},\n";
+    f << "  \"residual\": " << (residual ? "true" : "false") << ",\n";
+    f << "  \"residual_planes\": " << residual_planes << ",\n";
 
     f << "  \"files\": {\n    \"pinned\": {\n      \"global\": \"pinned/global.arrow\"";
     for (int i = 0; i < c.layers; ++i)
@@ -527,7 +535,8 @@ arrow::Status SaveDense(const std::vector<TensorRecord> &globals,
 } // namespace
 
 arrow::Status ConvertHy4FlashModel(const std::string &input_path,
-                                   const std::string &output_path)
+                                   const std::string &output_path,
+                                   const Hy4ConvertOptions &options)
 {
     if (input_path.empty() || output_path.empty())
         return arrow::Status::Invalid("input/output path required");
@@ -658,6 +667,24 @@ arrow::Status ConvertHy4FlashModel(const std::string &input_path,
     absl::btree_map<int, std::vector<TensorRecord>> raw_by_layer;
     absl::btree_map<int, std::vector<DenseNvfp4Record>> nvfp4_by_layer;
     int64_t total_pinned = 0;
+    int64_t residual_planes = 0;
+
+    // Second resident NVFP4 plane: `<name>.res` from the same BF16 source bytes
+    // and the base record just written. Never routed experts, never raw.
+    auto add_residual = [&](const uint8_t *src, int64_t numel,
+                            std::vector<DenseNvfp4Record> &dst,
+                            const DenseNvfp4Record &base) -> arrow::Status {
+        DenseNvfp4Record res;
+        res.name = base.name + ".res";
+        res.shape = base.shape;
+        res.dtype = "NVFP4";
+        if (!QuantizeSliceBf16Residual(src, numel, base, res))
+            return arrow::Status::IOError(
+                "residual NVFP4 quantization failed for ", base.name);
+        dst.push_back(std::move(res));
+        ++residual_planes;
+        return arrow::Status::OK();
+    };
 
     for (const auto &[name, where] : ordered) {
         const ParsedTensor p = ParseHy4Tensor(name);
@@ -717,9 +744,19 @@ arrow::Status ConvertHy4FlashModel(const std::string &input_path,
                                    val.dtype, val))
                     return arrow::Status::IOError(
                         "GPU quantization failed for ", name, ".value");
-                nvfp4_by_layer[p.layer].push_back(std::move(rec));
-                nvfp4_by_layer[p.layer].push_back(std::move(val));
-                total_pinned += 2;
+                auto &dst = nvfp4_by_layer[p.layer];
+                dst.push_back(std::move(rec));
+                ++total_pinned;
+                if (options.residual_plane)
+                    ARROW_RETURN_NOT_OK(add_residual(
+                        nope.data(), dst.back().shape[0] * dst.back().shape[1],
+                        dst, dst.back()));
+                dst.push_back(std::move(val));
+                ++total_pinned;
+                if (options.residual_plane)
+                    ARROW_RETURN_NOT_OK(add_residual(
+                        value.data(), dst.back().shape[0] * dst.back().shape[1],
+                        dst, dst.back()));
                 continue;
             }
             DenseNvfp4Record rec;
@@ -730,8 +767,12 @@ arrow::Status ConvertHy4FlashModel(const std::string &input_path,
                                where.first->dtype, rec))
                 return arrow::Status::IOError("GPU quantization failed for ",
                                               name);
-            nvfp4_by_layer[p.layer].push_back(std::move(rec));
+            auto &dst = nvfp4_by_layer[p.layer];
+            dst.push_back(std::move(rec));
             ++total_pinned;
+            if (options.residual_plane)
+                ARROW_RETURN_NOT_OK(add_residual(
+                    data.data(), where.first->numel(), dst, dst.back()));
             continue;
         }
         TensorRecord rec;
@@ -845,27 +886,38 @@ arrow::Status ConvertHy4FlashModel(const std::string &input_path,
     geom.num_moe_layers = frozen::MoeLayerCount();
     geom.experts_per_layer = cfg.experts;
     geom.context_length = cfg.context;
-    const VramProfile vram = EstimateVram(
-        inventory,
-        {+[](const std::string &n) {
-             return IsDenseNvfp4(ParseHy4Tensor(n).kind);
-         },
-         +[](const std::string &n) -> VramTensorClass {
-             return IsRoutedExpert(ParseHy4Tensor(n).kind)
-                        ? VramTensorClass::RoutedExpert
-                        : VramTensorClass::Resident;
-         },
-         +[](const std::string &) { return false; }},
-        geom);
+    g_residual_policy = options.residual_plane;
+    VramTensorPolicy vram_policy;
+    vram_policy.is_nvfp4 = +[](const std::string &n) {
+        return IsDenseNvfp4(ParseHy4Tensor(n).kind);
+    };
+    vram_policy.mem_class = +[](const std::string &n) -> VramTensorClass {
+        return IsRoutedExpert(ParseHy4Tensor(n).kind)
+                   ? VramTensorClass::RoutedExpert
+                   : VramTensorClass::Resident;
+    };
+    vram_policy.has_residual = +[](const std::string &n) {
+        return g_residual_policy &&
+               ParseHy4Tensor(n).kind == TensorKind::kDenseNvfp4;
+    };
+    const VramProfile vram = EstimateVram(inventory, vram_policy, geom);
 
+    const std::string card_name = options.model_name.empty()
+                                      ? CardNameFor(input_path)
+                                      : options.model_name;
+    const std::string model_type = options.model_type.empty()
+                                       ? std::string(frozen::kType)
+                                       : options.model_type;
     ARROW_RETURN_NOT_OK(WriteIndex(cfg, shapes, total_pinned, total_experts,
-                                   vram, cuts, CardNameFor(input_path),
+                                   vram, cuts, card_name, model_type,
+                                   residual_planes, options.residual_plane,
                                    log_root));
 
     lsxcommon::log::info(absl::StrFormat(
-        "[hy4-convert] done: %lld pinned tensors, %lld experts, deferred "
-        "(engram=%lld vision=%lld dfly=%lld)", total_pinned, total_experts,
-        cuts.engram, cuts.vision, cuts.dfly));
+        "[hy4-convert] done: %lld pinned tensors, %lld experts, %lld residual "
+        "planes, deferred (engram=%lld vision=%lld dfly=%lld)",
+        total_pinned, total_experts, residual_planes, cuts.engram, cuts.vision,
+        cuts.dfly));
     return arrow::Status::OK();
 }
 

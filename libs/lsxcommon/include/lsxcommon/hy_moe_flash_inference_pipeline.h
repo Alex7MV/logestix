@@ -98,6 +98,18 @@ struct Scratch {
     void Free();
 };
 
+// True when @p tok is one of @p eos_ids and the caller did not ask to ignore
+// EOS. The generation driver breaks on this predicate and reports it as
+// `result.eos_terminated`.
+inline bool Hy4StopsOnEos(int32_t tok, const std::vector<int32_t> &eos_ids,
+                          bool ignore_eos)
+{
+    if (ignore_eos) return false;
+    for (int32_t id : eos_ids)
+        if (id == tok) return true;
+    return false;
+}
+
 // End-to-end generation: token-by-token prefill + decode, streaming one Emit per
 // decoded token and polling gs->Aborted() between steps.
 ::lsxcommon::gpu::InferenceResult RunHy4Inference(

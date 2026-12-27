@@ -1682,9 +1682,20 @@ int main(int argc, char* argv[]) {
 
     case lsxforge::Pipeline::kHy4Flash: {
         lsxcommon::log::info(
-            "Hy4-flash pipeline (logestix-hy4-nvfp4 layout; Engram/ViT/DFly2 "
+            "Hy4-flash pipeline (logestix-hy4-nvfp4 layout; Engram/ViT/DFly "
             "stripped and counted)");
-        auto st = lsxcommon::hy4::ConvertHy4FlashModel(input_path, output_path);
+        lsxcommon::hy4::Hy4ConvertOptions hy4_opts;
+        if (const auto ident = lsxforge::ModelIdentityFor(input_path)) {
+            hy4_opts.residual_plane = ident->convert_residual_plane;
+            hy4_opts.model_name = ident->model_dir;
+            hy4_opts.model_type = ident->model_type;
+        }
+        lsxcommon::log::info(absl::StrFormat(
+            "hy4 residual plane: %s",
+            hy4_opts.residual_plane ? "on (resident dense base+res)"
+                                    : "off (4-bit only)"));
+        auto st = lsxcommon::hy4::ConvertHy4FlashModel(
+            input_path, output_path, hy4_opts);
         if (!st.ok()) {
             lsxcommon::log::error(
                 absl::StrFormat("hy4-flash conversion failed: %s",

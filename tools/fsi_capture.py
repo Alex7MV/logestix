@@ -942,6 +942,17 @@ OVERRIDES["hy4-flash"] = {
                   "source runs (tools/hy4_flash_reference.py) but a 512-token "
                   "generation is O(n^2) full-prefix decoding (~6 min/step here)",
 }
+# Hy4.1-flash: same tokenizer/template single-turn frame as hy4-flash (stage-0
+# verified identical input_ids on all three prompts and the 34-case tokenizer
+# corpus); source capture has the same O(n^2) cost, so the canonical answers
+# from tools/fsi_prompts.json are paired with the checkpoint's own template ids.
+OVERRIDES["hy4.1-flash"] = {
+    "template_tokenize": True,
+    "template_kwargs": {"reasoning_effort": "no_think"},
+    "unrunnable": "canonical answers recorded from tools/fsi_prompts.json; the "
+                  "source runs (tools/hy4_flash_reference.py) but a 512-token "
+                  "generation is O(n^2) full-prefix decoding (~6 min/step here)",
+}
 OVERRIDES["dory-1.0-4b"] = {"loader": "dory", "tokenizer": "fast",
                             "enable_thinking": False}
 

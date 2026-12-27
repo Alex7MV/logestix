@@ -99,11 +99,11 @@ because it fails when a registered target is missing.
      do not edit. `--check --strict` fails on drift; regenerate with
      `python3 tools/gen_model_manifest.py --matrix docs/SELFCHECK_MATRIX.md --root .`. -->
 
-67 models: 66 generative_llm, 1 decision_scorer.
+68 models: 67 generative_llm, 1 decision_scorer.
 
 | verification_class | required gates | models |
 |---|---|---|
-| generative_llm | selfcheck, fsi, code, det, mcp, tool | 66 |
+| generative_llm | selfcheck, fsi, code, det, mcp, tool | 67 |
 | decision_scorer | dec | 1 |
 
 | model | verification_class | SelfCheck | FSI | CODE | DET | MCP | TOOL | DEC | preferred profile gates |
@@ -136,6 +136,7 @@ because it fails when a registered target is missing.
 | hy-memory-30b-a3b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
 | hy-simulmt-30b-a3b | generative_llm | declared | debt | debt | debt | declared | declared | — | — |
 | hy4-flash | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| hy4.1-flash | generative_llm | pass | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass, tool=pass |
 | inkling | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
 | inkling-2-mini | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
 | inkling-2-small | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
@@ -176,6 +177,11 @@ because it fails when a registered target is missing.
 | zaya1.5-8b-diffusion | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
 | zonos3-small | generative_llm | pass | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass, tool=pass |
 <!-- END GENERATED verification-summary -->
+
+
+
+
+
 
 
 
@@ -311,6 +317,7 @@ one in a ctest summary, which is why the debt rows are called out below.
 | **muse-glimmer-30b** | PASS (x3, `3374b7bc94231955`, raw) | 3/3 | 3/3 | 3/3 | — |
 | **muse-glimmer-1.5-30b** | PASS (x3, `01c0c0637c8444b4`, raw) | 3/3 | 3/3 | 3/3 | 3/3 (exact) |
 | **ergo-1.0** | **PASS** (x3, `7838945262dba31e`, 2026-12-10) | **3/3** (template; `answer_start_token_id=9`, FSI-01 budget 2048) | **3/3** (template) | **3/3** (template; `answer_start_token_id=9`, 3 deterministic runs/case) | **3/3** |
+| **hy4.1-flash** | PASS (x3, `3fafcae3edfb0393`, framed) | 3/3 (template) | 3/3 (template) | 3/3 (template) | 3/3 (exact) |
 
 - **The MCP column is read like the other three.** `3/3` = the gate ran on that
   row's converted artifact and all three JSON-RPC 2.0 payloads matched as

@@ -8241,6 +8241,26 @@ target_include_directories(test_hy_moe_flash_constants PRIVATE
 target_link_libraries(test_hy_moe_flash_constants PRIVATE lsxcommon
     simdjson::simdjson Catch2::Catch2WithMain)
 
+add_executable(test_hy_moe_flash_41_constants test_hy_moe_flash_41_constants.cpp)
+target_include_directories(test_hy_moe_flash_41_constants PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_link_libraries(test_hy_moe_flash_41_constants PRIVATE lsxstorage)
+target_include_directories(test_hy_moe_flash_41_constants PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_link_libraries(test_hy_moe_flash_41_constants PRIVATE lsxcommon
+    simdjson::simdjson Catch2::Catch2WithMain)
+
+add_executable(test_hy_moe_flash_41_convert test_hy_moe_flash_41_convert.cpp)
+target_include_directories(test_hy_moe_flash_41_convert PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_link_libraries(test_hy_moe_flash_41_convert PRIVATE lsxstorage)
+target_include_directories(test_hy_moe_flash_41_convert PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_link_libraries(test_hy_moe_flash_41_convert PRIVATE lsxcommon
+    simdjson::simdjson Catch2::Catch2WithMain)
+
 add_executable(test_hy_moe_flash_convert test_hy_moe_flash_convert.cpp)
 # Canonical model resolution: the test reads its checkpoint/artifact path from
 # the registry (tests/test_manifest_query_root.h) instead of a store literal,
@@ -8271,6 +8291,18 @@ target_compile_definitions(test_hy_moe_flash_tokenizer_parity PRIVATE
 target_link_libraries(test_hy_moe_flash_tokenizer_parity PRIVATE lsxcommon
     simdjson::simdjson Catch2::Catch2WithMain)
 
+add_executable(test_hy_moe_flash_41_tokenizer_parity
+    test_hy_moe_flash_tokenizer_parity.cpp)
+target_include_directories(test_hy_moe_flash_41_tokenizer_parity PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_hy_moe_flash_41_tokenizer_parity PRIVATE lsxstorage)
+target_compile_definitions(test_hy_moe_flash_41_tokenizer_parity PRIVATE
+    LSX_HY4_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/hy4"
+    LSX_HY4_MODEL_TYPE="hy4.1-flash"
+    LSX_HY4_ROOT_ENV="LSX_TEST_HY4_1_FLASH_ROOT")
+target_link_libraries(test_hy_moe_flash_41_tokenizer_parity PRIVATE lsxcommon
+    simdjson::simdjson Catch2::Catch2WithMain)
+
 add_executable(test_hy_moe_flash_model test_hy_moe_flash_model.cpp)
 # Canonical model resolution: the test reads its checkpoint/artifact path from
 # the registry (tests/test_manifest_query_root.h) instead of a store literal,
@@ -8284,16 +8316,43 @@ target_include_directories(test_hy_moe_flash_model PRIVATE
 target_link_libraries(test_hy_moe_flash_model PRIVATE lsxcommon
     Catch2::Catch2WithMain)
 
+add_executable(test_hy_moe_flash_41_model test_hy_moe_flash_41_model.cpp)
+target_include_directories(test_hy_moe_flash_41_model PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_link_libraries(test_hy_moe_flash_41_model PRIVATE lsxstorage)
+target_include_directories(test_hy_moe_flash_41_model PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_link_libraries(test_hy_moe_flash_41_model PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
 add_executable(test_hy_moe_flash_tool_framing test_hy_moe_flash_tool_framing.cpp)
 target_include_directories(test_hy_moe_flash_tool_framing PRIVATE
     ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
 target_link_libraries(test_hy_moe_flash_tool_framing PRIVATE lsxcommon
     simdjson::simdjson Catch2::Catch2WithMain)
 
+add_executable(test_hy_moe_flash_41_tool_framing
+    test_hy_moe_flash_41_tool_framing.cpp)
+target_include_directories(test_hy_moe_flash_41_tool_framing PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_hy_moe_flash_41_tool_framing PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_link_libraries(test_hy_moe_flash_41_tool_framing PRIVATE lsxcommon
+    simdjson::simdjson Catch2::Catch2WithMain)
+
 add_executable(test_hy_moe_flash_kernels test_hy_moe_flash_kernels.cpp)
 target_include_directories(test_hy_moe_flash_kernels PRIVATE
     ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
 target_link_libraries(test_hy_moe_flash_kernels PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+add_executable(test_hy_moe_flash_41_eos test_hy_moe_flash_41_eos.cpp)
+target_include_directories(test_hy_moe_flash_41_eos PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/lsxcommon/src)
+target_compile_definitions(test_hy_moe_flash_41_eos PRIVATE
+    LSX_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(test_hy_moe_flash_41_eos PRIVATE lsxcommon
     Catch2::Catch2WithMain)
 
 add_executable(test_hy_moe_flash_selfcheck test_selfcheck_driver.cpp)
@@ -8333,6 +8392,25 @@ target_link_libraries(test_hy_moe_flash_det_selfcheck PRIVATE lsxcommon
 target_compile_definitions(test_hy_moe_flash_det_selfcheck PRIVATE
     "LSX_GATE_MODEL=\"hy4-flash\"" "LSX_GATE_KIND=\"det\""
     "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/det\"")
+
+# ── Hy4.1-flash (hy4.1-flash): the sibling's own lifecycle gates ───────────
+add_executable(test_hy_moe_flash_41_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_hy_moe_flash_41_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_hy_moe_flash_41_selfcheck PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+target_compile_definitions(test_hy_moe_flash_41_selfcheck PRIVATE
+    "LSX_SELFCHECK_MODEL=\"hy4.1-flash\"")
+lsx_add_parity_gate(NAME test_hy_moe_flash_41_fsi_selfcheck
+    MODEL hy4.1-flash KIND fsi)
+lsx_add_parity_gate(NAME test_hy_moe_flash_41_code_selfcheck
+    MODEL hy4.1-flash KIND code)
+lsx_add_parity_gate(NAME test_hy_moe_flash_41_det_selfcheck
+    MODEL hy4.1-flash KIND det)
+lsx_add_parity_gate(NAME test_hy_moe_flash_41_mcp_selfcheck
+    MODEL hy4.1-flash KIND mcp)
+lsx_add_parity_gate(NAME test_hy_moe_flash_41_tool_selfcheck
+    MODEL hy4.1-flash KIND tool)
 
 # ── Global-VRAM probes are serial within one ctest invocation (I2 residual) ──
 # RESOURCE_LOCK excludes other LOCKED tests, but not an unlocked `fast` target

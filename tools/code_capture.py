@@ -833,6 +833,12 @@ OVERRIDES["hy4-flash"] = {
     "template_tokenize": True,
     "template_kwargs": {"reasoning_effort": "no_think"},
 }
+# Hy4.1-flash: same single-turn frame as hy4-flash (identical input_ids on the
+# checkpoint's template); canonical answers from tools/code_prompts.json.
+OVERRIDES["hy4.1-flash"] = {
+    "template_tokenize": True,
+    "template_kwargs": {"reasoning_effort": "no_think"},
+}
 OVERRIDES["dory-1.0-4b"] = {"loader": "dory", "tokenizer": "fast",
                             "enable_thinking": False}
 

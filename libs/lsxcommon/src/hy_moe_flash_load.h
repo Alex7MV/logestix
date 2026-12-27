@@ -77,8 +77,11 @@ struct IhcParams {
 // are F32 in the checkpoint; keeping them F32 costs 128 KB per layer.
 struct IndexerWeights {
     lsx_nvfp4::LsxNvfp4Weight q;      // [n_heads*head_dim, q_lora] NVFP4
+    lsx_nvfp4::LsxNvfp4Weight q_res;  // second resident NVFP4 plane
     lsx_nvfp4::LsxNvfp4Weight tok;    // [head_dim, hidden]      NVFP4
+    lsx_nvfp4::LsxNvfp4Weight tok_res;
     lsx_nvfp4::LsxNvfp4Weight hw;     // [n_heads, hidden]       NVFP4
+    lsx_nvfp4::LsxNvfp4Weight hw_res;
     float *d_key_value = nullptr;     // [head_dim, head_dim]    F32
     float *d_key_gate = nullptr;      // [head_dim, head_dim]    F32
     __half *d_token_key_norm = nullptr;  // [head_dim]
@@ -89,14 +92,21 @@ struct IndexerWeights {
 
 struct AttnWeights {
     lsx_nvfp4::LsxNvfp4Weight q_a;    // [q_lora, hidden]
+    lsx_nvfp4::LsxNvfp4Weight q_a_res;
     lsx_nvfp4::LsxNvfp4Weight q_b;    // [heads*qk_head, q_lora]
+    lsx_nvfp4::LsxNvfp4Weight q_b_res;
     lsx_nvfp4::LsxNvfp4Weight kv_a;   // [kv_lora + qk_rope, hidden]
+    lsx_nvfp4::LsxNvfp4Weight kv_a_res;
     // kv_b is stored SPLIT (see the converter): nope rows [heads*qk_nope,
     // kv_lora] and value rows [heads*v_head, kv_lora], each contiguous per head.
     lsx_nvfp4::LsxNvfp4Weight kv_b;   // [heads*qk_nope, kv_lora]
+    lsx_nvfp4::LsxNvfp4Weight kv_b_res;
     lsx_nvfp4::LsxNvfp4Weight kv_b_value;  // [heads*v_head, kv_lora]
+    lsx_nvfp4::LsxNvfp4Weight kv_b_value_res;
     lsx_nvfp4::LsxNvfp4Weight o;      // [hidden, heads*v_head]
+    lsx_nvfp4::LsxNvfp4Weight o_res;
     lsx_nvfp4::LsxNvfp4Weight gate;   // [heads*v_head, hidden]  (sigma gate)
+    lsx_nvfp4::LsxNvfp4Weight gate_res;
     __half *d_q_norm = nullptr;       // [q_lora]
     __half *d_kv_norm = nullptr;      // [kv_lora]
     __half *d_post_proj_norm = nullptr;  // [hidden] sandwich norm
@@ -114,14 +124,18 @@ struct LayerWeights {
     __half *d_input_norm = nullptr;   // [hidden]
     __half *d_post_attn_norm = nullptr;  // [hidden]
     // Dense FFN (layer 0 only).
-    lsx_nvfp4::LsxNvfp4Weight d_gate, d_up, d_down;
+    lsx_nvfp4::LsxNvfp4Weight d_gate, d_gate_res;
+    lsx_nvfp4::LsxNvfp4Weight d_up, d_up_res;
+    lsx_nvfp4::LsxNvfp4Weight d_down, d_down_res;
     __half *d_post_fc2_norm = nullptr;
     // MoE (layers 1..41).
     __half *d_router = nullptr;       // [num_routed, hidden] BF16->FP16 (exact)
     float *d_router_bias = nullptr;   // [num_routed] F32 (selection only)
-    lsx_nvfp4::LsxNvfp4Weight s_gate, s_up, s_down;  // shared expert
-    lsx_nvfp4::LsxNvfp4Weight r_down; // [latent, hidden]
-    lsx_nvfp4::LsxNvfp4Weight r_up;   // [hidden, latent]
+    lsx_nvfp4::LsxNvfp4Weight s_gate, s_gate_res;  // shared expert
+    lsx_nvfp4::LsxNvfp4Weight s_up, s_up_res;
+    lsx_nvfp4::LsxNvfp4Weight s_down, s_down_res;
+    lsx_nvfp4::LsxNvfp4Weight r_down, r_down_res;  // [latent, hidden]
+    lsx_nvfp4::LsxNvfp4Weight r_up, r_up_res;      // [hidden, latent]
     __half *d_combine_norm = nullptr; // [hidden]
     int64_t router_bytes = 0;
     bool loaded = false;
@@ -183,6 +197,8 @@ struct Topology {
     int64_t deferred_engram = 0;
     int64_t deferred_vision = 0;
     int64_t deferred_dfly = 0;
+    int64_t residual_planes = 0;
+    bool has_residual = false;
     std::vector<LayerShape> layers;
     VramProfile vram;
     // Schema layout generation declared by model.index.json

@@ -23,10 +23,87 @@ using Catch::Approx;
 #include <cuda_fp16.h>
 
 #include "lsxcommon/hy_moe_flash_kernels.h"
+#include "lsxcommon/lsx_inference_nvfp4.h"
+#include "lsxcommon/safetensors_gpu.h"
+#include "../libs/lsxcommon/src/nvfp4_scale.h"
+#include "test_synth_checkpoint.h"
 
 namespace {
 
 namespace gpu = lsxcommon::hy4::gpu;
+
+struct QuantPair {
+    lsxcommon::lsx_nvfp4::LsxNvfp4Weight base;
+    lsxcommon::lsx_nvfp4::LsxNvfp4Weight res;
+    uint8_t *d_bp = nullptr;
+    uint8_t *d_bs = nullptr;
+    uint8_t *d_rp = nullptr;
+    uint8_t *d_rs = nullptr;
+    int N = 0;
+    int K = 0;
+    std::vector<uint8_t> bp, bs, rp, rs;
+
+    ~QuantPair()
+    {
+        cudaFree(d_bp); cudaFree(d_bs); cudaFree(d_rp); cudaFree(d_rs);
+    }
+};
+
+// Quantizes an [N, K] BF16 source into a base + residual NVFP4 pair and uploads
+// both planes.
+QuantPair MakePair(int N, int K)
+{
+    QuantPair q;
+    q.N = N;
+    q.K = K;
+    std::vector<uint16_t> raw(static_cast<size_t>(N) * K);
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const float v = 0.35f * std::sin(0.31f * static_cast<float>(i)) +
+                        0.22f * std::cos(0.17f * static_cast<float>(i));
+        raw[i] = synthtest::FloatToBf16(v);
+    }
+    const std::vector<int64_t> shape = {N, K};
+    float bgs = 1.0f, rgs = 1.0f;
+    REQUIRE(lsxcommon::gpu::quantize_tensor_gpu(
+        reinterpret_cast<const uint8_t *>(raw.data()),
+        static_cast<int64_t>(raw.size()), "BF16", nullptr, shape, {}, q.bp,
+        q.bs, bgs));
+    REQUIRE(lsxcommon::gpu::quantize_residual_tensor_gpu(
+        reinterpret_cast<const uint8_t *>(raw.data()),
+        static_cast<int64_t>(raw.size()), "BF16", shape, q.bp, q.bs, bgs,
+        q.rp, q.rs, rgs));
+    REQUIRE(bgs != 1.0f);
+    REQUIRE(rgs != 1.0f);
+    auto up = [](const std::vector<uint8_t> &v) {
+        void *p = nullptr;
+        REQUIRE(cudaMalloc(&p, v.size()) == cudaSuccess);
+        REQUIRE(cudaMemcpy(p, v.data(), v.size(), cudaMemcpyHostToDevice) ==
+                cudaSuccess);
+        return static_cast<uint8_t *>(p);
+    };
+    q.d_bp = up(q.bp);
+    q.d_bs = up(q.bs);
+    q.d_rp = up(q.rp);
+    q.d_rs = up(q.rs);
+    q.base = {q.d_bp, q.d_bs, bgs, N, K,
+              static_cast<int64_t>(q.bp.size()),
+              static_cast<int64_t>(q.bs.size())};
+    q.res = {q.d_rp, q.d_rs, rgs, N, K,
+             static_cast<int64_t>(q.rp.size()),
+             static_cast<int64_t>(q.rs.size())};
+    return q;
+}
+
+float DecodeWeight(const std::vector<uint8_t> &packed,
+                   const std::vector<uint8_t> &scales, float gs, size_t i)
+{
+    const int nib = (packed[i / 2] >> ((i & 1u) * 4)) & 0xF;
+    // E2M1 table {0,.5,1,1.5,2,3,4,6} with sign bit 3.
+    static const float mag[8] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6};
+    const float v = mag[nib & 7] * (nib & 8 ? -1.0f : 1.0f);
+    const uint8_t sc = scales[i / 16];
+    return v * lsxcommon::nvfp4::E4m3ToFloat(sc) * gs;
+}
 
 template <typename T>
 T *DevAlloc(size_t n)
@@ -403,4 +480,149 @@ TEST_CASE("hy4 kernels: sink softmax drops the sink and keeps the mass",
     DevFree(d_sink);
     DevFree(d_scores);
     DevFree(d_acc);
+}
+
+TEST_CASE("hy4 residual: resident projection accumulates base then residual",
+          "[hy4][kernels]")
+{
+    const int K = 64, N = 32;
+    QuantPair q = MakePair(N, K);
+    std::vector<__half> x(static_cast<size_t>(K));
+    for (int i = 0; i < K; ++i)
+        x[static_cast<size_t>(i)] =
+            __float2half_rn(0.1f * std::sin(0.2f * static_cast<float>(i)));
+    __half *dx = DevAlloc<__half>(K);
+    __half *dy = DevAlloc<__half>(N);
+    __half *dyb = DevAlloc<__half>(N);
+    float *dyf = DevAlloc<float>(N);
+    Upload(dx, x.data(), K * 2);
+    cudaStream_t stream = nullptr;
+    REQUIRE(cudaStreamCreate(&stream) == cudaSuccess);
+    REQUIRE(gpu::RunHy4DenseProjection(stream, dx, q.base, q.res, dy, K, N) ==
+            cudaSuccess);
+    const lsxcommon::lsx_nvfp4::LsxNvfp4Weight no_res;
+    REQUIRE(gpu::RunHy4DenseProjection(stream, dx, q.base, no_res, dyb, K,
+                                       N) == cudaSuccess);
+    REQUIRE(gpu::RunHy4DenseProjectionF32(stream, dx, q.base, q.res, dyf, K,
+                                          N) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    std::vector<__half> got(N), gotb(N);
+    std::vector<float> gotf(N);
+    Download(got.data(), dy, N * 2);
+    Download(gotb.data(), dyb, N * 2);
+    Download(gotf.data(), dyf, N * 4);
+
+    bool any_effect = false;
+    for (int n = 0; n < N; ++n) {
+        float base_dot = 0.0f, res_dot = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            const size_t idx = static_cast<size_t>(n) * K + k;
+            const float xv = __half2float(x[static_cast<size_t>(k)]);
+            base_dot += xv * DecodeWeight(q.bp, q.bs, q.base.global_scale, idx);
+            res_dot += xv * DecodeWeight(q.rp, q.rs, q.res.global_scale, idx);
+        }
+        const float base_h = __half2float(__float2half_rn(base_dot));
+        const float both_h =
+            __half2float(__float2half_rn(base_h + res_dot));
+        CHECK(__half2float(got[static_cast<size_t>(n)]) ==
+              Approx(both_h).margin(2e-3));
+        CHECK(__half2float(gotb[static_cast<size_t>(n)]) ==
+              Approx(base_h).margin(2e-3));
+        // F32 output: base GEMV rounds to F32, residual adds in F32.
+        CHECK(gotf[static_cast<size_t>(n)] ==
+              Approx(base_dot + res_dot).margin(5e-3));
+        if (std::fabs(__half2float(got[static_cast<size_t>(n)]) -
+                      __half2float(gotb[static_cast<size_t>(n)])) > 1e-4f)
+            any_effect = true;
+    }
+    CHECK(any_effect);
+    cudaStreamDestroy(stream);
+    DevFree(dx);
+    DevFree(dy);
+    DevFree(dyb);
+    DevFree(dyf);
+}
+
+TEST_CASE("hy4 residual: MLA qk and value projections accumulate the plane",
+          "[hy4][kernels]")
+{
+    const int heads = 2, nope = 4, kv = 32, v_head = 4;
+    QuantPair qk_w = MakePair(heads * nope, kv);
+    QuantPair val_w = MakePair(heads * v_head, kv);
+    const int q_stride = nope + 4;
+    std::vector<__half> q(static_cast<size_t>(heads) * q_stride);
+    for (size_t i = 0; i < q.size(); ++i)
+        q[i] = __float2half_rn(0.05f * static_cast<float>(i % 7) - 0.1f);
+    std::vector<float> acc(static_cast<size_t>(heads) * kv);
+    for (size_t i = 0; i < acc.size(); ++i)
+        acc[i] = 0.02f * static_cast<float>(static_cast<int>(i % 11) - 5);
+    __half *dq = DevAlloc<__half>(q.size());
+    float *dacc = DevAlloc<float>(acc.size());
+    float *dqk = DevAlloc<float>(static_cast<size_t>(heads) * kv);
+    float *dqkb = DevAlloc<float>(static_cast<size_t>(heads) * kv);
+    __half *dout = DevAlloc<__half>(heads * v_head);
+    __half *doutb = DevAlloc<__half>(heads * v_head);
+    Upload(dq, q.data(), q.size() * 2);
+    Upload(dacc, acc.data(), acc.size() * 4);
+    cudaStream_t stream = nullptr;
+    REQUIRE(cudaStreamCreate(&stream) == cudaSuccess);
+    REQUIRE(gpu::RunMlaQkProject(dq, qk_w.base, heads, nope, q_stride, dqk,
+                                 stream, &qk_w.res) == cudaSuccess);
+    REQUIRE(gpu::RunMlaQkProject(dq, qk_w.base, heads, nope, q_stride, dqkb,
+                                 stream, nullptr) == cudaSuccess);
+    REQUIRE(gpu::RunMlaValueProject(dacc, val_w.base, heads, v_head, kv, dout,
+                                    stream, &val_w.res) == cudaSuccess);
+    REQUIRE(gpu::RunMlaValueProject(dacc, val_w.base, heads, v_head, kv, doutb,
+                                    stream, nullptr) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    std::vector<float> got(static_cast<size_t>(heads) * kv);
+    std::vector<float> gotb(static_cast<size_t>(heads) * kv);
+    std::vector<__half> vo(heads * v_head), vob(heads * v_head);
+    Download(got.data(), dqk, got.size() * 4);
+    Download(gotb.data(), dqkb, gotb.size() * 4);
+    Download(vo.data(), dout, vo.size() * 2);
+    Download(vob.data(), doutb, vob.size() * 2);
+
+    bool any = false;
+    for (int h = 0; h < heads; ++h) {
+        for (int d = 0; d < kv; ++d) {
+            float base = 0.0f, res = 0.0f;
+            for (int r = 0; r < nope; ++r) {
+                const size_t idx = static_cast<size_t>(h * nope + r) * kv + d;
+                const float qv = __half2float(q[static_cast<size_t>(h) * q_stride + r]);
+                base += qv * DecodeWeight(qk_w.bp, qk_w.bs,
+                                          qk_w.base.global_scale, idx);
+                res += qv * DecodeWeight(qk_w.rp, qk_w.rs,
+                                         qk_w.res.global_scale, idx);
+            }
+            const size_t out = static_cast<size_t>(h) * kv + d;
+            CHECK(got[out] == Approx(base + res).margin(2e-3));
+            CHECK(gotb[out] == Approx(base).margin(2e-3));
+            if (std::fabs(got[out] - gotb[out]) > 1e-4f) any = true;
+        }
+        for (int i = 0; i < v_head; ++i) {
+            float base = 0.0f, res = 0.0f;
+            for (int d = 0; d < kv; ++d) {
+                const size_t idx = static_cast<size_t>(h * v_head + i) * kv + d;
+                const float av = acc[static_cast<size_t>(h) * kv + d];
+                base += av * DecodeWeight(val_w.bp, val_w.bs,
+                                          val_w.base.global_scale, idx);
+                res += av * DecodeWeight(val_w.rp, val_w.rs,
+                                         val_w.res.global_scale, idx);
+            }
+            const size_t out = static_cast<size_t>(h) * v_head + i;
+            const float base_h = __half2float(__float2half_rn(base));
+            const float both_h =
+                __half2float(__float2half_rn(base_h + res));
+            CHECK(__half2float(vo[out]) == Approx(both_h).margin(2e-3));
+            CHECK(__half2float(vob[out]) == Approx(base_h).margin(2e-3));
+            if (std::fabs(__half2float(vo[out]) -
+                          __half2float(vob[out])) > 1e-4f)
+                any = true;
+        }
+    }
+    CHECK(any);
+    cudaStreamDestroy(stream);
+    DevFree(dq); DevFree(dacc); DevFree(dqk); DevFree(dqkb);
+    DevFree(dout); DevFree(doutb);
 }
