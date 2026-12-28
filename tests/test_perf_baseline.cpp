@@ -177,6 +177,8 @@ const PerfModel kQwen4 = {
     "qwen4-35b-a3b", "The capital of France is", 2048};
 const PerfModel kKimi = {
     "kimi-k2.7-code", "The capital of France is", 2048};
+const PerfModel kKimiK26 = {
+    "kimi-k2.6", "The capital of France is", 2048};
 const PerfModel kQwen27 = {
     "qwen3.8-27b", "The capital of France is", 2048};
 const PerfModel kQwen35_9B = {
@@ -881,6 +883,11 @@ TEST_CASE("perf baseline: qwen4-35b-a3b", "[perf]")
 TEST_CASE("perf baseline: kimi-k2.7-code", "[perf]")
 {
     RunPerfModel(kKimi);
+}
+
+TEST_CASE("perf baseline: kimi-k2.6", "[perf]")
+{
+    RunPerfModel(kKimiK26);
 }
 
 TEST_CASE("perf baseline: nemotron-3.5-lightning-30b-a3b", "[perf]")

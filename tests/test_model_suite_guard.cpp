@@ -815,6 +815,7 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         // is a property of the checkpoint and each row names its own proof.
         {"medgemma-2-26b-a4b-it", {"test_gemma_tool_framing"}},
         {"kimi-k2.7-code", {"test_kimi_tool_framing"}},
+        {"kimi-k2.6", {"test_kimi_tool_framing"}},
         {"ornith-1.5-35b-a3b", {"test_qwen_tool_framing"}},
         {"phi-4", {"test_phi_tool_framing"}},
         // Cosmos3-Edge's template is the Nemotron/Qwen ChatML XML family (a

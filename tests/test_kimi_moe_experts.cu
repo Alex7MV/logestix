@@ -542,7 +542,7 @@ TEST_CASE("RunKimiGeneration error path releases its scratch (A3.4)",
           "[kimi][experts][leak]")
 {
     // RunKimiGeneration allocates ~15 per-call device buffers (d_states is
-    // 61 × sizeof(KimiMlaState) ≈ 70 MiB alone) plus pinned router staging.
+    // 61 × sizeof(KimiMlaState) ≈ 824 MiB alone) plus pinned router staging.
     // An early error return must release every one of them: the caller has
     // no handle to any of these pointers. Drive the error with a minimal
     // embed table and null layer weights: the embed gather runs, then
@@ -601,7 +601,7 @@ TEST_CASE("RunKimiGeneration error path releases its scratch (A3.4)",
     const std::int64_t delta = static_cast<std::int64_t>(free_before) -
                                static_cast<std::int64_t>(free_after);
     INFO("free VRAM delta over 3 failed generations: " << delta << " bytes");
-    // One leaked d_states is ~70 MiB; three failed calls leak ~210 MiB.
+    // One leaked d_states is ~824 MiB; three failed calls leak ~2.4 GiB.
     // 8 MiB slack absorbs allocator granularity, not the leak.
     REQUIRE(delta < 8ll * 1024 * 1024);
 

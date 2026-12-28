@@ -129,6 +129,24 @@ TEST_CASE("a bare model name resolves too", "[model_identity]") {
     CHECK(id->model_type == "phi-4");
 }
 
+TEST_CASE("Kimi-K2.6 resolves with its residual-plane conversion knob",
+          "[model_identity]") {
+    const auto id =
+        lsxforge::ModelIdentityFor("/some/store/moonshotai/Kimi-K2.6");
+    REQUIRE(id.has_value());
+    CHECK(id->model_type == "kimi-k2.6");
+    CHECK(id->family == "kimi");
+    CHECK(id->org == "moonshotai");
+    CHECK(id->model_dir == "Kimi-K2.6");
+    CHECK(id->forge_flag == "--kimi");
+    CHECK(id->convert_residual_plane);
+
+    const auto by_id = lsxforge::ModelIdentityFor("kimi-k2.6");
+    REQUIRE(by_id.has_value());
+    CHECK(by_id->model_type == "kimi-k2.6");
+    CHECK(by_id->convert_residual_plane);
+}
+
 TEST_CASE("an unknown name is refused rather than guessed", "[model_identity]") {
     // Guessing an identity would place the artifact where nothing looks for it.
     CHECK_FALSE(lsxforge::ModelIdentityFor("not-a-real-model").has_value());

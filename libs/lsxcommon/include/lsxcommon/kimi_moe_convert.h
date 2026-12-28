@@ -75,9 +75,19 @@ KimiTopology kimi_load_topology(const std::string &index_json_path);
 //   <output>/logestix-kimi/experts/layer_NNN/exp_MMM.arrow
 // Source routed experts are compressed-tensors INT4 group-32 packed; they are
 // dequantized on the GPU (KimiInt4DequantToBf16) and re-quantized to NVFP4.
+struct KimiConvertOptions {
+    // Emit a second NVFP4 plane (w - dequant(base)) for the resident MLA
+    // projections (q_a, q_b, kv_a, kv_b, o). The decode adds it with acc=true,
+    // lifting those tensors to ~8 effective bits for 2x the bytes. Routed
+    // experts, shared experts, the dense MLP, norms and router stay as they
+    // are. The index records the choice (`residual` / `mla_nvfp4_res`).
+    bool residual_plane = false;
+};
+
 arrow::Status ConvertKimiModel(
     const std::string &input_path,
-    const std::filesystem::path &output_root);
+    const std::filesystem::path &output_root,
+    const KimiConvertOptions &options = {});
 
 } // namespace kimi
 } // namespace lsxcommon

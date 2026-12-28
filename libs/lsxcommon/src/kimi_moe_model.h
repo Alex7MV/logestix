@@ -13,17 +13,18 @@
 
 namespace lsxcommon {
 
-class KimiK27CodeModel final : public ModelBase {
+// Shared Kimi-K2.x (KimiK25 / kimi_k2 tower) lifecycle. One implementation
+// serves every sibling row: the converter, pinned loader, routed-expert store,
+// kernels and native tool codec are family-wide, and the only per-checkpoint
+// identity is the factory kType plus the frozen passport each row declares.
+class KimiMoeModelBase : public ModelBase {
 public:
-    static const std::string kType;   // "kimi-k2.7-code"
-    explicit KimiK27CodeModel(ModelInitConfig cfg);
-    ~KimiK27CodeModel() override;
+    explicit KimiMoeModelBase(ModelInitConfig cfg);
+    ~KimiMoeModelBase() override;
 
     bool Load() override;
     gpu::InferenceResult Infer(const ModelRequest &req) override;
     gpu::InferenceResult SelfCheckGenerative(const ModelRequest &req) override;
-
-    const std::string &Type() const override { return kType; }
 
     // Tool-calling bridge (Model Ingestion Protocol step 4b): the checkpoint's
     // own <|im_*|>/<|tool_call_*|> grammar, not the generic Hermes fallback.
@@ -37,12 +38,20 @@ public:
     // Diagnostics/test hook: persistent pinned weights (load-once lifecycle).
     const kimi::KimiPinnedWeights &PinnedWeights() const { return pw_; }
 
-private:
+protected:
     void TeardownWeights() override;
 
     kimi::KimiPinnedWeights pw_;
     kimi::KimiExpertDb experts_{};
     kimi::KimiExpertCacheState expert_cache_{};
+};
+
+class KimiK27CodeModel final : public KimiMoeModelBase {
+public:
+    static const std::string kType;   // "kimi-k2.7-code"
+    explicit KimiK27CodeModel(ModelInitConfig cfg);
+
+    const std::string &Type() const override { return kType; }
 };
 
 } // namespace lsxcommon

@@ -176,9 +176,13 @@ inline arrow::Status CheckPinnedTensor(std::string_view name,
                                        const int64_t *shape, int64_t rank,
                                        int64_t bytes)
 {
-    if (EndsWith(name, ".packed"))
+    if (EndsWith(name, ".packed") || EndsWith(name, ".weight_packed") ||
+        EndsWith(name, ".res_packed"))
         return CheckNvfp4PackedSize(shape, rank, bytes, name);
-    if (EndsWith(name, ".scales"))
+    // `.global_scale` is an F32 scalar record, NOT an NVFP4 scale plane, so
+    // the scale suffixes are matched explicitly instead of as bare `_scale`.
+    if (EndsWith(name, ".scales") || EndsWith(name, ".weight_scale") ||
+        EndsWith(name, ".res_scale"))
         return CheckNvfp4ScaleSize(shape, rank, bytes, name);
     return CheckTensorSize(shape, rank, bytes, dtype, name);
 }

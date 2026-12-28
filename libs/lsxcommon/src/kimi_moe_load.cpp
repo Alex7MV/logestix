@@ -123,7 +123,8 @@ cudaError_t LoadGlobal(const fs::path &pinned_dir, KimiPinnedWeights &pw,
 cudaError_t LoadSingleKimiLayer(
     const TensorBatchViews &tensors, KimiLayerWeights &lw,
     cudaStream_t stream, std::uint64_t &bytes_acc, PinnedStagingRing &ring,
-    const absl::flat_hash_map<std::string, float> &mla_gs)
+    const absl::flat_hash_map<std::string, float> &mla_gs,
+    const absl::flat_hash_map<std::string, float> &mla_res_gs)
 {
     // Required-for-type validation (uniform grid: layer N type by content).
     auto *in_norm = fastload::FindTensorSuffix(tensors, "input_layernorm.weight");
@@ -197,6 +198,51 @@ cudaError_t LoadSingleKimiLayer(
         if (e != cudaSuccess) return e;
         return ring.UploadRaw(sc->data, *d_sc, sc->bytes, stream, bytes_acc);
     };
+    // Optional second plane. A tree converted without residual records has
+    // neither record, which is a success (legacy artifact), not an error.
+    auto nvfp4res = [&](const char *proj,
+                        KimiNvfp4ResPlane &dst) -> cudaError_t {
+        const auto *pk = fastload::FindTensorSuffix(
+            tensors, absl::StrCat(proj, ".weight.res_packed"));
+        const auto *sc = fastload::FindTensorSuffix(
+            tensors, absl::StrCat(proj, ".weight.res_scale"));
+        if (!pk && !sc) return cudaSuccess;
+        if (!pk || !sc || pk->bytes == 0 || sc->bytes == 0) {
+            log::error(absl::StrCat("[kimi_load] incomplete MLA residual "
+                                    "records: ", proj));
+            return cudaErrorInvalidValue;
+        }
+        const char *slash = std::strchr(proj, '.');
+        const std::string base_key(slash ? slash + 1 : proj);
+        auto it = mla_res_gs.find(base_key);
+        if (it == mla_res_gs.end()) {
+            log::error(absl::StrCat("[kimi_load] no residual global scale for ",
+                                    base_key));
+            return cudaErrorInvalidValue;
+        }
+        dst.gs = it->second;
+        dst.packed_bytes = static_cast<int64_t>(pk->bytes);
+        dst.scale_bytes = static_cast<int64_t>(sc->bytes);
+        if (cudaMalloc(&dst.d_packed, pk->bytes) != cudaSuccess)
+            return cudaErrorMemoryAllocation;
+        if (cudaMalloc(&dst.d_scale, sc->bytes) != cudaSuccess) {
+            dst.Free();
+            return cudaErrorMemoryAllocation;
+        }
+        cudaError_t e = ring.UploadRaw(pk->data, dst.d_packed, pk->bytes,
+                                       stream, bytes_acc);
+        if (e != cudaSuccess) {
+            dst.Free();
+            return e;
+        }
+        e = ring.UploadRaw(sc->data, dst.d_scale, sc->bytes, stream,
+                           bytes_acc);
+        if (e != cudaSuccess) {
+            dst.Free();
+            return e;
+        }
+        return cudaSuccess;
+    };
     std::vector<fastload::UploadJob> jobs = {
         bf16job(in_norm,   reinterpret_cast<void **>(&lw.d_input_norm)),
         bf16job(post_norm, reinterpret_cast<void **>(&lw.d_post_attn_norm)),
@@ -222,6 +268,16 @@ cudaError_t LoadSingleKimiLayer(
         e = nvfp4pair("self_attn.o_proj", &lw.d_o_packed, &lw.d_o_scale,
                       &lw.o_gs, &lw.o_packed_bytes, &lw.o_scale_bytes,
                       &lw.o_rows, &lw.o_cols);
+        if (e != cudaSuccess) return e;
+        e = nvfp4res("self_attn.q_a_proj", lw.q_a_res);
+        if (e != cudaSuccess) return e;
+        e = nvfp4res("self_attn.q_b_proj", lw.q_b_res);
+        if (e != cudaSuccess) return e;
+        e = nvfp4res("self_attn.kv_a_proj_with_mqa", lw.kv_a_res);
+        if (e != cudaSuccess) return e;
+        e = nvfp4res("self_attn.kv_b_proj", lw.kv_b_res);
+        if (e != cudaSuccess) return e;
+        e = nvfp4res("self_attn.o_proj", lw.o_res);
         if (e != cudaSuccess) return e;
     }
     jobs.push_back(
@@ -283,6 +339,13 @@ void KimiLayerWeights::Free()
     if (h_gate_bias) cudaFreeHost(h_gate_bias);
     h_gate_bias = nullptr;
     gate_bias_n = 0;
+    // Residual planes are individual allocations (not arena views), so they
+    // are released on both the arena and the per-tensor path.
+    q_a_res.Free();
+    q_b_res.Free();
+    kv_a_res.Free();
+    kv_b_res.Free();
+    o_res.Free();
     if (d_kv_b_bf16) cudaFree(d_kv_b_bf16);
     d_kv_b_bf16 = nullptr;
     if (d_arena) {
@@ -441,6 +504,49 @@ cudaError_t LoadKimiPinnedWeights(const std::string &model_path,
         }
     }
 
+    // Optional second plane. A legacy 4-bit-only tree has no
+    // `mla_nvfp4_res` section; the loader then leaves every residual pointer
+    // null and the decode skips the accumulate pass.
+    MlaGsMap mla_res_gs;
+    {
+        std::ifstream f(index_path);
+        if (f) {
+            std::string json((std::istreambuf_iterator<char>(f)),
+                             std::istreambuf_iterator<char>());
+            simdjson::ondemand::parser parser;
+            simdjson::padded_string pad(json.data(), json.size());
+            simdjson::ondemand::document doc;
+            if (parser.iterate(pad).get(doc) == simdjson::SUCCESS) {
+                simdjson::ondemand::object mla;
+                if (doc["mla_nvfp4_res"].get_object().get(mla) ==
+                    simdjson::SUCCESS) {
+                    for (simdjson::ondemand::field lf : mla) {
+                        std::string_view lsv;
+                        if (lf.unescaped_key().get(lsv) != simdjson::SUCCESS)
+                            continue;
+                        int layer = std::atoi(std::string(lsv).c_str());
+                        simdjson::ondemand::object bases;
+                        if (lf.value().get_object().get(bases) !=
+                            simdjson::SUCCESS)
+                            continue;
+                        for (simdjson::ondemand::field bf : bases) {
+                            std::string_view bsv;
+                            double gs = 1.0;
+                            if (bf.unescaped_key().get(bsv) !=
+                                simdjson::SUCCESS)
+                                continue;
+                            if (bf.value().get_double().get(gs) !=
+                                simdjson::SUCCESS)
+                                continue;
+                            mla_res_gs[layer][std::string(bsv)] =
+                                static_cast<float>(gs);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Drains the stream on every error exit below so pinned staging never
     // dies while a DMA transfer is still in flight.
     fastload::StreamDrain drain{stream};
@@ -469,7 +575,8 @@ cudaError_t LoadKimiPinnedWeights(const std::string &model_path,
         cudaError_t lerr =
             LoadSingleKimiLayer(*tensors_res, pw.layers[static_cast<size_t>(l)],
                                 stream, pw.resident_bytes, ring,
-                                mla_gs[static_cast<size_t>(l)]);
+                                mla_gs[static_cast<size_t>(l)],
+                                mla_res_gs[static_cast<size_t>(l)]);
         if (lerr != cudaSuccess) {
             pw.Free();
             return lerr;

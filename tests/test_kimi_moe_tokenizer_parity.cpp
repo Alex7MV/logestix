@@ -116,3 +116,54 @@ TEST_CASE("kimi tiktoken bridge reproduces the reference ids",
         CHECK(ids == c.ids);
     }
 }
+
+TEST_CASE("kimi-k2.6 tiktoken bridge reproduces the reference ids",
+          "[kimi_k26][tokenizer][fast]")
+{
+    manifest_query::RequireSourceRoot();
+    const std::filesystem::path model =
+        manifest_query::SourceDirFor("kimi-k2.6");
+    if (!std::filesystem::exists(model / "tiktoken.model"))
+        SKIP(std::string("vault Kimi-K2.6 tokenizer not present: ") +
+             model.string());
+
+    const auto pinned =
+        std::filesystem::temp_directory_path() / "kimi_k26_tok_parity";
+    std::filesystem::remove_all(pinned);
+    std::filesystem::create_directories(pinned);
+
+    lsxcommon::TikTokenSpecialPolicy pol;
+    pol.bos_id = -1;      // reference emits no BOS
+    pol.eos_id = 163586;  // <|im_end|>
+    pol.pad_id = 163839;
+    REQUIRE(lsxcommon::BuildTokenizerArrowFilesTikToken(
+                (model / "tiktoken.model").string(),
+                (model / "tokenizer_config.json").string(), pinned, pol)
+                .ok());
+
+    lsxcommon::ArrowTokenizerDb db;
+    auto v = arrow::io::MemoryMappedFile::Open(
+        (pinned / "tokenizer_vocab.arrow").string(),
+        arrow::io::FileMode::READ);
+    auto m = arrow::io::MemoryMappedFile::Open(
+        (pinned / "tokenizer_merges.arrow").string(),
+        arrow::io::FileMode::READ);
+    REQUIRE(v.ok());
+    REQUIRE(m.ok());
+    const auto ld = lsxcommon::load_tokenizer_metadata(*v, *m, db);
+    INFO(ld.ToString());
+    REQUIRE(ld.ok());
+
+    for (const Case &c : LoadCases()) {
+        std::vector<int32_t> ids(c.text.size() + 16, 0);
+        size_t cap = ids.size();
+        const int32_t n = lsxcommon::arrow_tokenizer_encode(
+            db, c.text.data(), c.text.size(), ids.data(), &cap);
+        INFO("text: " << c.text);
+        REQUIRE(n >= 0);
+        ids.resize(static_cast<size_t>(n));
+        INFO("engine: " << Join(ids));
+        INFO("ref   : " << Join(c.ids));
+        CHECK(ids == c.ids);
+    }
+}

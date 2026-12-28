@@ -71,5 +71,13 @@ TEST_CASE("selfcheck::Unfence strips code fences and language tags",
     CHECK(Unfence("```42 is the answer\n```") == "42 is the answer");
     // unterminated fence: everything after the opener
     CHECK(Unfence("```python\n42") == "42");
+    // a complete fence embedded in reasoning is not the final answer
+    CHECK(Unfence("Example:\n```python\nprint(1)\n```\n"
+                  "</think>\n42") ==
+          "Example:\n```python\nprint(1)\n```\n</think>\n42");
+    CHECK(Unfence("Do not use ```python or ``` in the answer") ==
+          "Do not use ```python or ``` in the answer");
+    // a real fence may start on a later line
+    CHECK(Unfence("reasoning\n```python\n42\n```") == "42");
     CHECK(Unfence("no fence") == "no fence");
 }

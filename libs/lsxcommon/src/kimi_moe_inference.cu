@@ -372,7 +372,10 @@ __global__ void kimi_mla_attn_kernel(
     const int n_slots = visible;
 
     __shared__ float s_qeff[kKimiKvLoraRank];
-    __shared__ float s_exp[1024];
+    // The score buffer is dynamic shared memory: at the 12288-slot KV capacity
+    // it is 48 KiB, which no longer fits beside the static reductions in the
+    // default 48 KiB static-shared window. The arithmetic is unchanged.
+    extern __shared__ float s_exp[];
     __shared__ float s_m[kKimiKvLoraRank];
     __shared__ float s_red[kRouterMaxBlock + 1];
     __shared__ float s_blockmax;
@@ -505,7 +508,8 @@ cudaError_t RunKimiMlaAttention(cudaStream_t stream, int turn, int layer,
                                 int pos_offset)
 {
     if (!lw.d_q_a_packed || !lw.d_kv_a_packed || !lw.d_o_packed || !d_state ||
-        seq <= 0 || turn < 0)
+        seq <= 0 || turn < 0 || base_slot < 0 ||
+        base_slot + seq > kKimiMaxSlots)
         return cudaErrorInvalidValue;
 
     const float alpha = 1.0f, beta0 = 0.0f;
@@ -589,7 +593,8 @@ cudaError_t RunKimiMlaAttention(cudaStream_t stream, int turn, int layer,
             src, dst, n);
     };
     auto nvfp4_proj = [&](const uint8_t *packed, const uint8_t *scales,
-                          float gs, const __nv_bfloat16 *x_bf16,
+                          float gs, const KimiNvfp4ResPlane &res,
+                          const __nv_bfloat16 *x_bf16,
                           __nv_bfloat16 *y_bf16, int K, int N,
                           int x_stride, int y_stride) -> cudaError_t {
         for (int t = 0; t < seq; ++t) {
@@ -608,6 +613,19 @@ cudaError_t RunKimiMlaAttention(cudaStream_t stream, int turn, int layer,
                   stream, fp16_in, packed, scales, gs, fp16_out, seq, K,
                   N, false);
         if (e != cudaSuccess) return e;
+        // Second resident plane: the residual w - dequant(base), decoded
+        // into the same FP16 output with acc=true (base dot rounds, then the
+        // residual dot adds and rounds once more).
+        if (res.d_packed && res.d_scale) {
+            e = (seq == 1)
+                ? lsxcommon::lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmV(
+                      stream, fp16_in, res.d_packed, res.d_scale, res.gs,
+                      fp16_out, K, N, true)
+                : lsxcommon::lsx_nvfp4::RunLsxNvfp4Gemm(
+                      stream, fp16_in, res.d_packed, res.d_scale, res.gs,
+                      fp16_out, seq, K, N, true);
+            if (e != cudaSuccess) return e;
+        }
         for (int t = 0; t < seq; ++t) {
             fp16_to_bf16(fp16_out + (size_t)t * N,
                          y_bf16 + (size_t)t * y_stride, N);
@@ -617,8 +635,8 @@ cudaError_t RunKimiMlaAttention(cudaStream_t stream, int turn, int layer,
 
     // 1. q_a projection.
     cudaError_t ae = nvfp4_proj(lw.d_q_a_packed, lw.d_q_a_scale, lw.q_a_gs,
-                                d_hidden, d_qa, kKimiHidden, kKimiQLoraRank,
-                                kKimiHidden, kKimiQLoraRank);
+                                lw.q_a_res, d_hidden, d_qa, kKimiHidden,
+                                kKimiQLoraRank, kKimiHidden, kKimiQLoraRank);
     if (ae != cudaSuccess) return ae;
 
     // 2. RMSNorm(q_a).
@@ -626,15 +644,15 @@ cudaError_t RunKimiMlaAttention(cudaStream_t stream, int turn, int layer,
         d_qa, lw.d_q_a_norm, kKimiQLoraRank);
 
     // 3. q_b projection.
-    ae = nvfp4_proj(lw.d_q_b_packed, lw.d_q_b_scale, lw.q_b_gs,
+    ae = nvfp4_proj(lw.d_q_b_packed, lw.d_q_b_scale, lw.q_b_gs, lw.q_b_res,
                     d_qa, d_qall, kKimiQLoraRank, kKimiQbRows,
                     kKimiQLoraRank, kKimiQbRows);
     if (ae != cudaSuccess) return ae;
 
     // 4. kv_a projection.
     ae = nvfp4_proj(lw.d_kv_a_packed, lw.d_kv_a_scale, lw.kv_a_gs,
-                    d_hidden, d_kvfull, kKimiHidden, kKimiKvaRows,
-                    kKimiHidden, kKimiKvaRows);
+                    lw.kv_a_res, d_hidden, d_kvfull, kKimiHidden,
+                    kKimiKvaRows, kKimiHidden, kKimiKvaRows);
     if (ae != cudaSuccess) return ae;
 
     // 5. Postprocess: latent norm + key/query yarn rope.
@@ -664,11 +682,24 @@ cudaError_t RunKimiMlaAttention(cudaStream_t stream, int turn, int layer,
             <<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
                 lw.d_kv_b_packed, lw.d_kv_b_scale, lw.kv_b_gs,
                 kv_b_cache, numel);
+        if (lw.kv_b_res.d_packed && lw.kv_b_res.d_scale) {
+            ::lsxcommon::kernels::Nvfp4DequantAddKernel<__nv_bfloat16>
+                <<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+                    lw.kv_b_res.d_packed, lw.kv_b_res.d_scale,
+                    lw.kv_b_res.gs, kv_b_cache, numel);
+        }
     }
     dim3 attn_grid(seq, kKimiNumHeads);
+    static const cudaError_t smem_attr = []() {
+        return cudaFuncSetAttribute(
+            kimi_mla_attn_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(kKimiMaxSlots * sizeof(float)));
+    }();
+    if (smem_attr != cudaSuccess) return smem_attr;
     kimi_mla_attn_kernel<<<attn_grid, 512,
-                           0, stream>>>(d_qall, lw.d_kv_b_bf16, d_state,
-                                        d_attn, seq, base_slot);
+                           kKimiMaxSlots * sizeof(float), stream>>>(
+        d_qall, lw.d_kv_b_bf16, d_state, d_attn, seq, base_slot);
 
     // Diagnostics (env-gated, same layer set): the kv_a postprocess output
     // (normed latent | roped key) and the per-head attention output, so the
@@ -710,7 +741,7 @@ cudaError_t RunKimiMlaAttention(cudaStream_t stream, int turn, int layer,
     }
 
     // 8. o_proj.
-    ae = nvfp4_proj(lw.d_o_packed, lw.d_o_scale, lw.o_gs,
+    ae = nvfp4_proj(lw.d_o_packed, lw.d_o_scale, lw.o_gs, lw.o_res,
                     d_attn, d_oproj, kKimiNumHeads * kKimiHeadV, kKimiORows,
                     kKimiNumHeads * kKimiHeadV, kKimiORows);
     if (ae != cudaSuccess) return ae;
@@ -1933,6 +1964,11 @@ cudaError_t RunKimiGeneration(cudaStream_t stream,
     std::vector<int> ids = prompt_ids;
     const int prefill_seq = static_cast<int>(ids.size());
     const int max_total = prefill_seq + max_gen_tokens;
+    if (max_total > kKimiMaxSlots) {
+        gen.error_msg = "prompt + generation exceeds Kimi KV capacity (" +
+                        std::to_string(kKimiMaxSlots) + " slots)";
+        return cudaErrorInvalidValue;
+    }
 
     if (cudaMalloc(&d_ids, (size_t)max_total * sizeof(int)) !=
         cudaSuccess)

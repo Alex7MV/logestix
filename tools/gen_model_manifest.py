@@ -1731,6 +1731,9 @@ def emit_cmake(manifests) -> str:
                                + " ".join(props) + ")")
                 out.append(f"set_tests_properties({t.name} PROPERTIES "
                            f'LABELS "{labels}")')
+                if t.env:
+                    out.append(f"set_tests_properties({t.name} PROPERTIES "
+                               f'ENVIRONMENT "{_env_list(t.env)}")')
                 out.append("")
                 continue
 
@@ -2575,6 +2578,31 @@ def self_test(root: Path):
             for line in env_lines:
                 print("  got: " + line, file=sys.stderr)
     total += len(emit_checks)
+
+    # 3. A parity target's env override must reach CTest too. The parity
+    #    emitter used to drop it, so a long-context gate's resource setting was
+    #    declared in the manifest and silently absent from the test.
+    parity_targets = [t.name for t in emit_base.targets() if t.form == "parity"]
+    assert parity_targets, "parity_env_reaches_the_target: no parity target"
+    parity_target = parity_targets[0]
+    overrides = dict(emit_base.target_overrides)
+    overrides[parity_target] = dict(
+        overrides.get(parity_target, {}),
+        env=["LSX_KIMI_EXPERT_CACHE_SLOTS=512"])
+    parity_env_row = dataclasses.replace(emit_base, target_overrides=overrides)
+    parity_cmake = emit_cmake([parity_env_row])
+    parity_env_lines = [
+        ln for ln in parity_cmake.splitlines()
+        if "ENVIRONMENT" in ln and parity_target in ln]
+    if any("LSX_KIMI_EXPERT_CACHE_SLOTS=512" in ln
+           for ln in parity_env_lines):
+        ok += 1
+    else:
+        print(f"parity_env_reaches_the_target: expected the override on "
+              f"{parity_target}, got:", file=sys.stderr)
+        for line in parity_env_lines:
+            print("  got: " + line, file=sys.stderr)
+    total += 1
 
     print(f"{ok}/{total} schema violations reported (base: "
           f"{base_path.name}, live)")

@@ -26,7 +26,7 @@ std::regex SchemeRegex()
 {
     const std::string fam    = "(?:glm|qwen|gemma|kimi|deepseek|nemotron|gigachat|ornith|granite|mimo|phi|dory|alice|xing|mistral|minimax|hy|flint|ling|beam|step|inkling|muse|cosmos|mellum|ergo|zaya|zonos)";
     const std::string type   = "(?:moe|dense)";
-    const std::string var    = "(?:27b|15|12b|31b|37b|708b|8b|e4b|med2|flash|feynman|36|v41|pro|nvfp4|switch|simulmt|large4|nano|k3|ultra|base|loop|varloop|1017|1214|v4|omni|cascade|nibbling|41)";
+    const std::string var    = "(?:27b|15|12b|31b|37b|708b|8b|e4b|med2|flash|feynman|36|v41|pro|nvfp4|switch|simulmt|large4|nano|k3|k26|ultra|base|loop|varloop|1017|1214|v4|omni|cascade|nibbling|41)";
     const std::string subsys = "(?:attn|csa|head|moe|pipeline|exp|indexer)";
     const std::string tail   =
         "(?:convert"
@@ -352,6 +352,15 @@ TEST_CASE("naming guard accepts kimi_moe_k3_* stems", "[naming][guard]")
     CHECK(m("kimi_moe_k3_inference_pipeline"));
     CHECK(m("kimi_moe_k3_kernels"));
     CHECK(m("kimi_moe_k3_expert_cache"));
+}
+
+TEST_CASE("naming guard accepts kimi_moe_k26_* stems", "[naming][guard]")
+{
+    auto m = [](const std::string &s) {
+        return std::regex_match(s, SchemeRegex());
+    };
+    CHECK(m("kimi_moe_k26_constants"));
+    CHECK(m("kimi_moe_k26_model"));
 }
 
 TEST_CASE("naming guard accepts deepseek_moe_v41_* stems", "[naming][guard]")

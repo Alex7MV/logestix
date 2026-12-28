@@ -99,11 +99,11 @@ because it fails when a registered target is missing.
      do not edit. `--check --strict` fails on drift; regenerate with
      `python3 tools/gen_model_manifest.py --matrix docs/SELFCHECK_MATRIX.md --root .`. -->
 
-68 models: 67 generative_llm, 1 decision_scorer.
+69 models: 68 generative_llm, 1 decision_scorer.
 
 | verification_class | required gates | models |
 |---|---|---|
-| generative_llm | selfcheck, fsi, code, det, mcp, tool | 67 |
+| generative_llm | selfcheck, fsi, code, det, mcp, tool | 68 |
 | decision_scorer | dec | 1 |
 
 | model | verification_class | SelfCheck | FSI | CODE | DET | MCP | TOOL | DEC | preferred profile gates |
@@ -140,6 +140,7 @@ because it fails when a registered target is missing.
 | inkling | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
 | inkling-2-mini | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
 | inkling-2-small | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| kimi-k2.6 | generative_llm | pass | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass, tool=pass |
 | kimi-k2.7-code | generative_llm | declared | debt | debt | debt | declared | debt | — | — |
 | kimi-k3 | generative_llm | declared | declared | declared | declared | debt | debt | — | — |
 | kimi-k3.1-pro | generative_llm | declared | declared | declared | declared | declared | debt | — | — |
@@ -177,6 +178,11 @@ because it fails when a registered target is missing.
 | zaya1.5-8b-diffusion | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
 | zonos3-small | generative_llm | pass | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass, tool=pass |
 <!-- END GENERATED verification-summary -->
+
+
+
+
+
 
 
 

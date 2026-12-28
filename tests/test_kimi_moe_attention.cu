@@ -122,6 +122,35 @@ uint8_t *DevU8(const std::vector<uint8_t> &host)
     return d;
 }
 
+void AttachResidualPlane(KimiNvfp4ResPlane &dst, const PackedProj &p)
+{
+    dst.d_packed = DevU8(p.packed);
+    dst.d_scale = DevU8(p.scales);
+    dst.gs = p.global_scale;
+    dst.packed_bytes = static_cast<int64_t>(p.packed.size());
+    dst.scale_bytes = static_cast<int64_t>(p.scales.size());
+}
+
+void AttachResidual(KimiLayerWeights &lw, const PackedProj &qa,
+                   const PackedProj &qb, const PackedProj &kva,
+                   const PackedProj &kvb, const PackedProj &op)
+{
+    AttachResidualPlane(lw.q_a_res, qa);
+    AttachResidualPlane(lw.q_b_res, qb);
+    AttachResidualPlane(lw.kv_a_res, kva);
+    AttachResidualPlane(lw.kv_b_res, kvb);
+    AttachResidualPlane(lw.o_res, op);
+}
+
+void FreeResidual(KimiLayerWeights &lw)
+{
+    lw.q_a_res.Free();
+    lw.q_b_res.Free();
+    lw.kv_a_res.Free();
+    lw.kv_b_res.Free();
+    lw.o_res.Free();
+}
+
 // Fills lw MLA projections from the packed fixtures.
 void AttachPacked(KimiLayerWeights &lw, const PackedProj &qa,
                   const PackedProj &qb, const PackedProj &kva,
@@ -157,11 +186,6 @@ void AttachPacked(KimiLayerWeights &lw, const PackedProj &qa,
     (void)norm_kva_s;
 }
 
-// Host mirror of the kernel's NVFP4 decode (E2M1 nibble x per-16 pow2 scale
-// x global scale). The CPU reference runs on these values: the test's job is
-// the MLA pipeline math, and comparing it against the pre-quantization floats
-// measures the E2M1 rounding of five chained projections instead (which is
-// what the old 0.35 bound silently absorbed).
 std::vector<float> DequantPacked(const PackedProj &p)
 {
     static const float kE2M1[8] = {0.f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
@@ -174,6 +198,14 @@ std::vector<float> DequantPacked(const PackedProj &p)
         w[idx] = mag * std::ldexp(1.0f, se) * p.global_scale;
     }
     return w;
+}
+
+std::vector<float> DequantSum(const PackedProj &a, const PackedProj &b)
+{
+    std::vector<float> x = DequantPacked(a);
+    const std::vector<float> y = DequantPacked(b);
+    for (size_t i = 0; i < x.size(); ++i) x[i] += y[i];
+    return x;
 }
 
 void FreePacked(KimiLayerWeights &lw)
@@ -327,6 +359,108 @@ void CpuMlaReference(const std::vector<float> &qa, const std::vector<float> &qb,
 
 } // namespace
 
+TEST_CASE("Kimi MLA cache covers canonical generation",
+          "[kimi][attention][context]")
+{
+    // FSI-02 needs a long reasoning budget before it closes </think>.
+    REQUIRE(kKimiMaxSlots >= 8192 + 256);
+}
+
+TEST_CASE("Kimi MLA attention spans past the old 1024-slot boundary",
+          "[kimi][attention][context]")
+{
+    constexpr int kBaseSlot = 1024;
+    constexpr int kVisible = kBaseSlot + 1;
+
+    // Zero queries make every score zero, so attention is uniform over the
+    // visible slots. kv_b maps each head's latent[0..127] to its value rows
+    // and o is the identity, which makes the expected output exactly
+    // (current latent / kVisible) without a full 1025-token CPU reference.
+    std::vector<float> qa(static_cast<size_t>(H) * QA, 0.0f);
+    std::vector<float> qb(static_cast<size_t>(QA) * QB, 0.0f);
+    std::vector<float> kva(static_cast<size_t>(H) * KVA, 0.0f);
+    std::vector<float> kvb(static_cast<size_t>(KVB) * kKimiKvLoraRank,
+                           0.0f);
+    std::vector<float> op(static_cast<size_t>(HV) * NH * H, 0.0f);
+    for (int j = 0; j < kKimiKvLoraRank; ++j)
+        kva[static_cast<size_t>(j) * H + j] = 1.0f;
+    for (int j = 0; j < kKimiQkRope; ++j)
+        kva[static_cast<size_t>(kKimiKvLoraRank + j) * H +
+            kKimiKvLoraRank + j] = 1.0f;
+    for (int h = 0; h < NH; ++h) {
+        for (int j = 0; j < HV; ++j) {
+            const int row = h * (NOPE + HV) + NOPE + j;
+            kvb[static_cast<size_t>(row) * kKimiKvLoraRank + j] = 1.0f;
+        }
+    }
+    for (int i = 0; i < H; ++i)
+        op[static_cast<size_t>(i) * (HV * NH) + i] = 1.0f;
+
+    KimiLayerWeights lw{};
+    const PackedProj pqa = QuantizeProj(qa, QA, H);
+    const PackedProj pqb = QuantizeProj(qb, QB, QA);
+    const PackedProj pkva = QuantizeProj(kva, KVA, H);
+    const PackedProj pkvb = QuantizeProj(kvb, KVB, kKimiKvLoraRank);
+    const PackedProj pop = QuantizeProj(op, H, HV * NH);
+    AttachPacked(lw, pqa, pqb, pkva, pkvb, pop, 0.9f, 0.9f);
+    const std::vector<float> norm_qa(QA, 0.9f), norm_kva(512, 0.9f);
+    lw.d_q_a_norm = DevHalf(norm_qa);
+    lw.d_kv_a_norm = DevHalf(norm_kva);
+    REQUIRE(lw.d_q_a_packed);
+
+    const std::vector<float> xf(H, 1.0f), zero(H, 0.0f);
+    __nv_bfloat16 *d_x = DevHalf(xf);
+    __nv_bfloat16 *d_zero = DevHalf(zero);
+    __nv_bfloat16 *d_out = nullptr;
+    REQUIRE(cudaMalloc(&d_out, H * sizeof(__nv_bfloat16)) == cudaSuccess);
+    KimiMlaState *d_state = nullptr;
+    REQUIRE(cudaMalloc(&d_state, sizeof(KimiMlaState)) == cudaSuccess);
+    cudaStream_t stream = nullptr;
+    REQUIRE(cudaStreamCreate(&stream) == cudaSuccess);
+    REQUIRE(KimiMlaReset(d_state, stream) == cudaSuccess);
+
+    const cudaError_t err = RunKimiMlaAttention(
+        stream, /*turn=*/kBaseSlot, /*layer=*/-1, lw, /*seq=*/1, d_x,
+        d_zero, d_out, d_state, kBaseSlot, kBaseSlot);
+    REQUIRE(err == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+
+    std::vector<KimiMlaState> st_buf(1);
+    REQUIRE(cudaMemcpy(st_buf.data(), d_state, sizeof(KimiMlaState),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(st_buf[0].n_used == kVisible);
+    const float latent = __bfloat162float(st_buf[0].kv[kBaseSlot][0]);
+    const float expected = latent / static_cast<float>(kVisible);
+
+    std::vector<__nv_bfloat16> out(H);
+    REQUIRE(cudaMemcpy(out.data(), d_out, out.size() * sizeof(__nv_bfloat16),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    double max_err = 0.0;
+    for (int i = 0; i < H; ++i) {
+        max_err = std::max(max_err,
+                           std::fabs(static_cast<double>(
+                               __bfloat162float(out[i]) - expected)));
+    }
+    INFO("max abs error: " << max_err << " expected=" << expected);
+    CHECK(max_err < 2.0e-5);
+
+    // One slot past the cache must be rejected before any kernel launches.
+    CHECK(RunKimiMlaAttention(stream, /*turn=*/0, /*layer=*/-1, lw,
+                              /*seq=*/1, d_x, d_zero, d_out, d_state,
+                              /*base_slot=*/kKimiMaxSlots,
+                              /*pos_offset=*/kKimiMaxSlots) ==
+          cudaErrorInvalidValue);
+
+    cudaStreamDestroy(stream);
+    cudaFree(d_x);
+    cudaFree(d_zero);
+    cudaFree(d_out);
+    cudaFree(d_state);
+    cudaFree(lw.d_q_a_norm);
+    cudaFree(lw.d_kv_a_norm);
+    FreePacked(lw);
+}
+
 TEST_CASE("Kimi MLA 3-token prefill matches naive CPU reference",
           "[kimi][attention]")
 {
@@ -417,7 +551,7 @@ TEST_CASE("Kimi MLA 3-token prefill matches naive CPU reference",
     // temperature error. A failure here is a numeric defect, not a bound to relax.
     CHECK(max_err <= 0.05);
 
-    // KimiMlaState is 1.125 MiB (1024 slots x [512 latent + 64 rope]); it must
+    // KimiMlaState is 13.5 MiB (12288 slots x [512 latent + 64 rope]); it must
     // not live on the stack — the Windows default 1 MiB thread stack is
     // smaller than one instance, and the frame is probed before any statement.
     std::vector<KimiMlaState> st_host_buf(1);
@@ -471,4 +605,131 @@ TEST_CASE("Kimi MLA 3-token prefill matches naive CPU reference",
     cudaFree(lw.d_q_a_norm);
     cudaFree(lw.d_kv_a_norm);
     FreePacked(lw);
+}
+
+TEST_CASE("Kimi MLA residual plane accumulates base then residual",
+          "[kimi][attention][residual]")
+{
+    const int seq = 3;
+    std::vector<float> qa(H * QA), qb(QA * QB), kva(H * KVA),
+        kvb(KVB * kKimiKvLoraRank), op(HV * NH * H);
+    std::vector<float> rqa(qa.size()), rqb(qb.size()), rkva(kva.size()),
+        rkvb(kvb.size()), rop(op.size());
+    for (size_t i = 0; i < qa.size(); ++i) {
+        qa[i] = 0.02f * Frand(11, static_cast<int>(i));
+        rqa[i] = 0.01f * Frand(21, static_cast<int>(i));
+    }
+    for (size_t i = 0; i < qb.size(); ++i) {
+        qb[i] = 0.02f * Frand(12, static_cast<int>(i));
+        rqb[i] = 0.01f * Frand(22, static_cast<int>(i));
+    }
+    for (size_t i = 0; i < kva.size(); ++i) {
+        kva[i] = 0.02f * Frand(13, static_cast<int>(i));
+        rkva[i] = 0.01f * Frand(23, static_cast<int>(i));
+    }
+    for (size_t i = 0; i < kvb.size(); ++i) {
+        kvb[i] = 0.02f * Frand(14, static_cast<int>(i));
+        rkvb[i] = 0.01f * Frand(24, static_cast<int>(i));
+    }
+    for (size_t i = 0; i < op.size(); ++i) {
+        op[i] = 0.02f * Frand(15, static_cast<int>(i));
+        rop[i] = 0.01f * Frand(25, static_cast<int>(i));
+    }
+    const std::vector<float> norm_qa(QA, 0.9f), norm_kva(512, 0.9f);
+
+    const PackedProj pqa = QuantizeProj(qa, QA, H);
+    const PackedProj pqb = QuantizeProj(qb, QB, QA);
+    const PackedProj pkva = QuantizeProj(kva, KVA, H);
+    const PackedProj pkvb = QuantizeProj(kvb, KVB, kKimiKvLoraRank);
+    const PackedProj pop = QuantizeProj(op, H, HV * NH);
+    const PackedProj rqa_p = QuantizeProj(rqa, QA, H);
+    const PackedProj rqb_p = QuantizeProj(rqb, QB, QA);
+    const PackedProj rkva_p = QuantizeProj(rkva, KVA, H);
+    const PackedProj rkvb_p = QuantizeProj(rkvb, KVB, kKimiKvLoraRank);
+    const PackedProj rop_p = QuantizeProj(rop, H, HV * NH);
+
+    std::vector<float> xf(H * seq);
+    for (size_t i = 0; i < xf.size(); ++i)
+        xf[i] = 0.5f * Frand(27, static_cast<int>(i));
+
+    auto run = [&](KimiLayerWeights &lw) {
+        __nv_bfloat16 *d_x = DevHalf(xf);
+        __nv_bfloat16 *d_out = nullptr;
+        cudaMalloc(&d_out, H * seq * sizeof(__nv_bfloat16));
+        KimiMlaState *d_state = nullptr;
+        cudaMalloc(&d_state, sizeof(KimiMlaState));
+        cudaStream_t stream = nullptr;
+        cudaStreamCreate(&stream);
+        REQUIRE(KimiMlaReset(d_state, stream) == cudaSuccess);
+        for (int t = 0; t < seq; ++t) {
+            const cudaError_t err = RunKimiMlaAttention(
+                stream, t, /*layer=*/-1, lw, 1, d_x + (size_t)t * H,
+                d_x + (size_t)t * H, d_out + (size_t)t * H, d_state, t, t);
+            REQUIRE(err == cudaSuccess);
+            REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+        }
+        std::vector<__nv_bfloat16> out(H * seq);
+        cudaMemcpy(out.data(), d_out, out.size() * sizeof(__nv_bfloat16),
+                   cudaMemcpyDeviceToHost);
+        cudaStreamDestroy(stream);
+        cudaFree(d_x);
+        cudaFree(d_out);
+        cudaFree(d_state);
+        return out;
+    };
+
+    auto max_err = [&](const std::vector<__nv_bfloat16> &got,
+                       const std::vector<float> &ref) {
+        double e = 0.0;
+        for (size_t i = 0; i < got.size(); ++i)
+            e = std::max(e, static_cast<double>(std::fabs(
+                                 __bfloat162float(got[i]) - ref[i])));
+        return e;
+    };
+
+    // Base-only path.
+    KimiLayerWeights base{};
+    AttachPacked(base, pqa, pqb, pkva, pkvb, pop, 0.9f, 0.9f);
+    base.d_q_a_norm = DevHalf(norm_qa);
+    base.d_kv_a_norm = DevHalf(norm_kva);
+    const auto out_base = run(base);
+    std::vector<float> ref_base(H * seq, 0.0f);
+    CpuMlaReference(DequantPacked(pqa), DequantPacked(pqb),
+                    DequantPacked(pkva), DequantPacked(pkvb),
+                    DequantPacked(pop), norm_qa, norm_kva, xf, seq, xf,
+                    ref_base);
+    CHECK(max_err(out_base, ref_base) <= 0.05);
+
+    // Base+residual path: the reference is the sum of the two decoded planes.
+    KimiLayerWeights both{};
+    AttachPacked(both, pqa, pqb, pkva, pkvb, pop, 0.9f, 0.9f);
+    AttachResidual(both, rqa_p, rqb_p, rkva_p, rkvb_p, rop_p);
+    both.d_q_a_norm = DevHalf(norm_qa);
+    both.d_kv_a_norm = DevHalf(norm_kva);
+    const auto out_both = run(both);
+    std::vector<float> ref_both(H * seq, 0.0f);
+    CpuMlaReference(DequantSum(pqa, rqa_p), DequantSum(pqb, rqb_p),
+                    DequantSum(pkva, rkva_p), DequantSum(pkvb, rkvb_p),
+                    DequantSum(pop, rop_p), norm_qa, norm_kva, xf, seq, xf,
+                    ref_both);
+    CHECK(max_err(out_both, ref_both) <= 0.05);
+
+    // The second plane must actually be consumed: if the kernel ignored it the
+    // two paths would be identical and the test above would prove nothing.
+    double delta = 0.0;
+    for (size_t i = 0; i < out_both.size(); ++i)
+        delta = std::max(delta,
+                         static_cast<double>(std::fabs(
+                             __bfloat162float(out_both[i]) -
+                             __bfloat162float(out_base[i]))));
+    INFO("max |base+res - base| = " << delta);
+    CHECK(delta > 1e-3);
+
+    cudaFree(base.d_q_a_norm);
+    cudaFree(base.d_kv_a_norm);
+    FreePacked(base);
+    cudaFree(both.d_q_a_norm);
+    cudaFree(both.d_kv_a_norm);
+    FreePacked(both);
+    FreeResidual(both);
 }

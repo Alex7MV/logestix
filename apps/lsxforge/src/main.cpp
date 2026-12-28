@@ -2023,8 +2023,17 @@ int main(int argc, char* argv[]) {
     }
 
     case lsxforge::Pipeline::kKimi: {
-        lsxcommon::log::info("Kimi-K2.7-Code pipeline (logestix-kimi layout)");
-        auto st = lsxcommon::kimi::ConvertKimiModel(input_path, output_path);
+        lsxcommon::log::info("Kimi-K2.x pipeline (logestix-kimi layout)");
+        lsxcommon::kimi::KimiConvertOptions opts;
+        if (const auto ident = lsxforge::ModelIdentityFor(input_path);
+            ident && ident->convert_residual_plane) {
+            opts.residual_plane = true;
+        }
+        lsxcommon::log::info(absl::StrCat(
+            "Kimi conversion: residual_plane=",
+            opts.residual_plane ? "on (resident MLA base+res)" : "off"));
+        auto st = lsxcommon::kimi::ConvertKimiModel(input_path, output_path,
+                                                    opts);
         if (!st.ok()) {
             lsxcommon::log::error(absl::StrFormat("Kimi conversion failed: %s", st.ToString()));
             return finish(1);

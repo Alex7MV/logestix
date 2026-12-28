@@ -2846,8 +2846,46 @@ target_link_libraries(test_kimi_moe_convert PRIVATE lsxcommon Catch2::Catch2With
 
 lsx_copy_arrow_dlls(test_kimi_moe_convert)
 
+# ── Kimi-K2.6 converter test (resident MLA base+residual planes) ─────────
+add_executable(test_kimi_k26_convert test_kimi_k26_convert.cpp)
+target_compile_definitions(test_kimi_k26_convert PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+)
+target_include_directories(test_kimi_k26_convert PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_link_libraries(test_kimi_k26_convert PRIVATE lsxcommon lsxstorage
+    simdjson::simdjson Catch2::Catch2WithMain)
 
-# ── GLM-5.2 loader test (pinned BF16→FP16 upload) ─────────────────────
+lsx_copy_arrow_dlls(test_kimi_k26_convert)
+
+# ── Kimi-K2.6 loader test (resident base+residual upload) ────────────────
+add_executable(test_kimi_k26_loader test_kimi_k26_loader.cpp)
+target_link_libraries(test_kimi_k26_loader PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+lsx_copy_arrow_dlls(test_kimi_k26_loader)
+
+# ── Kimi-K2.6 passport/factory/lifecycle test ────────────────────────────
+add_executable(test_kimi_k26_model test_kimi_k26_model.cpp)
+target_include_directories(test_kimi_k26_model PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_link_libraries(test_kimi_k26_model PRIVATE lsxstorage)
+target_link_libraries(test_kimi_k26_model PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+lsx_copy_arrow_dlls(test_kimi_k26_model)
+
+# ── Kimi-K2.6 full inference test (real weights; SKIP without a model) ────
+add_executable(test_kimi_k26_inference test_kimi_k26_inference.cpp)
+target_include_directories(test_kimi_k26_inference PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_link_libraries(test_kimi_k26_inference PRIVATE lsxstorage)
+target_link_libraries(test_kimi_k26_inference PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+lsx_copy_arrow_dlls(test_kimi_k26_inference)
 add_executable(test_glm_moe_loader test_glm_moe_loader.cpp)
 target_compile_definitions(test_glm_moe_loader PRIVATE
     TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
@@ -6113,6 +6151,13 @@ lsx_add_parity_gate(NAME test_mistral_moe_flash_det_selfcheck MODEL mistral-5-fl
 lsx_add_parity_gate(NAME test_mistral_moe_flash_mcp_selfcheck MODEL mistral-5-flash-422b KIND mcp)
 lsx_add_parity_gate(NAME test_mistral_moe_mcp_selfcheck MODEL mistral-small-4-119b KIND mcp)
 lsx_add_parity_gate(NAME test_kimi_moe_mcp_selfcheck MODEL kimi-k2.7-code KIND mcp)
+
+# Kimi-K2.6: same DeepseekV3/KimiK25 tower as K2.7-Code, own row/gates.
+lsx_add_parity_gate(NAME test_kimi_k26_fsi_selfcheck MODEL kimi-k2.6 KIND fsi)
+lsx_add_parity_gate(NAME test_kimi_k26_code_selfcheck MODEL kimi-k2.6 KIND code)
+lsx_add_parity_gate(NAME test_kimi_k26_det_selfcheck MODEL kimi-k2.6 KIND det)
+lsx_add_parity_gate(NAME test_kimi_k26_mcp_selfcheck MODEL kimi-k2.6 KIND mcp)
+lsx_add_parity_gate(NAME test_kimi_k26_tool_selfcheck MODEL kimi-k2.6 KIND tool)
 lsx_add_parity_gate(NAME test_kimi_pro_mcp_selfcheck MODEL kimi-k3.1-pro KIND mcp)
 lsx_add_parity_gate(NAME test_kimi_k3_mcp_selfcheck MODEL kimi-k3 KIND mcp)
 lsx_add_parity_gate(NAME test_nemotron_ultra_mcp_selfcheck MODEL nemotron-ultra-550b-a55b KIND mcp)
@@ -7933,6 +7978,10 @@ add_executable(test_kimi_moe_selfcheck test_selfcheck_driver.cpp)
 target_include_directories(test_kimi_moe_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_kimi_moe_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
 target_compile_definitions(test_kimi_moe_selfcheck PRIVATE "LSX_SELFCHECK_MODEL=\"kimi-k2.7-code\"")
+add_executable(test_kimi_k26_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_kimi_k26_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_kimi_k26_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)
+target_compile_definitions(test_kimi_k26_selfcheck PRIVATE "LSX_SELFCHECK_MODEL=\"kimi-k2.6\"")
 add_executable(test_kimi_pro_selfcheck test_selfcheck_driver.cpp)
 target_include_directories(test_kimi_pro_selfcheck PRIVATE "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_kimi_pro_selfcheck PRIVATE lsxcommon Catch2::Catch2WithMain)

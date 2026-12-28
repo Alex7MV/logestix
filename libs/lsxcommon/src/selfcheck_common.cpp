@@ -13,24 +13,55 @@ namespace selfcheck {
 std::string Unfence(std::string_view raw)
 {
     std::string s(absl::StripAsciiWhitespace(raw));
-    const std::size_t open = s.find("```");
-    if (open == std::string::npos) return s;
-    std::size_t begin = open + 3;
-    const std::size_t line_end = s.find('\n', begin);
-    if (line_end != std::string::npos) {
-        const std::string first = s.substr(begin, line_end - begin);
-        bool lang = !first.empty();
-        for (char c : first)
-            if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' ||
-                  c == '+' || c == '-'))
-                lang = false;
-        if (lang) begin = line_end + 1;
+    auto line_leading = [&](std::size_t p) {
+        const std::size_t line_start =
+            (p == 0) ? 0 : s.rfind('\n', p - 1);
+        const std::size_t begin_line =
+            (line_start == std::string::npos) ? 0 : line_start + 1;
+        for (std::size_t i = begin_line; i < p; ++i)
+            if (!std::isspace(static_cast<unsigned char>(s[i]))) return false;
+        return true;
+    };
+    // Only a fence that wraps the final payload is a wrapper. A complete fence
+    // embedded in the reasoning (an example) is content, and a ``` mentioned
+    // mid-sentence is prose. Both used to discard the real final answer.
+    std::size_t search = 0;
+    while (true) {
+        std::size_t open = std::string::npos;
+        for (std::size_t p = s.find("```", search); p != std::string::npos;
+             p = s.find("```", p + 3)) {
+            if (line_leading(p)) {
+                open = p;
+                break;
+            }
+        }
+        if (open == std::string::npos) return s;
+        std::size_t begin = open + 3;
+        const std::size_t line_end = s.find('\n', begin);
+        if (line_end != std::string::npos) {
+            const std::string first = s.substr(begin, line_end - begin);
+            bool lang = !first.empty();
+            for (char c : first)
+                if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' ||
+                      c == '+' || c == '-'))
+                    lang = false;
+            if (lang) begin = line_end + 1;
+        }
+        const std::size_t close = s.find("```", begin);
+        if (close == std::string::npos)
+            return std::string(absl::StripAsciiWhitespace(s.substr(begin)));
+        bool trailing = false;
+        for (std::size_t i = close + 3; i < s.size(); ++i) {
+            if (!std::isspace(static_cast<unsigned char>(s[i]))) {
+                trailing = true;
+                break;
+            }
+        }
+        if (!trailing)
+            return std::string(
+                absl::StripAsciiWhitespace(s.substr(begin, close - begin)));
+        search = close + 3;
     }
-    const std::size_t close = s.find("```", begin);
-    const std::string inner = (close == std::string::npos)
-                                  ? s.substr(begin)
-                                  : s.substr(begin, close - begin);
-    return std::string(absl::StripAsciiWhitespace(inner));
 }
 
 namespace {

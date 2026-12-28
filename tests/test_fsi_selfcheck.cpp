@@ -31,6 +31,17 @@ TEST_CASE("fsi: arithmetic extraction normalizes to a bare formula",
     CHECK(fsi::ExtractFsiFormula(fsi::FsiKind::kArithmetic, "PV", "").empty());
     CHECK(fsi::ExtractFsiFormula(fsi::FsiKind::kArithmetic, "PV",
           "no formula here").empty());
+    // A mid-sentence fence mention in the reasoning must not hide the final
+    // answer after </think> (Kimi-K2.6 FSI-TEST-01, 2026-12-27).
+    CHECK(fsi::ExtractFsiFormula(fsi::FsiKind::kArithmetic, "PV",
+          "Do not use ```python or ``` blocks.\n"
+          "</think>PV=CF*((1-exp(-r*n))/(1-exp(-r)))") ==
+          "PV=CF*(1-exp(-r*n))/(1-exp(-r))");
+    // A complete fenced example inside the reasoning is not the answer either.
+    CHECK(fsi::ExtractFsiFormula(fsi::FsiKind::kArithmetic, "PV",
+          "Example:\n```python\nprint(1)\n```\n"
+          "</think>PV=CF*((1-exp(-r*n))/(1-exp(-r)))") ==
+          "PV=CF*(1-exp(-r*n))/(1-exp(-r))");
 }
 
 TEST_CASE("fsi: comparison extraction is bounded", "[fsi][unit]")

@@ -16,6 +16,7 @@
 #include <lsxcommon/tokenizer.h>
 
 #include "kimi_moe_model.h"
+#include "kimi_moe_k26_model.h"
 
 using namespace lsxcommon;
 
@@ -168,6 +169,13 @@ TEST_CASE("kimi tool framing: conversation bridge emits Kimi sentinel ids",
     CHECK(std::count(ids.begin(), ids.end(), im_end) == 2);
     CHECK(ids.back() == think);   // generation prompt ends with <think>
 
+    // K2.6 is the same KimiK25 tower and the same native codec: the sibling
+    // row must produce byte-identical framing, not a second implementation.
+    KimiK26Model model26(cfg);
+    std::vector<int32_t> ids26;
+    REQUIRE(model26.BuildConversationInputIds(db, conv, ids26));
+    CHECK(ids26 == ids);
+
     // With tools and a tool call the sentinel ids are present.
     std::vector<int32_t> tids;
     REQUIRE(model.BuildConversationInputIds(db, Sample(), tids));
@@ -186,4 +194,10 @@ TEST_CASE("kimi tool framing: conversation bridge emits Kimi sentinel ids",
     REQUIRE(parsed.size() == 1);
     CHECK(parsed[0].name == "get_weather");
     CHECK(parsed[0].arguments_json == R"({"city":"Paris"})");
+
+    std::vector<ToolCall> parsed26;
+    REQUIRE(model26.ParseToolCalls(db, gen, parsed26));
+    REQUIRE(parsed26.size() == 1);
+    CHECK(parsed26[0].name == "get_weather");
+    CHECK(parsed26[0].arguments_json == R"({"city":"Paris"})");
 }

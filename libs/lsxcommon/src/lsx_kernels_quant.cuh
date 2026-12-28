@@ -99,6 +99,26 @@ __global__ void Nvfp4DequantKernel(const uint8_t* __restrict__ packed,
         gpu::nvfp4::E2M1Value(nib) * Nvfp4DecodeScale(scales[i >> 4], global_scale));
 }
 
+// Accumulate variant: adds the decoded plane to an existing output. Used by
+// the resident base+residual path (the second plane is decoded with
+// acc=true), and by the lazy kv_b dequant cache in the Kimi MLA kernel.
+template <typename OutT>
+__global__ void Nvfp4DequantAddKernel(const uint8_t* __restrict__ packed,
+                                      const uint8_t* __restrict__ scales,
+                                      float global_scale,
+                                      OutT* __restrict__ out, int64_t n)
+{
+    const int64_t i =
+        blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
+    if (i >= n) return;
+    const uint8_t byte = packed[i >> 1];
+    const int nib = (i & 1) ? (byte >> 4) : (byte & 0xF);
+    const float cur = detail::CastIn<OutT>(out[i]);
+    out[i] = detail::CastOut<OutT>(
+        cur + gpu::nvfp4::E2M1Value(nib) *
+                  Nvfp4DecodeScale(scales[i >> 4], global_scale));
+}
+
 // NOTE: a historical frexp-based pow2 encoder (clamped e4<=15, doubling the
 // scale on exact powers of two) was removed -- use the canonical
 // lsxcommon/nvfp4_scale.h FloatToE4m3 everywhere.

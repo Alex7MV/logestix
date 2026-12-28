@@ -214,6 +214,26 @@ TEST_CASE("Kimi real vault tokenizer builds", "[kimi][tokenizer][real-model]")
     REQUIRE(st.ok());
 }
 
+TEST_CASE("Kimi-K2.6 real vault tokenizer builds",
+          "[kimi_k26][tokenizer][real-model]")
+{
+    manifest_query::RequireSourceRoot();
+    namespace fs = std::filesystem;
+    auto dir = manifest_query::SourceDirFor("kimi-k2.6");
+    if (!fs::exists(dir / "tiktoken.model"))
+        SKIP(std::string("vault Kimi-K2.6 tokenizer not present: ") +
+             dir.string());
+
+    auto pinned = fs::temp_directory_path() / "kimi_k26_tok_vault";
+    fs::remove_all(pinned);
+    fs::create_directories(pinned);
+    auto st = BuildTokenizerArrowFilesTikToken(
+        (dir / "tiktoken.model").string(),
+        (dir / "tokenizer_config.json").string(), pinned);
+    if (!st.ok()) FAIL(st.ToString());
+    REQUIRE(st.ok());
+}
+
 // Policy override (Kimi): the reference tokenizer never emits [BOS], and the
 // generation stop id is config.json eos_token_id (<|im_end|>), not the
 // tokenizer_config [EOS] entry.

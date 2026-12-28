@@ -109,6 +109,26 @@ constexpr int kKimiKvaRows = kKimiKvLoraRank + kKimiQkRope;               // 576
 constexpr int kKimiKvbRows = kKimiNumHeads * (kKimiQkNope + kKimiHeadV);  // 16384
 constexpr int kKimiORows = kKimiHidden;                                   // 7168
 
+// One optional second NVFP4 plane (the residual w - dequant(base)) for a
+// resident MLA projection. Null on a legacy 4-bit-only tree; the decode then
+// skips the accumulate pass, so old artifacts keep loading.
+struct KimiNvfp4ResPlane {
+    uint8_t *d_packed = nullptr;
+    uint8_t *d_scale = nullptr;
+    float gs = 1.0f;
+    int64_t packed_bytes = 0;
+    int64_t scale_bytes = 0;
+
+    void Free() {
+        if (d_packed) cudaFree(d_packed);
+        if (d_scale) cudaFree(d_scale);
+        d_packed = nullptr;
+        d_scale = nullptr;
+        packed_bytes = scale_bytes = 0;
+        gs = 1.0f;
+    }
+};
+
 // Per-layer pinned weights for one Kimi layer, uploaded as FP16 (host-side
 // BF16→FP16 via the pinned staging ring). Layer 0 fills the mlp_* fields,
 // MoE layers (1..60) fill the router fields. Pointers stay null when the
@@ -149,6 +169,11 @@ struct KimiLayerWeights {
     float o_gs = 1.0f;
     int64_t o_packed_bytes = 0, o_scale_bytes = 0;
     int64_t o_rows = 0, o_cols = 0;
+
+    // Optional second resident NVFP4 plane per MLA projection (residual
+    // w - dequant(base)). Empty on a legacy tree; the decode then skips the
+    // accumulate pass, so 4-bit-only artifacts keep loading.
+    KimiNvfp4ResPlane q_a_res, q_b_res, kv_a_res, kv_b_res, o_res;
 
     __nv_bfloat16 *d_q_a_norm = nullptr;
     __nv_bfloat16 *d_kv_a_norm = nullptr;
@@ -258,7 +283,14 @@ void free_kimi_expert_index(KimiExpertDb &db);
 // ── MLA attention state ────────────────────────────────────────────────────
 // Latent KV cache: compressed KV latents (512 FP16) + shared yarn-roped keys
 // (64 FP16) per slot. One allocation, 16-byte aligned arrays.
-constexpr int kKimiMaxSlots = 1024;
+//
+// Capacity covers the canonical 2048-token protocol and the long-form
+// reasoning gates (8192 decoded tokens) after a framed prompt; the checkpoint's
+// full 262144-token window is not resident. The attention kernel sizes its
+// dynamic shared score buffer from this same constant.
+constexpr int kKimiMaxSlots = 12288;
+static_assert(kKimiMaxSlots >= 8192 + 256,
+              "Kimi KV cache must hold the long-form reasoning decode");
 
 struct alignas(16) KimiMlaState {
     __nv_bfloat16 kv[kKimiMaxSlots][kKimiKvLoraRank];    // cached latents

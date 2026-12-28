@@ -1,4 +1,5 @@
 #include "kimi_moe_model.h"
+#include "kimi_moe_k26_model.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -20,13 +21,20 @@
 namespace lsxcommon {
 
 const std::string KimiK27CodeModel::kType = "kimi-k2.7-code";
+const std::string KimiK26Model::kType = "kimi-k2.6";
 
-KimiK27CodeModel::KimiK27CodeModel(ModelInitConfig cfg)
+KimiMoeModelBase::KimiMoeModelBase(ModelInitConfig cfg)
     : ModelBase{std::move(cfg)} {}
 
-KimiK27CodeModel::~KimiK27CodeModel() { Unload(); }
+KimiMoeModelBase::~KimiMoeModelBase() { Unload(); }
 
-void KimiK27CodeModel::TeardownWeights()
+KimiK27CodeModel::KimiK27CodeModel(ModelInitConfig cfg)
+    : KimiMoeModelBase{std::move(cfg)} {}
+
+KimiK26Model::KimiK26Model(ModelInitConfig cfg)
+    : KimiMoeModelBase{std::move(cfg)} {}
+
+void KimiMoeModelBase::TeardownWeights()
 {
     kimi::FreeKimiMoeExpertDeviceCache(expert_cache_.device);
     kimi::FreeKimiSharedExpertArena(expert_cache_);
@@ -35,7 +43,7 @@ void KimiK27CodeModel::TeardownWeights()
     TeardownContext();
 }
 
-bool KimiK27CodeModel::Load()
+bool KimiMoeModelBase::Load()
 {
     Unload();  // idempotent re-load support
     if (!BeginLoad(cfg_.model_path)) return false;
@@ -81,7 +89,7 @@ bool KimiK27CodeModel::Load()
     return true;
 }
 
-gpu::InferenceResult KimiK27CodeModel::Infer(const ModelRequest &req)
+gpu::InferenceResult KimiMoeModelBase::Infer(const ModelRequest &req)
 {
     gpu::InferenceResult r;
     if (!ValidateInferRequest(req, r)) return r;
@@ -139,7 +147,7 @@ gpu::InferenceResult KimiK27CodeModel::Infer(const ModelRequest &req)
     return r;
 }
 
-bool KimiK27CodeModel::BuildConversationInputIds(
+bool KimiMoeModelBase::BuildConversationInputIds(
     const ArrowTokenizerDb &tok, const ChatConversation &conv,
     std::vector<int32_t> &out_ids) const
 {
@@ -152,7 +160,7 @@ bool KimiK27CodeModel::BuildConversationInputIds(
     return AppendKimiIds(tok, text, out_ids);
 }
 
-bool KimiK27CodeModel::ParseToolCalls(
+bool KimiMoeModelBase::ParseToolCalls(
     const ArrowTokenizerDb &tok, const std::vector<int32_t> &gen_tokens,
     std::vector<ToolCall> &out_calls) const
 {
@@ -177,10 +185,10 @@ bool KimiK27CodeModel::ParseToolCalls(
     return false;
 }
 
-// KimiK27CodeModel::Unload — canonical ModelBase template method
+// KimiMoeModelBase::Unload — canonical ModelBase template method
 // (TeardownWeights override above); no per-model override.
 
-gpu::InferenceResult KimiK27CodeModel::SelfCheckGenerative(const ModelRequest &req)
+gpu::InferenceResult KimiMoeModelBase::SelfCheckGenerative(const ModelRequest &req)
 {
     return runtime::RunParisSelfCheck(*this, req);
 }

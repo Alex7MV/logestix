@@ -178,6 +178,17 @@ std::optional<KimiParsedTensor> parse_global(const std::string &name)
 KimiParsedTensor kimi_classify(const std::string &full_name)
 {
     const std::string name = strip_language_model(full_name);
+    // Resident residual-plane records (`<tensor>.res_packed` /
+    // `<tensor>.res_scale`) belong to the same layer/kind as their base
+    // tensor. Strip the suffix and classify the base name; otherwise they
+    // fall through to Unknown and SaveKimiPinnedTensors files them as global.
+    static const std::string kResPacked = ".res_packed";
+    static const std::string kResScale = ".res_scale";
+    for (const std::string *suf : {&kResPacked, &kResScale}) {
+        if (name.size() > suf->size() &&
+            name.compare(name.size() - suf->size(), suf->size(), *suf) == 0)
+            return kimi_classify(name.substr(0, name.size() - suf->size()));
+    }
     if (auto p = parse_global(name)) return *p;
     if (auto p = parse_layer_norm(name)) return *p;
     if (auto p = parse_attention(name)) return *p;
@@ -476,6 +487,9 @@ void WriteKimiModelIndex(
     int64_t mtp_tensors,
     const absl::btree_map<int, absl::btree_map<std::string, float>>
         &mla_global_scales,
+    bool residual,
+    const absl::btree_map<int, absl::btree_map<std::string, float>>
+        &mla_residual_global_scales,
     const fs::path &output_root)
 {
     namespace fs = std::filesystem;
@@ -487,6 +501,7 @@ void WriteKimiModelIndex(
     f << "  \"model\": \"" << model_name << "\",\n";
     f << "  \"num_layers\": " << topo.num_layers << ",\n";
     f << "  \"experts_per_layer\": " << topo.experts_per_layer << ",\n";
+    f << "  \"residual\": " << (residual ? "true" : "false") << ",\n";
     f << "  \"mla_nvfp4\": {\n";
     bool first_layer = true;
     for (const auto &[layer, bases] : mla_global_scales) {
@@ -502,6 +517,24 @@ void WriteKimiModelIndex(
         f << "}";
     }
     f << "\n  },\n";
+    if (residual) {
+        f << "  \"mla_nvfp4_res\": {\n";
+        bool first_res_layer = true;
+        for (const auto &[layer, bases] : mla_residual_global_scales) {
+            if (!first_res_layer) f << ",\n";
+            first_res_layer = false;
+            f << "    \"" << layer << "\": {";
+            bool first_base = true;
+            for (const auto &[base, gs] : bases) {
+                if (!first_base) f << ", ";
+                first_base = false;
+                f << "\"" << base << "\": "
+                  << absl::StrFormat("%.9g", gs);
+            }
+            f << "}";
+        }
+        f << "\n  },\n";
+    }
     f << "  \"moe_layers\": [";
     for (size_t i = 0; i < topo.moe_layers.size(); ++i) {
         if (i) f << ",";
@@ -531,7 +564,8 @@ void WriteKimiModelIndex(
 
 arrow::Status ConvertKimiModel(
     const std::string &input_path,
-    const std::filesystem::path &output_root)
+    const std::filesystem::path &output_root,
+    const KimiConvertOptions &options)
 {
     namespace fs = std::filesystem;
 
@@ -679,6 +713,9 @@ arrow::Status ConvertKimiModel(
     absl::btree_set<int> dense_layers;
     // Round-2: per-layer MLA global scales for the index (layer -> base -> gs).
     absl::btree_map<int, absl::btree_map<std::string, float>> mla_global_scales;
+    // Optional second NVFP4 plane (residual) for the same projections.
+    absl::btree_map<int, absl::btree_map<std::string, float>>
+        mla_residual_global_scales;
 
     for (const auto &shard : model.shards) {
         ++shard_idx;
@@ -786,16 +823,45 @@ arrow::Status ConvertKimiModel(
                             tensor.shape, {}, packed, scales, global_scale))
                         return arrow::Status::Invalid(
                             "MLA NVFP4 quantize failed: ", tensor.name);
+                    if (options.residual_plane) {
+                        // Second resident plane: w - dequant(base), same
+                        // codec/schema, decoded with acc=true. MLA
+                        // projections only — the routed experts stay 4-bit
+                        // so the streamed read volume is untouched.
+                        std::vector<uint8_t> rp, rs;
+                        float rgs = 1.0f;
+                        if (!gpu::quantize_residual_tensor_gpu(
+                                raw.data(), numel, "BF16", tensor.shape,
+                                packed, scales, global_scale, rp, rs, rgs))
+                            return arrow::Status::Invalid(
+                                "MLA NVFP4 residual quantize failed: ",
+                                tensor.name);
+                        TensorRecord trp;
+                        trp.name = tensor.name + ".res_packed";
+                        trp.dtype = "NVFP4";
+                        trp.shape = tensor.shape;
+                        trp.data = std::move(rp);
+                        pinned_tensors.push_back(std::move(trp));
+                        TensorRecord trs;
+                        trs.name = tensor.name + ".res_scale";
+                        trs.dtype = "F8_E4M3";
+                        trs.shape = tensor.shape;
+                        trs.data = std::move(rs);
+                        pinned_tensors.push_back(std::move(trs));
+                        mla_residual_global_scales[parsed.layer]
+                                                  [parsed.base] = rgs;
+                        ++pinned_processed;
+                    }
                     TensorRecord tp;
                     tp.name = tensor.name + "_packed";
-                    tp.dtype = "U8";
-                    tp.shape = {numel / 2};
+                    tp.dtype = "NVFP4";
+                    tp.shape = tensor.shape;
                     tp.data = std::move(packed);
                     pinned_tensors.push_back(std::move(tp));
                     TensorRecord ts;
                     ts.name = tensor.name + "_scale";
-                    ts.dtype = "U8";
-                    ts.shape = {numel / 16};
+                    ts.dtype = "F8_E4M3";
+                    ts.shape = tensor.shape;
                     ts.data = std::move(scales);
                     pinned_tensors.push_back(std::move(ts));
                     mla_global_scales[parsed.layer][parsed.base] =
@@ -862,6 +928,8 @@ arrow::Status ConvertKimiModel(
         static_cast<int64_t>(experts_processed),
         skipped_visual, skipped_shape, mtp_tensors,
         mla_global_scales,
+        options.residual_plane,
+        mla_residual_global_scales,
         log_root);
 
     // (8) Build and verify the binary tokenizer (mandatory). Kimi ships a
