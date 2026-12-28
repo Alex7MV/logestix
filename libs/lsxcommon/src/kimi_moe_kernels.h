@@ -78,6 +78,28 @@ cudaError_t RunKimiExpertFfnCached(cudaStream_t stream,
 // Upper bound of the staging requirement of RunKimiExpertFfn.
 size_t KimiExpertFfnStagingBytes();
 
+// ── Bit-exact batched resident-expert FFN ──────────────────────────────────
+// One decode row through `count` resident experts, accumulated in ascending
+// item order with a BF16 rounding after every expert — bit-identical to
+// calling RunKimiExpertFfnCached for each item in the same order. The packed
+// planes are decoded inside the GEMV (no BF16 weight scratch), so this removes
+// the per-expert dequant kernels and the large scratch traffic without
+// changing the numeric class. count <= 16.
+struct KimiExactBatchItem {
+    KimiMoeSlotView view{};
+    float gs_w1 = 1.0f;
+    float gs_w3 = 1.0f;
+    float gs_w2 = 1.0f;
+    float coeff = 1.0f;
+};
+
+cudaError_t RunKimiExpertsExactBatch(
+    cudaStream_t stream, const __nv_bfloat16 *d_x,
+    const KimiExactBatchItem *items, int count, __nv_bfloat16 *d_out,
+    void *scratch, size_t scratch_bytes);
+
+size_t KimiExpertsExactBatchScratchBytes(int count);
+
 // ── Batched TC routed chain (fast-math decode path) ─────────────────────────
 // One bf16 hidden row -> top-K expert FFN through the neutral lsx_tc
 // batched mxf4nvf4 kernels. d_tbl: [K] slot table (dev_slot + gs1/gs3/gs2
@@ -136,7 +158,8 @@ cudaError_t RunKimiGeneration(cudaStream_t stream,
                               bool fast_math = false,
                               lsxcommon::sample::ISampler &sampler =
                                   lsxcommon::sample::DefaultSampler(),
-                              const lsxcommon::GenerationStream *gs = nullptr);
+                              const lsxcommon::GenerationStream *gs = nullptr,
+                              bool exact_experts = false);
 
 } // namespace kimi
 } // namespace lsxcommon

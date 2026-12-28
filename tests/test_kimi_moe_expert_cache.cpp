@@ -125,6 +125,27 @@ TEST_CASE("Kimi cache LRU: cold slot evicted before hot one", "[kimi][cache]")
     REQUIRE(r0.missing_count == 1);
 }
 
+TEST_CASE("Kimi cache LFU: hot expert survives a cold insert", "[kimi][cache]")
+{
+    KimiMoeExpertCachePlan p;
+    p.Init(2, 10 * kEPL);
+    p.lfu_aging = 1536;
+
+    int id0[1] = {0}, id1[1] = {1}, id2[1] = {2};
+    auto touch = [&](int *ids) {
+        return KimiMoeResolveBatch(p, 0, kEPL, ids, 1);
+    };
+    touch(id0);
+    touch(id0);   // expert 0 is hot (frequency 2)
+    touch(id1);   // expert 1 is cold (frequency 1)
+    KimiMoeCacheBatch b = touch(id2);
+    REQUIRE(b.missing_count == 1);
+    // LFU evicts the cold expert 1, not the more recently used expert 0.
+    CHECK(p.slot_of[0] >= 0);
+    CHECK(p.slot_of[1] == -1);
+    CHECK(p.slot_of[2] >= 0);
+}
+
 // The cached routed-FFN loop overlaps the per-expert H2D upload of a layer's
 // misses with the compute of the experts that already landed. That requires
 // the residency decision to say, per batch entry, WHICH missing upload

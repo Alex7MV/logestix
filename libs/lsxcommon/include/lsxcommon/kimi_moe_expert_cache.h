@@ -100,6 +100,13 @@ struct KimiMoeExpertCachePlan {
     std::vector<unsigned long long> last_use;  // slot -> LRU step marker
     unsigned long long step = 0;
 
+    // Optional LFU policy (K2.6 only; 0 = the family-wide LRU). Frequencies
+    // persist across evictions and are halved every `lfu_aging` batch
+    // decisions so the policy can follow a changing routing distribution.
+    int lfu_aging = 0;
+    int lfu_tick = 0;
+    std::vector<int> freq;   // flat expert -> access count
+
     void Init(int slots_arg, int total_experts_arg)
     {
         slots = slots_arg > 0 ? slots_arg : 0;
@@ -108,6 +115,11 @@ struct KimiMoeExpertCachePlan {
         owner.assign(static_cast<size_t>(slots), -1);
         last_use.assign(static_cast<size_t>(slots), 0);
         step = 0;
+        lfu_tick = 0;
+        if (lfu_aging > 0)
+            freq.assign(static_cast<size_t>(total_experts), 0);
+        else
+            freq.clear();
     }
 
     bool Active() const { return slots > 0; }
@@ -174,12 +186,22 @@ inline KimiMoeCacheBatch KimiMoeResolveBatch(KimiMoeExpertCachePlan &plan,
     }
 
     const unsigned long long cur = ++plan.step;
+    const bool lfu = plan.lfu_aging > 0;
+    if (lfu) {
+        if (static_cast<int>(plan.freq.size()) != plan.total_experts)
+            plan.freq.assign(static_cast<size_t>(plan.total_experts), 0);
+        ++plan.lfu_tick;
+        if (plan.lfu_tick % plan.lfu_aging == 0) {
+            for (int &f : plan.freq) f >>= 1;
+        }
+    }
 
     for (int i = 0; i < k; ++i) {
         const int flat = layer * experts_per_layer + top_ids[i];
         const size_t f = static_cast<size_t>(flat);
         int slot = plan.slot_of[f];
         if (slot >= 0) {
+            if (lfu) ++plan.freq[f];
             plan.last_use[static_cast<size_t>(slot)] = cur;
             b.resident_slot[i] = slot;
             // Same expert earlier in THIS batch: its bytes arrive with that
@@ -193,16 +215,32 @@ inline KimiMoeCacheBatch KimiMoeResolveBatch(KimiMoeExpertCachePlan &plan,
             }
             continue;
         }
-        // Victim: empty slot first, else min last_use strictly below the
-        // current step (this-batch entries are untouchable).
+        // Victim: empty slot first, then the policy's choice among entries
+        // not touched by this batch. LRU minimizes last_use; LFU minimizes
+        // the persistent access count and breaks ties by last_use.
+        if (lfu) ++plan.freq[f];
         int victim = -1;
         for (int s = 0; s < plan.slots; ++s) {
             const size_t si = static_cast<size_t>(s);
             if (plan.owner[si] == -1) { victim = s; break; }
             const unsigned long long lu = plan.last_use[si];
             if (lu >= cur) continue;
-            if (victim < 0 || lu < plan.last_use[static_cast<size_t>(victim)])
+            if (victim < 0) {
                 victim = s;
+                continue;
+            }
+            if (lfu) {
+                const int fs = plan.freq[static_cast<size_t>(plan.owner[si])];
+                const int fv = plan.freq[static_cast<size_t>(
+                    plan.owner[static_cast<size_t>(victim)])];
+                if (fs < fv ||
+                    (fs == fv &&
+                     lu < plan.last_use[static_cast<size_t>(victim)]))
+                    victim = s;
+            } else if (lu <
+                       plan.last_use[static_cast<size_t>(victim)]) {
+                victim = s;
+            }
         }
         if (victim < 0) {
             // No slot could be freed: report as missing without a slot
@@ -288,6 +326,9 @@ struct KimiExpertCacheState {
     std::size_t shared_pack_stride = 0;
     std::size_t shared_scale_stride = 0;
     int shared_layers = 0;
+    // K2.6: the routed store is pinned in stream layout
+    // [w1|w3|w2][s1|s3|s2], so a slot upload is two contiguous copies.
+    bool stream_pinned_layout = false;
 };
 
 // Releases the shared-expert arena (idempotent).

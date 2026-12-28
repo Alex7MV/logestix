@@ -187,7 +187,30 @@ cudaError_t UploadKimiMoeExpertBatch(KimiExpertDb &db,
             db.entries[static_cast<size_t>(layer) * experts_per_layer +
                        static_cast<size_t>(bid)];
         const KimiMoeSlotView v = KimiMoeSlotPointers(*cache, slot, ent);
-        if (ent.pinned_blob != nullptr) {
+        if (state.stream_pinned_layout) {
+            // K2.6 stream-pinned layout: [w1|w3|w2][s1|s3|s2], exactly
+            // the slot layout, so two contiguous copies replace the
+            // split-fence four. The split events fire together after both
+            // copies: the exact/legacy paths use ready_slot, and the
+            // experimental TC path stays correct (it just loses its
+            // w13/down upload overlap on this layout).
+            const size_t pack_bytes = KimiPackStride(ent);
+            const size_t scale_bytes = KimiScaleStride(ent);
+            e = cudaMemcpyAsync(const_cast<unsigned char *>(v.p_w1),
+                                ent.host_w1, pack_bytes,
+                                cudaMemcpyHostToDevice,
+                                cache->copy_stream);
+            if (e != cudaSuccess) return e;
+            e = cudaMemcpyAsync(const_cast<unsigned char *>(v.p_s1),
+                                ent.host_w1 + pack_bytes, scale_bytes,
+                                cudaMemcpyHostToDevice,
+                                cache->copy_stream);
+            if (e != cudaSuccess) return e;
+            e = cudaEventRecord(cache->ready13, cache->copy_stream);
+            if (e != cudaSuccess) return e;
+            e = cudaEventRecord(cache->ready2, cache->copy_stream);
+            if (e != cudaSuccess) return e;
+        } else if (ent.pinned_blob != nullptr) {
             // Split-fence pinned upload: the locked-host block is laid out
             // as [w1|w3][s1|s3][w2][s2] — stream the gate/up pair first,
             // fence it (ready13), then overlap the down-projection upload

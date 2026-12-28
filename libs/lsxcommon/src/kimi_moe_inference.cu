@@ -959,7 +959,111 @@ cudaError_t RunKimiExpertFfnCached(cudaStream_t stream,
                                 y);
 }
 
-// ── Batched TC routed chain (fast-math decode path) ────────────────────────
+size_t KimiExpertsExactBatchScratchBytes(int count)
+{
+    if (count <= 0 || count > 16) return 0;
+    auto align = [](size_t v) { return (v + 255) / 256 * 256; };
+    const size_t ci = static_cast<size_t>(count) * kKimiMoeIntermediate;
+    const size_t ch = static_cast<size_t>(count) * kKimiHidden;
+    return align(ci * sizeof(__nv_bfloat16)) +   // gate
+           align(ci * sizeof(__nv_bfloat16)) +   // up
+           align(ci * sizeof(__nv_bfloat16)) +   // swiglu
+           align(ch * sizeof(__nv_bfloat16));    // down
+}
+
+namespace {
+
+struct KimiExactCoeffTable {
+    float v[16];
+};
+
+// Same per-expert accumulation as kimi_accum_kernel, in ascending item order:
+// the residual is rounded to BF16 after every expert, so a batched call is
+// bit-identical to the sequential cached-FFN loop.
+__global__ void kimi_exact_accum_kernel(
+    const __nv_bfloat16 *__restrict__ y, KimiExactCoeffTable coeffs,
+    int count, int n, __nv_bfloat16 *__restrict__ out)
+{
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    for (int k = 0; k < count; ++k) {
+        out[j] = __float2bfloat16_rn(
+            __bfloat162float(out[j]) +
+            coeffs.v[k] *
+                __bfloat162float(y[static_cast<int64_t>(k) * n + j]));
+    }
+}
+
+} // namespace
+
+cudaError_t RunKimiExpertsExactBatch(
+    cudaStream_t stream, const __nv_bfloat16 *d_x,
+    const KimiExactBatchItem *items, int count, __nv_bfloat16 *d_out,
+    void *scratch, size_t scratch_bytes)
+{
+    if (!d_x || !items || !d_out || !scratch || count <= 0 || count > 16)
+        return cudaErrorInvalidValue;
+    const size_t need = KimiExpertsExactBatchScratchBytes(count);
+    if (scratch_bytes < need) return cudaErrorInvalidValue;
+
+    auto align = [](size_t v) { return (v + 255) / 256 * 256; };
+    const size_t ci = static_cast<size_t>(count) * kKimiMoeIntermediate;
+    const size_t ch = static_cast<size_t>(count) * kKimiHidden;
+    uint8_t *base = static_cast<uint8_t *>(scratch);
+    size_t off = 0;
+    auto take = [&](size_t bytes) {
+        uint8_t *p = base + off;
+        off += align(bytes);
+        return p;
+    };
+    __nv_bfloat16 *gate =
+        reinterpret_cast<__nv_bfloat16 *>(take(ci * sizeof(__nv_bfloat16)));
+    __nv_bfloat16 *up =
+        reinterpret_cast<__nv_bfloat16 *>(take(ci * sizeof(__nv_bfloat16)));
+    __nv_bfloat16 *h =
+        reinterpret_cast<__nv_bfloat16 *>(take(ci * sizeof(__nv_bfloat16)));
+    __nv_bfloat16 *y =
+        reinterpret_cast<__nv_bfloat16 *>(take(ch * sizeof(__nv_bfloat16)));
+
+    lsx_nvfp4::LsxNvfp4Bf16View v1[16], v3[16], v2[16];
+    KimiExactCoeffTable coeffs{};
+    for (int i = 0; i < count; ++i) {
+        const KimiMoeSlotView &v = items[i].view;
+        if (!v.p_w1 || !v.p_w3 || !v.p_w2 || !v.p_s1 || !v.p_s3 || !v.p_s2)
+            return cudaErrorInvalidValue;
+        v1[i] = {v.p_w1, v.p_s1, items[i].gs_w1};
+        v3[i] = {v.p_w3, v.p_s3, items[i].gs_w3};
+        v2[i] = {v.p_w2, v.p_s2, items[i].gs_w2};
+        coeffs.v[i] = items[i].coeff;
+    }
+
+    cudaError_t e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExactBf16Batch(
+        stream, d_x, v1, count, 0, gate, kKimiHidden,
+        kKimiMoeIntermediate);
+    if (e != cudaSuccess) return e;
+    e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExactBf16Batch(
+        stream, d_x, v3, count, 0, up, kKimiHidden,
+        kKimiMoeIntermediate);
+    if (e != cudaSuccess) return e;
+
+    const int64_t n_act = static_cast<int64_t>(count) * kKimiMoeIntermediate;
+    ::lsxcommon::kernels::SwigluKernel<
+        __nv_bfloat16, ::lsxcommon::kernels::ExpFlavor::Fast, false>
+        <<<static_cast<unsigned>((n_act + 255) / 256), 256, 0, stream>>>(
+            gate, up, h, n_act, 0.f);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) return e;
+
+    e = lsx_nvfp4::RunLsxNvfp4GemmSeq1GemmVExactBf16Batch(
+        stream, h, v2, count, kKimiMoeIntermediate, y,
+        kKimiMoeIntermediate, kKimiHidden);
+    if (e != cudaSuccess) return e;
+
+    kimi_exact_accum_kernel<<<(kKimiHidden + 255) / 256, 256, 0, stream>>>(
+        y, coeffs, count, kKimiHidden, d_out);
+    return cudaGetLastError();
+}
+
 
 namespace {
 
@@ -1283,7 +1387,8 @@ cudaError_t KimiLayerStack(cudaStream_t stream,
                            int *h_ids, float *h_w, cudaEvent_t route_ev,
                            bool fast_math, void *d_tc_scratch,
                            lsxcommon::lsx_tc::LsxTcBatchSlot *d_tc_tbl,
-                           lsxcommon::lsx_tc::LsxTcBatchSlot *h_tc_tbl)
+                           lsxcommon::lsx_tc::LsxTcBatchSlot *h_tc_tbl,
+                           bool exact_experts)
 {
     const float alpha = 1.0f, beta0 = 0.0f;
     // Diagnostics read the environment once, not once per layer/token.
@@ -1304,6 +1409,18 @@ cudaError_t KimiLayerStack(cudaStream_t stream,
                 if (!tok.empty()) s.insert(std::atoi(tok.c_str()));
         }
         return s;
+    }();
+    static const bool kBypass =
+        std::getenv("LSX_KIMI_CACHE_BYPASS") != nullptr;
+    static const int kCacheMaxLayer = []() {
+        const char *p = std::getenv("KIMI_CACHE_MAX_LAYER");
+        return p ? std::atoi(p) : 999;
+    }();
+    // Bit-exact fused expert batch (default on). LSX_KIMI_EXACT_BATCH=0
+    // restores the per-expert dequant→BF16 chain for A/B measurements.
+    static const bool kExactBatch = []() {
+        const char *p = std::getenv("LSX_KIMI_EXACT_BATCH");
+        return p == nullptr || std::atoi(p) != 0;
     }();
 
     for (int l = 0; l < kKimiNumLayers; ++l) {
@@ -1372,13 +1489,23 @@ cudaError_t KimiLayerStack(cudaStream_t stream,
             fprintf(stderr, "[DIAG] l=%d scores_sum=%.6f\n", l, sum);
         }
 
-            // Residual contract: scratch_a still holds x (post-attention);
-            // expert FFNs accumulate their weighted outputs onto it.
+            // Residual contract: scratch_a still holds x (post-attention); expert
+            // FFNs accumulate their weighted outputs onto it.
+            const bool tc_batch =
+                fast_math && d_tc_scratch && d_tc_tbl && h_tc_tbl;
+            const bool exact_batch =
+                exact_experts && kExactBatch && !tc_batch && seq == 1 &&
+                cache && cache->device && cache->plan.Active() && !kBypass &&
+                l < kCacheMaxLayer && cache->d_shared_pack &&
+                l < cache->shared_layers &&
+                static_cast<int>(pw.shared_host.size()) > l &&
+                pw.shared_host[l].w1_packed;
 
             // Shared expert (weight 1.0). Device-resident when the arena is
             // present (no per-layer H2D at all); the legacy staging path is
-            // the fallback (arena allocation failed / cache disabled).
-            if ((int)pw.shared_host.size() > l &&
+            // the fallback (arena allocation failed / cache disabled). The
+            // exact-batched decode path includes the shared expert below.
+            if (!exact_batch && (int)pw.shared_host.size() > l &&
                 pw.shared_host[l].w1_packed) {
                 const PackedExpertView &v = pw.shared_host[l];
                 const bool dev_shared =
@@ -1518,11 +1645,6 @@ cudaError_t KimiLayerStack(cudaStream_t stream,
                                 k + 1 < kKimiTopK ? "," : "");
                     fprintf(stderr, "\n");
                 }
-                static const bool kBypass =
-                    std::getenv("LSX_KIMI_CACHE_BYPASS") != nullptr;
-                static const int kCacheMaxLayer =
-                    getenv("KIMI_CACHE_MAX_LAYER")
-                        ? atoi(getenv("KIMI_CACHE_MAX_LAYER")) : 999;
                 if (cache && cache->device && cache->plan.Active() &&
                     !kBypass && l < kCacheMaxLayer) {
                     // Pass 1: batch residency decision (LRU bookkeeping).
@@ -1541,7 +1663,105 @@ cudaError_t KimiLayerStack(cudaStream_t stream,
                             return ue;
                         }
                     }
-                    if (fast_math && d_tc_scratch && d_tc_tbl && h_tc_tbl) {
+                    if (exact_batch) {
+                        // Bit-exact fused path. When every routed expert is
+                        // already resident there is no upload to hide, so
+                        // one 9-way batch minimizes launches. On a miss we
+                        // instead walk the router order, waiting only for
+                        // each entry's own upload: resident/shared compute
+                        // overlaps the copy stream while later misses land.
+                        const PackedExpertView &sv = pw.shared_host[l];
+                        if (b.missing_count == 0) {
+                            KimiExactBatchItem items[1 + kKimiTopK];
+                            int item_count = 0;
+                            items[item_count].view =
+                                KimiSharedSlotView(*cache, sv, l);
+                            items[item_count].gs_w1 = sv.w1_global_scale;
+                            items[item_count].gs_w3 = sv.w3_global_scale;
+                            items[item_count].gs_w2 = sv.w2_global_scale;
+                            items[item_count].coeff = 1.0f;
+                            ++item_count;
+                            int slots[kKimiTopK];
+                            for (int k = 0; k < kKimiTopK; ++k) {
+                                const int slot = b.resident_slot[k];
+                                if (slot < 0) return cudaErrorInvalidValue;
+                                const KimiExpertEntry &ent =
+                                    db.entries[(size_t)l * kKimiNumRouted +
+                                               h_ids[k]];
+                                items[item_count].view =
+                                    KimiMoeSlotPointers(*cache->device,
+                                                        slot, ent);
+                                items[item_count].gs_w1 =
+                                    ent.w1_global_scale;
+                                items[item_count].gs_w3 =
+                                    ent.w3_global_scale;
+                                items[item_count].gs_w2 =
+                                    ent.w2_global_scale;
+                                items[item_count].coeff = h_w[k];
+                                slots[k] = slot;
+                                ++item_count;
+                            }
+                            cudaError_t fe = RunKimiExpertsExactBatch(
+                                stream, row, items, item_count, acc,
+                                d_staging, staging_bytes);
+                            if (fe != cudaSuccess) return fe;
+                            for (int k = 0; k < kKimiTopK; ++k) {
+                                fe = KimiMoeSlotMarkRead(*cache->device,
+                                                         slots[k], stream);
+                                if (fe != cudaSuccess) return fe;
+                            }
+                        } else {
+                            KimiExactBatchItem shared{};
+                            shared.view = KimiSharedSlotView(*cache, sv, l);
+                            shared.gs_w1 = sv.w1_global_scale;
+                            shared.gs_w3 = sv.w3_global_scale;
+                            shared.gs_w2 = sv.w2_global_scale;
+                            shared.coeff = 1.0f;
+                            cudaError_t fe = RunKimiExpertsExactBatch(
+                                stream, row, &shared, 1, acc,
+                                d_staging, staging_bytes);
+                            if (fe != cudaSuccess) return fe;
+
+                            int miss_pos = 0;
+                            for (int k = 0; k < kKimiTopK; ++k) {
+                                int slot = b.resident_slot[k];
+                                if (slot < 0) {
+                                    while (miss_pos < b.missing_count &&
+                                           b.missing_idx[miss_pos] != k)
+                                        ++miss_pos;
+                                    slot = (miss_pos < b.missing_count)
+                                               ? b.missing_slot[miss_pos]
+                                               : -1;
+                                    ++miss_pos;
+                                }
+                                if (slot < 0) return cudaErrorInvalidValue;
+                                const int wp = b.wait_miss_pos[k];
+                                if (wp >= 0) {
+                                    cudaError_t we = cudaStreamWaitEvent(
+                                        stream,
+                                        cache->device->ready_slot[wp], 0);
+                                    if (we != cudaSuccess) return we;
+                                }
+                                const KimiExpertEntry &ent =
+                                    db.entries[(size_t)l * kKimiNumRouted +
+                                               h_ids[k]];
+                                KimiExactBatchItem item{};
+                                item.view = KimiMoeSlotPointers(
+                                    *cache->device, slot, ent);
+                                item.gs_w1 = ent.w1_global_scale;
+                                item.gs_w3 = ent.w3_global_scale;
+                                item.gs_w2 = ent.w2_global_scale;
+                                item.coeff = h_w[k];
+                                fe = RunKimiExpertsExactBatch(
+                                    stream, row, &item, 1, acc,
+                                    d_staging, staging_bytes);
+                                if (fe != cudaSuccess) return fe;
+                                fe = KimiMoeSlotMarkRead(*cache->device,
+                                                         slot, stream);
+                                if (fe != cudaSuccess) return fe;
+                            }
+                        }
+                    } else if (tc_batch) {
                         // ── Batched TC chain: host-built 8-entry slot
                         // table (dev_slot + per-segment global scales +
                         // coeff), ONE async H2D, then the fused
@@ -1753,7 +1973,8 @@ cudaError_t RunKimiGeneration(cudaStream_t stream,
                               KimiExpertCacheState *cache, int eos_id,
                               bool fast_math,
                               lsxcommon::sample::ISampler &sampler,
-                              const lsxcommon::GenerationStream *gs)
+                              const lsxcommon::GenerationStream *gs,
+                              bool exact_experts)
 {
     gen = {};
     if (!pw.d_embed || !pw.d_head ||
@@ -2075,7 +2296,7 @@ cudaError_t RunKimiGeneration(cudaStream_t stream,
                            d_mlp_g, d_mlp_u, d_mlp_h, d_scores, d_top_ids,
                            d_top_w, step, base, seq, base_slot, base, cache,
                            h_ids, h_w, route_ev, fast_math, d_tc_scratch,
-                           d_tc_tbl, h_tc_tbl);
+                           d_tc_tbl, h_tc_tbl, exact_experts);
         if (e != cudaSuccess) {
             gen.error_msg = std::string("layer stack failed: ") +
                             cudaGetErrorString(e);

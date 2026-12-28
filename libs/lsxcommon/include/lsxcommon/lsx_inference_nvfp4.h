@@ -245,11 +245,32 @@ cudaError_t RunLsxNvfp4Gemm(
     // Ignored by the scalar fallback path.
     const float *seg_wgs_dev = nullptr, const int *seg_bounds_dev = nullptr);
 
-// seq==1 decode-path weight-streaming NVFP4 GEMV: y[n] =
-// sum_k x[k] * dequant(packed[n*K+k]) with FP32 accumulate. Streams packed
-// E2M1 weights straight from global memory (coalesced uint4 loads) — no
-// shared-memory slab staging. Requires K % 32 == 0; k-order free (tolerance
-// class), run-to-run deterministic. External linkage for direct testing.
+// ── Exact fused NVFP4→BF16 GEMV (decode) ───────────────────────────────────
+// Bit-exact fused replacement for Nvfp4DequantKernel + RunLxGemmVec on the
+// same [N,K] NVFP4 plane: each weight is decoded with the canonical E2M1 /
+// E4M3 / global-scale expression, rounded to BF16 exactly as the dequant
+// kernel does, then consumed in RunLxGemmVec's lane-strided K order and fixed
+// warp-shuffle reduction. No BF16 weight scratch is written.
+struct LsxNvfp4Bf16View {
+    const uint8_t *packed = nullptr;
+    const uint8_t *scales = nullptr;
+    float global_scale = 1.0f;
+};
+
+// One [N,K] plane, one BF16 activation row. Requires K % 32 == 0.
+cudaError_t RunLsxNvfp4GemmSeq1GemmVExactBf16(
+    cudaStream_t stream, const __nv_bfloat16 *x,
+    const uint8_t *packed, const uint8_t *scales, float global_scale,
+    __nv_bfloat16 *y, int K, int N);
+
+// `count` independent planes (count <= 16), one output row each. x_stride==0
+// broadcasts the same activation row; x_stride>0 selects x + e*x_stride.
+// y is [count, N] row-major. Same per-plane math as the single-plane entry.
+cudaError_t RunLsxNvfp4GemmSeq1GemmVExactBf16Batch(
+    cudaStream_t stream, const __nv_bfloat16 *x,
+    const LsxNvfp4Bf16View *views, int count, int x_stride,
+    __nv_bfloat16 *y, int K, int N);
+
 // Device-table expert batch: `d_ids` (top-k routed ids, already on the device)
 // select experts out of `table_rows`, a flat [layer * num_experts] device upload
 // of LsxExpertPtrRow. No D2H and no stream synchronize on the streaming path, so
@@ -272,6 +293,11 @@ cudaError_t RunLsxNvfp4GemmSeq1GemmVExpertBatchIds(
     const LsxExpertPtrRow *table_rows, int table_offset, int num_experts,
     int count, int x_stride, __half *y, int K, int N, bool acc = false);
 
+// seq==1 decode-path weight-streaming NVFP4 GEMV: y[n] =
+// sum_k x[k] * dequant(packed[n*K+k]) with FP32 accumulate. Streams packed
+// E2M1 weights straight from global memory (coalesced uint4 loads) — no
+// shared-memory slab staging. Requires K % 32 == 0; k-order free (tolerance
+// class), run-to-run deterministic. External linkage for direct testing.
 cudaError_t RunLsxNvfp4GemmSeq1GemmV(
     cudaStream_t stream, const __half *x,
     const uint8_t *packed, const uint8_t *scales, float global_scale,

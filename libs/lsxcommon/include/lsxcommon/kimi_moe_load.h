@@ -270,7 +270,8 @@ using KimiExpertDb = lsxcommon::gpu::expert_store::ExpertStore<KimiExpertEntry>;
 // (<model_path>/logestix/experts/layer_<l>/exp_<e>.arrow with fallback to
 // <model_path>/experts/...) and warms the LRU up to max_open entries.
 KimiExpertDb load_kimi_expert_index(const std::string &model_path,
-                                    int num_layers, int experts_per_layer);
+                                    int num_layers, int experts_per_layer,
+                                    bool stream_pin_layout = false);
 
 // Ensures the mmap for (layer, expert) is LRU-resident, synchronizing the
 // stream before any eviction (in-flight DMA reads must finish first).

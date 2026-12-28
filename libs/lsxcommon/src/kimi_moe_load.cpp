@@ -619,7 +619,8 @@ cudaError_t LoadKimiPinnedWeights(const std::string &model_path,
 // ── On-demand routed-expert index ──────────────────────────────────────────
 
 KimiExpertDb load_kimi_expert_index(const std::string &model_path,
-                                    int num_layers, int experts_per_layer)
+                                    int num_layers, int experts_per_layer,
+                                    bool stream_pin_layout)
 {
     KimiExpertDb db;
     db.num_layers = num_layers;
@@ -683,12 +684,16 @@ KimiExpertDb load_kimi_expert_index(const std::string &model_path,
         // Fills entries/mmaps for the pin plan; on pin failure the tables
         // are rebuilt by the classic sequential Load below.
         db.LoadParallelParse(/*n_threads=*/0);
-        // Split-fence layout [w1|w3][s1|s3][w2][s2]: the w13 upload pair
-        // fences early (ev13) and overlaps the down upload with the w13
-        // GEMM (ev2). Shared ExpertStore::PinChunked — mmap chunks,
-        // fault-at-write copies, cudaHostRegister last.
-        if (!db.PinChunked<gpu::expert_store::ExpertStore<
-                KimiExpertEntry>::PinLayout::kSplitFence>()) {
+        // K2.6 uses the stream layout [w1|w3|w2][s1|s3|s2] so the slot
+        // upload is two contiguous copies; the sibling keeps the split-fence
+        // layout its TC path was tuned for.
+        const bool pinned =
+            stream_pin_layout
+                ? db.PinChunked<gpu::expert_store::ExpertStore<
+                      KimiExpertEntry>::PinLayout::kStream>()
+                : db.PinChunked<gpu::expert_store::ExpertStore<
+                      KimiExpertEntry>::PinLayout::kSplitFence>();
+        if (!pinned) {
             log::warn("[kimi_load] expert pinning unavailable — "
                       "keeping file-backed mmap sources");
         }

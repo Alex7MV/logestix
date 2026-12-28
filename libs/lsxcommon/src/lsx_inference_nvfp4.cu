@@ -1126,6 +1126,72 @@ cudaError_t RunLsxNvfp4GemmSeq1GemmVExpertBatchIds(
     }
 }
 
+namespace {
+
+struct LsxNvfp4Bf16ViewList {
+    LsxNvfp4Bf16View v[16];
+    int count = 0;
+};
+
+// Bit-exact fused twin of Nvfp4DequantKernel + gemv::GemvKernel<BF16,BF16>:
+// one warp per output row, lane-strided K, the same fixed shuffle tree and the
+// same BF16 weight/activation rounding. gridDim.y selects the expert.
+__global__ void lsx_nvfp4_gemv_exact_bf16_batch_kernel(
+    const __nv_bfloat16 *__restrict__ x,
+    LsxNvfp4Bf16ViewList views, int x_stride,
+    __nv_bfloat16 *__restrict__ y, int K, int N)
+{
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = warp;
+    const int e = blockIdx.y;
+    if (row >= N || e >= views.count) return;
+    const LsxNvfp4Bf16View v = views.v[e];
+    const int k_half = K >> 1;
+    const uint8_t *wrow = v.packed + static_cast<int64_t>(row) * k_half;
+    const uint8_t *srow = v.scales + static_cast<int64_t>(row) * (K >> 4);
+    const float acc = nvfp4gemv::GemvDotRowExactBf16(
+        x + static_cast<int64_t>(e) * x_stride, wrow, srow,
+        v.global_scale, K, lane);
+    if (lane == 0)
+        y[static_cast<int64_t>(e) * N + row] = __float2bfloat16_rn(acc);
+}
+
+} // namespace
+
+cudaError_t RunLsxNvfp4GemmSeq1GemmVExactBf16Batch(
+    cudaStream_t stream, const __nv_bfloat16 *x,
+    const LsxNvfp4Bf16View *views, int count, int x_stride,
+    __nv_bfloat16 *y, int K, int N)
+{
+    if (!x || !views || !y || count <= 0 || count > 16 || K <= 0 || N <= 0 ||
+        (K & 31) != 0 || x_stride < 0)
+        return cudaErrorInvalidValue;
+    LsxNvfp4Bf16ViewList list{};
+    list.count = count;
+    for (int e = 0; e < count; ++e) {
+        if (!views[e].packed || !views[e].scales)
+            return cudaErrorInvalidValue;
+        list.v[e] = views[e];
+    }
+    constexpr int kThreads = 256;
+    const dim3 grid((N + kThreads / 32 - 1) / (kThreads / 32),
+                    static_cast<unsigned>(count));
+    lsx_nvfp4_gemv_exact_bf16_batch_kernel<<<grid, kThreads, 0, stream>>>(
+        x, list, x_stride, y, K, N);
+    return cudaGetLastError();
+}
+
+cudaError_t RunLsxNvfp4GemmSeq1GemmVExactBf16(
+    cudaStream_t stream, const __nv_bfloat16 *x,
+    const uint8_t *packed, const uint8_t *scales, float global_scale,
+    __nv_bfloat16 *y, int K, int N)
+{
+    const LsxNvfp4Bf16View view{packed, scales, global_scale};
+    return RunLsxNvfp4GemmSeq1GemmVExactBf16Batch(
+        stream, x, &view, 1, 0, y, K, N);
+}
+
 cudaError_t RunLsxNvfp4GemmSeq1GemmV(
     cudaStream_t stream, const __half *x,
     const uint8_t *packed, const uint8_t *scales, float global_scale,

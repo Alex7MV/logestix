@@ -205,7 +205,7 @@
       "kind": "tool"
     },
     "test_perf_baseline_kimi_k2_6": {
-      "env": []
+      "env": ["LSX_KIMI_EXACT_BATCH=1", "LSX_KIMI_LFU_AGING=1536"]
     }
   },
   "auto_path_determinism": false,

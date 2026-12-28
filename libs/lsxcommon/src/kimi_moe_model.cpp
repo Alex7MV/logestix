@@ -4,6 +4,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cstdlib>
 #include <filesystem>
 #include <shared_mutex>
 
@@ -68,10 +69,20 @@ bool KimiMoeModelBase::Load()
         return AbortLoad();
     }
 
+    const bool is_k26 = Type() == KimiK26Model::kType;
     experts_ = kimi::load_kimi_expert_index(cfg_.model_path,
                                             kimi::kKimiNumLayers,
-                                            kimi::kKimiNumRouted);
+                                            kimi::kKimiNumRouted,
+                                            is_k26);
+    expert_cache_.stream_pinned_layout =
+        is_k26 && !experts_.pinned_pools.empty();
     expert_cache_.plan.Init(0, kimi::kKimiNumLayers * kimi::kKimiNumRouted);
+    if (is_k26) {
+        int aging = 1536;
+        if (const char *p = std::getenv("LSX_KIMI_LFU_AGING"))
+            aging = std::atoi(p);
+        expert_cache_.plan.lfu_aging = aging > 0 ? aging : 0;
+    }
     if (experts_.num_layers != kimi::kKimiNumLayers ||
         experts_.experts_per_layer != kimi::kKimiNumRouted) {
         log::error("[kimi-model] expert index incomplete");
@@ -117,12 +128,14 @@ gpu::InferenceResult KimiMoeModelBase::Infer(const ModelRequest &req)
             eff == FastMathMode::kOn
                 || (eff == FastMathMode::kAuto
                     && perf::CurrentKnobs().tc_fast_math_default);
+        const bool exact_experts =
+            Type() == KimiK26Model::kType;
         return kimi::RunKimiGeneration(stream(), pw_, experts_,
                                        req.input_ids, req.max_gen_tokens,
                                        gen, &expert_cache_,
                                        req.ignore_eos ? lsxcommon::kIgnoreEosTokenId : Tokenizer().eos_id, fast_math,
                                        lsxcommon::sample::SamplerFor(req.sampling),
-                                       &gs);
+                                       &gs, exact_experts);
     });
     if (err != cudaSuccess || !gen.ok) {
         r.error_msg = runtime::CombineGenError(err, gen.error_msg);

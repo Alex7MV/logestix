@@ -246,6 +246,117 @@ TEST_CASE("Kimi routed-expert FFN matches CPU reference", "[kimi][experts]")
     cudaStreamDestroy(stream);
 }
 
+TEST_CASE("Kimi batched exact expert FFN is bit-identical to the cached chain",
+          "[kimi][experts][exact-batch]")
+{
+    constexpr int kN = 9;   // one shared-shaped expert + top-8 routed
+    std::vector<ProjData> w1, w3, w2;
+    w1.reserve(kN); w3.reserve(kN); w2.reserve(kN);
+    std::vector<KimiExactBatchItem> items(kN);
+    std::vector<KimiExpertEntry> entries(kN);
+    std::vector<KimiMoeSlotView> views(kN);
+
+    auto upload = [](const std::vector<uint8_t> &h) {
+        uint8_t *d = nullptr;
+        REQUIRE(cudaMalloc(&d, h.size()) == cudaSuccess);
+        REQUIRE(cudaMemcpy(d, h.data(), h.size(), cudaMemcpyHostToDevice) ==
+                cudaSuccess);
+        return d;
+    };
+
+    for (int e = 0; e < kN; ++e) {
+        w1.push_back(MakeProj(101 + 3 * e, I, Hd));
+        w3.push_back(MakeProj(102 + 3 * e, I, Hd));
+        w2.push_back(MakeProj(103 + 3 * e, Hd, I));
+        views[e].p_w1 = upload(w1[e].packed);
+        views[e].p_w3 = upload(w3[e].packed);
+        views[e].p_w2 = upload(w2[e].packed);
+        views[e].p_s1 = upload(w1[e].scales);
+        views[e].p_s3 = upload(w3[e].scales);
+        views[e].p_s2 = upload(w2[e].scales);
+        entries[e].w1_global_scale = w1[e].global_scale;
+        entries[e].w3_global_scale = w3[e].global_scale;
+        entries[e].w2_global_scale = w2[e].global_scale;
+        items[e].view = views[e];
+        items[e].gs_w1 = w1[e].global_scale;
+        items[e].gs_w3 = w3[e].global_scale;
+        items[e].gs_w2 = w2[e].global_scale;
+        items[e].coeff = (e == 0) ? 1.0f : 0.125f * static_cast<float>(e);
+    }
+
+    std::vector<__nv_bfloat16> hx(Hd), hres(Hd);
+    for (int j = 0; j < Hd; ++j) {
+        hx[j] = __float2bfloat16_rn(0.5f * Frand(7, j));
+        hres[j] = __float2bfloat16_rn(0.01f * Frand(9, j));
+    }
+    __nv_bfloat16 *d_x = nullptr, *d_old = nullptr, *d_new = nullptr;
+    __nv_bfloat16 *d_new2 = nullptr;
+    REQUIRE(cudaMalloc(&d_x, Hd * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_old, Hd * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_new, Hd * 2) == cudaSuccess);
+    REQUIRE(cudaMalloc(&d_new2, Hd * 2) == cudaSuccess);
+    REQUIRE(cudaMemcpy(d_x, hx.data(), Hd * 2, cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+    for (__nv_bfloat16 *d : {d_old, d_new, d_new2})
+        REQUIRE(cudaMemcpy(d, hres.data(), Hd * 2,
+                           cudaMemcpyHostToDevice) == cudaSuccess);
+
+    const size_t old_bytes = KimiExpertFfnStagingBytes();
+    void *old_scratch = nullptr;
+    REQUIRE(cudaMalloc(&old_scratch, old_bytes) == cudaSuccess);
+    const size_t new_bytes = KimiExpertsExactBatchScratchBytes(kN);
+    REQUIRE(new_bytes > 0);
+    void *new_scratch = nullptr;
+    REQUIRE(cudaMalloc(&new_scratch, new_bytes) == cudaSuccess);
+
+    cudaStream_t stream;
+    REQUIRE(cudaStreamCreate(&stream) == cudaSuccess);
+    for (int e = 0; e < kN; ++e) {
+        REQUIRE(RunKimiExpertFfnCached(stream, entries[e], items[e].coeff,
+                                       d_x, d_old, old_scratch, old_bytes,
+                                       views[e]) == cudaSuccess);
+    }
+    REQUIRE(RunKimiExpertsExactBatch(stream, d_x, items.data(), kN, d_new,
+                                     new_scratch, new_bytes) == cudaSuccess);
+    REQUIRE(RunKimiExpertsExactBatch(stream, d_x, items.data(), kN, d_new2,
+                                     new_scratch, new_bytes) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+
+    std::vector<__nv_bfloat16> ho(Hd), hn(Hd), hn2(Hd);
+    REQUIRE(cudaMemcpy(ho.data(), d_old, Hd * 2,
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(cudaMemcpy(hn.data(), d_new, Hd * 2,
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(cudaMemcpy(hn2.data(), d_new2, Hd * 2,
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    size_t mismatches = 0;
+    int first_bad = -1;
+    for (int j = 0; j < Hd; ++j) {
+        if (ho[j] != hn[j]) {
+            if (first_bad < 0) first_bad = j;
+            ++mismatches;
+        }
+    }
+    INFO("mismatches=" << mismatches << " first_bad=" << first_bad);
+    if (first_bad >= 0)
+        INFO("old=" << __bfloat162float(ho[first_bad])
+                    << " new=" << __bfloat162float(hn[first_bad]));
+    CHECK(mismatches == 0);
+    CHECK(std::memcmp(hn.data(), hn2.data(), Hd * 2) == 0);
+
+    for (int e = 0; e < kN; ++e) {
+        cudaFree(const_cast<uint8_t *>(views[e].p_w1));
+        cudaFree(const_cast<uint8_t *>(views[e].p_w3));
+        cudaFree(const_cast<uint8_t *>(views[e].p_w2));
+        cudaFree(const_cast<uint8_t *>(views[e].p_s1));
+        cudaFree(const_cast<uint8_t *>(views[e].p_s3));
+        cudaFree(const_cast<uint8_t *>(views[e].p_s2));
+    }
+    cudaFree(d_x); cudaFree(d_old); cudaFree(d_new); cudaFree(d_new2);
+    cudaFree(old_scratch); cudaFree(new_scratch);
+    cudaStreamDestroy(stream);
+}
+
 TEST_CASE("Kimi cache slot upload/readback byte-compare with eviction",
           "[kimi][cache][slot-bytes]")
 {
@@ -343,6 +454,55 @@ TEST_CASE("Kimi cache slot upload/readback byte-compare with eviction",
     CHECK(check(3, 1));   // slot 1 still expert 3's bytes
     lsxcommon::kimi::FreeKimiMoeExpertDeviceCache(cache);
     cudaStreamDestroy(st);
+}
+
+TEST_CASE("Kimi stream-pinned upload uses two contiguous slot copies",
+          "[kimi][cache][stream-pin]")
+{
+    using lsxcommon::gpu::expert_store::ExpertStore;
+    constexpr int64_t kW1 = 512, kW3 = 768, kW2 = 1024;
+    constexpr int64_t kS1 = 256, kS3 = 256, kS2 = 512;
+    const size_t pack_bytes = kW1 + kW3 + kW2;
+    const size_t scale_bytes = kS1 + kS3 + kS2;
+    std::vector<uint8_t> blob(pack_bytes + scale_bytes);
+    for (size_t i = 0; i < blob.size(); ++i)
+        blob[i] = static_cast<uint8_t>((i * 7 + 3) & 0xFF);
+
+    ExpertStore<KimiExpertEntry> db;
+    db.entries.resize(1);
+    db.num_layers = 1;
+    db.experts_per_layer = 1;
+    KimiExpertEntry &e = db.entries[0];
+    e.host_w1 = blob.data();   // stream layout starts here
+    e.w1_bytes = kW1; e.w3_bytes = kW3; e.w2_bytes = kW2;
+    e.w1_scales_bytes = kS1; e.w3_scales_bytes = kS3;
+    e.w2_scales_bytes = kS2;
+
+    KimiMoeExpertDeviceCache *cache = nullptr;
+    std::string err;
+    REQUIRE(AllocateKimiMoeExpertCache(db, 1, cache, err) == cudaSuccess);
+    KimiExpertCacheState state;
+    state.device = cache;
+    state.stream_pinned_layout = true;
+    KimiMoeCacheBatch b{};
+    b.missing_count = 1;
+    b.missing_idx[0] = 0;
+    b.missing_slot[0] = 0;
+    const int routed_ids[1] = {0};
+    REQUIRE(UploadKimiMoeExpertBatch(db, state, b, 0, 1, routed_ids) ==
+            cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+
+    const KimiMoeSlotView v = KimiMoeSlotPointers(*cache, 0, e);
+    std::vector<uint8_t> got_pack(pack_bytes), got_scale(scale_bytes);
+    REQUIRE(cudaMemcpy(got_pack.data(), v.p_w1, pack_bytes,
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(cudaMemcpy(got_scale.data(), v.p_s1, scale_bytes,
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(std::memcmp(got_pack.data(), blob.data(), pack_bytes) == 0);
+    CHECK(std::memcmp(got_scale.data(), blob.data() + pack_bytes,
+                      scale_bytes) == 0);
+    FreeKimiMoeExpertDeviceCache(cache);
 }
 
 // Round-2 Task 2 red test: ResolveBatch fills missing_idx with BATCH

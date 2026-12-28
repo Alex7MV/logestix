@@ -509,7 +509,7 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - store `moonshotai/Kimi-K2.6` (env `LSX_TEST_KIMI_K2_6_ROOT`); `nvfp4` (preferred) — built for `nvidia:sm_120`, codecs f32|bf16|nvfp4, sha256 `2a831400f39e…`, selfcheck pass, fsi pass, code pass, det pass, mcp pass, tool pass
 - lifecycle TUs: `kimi_moe_model.cpp`, `kimi_moe_inference.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes; tool: yes; dec: no
-- perf: 3.64 t/s (r3, 2026-12-28)
+- perf: 4.88 t/s (r3, 2026-12-28)
 - report: `docs/model-reports/2026-12-27-Kimi-K2.6.md`
 - notes: Kimi-K2.6 sibling of K2.7-Code: same KimiK25/kimi_k2 tower, INT4 compressed-tensors routed experts, BF16 MLA. Resident MLA projections carry NVFP4 base + residual planes.
 

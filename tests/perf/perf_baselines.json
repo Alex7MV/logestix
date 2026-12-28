@@ -2410,32 +2410,32 @@
       "gpu_key": "rtx 5090",
       "os": "linux",
       "mode": "perf",
-      "tokens_per_sec": 4.16,
+      "tokens_per_sec": 4.60,
       "max_gen": 2048,
       "prompt": "The capital of France is",
       "date": "2026-12-28",
       "commit": "-",
       "gen_tokens": 2048,
-      "ttft_ms": 1041.45,
-      "avg_power_w": 284.42,
-      "peak_power_w": 342.35,
-      "power_samples": 24519
+      "ttft_ms": 1029.60,
+      "avg_power_w": 239.38,
+      "peak_power_w": 265.61,
+      "power_samples": 22203
     },
     {
       "model_type": "kimi-k2.6",
       "gpu_key": "rtx 5090",
       "os": "linux",
       "mode": "r3",
-      "tokens_per_sec": 3.64,
+      "tokens_per_sec": 4.88,
       "max_gen": 2048,
       "prompt": "The capital of France is",
       "date": "2026-12-28",
       "commit": "-",
       "gen_tokens": 2048,
-      "ttft_ms": 1124.09,
-      "avg_power_w": 261.62,
-      "peak_power_w": 267.60,
-      "power_samples": 28070
+      "ttft_ms": 1133.57,
+      "avg_power_w": 247.64,
+      "peak_power_w": 269.02,
+      "power_samples": 20925
     }
   ]
 }

@@ -7,6 +7,8 @@
 #pragma once
 
 #include <cstdint>
+
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 #include "nvfp4_codec.h"
@@ -55,6 +57,45 @@ __device__ __forceinline__ float GemvDotRow(
     for (int off = 16; off > 0; off >>= 1)
         acc += __shfl_down_sync(0xffffffffu, acc, off);
     return acc;   // tree totals are meaningful on every lane
+}
+
+// Exact BF16-dequant dot product in RunLxGemmVec's lane-strided K order.
+// One warp owns one output row; lane l consumes k = l, l+32, l+64, ... and
+// the fixed __shfl_down_sync tree below is the same one GemvKernel uses, so
+// the result is bit-identical to Nvfp4DequantKernel followed by RunLxGemmVec.
+// The packed bytes and scale bytes are loaded warp-cooperatively (4 + 2
+// bytes per 32-element step) instead of once per lane, then distributed with
+// shuffles; this changes no arithmetic.
+__device__ __forceinline__ float GemvDotRowExactBf16(
+    const __nv_bfloat16 *__restrict__ x, const uint8_t *__restrict__ wrow,
+    const uint8_t *__restrict__ srow, float global_scale, int K, int lane)
+{
+    float acc = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        uint32_t word = 0;
+        if (lane < 4) {
+            word = reinterpret_cast<const uint32_t *>(
+                wrow + (k0 >> 1))[lane];
+        }
+        const uint32_t packed_word =
+            __shfl_sync(0xffffffffu, word, (lane >> 1) >> 2);
+        const uint8_t byte =
+            static_cast<uint8_t>(packed_word >> (((lane >> 1) & 3) * 8));
+        const int nib = (lane & 1) ? (byte >> 4) : (byte & 0xF);
+        float scale = 0.0f;
+        if (lane < 2) {
+            const uint8_t sb = srow[(k0 >> 4) + lane];
+            scale = gpu::nvfp4::E4M3ScaleToFloat(sb) * global_scale;
+        }
+        scale = __shfl_sync(0xffffffffu, scale, lane >> 4);
+        const float w = gpu::nvfp4::E2M1Value(nib) * scale;
+        const __nv_bfloat16 wb = __float2bfloat16_rn(w);
+        acc += __bfloat162float(wb) * __bfloat162float(x[k0 + lane]);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    return acc;
 }
 
 } // namespace nvfp4gemv
