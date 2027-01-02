@@ -138,7 +138,7 @@ because it fails when a registered target is missing.
 | hy4-flash | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
 | hy4.1-flash | generative_llm | pass | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass, tool=pass |
 | inkling | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
-| inkling-2-mini | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
+| inkling-2-mini | generative_llm | pass | fail | pass | pass | pass | fail | — | selfcheck=pass, fsi=fail, code=pass, det=pass, mcp=pass, tool=fail |
 | inkling-2-small | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
 | kimi-k2.6 | generative_llm | pass | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass, tool=pass |
 | kimi-k2.7-code | generative_llm | declared | debt | debt | debt | declared | debt | — | — |
@@ -178,6 +178,10 @@ because it fails when a registered target is missing.
 | zaya1.5-8b-diffusion | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
 | zonos3-small | generative_llm | pass | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass, tool=pass |
 <!-- END GENERATED verification-summary -->
+
+
+
+
 
 
 

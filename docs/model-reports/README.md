@@ -139,6 +139,7 @@ only thing the row could tell you.
 | Inkling | `2026-11-18-Inkling.md` |
 | Muse-Glimmer-30B | `2026-11-19-Muse-Glimmer-30B.md` |
 | Inkling-2-Mini | `2026-11-21-Inkling-2-Mini.md` |
+| Inkling-2-Mini (RTX 3090, `int8-w8a16`) | `2027-01-02-Inkling-2-Mini-RTX3090-int8-w8a16.md` |
 | TML-d24-varloop-research | `2026-11-22-TML-d24-varloop-research.md` |
 | DeepSeek-V4.1-Flash-1017 | `2026-11-22-DeepSeek-V4.1-Flash-1017.md` |
 | Hy4-flash | `2026-11-24-Hy4-flash.md` |

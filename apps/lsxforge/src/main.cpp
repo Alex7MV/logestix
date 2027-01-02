@@ -1374,10 +1374,11 @@ int main(int argc, char* argv[]) {
     }
 
     case lsxforge::Pipeline::kInklingLoop: {
-        lsxcommon::log::info(
-            "Inkling-2-Mini pipeline (logestix-inkling-2-mini layout)");
-        auto st = lsxcommon::inkling::ConvertInklingLoopModel(input_path,
-                                                             output_path);
+        lsxcommon::log::info(absl::StrFormat(
+            "Inkling-2-Mini pipeline (logestix-inkling-2-mini layout, %s)",
+            lsxforge::CodecProfileName(codec_profile)));
+        auto st = lsxcommon::inkling::ConvertInklingLoopModel(
+            input_path, output_path, codec_profile);
         if (!st.ok()) {
             lsxcommon::log::error(absl::StrFormat(
                 "Inkling-2-Mini conversion failed: %s", st.ToString()));

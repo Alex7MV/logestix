@@ -451,11 +451,11 @@ Legend: `gates: <stage>: yes` means the stage target and its golden exist — no
 - geometry: `libs/lsxcommon/src/inkling_moe_loop_constants.h` (frozen constants, static_assert-checked)
 - format `logestix-inkling-2-mini`, forge `--inkling_loop`
 - tokenizer kind 2
-- store `thinkingmachines/Inkling-2-Mini` (env `LSX_TEST_INKLING_2_MINI_ROOT`); `nvfp4` (preferred) — not built
+- store `thinkingmachines/Inkling-2-Mini` (env `LSX_TEST_INKLING_2_MINI_ROOT`); `nvfp4` — not built; `int8-w8a16` (preferred) — built for `nvidia:sm_86`, codecs bf16|f32|int8, sha256 `827ba7d783c8…`, selfcheck pass, fsi fail, code pass, det pass, mcp pass, tool fail
 - lifecycle TUs: `inkling_moe_loop_model.cpp`, `inkling_moe_loop_inference_pipeline.cu`
 - gates: selfcheck: yes; fsi: yes; code: yes; det: yes; mcp: yes; tool: yes; dec: no
-- perf: 32.1 t/s (r3, 2026-11-22)
-- report: `docs/model-reports/2026-11-21-Inkling-2-Mini.md`
+- perf: 31.02 t/s (r3, 2027-01-02)
+- report: `docs/model-reports/2027-01-02-Inkling-2-Mini-RTX3090-int8-w8a16.md`
 - notes: Looped inkling2: 24 layers, [6,18) x3 passes, per-pass KV/conv slots. NVFP4 experts 0-19, MXFP8 20-23, BF16 dense; no RoPE.
 
 ## inkling-2-small

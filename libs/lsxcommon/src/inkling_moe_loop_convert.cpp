@@ -44,11 +44,15 @@
 #include <absl/strings/str_format.h>
 #include <simdjson.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string_view>
+
+#include "nvfp4_scale.h"
 
 namespace lsxcommon::inkling {
 
@@ -111,6 +115,119 @@ std::string ReadWholeFile(const fs::path &p)
     std::ostringstream ss;
     ss << f.rdbuf();
     return ss.str();
+}
+
+// ── int8-w8a16 host quantizer (the int8_quant.h contract) ──────────────────
+//
+// The arithmetic is the one tests/test_int8_quant.cu pins for the device
+// quantizer: one scale per OUTPUT ROW, `scale = max_abs / 127`, codes
+// `clamp(rint(w / scale), -127, 127)`, an all-zero row carrying scale 0 and
+// zero codes. It runs on the host because the routed experts arrive ALREADY
+// quantized (NVFP4 / MXFP8) and have to be decoded per element before they can
+// be re-encoded; a device round trip per expert row would move the same bytes
+// twice. The division (not a reciprocal multiply) and the round-to-nearest-even
+// are load-bearing: the half-step error bound holds only with a correctly
+// rounded quotient.
+float HostE2m1(int nib)
+{
+    static constexpr float k[8] = {0.0f, 0.5f, 1.0f, 1.5f,
+                                   2.0f, 3.0f, 4.0f, 6.0f};
+    const float v = k[nib & 7];
+    return (nib & 8) ? -v : v;
+}
+
+float HostE4m3Weight(uint8_t b)
+{
+    const float mag =
+        lsxcommon::nvfp4::E4m3ToFloat(static_cast<uint8_t>(b & 0x7Fu));
+    return (b & 0x80u) ? -mag : mag;
+}
+
+float HostE8m0(uint8_t b)
+{
+    return std::exp2(static_cast<float>(static_cast<int>(b) - 127));
+}
+
+void QuantizeRowToInt8(const float *vals, int cols, int8_t *q, float *scale_out)
+{
+    float max_abs = 0.0f;
+    for (int c = 0; c < cols; ++c) {
+        const float a = std::fabs(vals[c]);
+        max_abs = a > max_abs ? a : max_abs;
+    }
+    const float s = max_abs > 0.0f ? max_abs / 127.0f : 0.0f;
+    *scale_out = s;
+    if (!(s > 0.0f)) {
+        std::memset(q, 0, static_cast<size_t>(cols));
+        return;
+    }
+    for (int c = 0; c < cols; ++c) {
+        const float v = vals[c] / s;
+        int qi = static_cast<int>(std::nearbyintf(v));
+        qi = qi > 127 ? 127 : (qi < -127 ? -127 : qi);
+        q[c] = static_cast<int8_t>(qi);
+    }
+}
+
+// Quantizes one dense 2-D source weight (BF16 or F32) into an I8 code plane
+// plus F32 per-row scales.
+bool QuantizeDenseToInt8Host(const std::vector<uint8_t> &raw,
+                             const std::string &dtype,
+                             const std::vector<int64_t> &shape,
+                             std::vector<uint8_t> &codes,
+                             std::vector<uint8_t> &scale_f32)
+{
+    if (shape.size() != 2 || shape[0] <= 0 || shape[1] <= 0) return false;
+    const int64_t rows = shape[0];
+    const int64_t cols = shape[1];
+    const size_t elem = dtype == "F32" ? 4 : 2;
+    if (dtype != "BF16" && dtype != "F32") return false;
+    if (raw.size() != static_cast<size_t>(rows) * cols * elem) return false;
+    codes.resize(static_cast<size_t>(rows) * cols);
+    scale_f32.resize(static_cast<size_t>(rows) * 4);
+    std::vector<float> row(static_cast<size_t>(cols));
+    auto *scales = reinterpret_cast<float *>(scale_f32.data());
+    for (int64_t r = 0; r < rows; ++r) {
+        if (dtype == "F32") {
+            std::memcpy(row.data(), raw.data() + static_cast<size_t>(r) * cols * 4,
+                        static_cast<size_t>(cols) * 4);
+        } else {
+            const uint8_t *src = raw.data() + static_cast<size_t>(r) * cols * 2;
+            for (int64_t c = 0; c < cols; ++c) {
+                const uint16_t b = static_cast<uint16_t>(src[2 * c]) |
+                                   static_cast<uint16_t>(src[2 * c + 1] << 8);
+                const uint32_t u = static_cast<uint32_t>(b) << 16;
+                float f;
+                std::memcpy(&f, &u, 4);
+                row[static_cast<size_t>(c)] = f;
+            }
+        }
+        QuantizeRowToInt8(row.data(), static_cast<int>(cols),
+                          reinterpret_cast<int8_t *>(codes.data()) + r * cols,
+                          &scales[r]);
+    }
+    return true;
+}
+
+// Decodes one NVFP4 expert row (E2M1 nibbles x per-16 E4M3 scales x per-expert
+// global scale) into FP32.
+void DecodeNvfp4ExpertRow(const uint8_t *w, const uint8_t *s, int cols,
+                          float global_scale, float *out)
+{
+    for (int j = 0; j < cols; ++j) {
+        const uint8_t byte = w[j >> 1];
+        const int nib = (j & 1) ? (byte >> 4) : (byte & 0xF);
+        out[j] = HostE2m1(nib) *
+                 lsxcommon::nvfp4::E4m3ToFloat(s[j >> 4]) * global_scale;
+    }
+}
+
+// Decodes one MXFP8 expert row (signed E4M3 weights x ue8m0 per-32 exponent).
+void DecodeMxfp8ExpertRow(const uint8_t *w, const uint8_t *s, int cols,
+                          float *out)
+{
+    for (int j = 0; j < cols; ++j)
+        out[j] = HostE4m3Weight(w[j]) * HostE8m0(s[j >> 5]);
 }
 
 namespace dom = simdjson::dom;
@@ -628,11 +745,37 @@ ParsedInklingLoopTensor ClassifyInklingLoopTensor(const std::string &name)
     return p;
 }
 
+bool inkling_loop_tensor_is_int8(InklingLoopTensorKind kind)
+{
+    switch (kind) {
+    case InklingLoopTensorKind::Wq:
+    case InklingLoopTensorKind::Wk:
+    case InklingLoopTensorKind::Wv:
+    case InklingLoopTensorKind::Wo:
+    case InklingLoopTensorKind::Wr:
+    case InklingLoopTensorKind::AttnGate:
+    case InklingLoopTensorKind::KSConvProj:
+    case InklingLoopTensorKind::VSConvProj:
+        return true;
+    default:
+        return false;
+    }
+}
+
 arrow::Status ConvertInklingLoopModel(const std::string &input_dir,
                                       const std::string &output_root)
 {
     return ConvertInklingLoopModelWithSpec(input_dir, output_root,
-                                           MiniConvertSpec());
+                                           MiniConvertSpec(),
+                                           CodecProfile::kNvFp4);
+}
+
+arrow::Status ConvertInklingLoopModel(const std::string &input_dir,
+                                      const std::string &output_root,
+                                      CodecProfile profile)
+{
+    return ConvertInklingLoopModelWithSpec(input_dir, output_root,
+                                           MiniConvertSpec(), profile);
 }
 
 InklingLoopConvertTopology ParseInklingLoopConfig(const std::string &input_dir)
@@ -642,8 +785,15 @@ InklingLoopConvertTopology ParseInklingLoopConfig(const std::string &input_dir)
 
 arrow::Status ConvertInklingLoopModelWithSpec(const std::string &input_dir,
                                               const std::string &output_root,
-                                              const InklingLoopConvertSpec &spec)
+                                              const InklingLoopConvertSpec &spec,
+                                              CodecProfile profile)
 {
+    if (profile == CodecProfile::kDefault) profile = CodecProfile::kNvFp4;
+    if (profile != CodecProfile::kNvFp4 && profile != CodecProfile::kInt8W8A16)
+        return arrow::Status::Invalid(
+            "inkling loop implements nvfp4 and int8-w8a16 only; got ",
+            CodecProfileName(profile));
+    const bool int8 = profile == CodecProfile::kInt8W8A16;
     InklingLoopConvertTopology top = ParseInklingLoopConfig(input_dir, spec);
     if (!top.error_msg.empty())
         return arrow::Status::Invalid("Inkling loop config error: ", top.error_msg);
@@ -750,6 +900,34 @@ arrow::Status ConvertInklingLoopModelWithSpec(const std::string &input_dir,
         if (p.kind == InklingLoopTensorKind::AttnQuery)
             out_name = absl::StrFormat("model.llm.attn_res.attn_queries.%d",
                                        p.layer);
+
+        if (int8 && inkling_loop_tensor_is_int8(p.kind)) {
+            std::vector<uint8_t> codes, scale_f32;
+            if (!QuantizeDenseToInt8Host(data, st.info->dtype, st.info->shape,
+                                         codes, scale_f32))
+                return arrow::Status::IOError("int8 quantization failed for ",
+                                              name);
+            TensorRecord w;
+            w.name = out_name;
+            w.dtype = "I8";
+            w.shape = st.info->shape;
+            w.data = std::move(codes);
+            TensorRecord sc;
+            sc.name = out_name + ".scale";
+            sc.dtype = "F32";
+            sc.shape = {st.info->shape[0]};
+            sc.data = std::move(scale_f32);
+            if (IsGlobalKind(p.kind)) {
+                global_raw.push_back(std::move(w));
+                global_raw.push_back(std::move(sc));
+            } else {
+                raw_by_layer[p.layer].push_back(std::move(w));
+                raw_by_layer[p.layer].push_back(std::move(sc));
+            }
+            ++top.int8_tensor_count;
+            ++pinned_count;
+            continue;
+        }
 
         TensorRecord r;
         r.name = out_name;
@@ -929,7 +1107,67 @@ arrow::Status ConvertInklingLoopModelWithSpec(const std::string &input_dir,
         };
         for (int e = 0; e < E; ++e) {
             PackedExpert pe;
-            if (nvfp4) {
+            if (int8) {
+                // int8-w8a16: both source codecs are decoded per element and
+                // re-encoded as per-row symmetric int8 with an F32 row scale.
+                pe.dtype = "I8";
+                pe.w1_packed.resize(static_cast<size_t>(I) * H);
+                pe.w3_packed.resize(static_cast<size_t>(I) * H);
+                pe.w2_packed.resize(static_cast<size_t>(H) * I);
+                pe.w1_scales.resize(static_cast<size_t>(I) * 4);
+                pe.w3_scales.resize(static_cast<size_t>(I) * 4);
+                pe.w2_scales.resize(static_cast<size_t>(H) * 4);
+                pe.w1_global_scale = 1.0f;
+                pe.w3_global_scale = 1.0f;
+                pe.w2_global_scale = 1.0f;
+                const float gs13 =
+                    nvfp4 ? amax13[static_cast<size_t>(e)] / denom13 : 1.0f;
+                const float gs2 =
+                    nvfp4 ? amax2[static_cast<size_t>(e)] / denom2 : 1.0f;
+                const uint8_t *w13p = w13_data.data() + w13_expert * e;
+                const uint8_t *w2p = w2_data.data() + w2_expert * e;
+                const uint8_t *s13p = s13_data.data() + w13_scale_expert * e;
+                const uint8_t *s2p = s2_data.data() + w2_scale_expert * e;
+                float *w1s = reinterpret_cast<float *>(pe.w1_scales.data());
+                float *w3s = reinterpret_cast<float *>(pe.w3_scales.data());
+                float *w2s = reinterpret_cast<float *>(pe.w2_scales.data());
+                std::vector<float> vals(static_cast<size_t>(std::max(H, I)));
+                auto encode_row = [&](const uint8_t *w, const uint8_t *s,
+                                      int cols, float gs, int8_t *dst,
+                                      float *scale) {
+                    if (nvfp4)
+                        DecodeNvfp4ExpertRow(w, s, cols, gs, vals.data());
+                    else
+                        DecodeMxfp8ExpertRow(w, s, cols, vals.data());
+                    QuantizeRowToInt8(vals.data(), cols, dst, scale);
+                };
+                for (int r = 0; r < 2 * I; ++r) {
+                    const uint8_t *wr = w13p + static_cast<size_t>(r) * w13_row;
+                    const uint8_t *sr =
+                        s13p + static_cast<size_t>(r) * w13_scale_row;
+                    const int out_row = r / 2;
+                    if ((r & 1) == 0)
+                        encode_row(wr, sr, H, gs13,
+                                   reinterpret_cast<int8_t *>(
+                                       pe.w1_packed.data()) +
+                                       static_cast<size_t>(out_row) * H,
+                                   &w1s[out_row]);
+                    else
+                        encode_row(wr, sr, H, gs13,
+                                   reinterpret_cast<int8_t *>(
+                                       pe.w3_packed.data()) +
+                                       static_cast<size_t>(out_row) * H,
+                                   &w3s[out_row]);
+                }
+                for (int r = 0; r < H; ++r) {
+                    encode_row(w2p + static_cast<size_t>(r) * w2_row,
+                               s2p + static_cast<size_t>(r) * w2_scale_row, I,
+                               gs2,
+                               reinterpret_cast<int8_t *>(pe.w2_packed.data()) +
+                                   static_cast<size_t>(r) * I,
+                               &w2s[r]);
+                }
+            } else if (nvfp4) {
                 const uint8_t *w13p = w13_data.data() + w13_expert * e;
                 const uint8_t *w2p = w2_data.data() + w2_expert * e;
                 const uint8_t *s13p = s13_data.data() + w13_scale_expert * e;
@@ -1030,6 +1268,11 @@ arrow::Status ConvertInklingLoopModelWithSpec(const std::string &input_dir,
     std::vector<VramTensorInfo> vram_tensors;
     VramTensorPolicy policy;
     policy.is_nvfp4 = [](const std::string &) { return false; };
+    if (int8)
+        policy.is_int8 = [](const std::string &name) {
+            return inkling_loop_tensor_is_int8(
+                ClassifyInklingLoopTensor(name).kind);
+        };
     policy.mem_class = [](const std::string &name) {
         switch (ClassifyInklingLoopTensor(name).kind) {
         case InklingLoopTensorKind::ExpertW13:
@@ -1095,6 +1338,10 @@ arrow::Status ConvertInklingLoopModelWithSpec(const std::string &input_dir,
             j << "]" << (trailing ? ",\n" : "\n");
         };
         j << "{\n  \"layout\": 2,\n";
+        if (int8) {
+            j << "  \"profile\": \"int8-w8a16\",\n";
+            j << "  \"int8_tensor_count\": " << top.int8_tensor_count << ",\n";
+        }
         // The CARD name: gpu::detect_model_type normalizes it into the factory
         // key, so it must normalize to exactly this row's model_type.
         j << "  \"model\": \"" << spec.model_name << "\",\n";

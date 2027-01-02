@@ -369,3 +369,27 @@ TEST_CASE("forge codec profile: qwen4moe accepts nvfp4 and int8-w8a16 only",
     // And the shared kMoe kind still refuses int8 for every other family.
     CHECK(DeclaredPlanes(CodecProfile::kInt8W8A16, PipelineKind::kMoe, 40).empty());
 }
+
+TEST_CASE("forge codec profile: inkling-loop accepts nvfp4 and int8-w8a16 only",
+          "[forge][codec]")
+{
+    // Inkling-2-Mini: the existing mixed NVFP4/MXFP8 tree is the sm_120
+    // artifact; int8-w8a16 is the profile GA10x executes. Its kind is kZayaMoe
+    // because the int8 routed experts run through the neutral expert GEMV.
+    CHECK(PipelineKindOf(Pipeline::kInklingLoop) == PipelineKind::kZayaMoe);
+    CHECK(PipelineConsumesProfile(Pipeline::kInklingLoop));
+    CHECK(ProfileRefusal(Pipeline::kInklingLoop, CodecProfile::kDefault).empty());
+    CHECK(ProfileRefusal(Pipeline::kInklingLoop, CodecProfile::kNvFp4).empty());
+    CHECK(ProfileRefusal(Pipeline::kInklingLoop, CodecProfile::kInt8W8A16).empty());
+    // A bf16 tree of this checkpoint is not a product this converter measures.
+    CHECK_FALSE(ProfileRefusal(Pipeline::kInklingLoop, CodecProfile::kBf16).empty());
+    // The declared int8 planes match the tree the converter writes: I8 dense
+    // projections + I8 routed experts, BF16 embed/unembed/norms, F32 scales.
+    const auto planes =
+        DeclaredPlanes(CodecProfile::kInt8W8A16, PipelineKind::kZayaMoe, 24);
+    CHECK(AnyCodec(planes, Mask(PlaneCodec::kI8Sym)));
+    CHECK(AnyCodec(planes, Mask(PlaneCodec::kF32)));
+    CHECK(AnyCodec(planes, Mask(PlaneCodec::kBF16)));
+    CHECK(HasExpertsPlane(planes));
+    CHECK_FALSE(AnyCodec(planes, Mask(PlaneCodec::kNvFp4)));
+}

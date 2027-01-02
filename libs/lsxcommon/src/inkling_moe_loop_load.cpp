@@ -16,6 +16,7 @@
 
 #include "lsxcommon/synthetic_geometry.h"
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -53,7 +54,8 @@ bool get_b(simdjson::ondemand::object &o, const char *k, bool &out)
 }  // namespace
 
 arrow::Status LoadInklingLoopTopology(const std::string &model_path,
-                                      InklingLoopTopology &out)
+                                      InklingLoopTopology &out,
+                                      const std::vector<uint64_t> *layer_codec)
 {
     out = InklingLoopTopology{};
     const fs::path idx = fs::path(model_path) / "model.index.json";
@@ -121,6 +123,9 @@ arrow::Status LoadInklingLoopTopology(const std::string &model_path,
     get_i(root, "pad_id", out.pad_id);
     get_i(root, "tokenizer_kind", out.tokenizer_kind);
     get_i(root, "skipped_visual_tensors", out.skipped_visual);
+    get_i(root, "int8_tensor_count", out.int8_tensor_count);
+    if (root["profile"].get_string().get(s) == simdjson::SUCCESS)
+        out.profile.assign(s.data(), s.size());
     get_d(root, "attn_scale_denom", out.attn_scale_denom);
     get_d(root, "rms_norm_eps", out.rms_eps);
     get_d(root, "qk_l2_clip", out.qk_l2_clip);
@@ -157,11 +162,19 @@ arrow::Status LoadInklingLoopTopology(const std::string &model_path,
     // every caller — including the tests that parse it directly, with no model
     // to project for them — and the model may still override it from
     // artifact.fb, which is the authority once one exists.
-    if (out.expert_nvfp4.empty() || out.expert_fp8.empty()) {
-        const auto scan = lsx::storage::ScanArtifactTree(model_path);
-        if (!scan.layer_codec.empty())
-            lsxcommon::ProjectLayerCodecs(scan.layer_codec, &out.expert_nvfp4,
-                                          &out.expert_fp8);
+    if (out.expert_nvfp4.empty() || out.expert_fp8.empty() ||
+        out.expert_int8.empty()) {
+        if (layer_codec != nullptr && !layer_codec->empty()) {
+            lsxcommon::ProjectLayerCodecs(*layer_codec, &out.expert_nvfp4,
+                                          &out.expert_fp8, &out.expert_int8);
+        } else {
+            const auto scan = lsx::storage::ScanArtifactTree(model_path);
+            if (!scan.layer_codec.empty())
+                lsxcommon::ProjectLayerCodecs(scan.layer_codec,
+                                              &out.expert_nvfp4,
+                                              &out.expert_fp8,
+                                              &out.expert_int8);
+        }
     }
 
     if (out.num_layers <= 0 || out.hidden <= 0 || out.num_experts <= 0 ||
@@ -303,6 +316,13 @@ bool RequireDenseF16(const TensorBatchViews &v, int layer, const char *rest,
                                    name, tag));
         return false;
     }
+    if (t->dtype == "I8") {
+        log::error(absl::StrFormat(
+            "[inkling_loop_load] %s is an I8 plane but this tree is not the "
+            "int8-w8a16 profile",
+            name));
+        return false;
+    }
     if (t->rank != 2) {
         log::error(absl::StrFormat("[inkling_loop_load] %s is not 2-D", name));
         return false;
@@ -339,11 +359,86 @@ bool RequireRaw(const TensorBatchViews &v, int layer, const char *rest,
     return true;
 }
 
+// The int8-w8a16 dense projection: I8 codes [rows, cols] + its F32 companion
+// `<name>.scale` [rows], uploaded together so a handle can never carry codes
+// with no scales. A missing / wrongly typed companion is a load error.
+bool RequireInt8Dense(const TensorBatchViews &v, int layer, const char *rest,
+                      gemv::DenseWeight &out, cudaStream_t s,
+                      std::uint64_t &resident, const char *tag)
+{
+    const std::string name = LayerName(layer, rest);
+    const TensorView *t = FindRaw(v, name);
+    if (t == nullptr) {
+        log::error(absl::StrFormat("[inkling_loop_load] missing tensor %s (%s)",
+                                   name, tag));
+        return false;
+    }
+    if (t->dtype != "I8" || t->rank != 2) {
+        log::error(absl::StrFormat(
+            "[inkling_loop_load] %s is not an I8 2-D plane (dtype %s, rank %lld)",
+            name, std::string(t->dtype), static_cast<long long>(t->rank)));
+        return false;
+    }
+    const std::string sname = name + ".scale";
+    const TensorView *sc = FindRaw(v, sname);
+    if (sc == nullptr || sc->dtype != "F32" || sc->rank != 1 ||
+        sc->bytes < static_cast<size_t>(t->shape[0]) * 4) {
+        log::error(absl::StrFormat(
+            "[inkling_loop_load] %s has no readable F32 .scale companion", name));
+        return false;
+    }
+    const int64_t rows = t->shape[0];
+    const int64_t cols = t->shape[1];
+    if (rows <= 0 || cols <= 0 ||
+        t->bytes != static_cast<size_t>(rows * cols) ||
+        sc->shape[0] != rows) {
+        log::error(absl::StrFormat(
+            "[inkling_loop_load] %s int8 plane geometry mismatch", name));
+        return false;
+    }
+    void *dq = nullptr;
+    void *ds = nullptr;
+    if (cudaMalloc(&dq, static_cast<size_t>(rows * cols)) != cudaSuccess) {
+        log::error(absl::StrFormat("[inkling_loop_load] int8 upload failed for %s",
+                                   name));
+        return false;
+    }
+    if (cudaMalloc(&ds, static_cast<size_t>(rows) * sizeof(float)) !=
+        cudaSuccess) {
+        cudaFree(dq);
+        log::error(absl::StrFormat("[inkling_loop_load] int8 scale upload failed "
+                                   "for %s",
+                                   name));
+        return false;
+    }
+    cudaError_t e = cudaMemcpyAsync(dq, t->data, static_cast<size_t>(rows * cols),
+                                    cudaMemcpyHostToDevice, s);
+    if (e == cudaSuccess)
+        e = cudaMemcpyAsync(ds, sc->data,
+                            static_cast<size_t>(rows) * sizeof(float),
+                            cudaMemcpyHostToDevice, s);
+    if (e != cudaSuccess) {
+        cudaFree(dq);
+        cudaFree(ds);
+        log::error(absl::StrFormat("[inkling_loop_load] int8 copy failed for %s",
+                                   name));
+        return false;
+    }
+    out.d_data = dq;
+    out.d_scale = static_cast<const float *>(ds);
+    out.rows = static_cast<int>(rows);
+    out.cols = static_cast<int>(cols);
+    out.dtype = gemv::LxDtype::kI8;
+    resident += static_cast<std::uint64_t>(rows * cols) +
+                static_cast<std::uint64_t>(rows) * sizeof(float);
+    return true;
+}
+
 }  // namespace
 
 InklingLoopDeviceExperts LoadInklingLoopDeviceExperts(
     InklingLoopExpertDb &db, const InklingLoopTopology &top, int64_t inter,
-    int64_t hidden, cudaStream_t stream)
+    int64_t hidden, cudaStream_t stream, int64_t max_slots)
 {
     InklingLoopDeviceExperts cache;
     const int layers = top.num_layers;
@@ -354,107 +449,321 @@ InklingLoopDeviceExperts LoadInklingLoopDeviceExperts(
     cache.layer_experts.assign(static_cast<size_t>(layers),
                                db.experts_per_layer);
     int64_t total = 0;
+    int64_t max_block = 0;
     for (int l = 0; l < layers; ++l) {
-        const bool mxfp8 = top.ExpertIsFp8(l);
-        const int64_t block =
-            InklingLoopExpertPlaneOffsets(static_cast<int>(inter),
-                                          static_cast<int>(hidden), mxfp8)
-                .block_bytes;
+        const int64_t block = InklingLoopExpertPlaneOffsets(
+                                  static_cast<int>(inter),
+                                  static_cast<int>(hidden), top.ExpertCodec(l))
+                                  .block_bytes;
         cache.block_bytes[static_cast<size_t>(l)] = block;
+        max_block = std::max(max_block, block);
         cache.layer_offset[static_cast<size_t>(l)] = total;
         total += block * db.experts_per_layer;
     }
     if (total <= 0) return cache;
+    const int64_t total_experts = static_cast<int64_t>(layers) *
+                                  db.experts_per_layer;
 
-    if (cudaMalloc(&cache.base, static_cast<size_t>(total)) != cudaSuccess) {
+    // Full-slab mode: every expert of every layer resident for the whole
+    // session (the mixed NVFP4/MXFP8 tree fits; a test may force bounded mode
+    // with max_slots).
+    if (max_slots <= 0) {
+        if (cudaMalloc(&cache.base, static_cast<size_t>(total)) == cudaSuccess) {
+            cache.total_bytes = total;
+            // One DMA per expert, straight from the (pinned) store block into
+            // the slab. The store and the slab share
+            // InklingLoopExpertPlaneOffsets by contract (pinned-loader test),
+            // so no per-plane gather is needed.
+            const bool contiguous = !db.pinned_pools.empty();
+            for (int l = 0; l < layers; ++l) {
+                const int64_t block = cache.block_bytes[static_cast<size_t>(l)];
+                for (int e = 0; e < db.experts_per_layer; ++e) {
+                    db.EnsureResident(l, e, stream);
+                    const InklingLoopExpertEntry &en =
+                        db.entries[static_cast<size_t>(l) *
+                                       static_cast<size_t>(
+                                           db.experts_per_layer) +
+                                   static_cast<size_t>(e)];
+                    if (en.host_w1 == nullptr) continue;
+                    uint8_t *dst =
+                        cache.base + cache.layer_offset[static_cast<size_t>(l)] +
+                        block * static_cast<int64_t>(e);
+                    if (contiguous) {
+                        cudaMemcpyAsync(dst, en.host_w1,
+                                        static_cast<size_t>(block),
+                                        cudaMemcpyHostToDevice, stream);
+                    } else {
+                        const InklingLoopExpertPlanes off =
+                            InklingLoopExpertPlaneOffsets(
+                                static_cast<int>(inter),
+                                static_cast<int>(hidden), top.ExpertCodec(l));
+                        cudaMemcpyAsync(dst + off.w1, en.host_w1,
+                                        static_cast<size_t>(en.w1_bytes),
+                                        cudaMemcpyHostToDevice, stream);
+                        cudaMemcpyAsync(dst + off.w3, en.host_w3,
+                                        static_cast<size_t>(en.w3_bytes),
+                                        cudaMemcpyHostToDevice, stream);
+                        cudaMemcpyAsync(dst + off.w2, en.host_w2,
+                                        static_cast<size_t>(en.w2_bytes),
+                                        cudaMemcpyHostToDevice, stream);
+                        cudaMemcpyAsync(dst + off.w1_scales,
+                                        en.host_w1_scales,
+                                        static_cast<size_t>(
+                                            en.w1_scales_bytes),
+                                        cudaMemcpyHostToDevice, stream);
+                        cudaMemcpyAsync(dst + off.w3_scales,
+                                        en.host_w3_scales,
+                                        static_cast<size_t>(
+                                            en.w3_scales_bytes),
+                                        cudaMemcpyHostToDevice, stream);
+                        cudaMemcpyAsync(dst + off.w2_scales,
+                                        en.host_w2_scales,
+                                        static_cast<size_t>(
+                                            en.w2_scales_bytes),
+                                        cudaMemcpyHostToDevice, stream);
+                    }
+                    ++cache.experts;
+                }
+            }
+            const cudaError_t e = cudaStreamSynchronize(stream);
+            if (e != cudaSuccess) {
+                log::warn(absl::StrFormat(
+                    "[inkling_loop] device expert upload failed (cuda %d) — "
+                    "falling back to host copies",
+                    static_cast<int>(e)));
+                cache.Free();
+                return cache;
+            }
+            log::info(absl::StrFormat(
+                "[inkling_loop] routed experts device-resident: %zu experts, "
+                "%.2f GiB",
+                cache.experts,
+                static_cast<double>(cache.total_bytes) / (1 << 30)));
+            return cache;
+        }
         (void)cudaGetLastError();
-        cache.base = nullptr;
+    }
+
+    // Bounded LRU mode: the whole expert set does not fit on the card (the
+    // int8-w8a16 tree is 24.5 GiB). Allocate as many slots as fit after a
+    // reserve for the dense plane, the KV cache and the decode workspace.
+    const int64_t kReserveBytes = int64_t{5} << 30;
+    int64_t slots = max_slots;
+    if (slots <= 0) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            (void)cudaGetLastError();
+            free_b = 0;
+        }
+        const int64_t avail =
+            static_cast<int64_t>(free_b) > kReserveBytes
+                ? static_cast<int64_t>(free_b) - kReserveBytes
+                : 0;
+        slots = max_block > 0 ? avail / max_block : 0;
+    }
+    slots = std::min(slots, total_experts);
+    if (slots <= 0) {
         log::warn(absl::StrFormat(
             "[inkling_loop] routed experts stay host-resident: %.2f GiB does "
             "not fit in VRAM",
             static_cast<double>(total) / (1 << 30)));
-        cache.block_bytes.clear();
-        cache.layer_offset.clear();
-        cache.layer_experts.clear();
         return cache;
     }
-    cache.total_bytes = total;
-
-    // One DMA per expert, straight from the (pinned) store block into the slab.
-    // The store and the slab share InklingLoopExpertPlaneOffsets by contract
-    // (pinned-loader test), so no per-plane gather is needed.
-    const bool contiguous = !db.pinned_pools.empty();
-    for (int l = 0; l < layers; ++l) {
-        const int64_t block = cache.block_bytes[static_cast<size_t>(l)];
-        for (int e = 0; e < db.experts_per_layer; ++e) {
-            db.EnsureResident(l, e, stream);
-            const InklingLoopExpertEntry &en =
-                db.entries[static_cast<size_t>(l) *
-                               static_cast<size_t>(db.experts_per_layer) +
-                           static_cast<size_t>(e)];
-            if (en.host_w1 == nullptr) continue;
-            uint8_t *dst = cache.base + cache.layer_offset[static_cast<size_t>(l)] +
-                           block * static_cast<int64_t>(e);
-            if (contiguous) {
-                cudaMemcpyAsync(dst, en.host_w1, static_cast<size_t>(block),
-                                cudaMemcpyHostToDevice, stream);
-            } else {
-                const InklingLoopExpertPlanes off =
-                    InklingLoopExpertPlaneOffsets(static_cast<int>(inter),
-                                                  static_cast<int>(hidden),
-                                                  top.ExpertIsFp8(l));
-                cudaMemcpyAsync(dst + off.w1, en.host_w1,
-                                static_cast<size_t>(en.w1_bytes),
-                                cudaMemcpyHostToDevice, stream);
-                cudaMemcpyAsync(dst + off.w3, en.host_w3,
-                                static_cast<size_t>(en.w3_bytes),
-                                cudaMemcpyHostToDevice, stream);
-                cudaMemcpyAsync(dst + off.w2, en.host_w2,
-                                static_cast<size_t>(en.w2_bytes),
-                                cudaMemcpyHostToDevice, stream);
-                cudaMemcpyAsync(dst + off.w1_scales, en.host_w1_scales,
-                                static_cast<size_t>(en.w1_scales_bytes),
-                                cudaMemcpyHostToDevice, stream);
-                cudaMemcpyAsync(dst + off.w3_scales, en.host_w3_scales,
-                                static_cast<size_t>(en.w3_scales_bytes),
-                                cudaMemcpyHostToDevice, stream);
-                cudaMemcpyAsync(dst + off.w2_scales, en.host_w2_scales,
-                                static_cast<size_t>(en.w2_scales_bytes),
-                                cudaMemcpyHostToDevice, stream);
-            }
-            ++cache.experts;
+    const int64_t slot_bytes = (max_block + 255) / 256 * 256;
+    while (slots > 0) {
+        if (cudaMalloc(&cache.base,
+                       static_cast<size_t>(slot_bytes * slots)) == cudaSuccess)
+            break;
+        (void)cudaGetLastError();
+        cache.base = nullptr;
+        if (max_slots > 0) {
+            slots = 0;
+            break;
         }
+        slots /= 2;
     }
-    const cudaError_t e = cudaStreamSynchronize(stream);
-    if (e != cudaSuccess) {
-        log::warn(absl::StrFormat("[inkling_loop] device expert upload failed "
-                                  "(cuda %d) — falling back to host copies",
-                                  static_cast<int>(e)));
-        cache.Free();
+    if (cache.base == nullptr) {
+        log::warn("[inkling_loop] routed experts stay host-resident: bounded "
+                  "device cache allocation failed");
         return cache;
     }
+    cache.bounded = true;
+    cache.slot_bytes = slot_bytes;
+    cache.slots = static_cast<int>(slots);
+    cache.total_bytes = slot_bytes * slots;
+    cache.slot_of.assign(static_cast<size_t>(total_experts), -1);
+    cache.slot_owner.assign(static_cast<size_t>(slots), -1);
+    cache.experts = 0;
     log::info(absl::StrFormat(
-        "[inkling_loop] routed experts device-resident: %zu experts, %.2f GiB",
-        cache.experts, static_cast<double>(cache.total_bytes) / (1 << 30)));
+        "[inkling_loop] routed experts bounded device cache: %lld slots x %.2f "
+        "MiB = %.2f GiB of %lld experts (%.2f GiB tree)",
+        static_cast<long long>(slots),
+        static_cast<double>(slot_bytes) / (1 << 20),
+        static_cast<double>(cache.total_bytes) / (1 << 30),
+        static_cast<long long>(total_experts),
+        static_cast<double>(total) / (1 << 30)));
     return cache;
+}
+
+int64_t InklingLoopEnsureDeviceExpert(InklingLoopDeviceExperts &cache,
+                                      InklingLoopExpertDb &db, int layer,
+                                      int expert, int64_t inter, int64_t hidden,
+                                      InklingLoopExpertCodec codec,
+                                      cudaStream_t stream, std::string *err)
+{
+    if (cache.base == nullptr) return -1;
+    if (layer < 0 || layer >= db.num_layers || expert < 0 ||
+        expert >= db.experts_per_layer)
+        return -1;
+    const size_t flat = static_cast<size_t>(layer) *
+                            static_cast<size_t>(db.experts_per_layer) +
+                        static_cast<size_t>(expert);
+    if (!cache.bounded) {
+        const int64_t at = cache.ExpertOffset(layer, expert);
+        if (at < 0) return -1;
+        db.EnsureResident(layer, expert, stream);
+        return at;
+    }
+    if (flat >= cache.slot_of.size()) return -1;
+    int32_t slot = cache.slot_of[flat];
+    if (slot >= 0) {
+        // Refresh recency (linear over the slot count; a decode token does
+        // ~384 touches against ~2 300 slots, so this stays in the microsecond
+        // range and keeps the LRU exact).
+        const int32_t f = static_cast<int32_t>(flat);
+        for (auto it = cache.lru.begin(); it != cache.lru.end(); ++it) {
+            if (*it == f) {
+                if (it != cache.lru.begin()) {
+                    cache.lru.erase(it);
+                    cache.lru.insert(cache.lru.begin(), f);
+                }
+                break;
+            }
+        }
+        return static_cast<int64_t>(slot) * cache.slot_bytes;
+    }
+    // Miss: take a free slot, or evict the LRU tail.
+    if (static_cast<int>(cache.lru.size()) < cache.slots) {
+        slot = -1;
+        for (int s = 0; s < cache.slots; ++s)
+            if (cache.slot_owner[static_cast<size_t>(s)] < 0) {
+                slot = s;
+                break;
+            }
+    } else {
+        if (cache.lru.empty()) return -1;
+        const int32_t victim = cache.lru.back();
+        cache.lru.pop_back();
+        for (int s = 0; s < cache.slots; ++s) {
+            if (cache.slot_owner[static_cast<size_t>(s)] == victim) {
+                slot = s;
+                break;
+            }
+        }
+        if (slot < 0) return -1;
+        cache.slot_of[static_cast<size_t>(victim)] = -1;
+        cache.slot_owner[static_cast<size_t>(slot)] = -1;
+    }
+    if (slot < 0) return -1;
+
+    db.EnsureResident(layer, expert, stream);
+    const InklingLoopExpertEntry &en =
+        db.entries[static_cast<size_t>(layer) *
+                       static_cast<size_t>(db.experts_per_layer) +
+                   static_cast<size_t>(expert)];
+    const InklingLoopExpertPlanes off = InklingLoopExpertPlaneOffsets(
+        static_cast<int>(inter), static_cast<int>(hidden), codec);
+    if (en.host_w1 == nullptr || en.host_w2 == nullptr ||
+        en.host_w3 == nullptr || en.host_w1_scales == nullptr ||
+        en.host_w2_scales == nullptr || en.host_w3_scales == nullptr) {
+        if (err != nullptr)
+            *err = absl::StrFormat(
+                "routed expert %d of layer %d is not readable from the store",
+                expert, layer);
+        return -1;
+    }
+    const int64_t layer_block = cache.block_bytes.empty()
+                                    ? 0
+                                    : cache.block_bytes[static_cast<size_t>(
+                                          layer < static_cast<int>(
+                                                      cache.block_bytes.size())
+                                              ? layer
+                                              : 0)];
+    if (off.block_bytes > cache.slot_bytes) {
+        if (err != nullptr)
+            *err = absl::StrFormat("expert block %lld exceeds the cache slot %lld",
+                                   static_cast<long long>(off.block_bytes),
+                                   static_cast<long long>(cache.slot_bytes));
+        return -1;
+    }
+    uint8_t *dst = cache.base + static_cast<int64_t>(slot) * cache.slot_bytes;
+    const bool contiguous = !db.pinned_pools.empty();
+    if (contiguous && layer_block > 0) {
+        cudaMemcpyAsync(dst, en.host_w1, static_cast<size_t>(layer_block),
+                        cudaMemcpyHostToDevice, stream);
+    } else {
+        cudaMemcpyAsync(dst + off.w1, en.host_w1,
+                        static_cast<size_t>(en.w1_bytes),
+                        cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(dst + off.w3, en.host_w3,
+                        static_cast<size_t>(en.w3_bytes),
+                        cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(dst + off.w2, en.host_w2,
+                        static_cast<size_t>(en.w2_bytes),
+                        cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(dst + off.w1_scales, en.host_w1_scales,
+                        static_cast<size_t>(en.w1_scales_bytes),
+                        cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(dst + off.w3_scales, en.host_w3_scales,
+                        static_cast<size_t>(en.w3_scales_bytes),
+                        cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(dst + off.w2_scales, en.host_w2_scales,
+                        static_cast<size_t>(en.w2_scales_bytes),
+                        cudaMemcpyHostToDevice, stream);
+    }
+    cache.slot_of[flat] = slot;
+    cache.slot_owner[static_cast<size_t>(slot)] = static_cast<int32_t>(flat);
+    cache.lru.insert(cache.lru.begin(), static_cast<int32_t>(flat));
+    cache.experts = cache.lru.size();
+    return static_cast<int64_t>(slot) * cache.slot_bytes;
 }
 
 InklingLoopExpertPlanes InklingLoopExpertPlaneOffsets(int inter, int hidden,
                                                      bool mxfp8)
 {
+    return InklingLoopExpertPlaneOffsets(
+        inter, hidden,
+        mxfp8 ? InklingLoopExpertCodec::kMxfp8
+              : InklingLoopExpertCodec::kNvfp4);
+}
+
+InklingLoopExpertPlanes InklingLoopExpertPlaneOffsets(
+    int inter, int hidden, InklingLoopExpertCodec codec)
+{
     // Same 256-byte rounding ExpertStore::PinChunked applies (its `aln`).
     const auto aln = [](int64_t v) { return (v + 255) / 256 * 256; };
     const int64_t elems = static_cast<int64_t>(inter) * hidden;
-    const int64_t scales = elems / 16;   // per-16 E4M3 descriptors, both codecs
-    const int64_t packed = mxfp8 ? elems : elems / 2;
+    const bool int8 = codec == InklingLoopExpertCodec::kInt8;
+    const bool mxfp8 = codec == InklingLoopExpertCodec::kMxfp8;
+    // NVFP4: two elements per byte. MXFP8 and int8: one byte per element.
+    const int64_t packed = (codec == InklingLoopExpertCodec::kNvfp4) ? elems / 2
+                                                                    : elems;
+    // NVFP4/MXFP8 carry per-16 descriptors on one plane size for all three
+    // projections; int8 carries ONE F32 scale per output row, so gate/up have
+    // `inter` scales and down has `hidden`.
+    const int64_t gate_scales =
+        int8 ? static_cast<int64_t>(inter) * 4 : elems / 16;
+    const int64_t down_scales =
+        int8 ? static_cast<int64_t>(hidden) * 4 : elems / 16;
+    (void)mxfp8;
     InklingLoopExpertPlanes p;
     p.w1 = 0;
     p.w3 = p.w1 + aln(packed);
     p.w2 = p.w3 + aln(packed);
     p.w1_scales = p.w2 + aln(packed);
-    p.w3_scales = p.w1_scales + aln(scales);
-    p.w2_scales = p.w3_scales + aln(scales);
-    p.block_bytes = p.w2_scales + aln(scales);
+    p.w3_scales = p.w1_scales + aln(gate_scales);
+    p.w2_scales = p.w3_scales + aln(gate_scales);
+    p.block_bytes = p.w2_scales + aln(down_scales);
     return p;
 }
 
@@ -550,6 +859,12 @@ void FreeInklingLoopPinnedWeights(InklingLoopPinnedWeights &pw)
     auto release = [](auto *p) {
         if (p) cudaFree(p);
     };
+    auto release_i8 = [](gemv::DenseWeight &w) {
+        if (w.d_data) cudaFree(const_cast<void *>(w.d_data));
+        if (w.d_scale) cudaFree(const_cast<float *>(w.d_scale));
+        w = gemv::DenseWeight{};
+    };
+    pw.is_int8 = false;
     release(pw.embed);
     release(pw.head);
     pw.embed = nullptr;
@@ -576,6 +891,10 @@ void FreeInklingLoopPinnedWeights(InklingLoopPinnedWeights &pw)
             if (w->d) cudaFree(w->d);
             *w = InklingLoopDenseF16{};
         }
+        for (auto *w : {&l.wq_i8, &l.wk_i8, &l.wv_i8, &l.wo_i8, &l.wr_i8,
+                        &l.attn_gate_i8, &l.ksconv_proj_i8,
+                        &l.vsconv_proj_i8})
+            release_i8(*w);
         release(l.attn_norm);
         l.attn_norm = nullptr;
         release(l.q_in_norm);
@@ -638,6 +957,7 @@ bool LoadInklingLoopPinnedWeights(const std::string &root,
     const int H = top.hidden;
     const int kv_dim = top.num_kv_heads * top.head_dim;
     const int k = top.conv_kernel;
+    pw.is_int8 = top.IsInt8Profile();
 
     auto g_raw = LoadTensorBatchViews(pinned / "global.arrow");
     if (!g_raw.ok()) {
@@ -801,24 +1121,34 @@ bool LoadInklingLoopPinnedWeights(const std::string &root,
                                        raw.status().ToString()));
             return false;
         }
-        if (!RequireDenseF16(*raw, l, "attn.wq_du.weight", lw.wq, stream, "wq") ||
-            !RequireDenseF16(*raw, l, "attn.wk_dv.weight", lw.wk, stream, "wk") ||
-            !RequireDenseF16(*raw, l, "attn.wv_dv.weight", lw.wv, stream, "wv") ||
-            !RequireDenseF16(*raw, l, "attn.wo_ud.weight", lw.wo, stream, "wo") ||
-            !RequireDenseF16(*raw, l, "attn.wr_du.weight", lw.wr, stream, "wr") ||
-            !RequireDenseF16(*raw, l, "attn.gate_attn.weight", lw.attn_gate,
-                             stream, "attn gate"))
+        auto load_dense = [&](const char *rest, InklingLoopDenseF16 &f16,
+                              gemv::DenseWeight &i8,
+                              const char *tag) -> bool {
+            if (pw.is_int8)
+                return RequireInt8Dense(*raw, l, rest, i8, stream, resident,
+                                        tag);
+            return RequireDenseF16(*raw, l, rest, f16, stream, tag);
+        };
+        if (!load_dense("attn.wq_du.weight", lw.wq, lw.wq_i8, "wq") ||
+            !load_dense("attn.wk_dv.weight", lw.wk, lw.wk_i8, "wk") ||
+            !load_dense("attn.wv_dv.weight", lw.wv, lw.wv_i8, "wv") ||
+            !load_dense("attn.wo_ud.weight", lw.wo, lw.wo_i8, "wo") ||
+            !load_dense("attn.wr_du.weight", lw.wr, lw.wr_i8, "wr") ||
+            !load_dense("attn.gate_attn.weight", lw.attn_gate,
+                        lw.attn_gate_i8, "attn gate"))
             return false;
         if (lw.full &&
-            (!RequireDenseF16(*raw, l, "attn.k_sconv.weight_proj",
-                              lw.ksconv_proj, stream, "k conv proj") ||
-             !RequireDenseF16(*raw, l, "attn.v_sconv.weight_proj",
-                              lw.vsconv_proj, stream, "v conv proj")))
+            (!load_dense("attn.k_sconv.weight_proj", lw.ksconv_proj,
+                         lw.ksconv_proj_i8, "k conv proj") ||
+             !load_dense("attn.v_sconv.weight_proj", lw.vsconv_proj,
+                         lw.vsconv_proj_i8, "v conv proj")))
             return false;
-        for (const auto &w : {lw.wq, lw.wk, lw.wv, lw.wo, lw.wr, lw.attn_gate,
-                              lw.ksconv_proj, lw.vsconv_proj})
-            resident += static_cast<std::uint64_t>(w.rows) *
-                        static_cast<std::uint64_t>(w.cols) * sizeof(__half);
+        if (!pw.is_int8) {
+            for (const auto &w : {lw.wq, lw.wk, lw.wv, lw.wo, lw.wr,
+                                  lw.attn_gate, lw.ksconv_proj, lw.vsconv_proj})
+                resident += static_cast<std::uint64_t>(w.rows) *
+                            static_cast<std::uint64_t>(w.cols) * sizeof(__half);
+        }
 
         auto half_into = [&](const char *rest, __half *&dst, const char *tag) {
             return RequireRaw(*raw, l, rest, "BF16", tag, [&](const TensorView &t) {

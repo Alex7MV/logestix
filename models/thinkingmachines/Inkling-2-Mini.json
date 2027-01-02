@@ -16,10 +16,77 @@
     "dir": "Inkling-2-Mini",
     "env": "LSX_TEST_INKLING_2_MINI_ROOT"
   },
-  "preferred_profile": "nvfp4",
+  "preferred_profile": "int8-w8a16",
   "profiles": {
     "nvfp4": {
       "status": "not-built"
+    },
+    "int8-w8a16": {
+      "status": "built",
+      "artifact": {
+        "sha256": "827ba7d783c89dc6d7f235470e66f2f8a8698de78de00b55a494163a4cdc8bcd",
+        "bytes": 408664,
+        "tree_bytes": 27134262477,
+        "planes": 3099,
+        "store": "thinkingmachines/Inkling-2-Mini/int8-w8a16",
+        "target": "nvidia:sm_86"
+      },
+      "codecs": [
+        "bf16",
+        "f32",
+        "int8"
+      ],
+      "codec_mask": 11,
+      "target": "nvidia:sm_86",
+      "notes": "RTX 3090 (sm_86, 24 GB, CUDA 13.5), converted and gated ON the card. I8 dense projections + I8 routed experts (per-output-row F32 scales); embed/unembed, norms, router, loop controllers and side tensors stay BF16/F32. No residual plane.",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 200001,
+          "text": "Paris",
+          "logits_hash": "a88e7d8b82eb9d5e",
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5",
+          "note": "Framed Paris probe (20-token prompt), 32-token greedy window, 3 bit-identical cycles; the answer appears inside the released model's own opener/thinking stream and the knowledge probe reproduces the sentence with perplexity 31.76."
+        },
+        "fsi": {
+          "result": "fail",
+          "cases": "2/3",
+          "failed": "FSI-TEST-02",
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5",
+          "reason": "FSI-TEST-02 expected 'Balance_Alpha=100000000', the int8 profile emitted 'Balance_Alpha=((100000000*Rate_A-Slip_A)*Rate_B-Slip_B)*Rate_C-Slip_C'. FSI-TEST-01 and FSI-TEST-03 pass. Golden is the source-captured fixture and is not rewritten; recorded as measured debt."
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5"
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5"
+        },
+        "tool": {
+          "result": "fail",
+          "cases": "2/3",
+          "failed": "TOOL-TEST-01",
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5",
+          "reason": "TOOL-TEST-01 expected 'get_weather_alerts({\"city\":\"Paris\"})'; the int8 profile emitted the same call with the schema-valid optional argument 'units':'metric' ('arguments: unexpected key units'), so the exact-call gate is red. TOOL-TEST-02 and TOOL-TEST-03 pass. Golden is not rewritten; recorded as measured debt."
+        }
+      }
     }
   },
   "lifecycle_tu": [
@@ -134,7 +201,7 @@
   "selfcheck_max_gen": 32,
   "selfcheck_bit_exact": true,
   "selfcheck_frame_prompt": true,
-  "report": "docs/model-reports/2026-11-21-Inkling-2-Mini.md",
+  "report": "docs/model-reports/2027-01-02-Inkling-2-Mini-RTX3090-int8-w8a16.md",
   "source_class": {
     "model_type": "inkling2_loop",
     "architectures": "Inkling2LoopForConditionalGeneration"

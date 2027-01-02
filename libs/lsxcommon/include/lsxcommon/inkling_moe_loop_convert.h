@@ -29,6 +29,8 @@
 #include <string>
 #include <vector>
 
+#include "lsxcommon/codec_profile.h"
+
 namespace lsxcommon::inkling {
 
 // Tensor kinds of the released inkling2_loop checkpoint. Names are matched
@@ -94,6 +96,11 @@ struct ParsedInklingLoopTensor {
     // Controller message index: 0=q(attn), 1=k, 2=v, 3=mlp; -1 otherwise.
     int message = -1;
 };
+
+// int8-w8a16 quantizes the linear projections (attention/MoE-width matrices);
+// norms, the router, the loop controllers, the rel bank, the clip scales, the
+// conv taps and the embed/unembed tables stay in source precision.
+bool inkling_loop_tensor_is_int8(InklingLoopTensorKind kind);
 
 // The frozen numbers a conversion validates the source against. Each model row
 // supplies its OWN passport's values (an identity header per model is the
@@ -206,6 +213,10 @@ struct InklingLoopConvertTopology {
     // counters
     int skipped_visual_tensors = 0;
     int total_pinned_tensors = 0;
+    // int8-w8a16 only: the written profile name and the count of quantized
+    // source tensors (dense projections; expert records are counted separately
+    // by total_experts in the index).
+    int int8_tensor_count = 0;
     std::string error_msg;
 };
 
@@ -215,15 +226,20 @@ InklingLoopConvertTopology ParseInklingLoopConfig(const std::string &input_dir);
 ParsedInklingLoopTensor ClassifyInklingLoopTensor(const std::string &name);
 
 // Converts the checkpoint into the logestix-inkling-2-mini layout under
-// <output_root>/logestix.
+// <output_root>.
 arrow::Status ConvertInklingLoopModel(const std::string &input_dir,
                                       const std::string &output_root);
+arrow::Status ConvertInklingLoopModel(const std::string &input_dir,
+                                      const std::string &output_root,
+                                      CodecProfile profile);
 
 // The same conversion, parameterised by the model row's spec. A varloop tree
 // records `varloop: true` and the pass ceiling in its index; everything else in
 // the artifact is identical, because the architecture is.
 arrow::Status ConvertInklingLoopModelWithSpec(const std::string &input_dir,
                                               const std::string &output_root,
-                                              const InklingLoopConvertSpec &spec);
+                                              const InklingLoopConvertSpec &spec,
+                                              CodecProfile profile =
+                                                  CodecProfile::kNvFp4);
 
 }  // namespace lsxcommon::inkling

@@ -110,6 +110,21 @@ fs::path EnsureSyntheticModel()
     return out;
 }
 
+fs::path EnsureSyntheticInt8Model()
+{
+    const fs::path in = fs::temp_directory_path() / "inkling_loop_model_int8_in";
+    const fs::path out = fs::temp_directory_path() / "inkling_loop_model_int8_out";
+    if (CachedFixtureIsCurrent(out)) return out;
+    fs::remove_all(in);
+    fs::remove_all(out);
+    fs::create_directories(in);
+    WriteCheckpoint(in, /*sane=*/true);
+    auto st = lsxcommon::inkling::ConvertInklingLoopModel(
+        in.string(), out.string(), lsxcommon::CodecProfile::kInt8W8A16);
+    REQUIRE(st.ok());
+    return out;
+}
+
 lsxcommon::ModelInitConfig Cfg(const fs::path &root)
 {
     lsxcommon::ModelInitConfig cfg;
@@ -286,4 +301,50 @@ TEST_CASE("inkling loop geometry outside the frozen passport is rejected",
     // ... and the same tree under the gate is accepted (so the case above is
     // not vacuous: the check runs and says no, rather than always saying no).
     CHECK(lsxcommon::inkling::InklingLoopTopologyMatchesFrozen(top));
+}
+
+
+TEST_CASE("inkling loop int8-w8a16 synthetic model loads, decodes, streams",
+          "[inkling][model][int8]")
+{
+    if (std::getenv("LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY") == nullptr)
+        SKIP("synthetic-geometry fixture not enabled");
+    const fs::path root = EnsureSyntheticInt8Model();
+
+    RegisterInklingLoopOnce();
+    auto model = lsxcommon::LsxModelFactory::Create(Cfg(root));
+    REQUIRE(model != nullptr);
+    REQUIRE(model->Load());
+    REQUIRE(model->ResidentWeightBytes() > 0);
+
+    lsxcommon::ModelRequest req;
+    req.input_ids = Prompt(6, 1);
+    req.max_gen_tokens = 4;
+    req.ignore_eos = true;
+
+    const auto first = model->Infer(req);
+    INFO("error: " << first.error_msg);
+    REQUIRE(first.ok);
+    REQUIRE(first.num_tokens == 4);
+    for (int32_t id : first.gen_tokens) REQUIRE((id >= 0 && id < kUnpadded));
+    REQUIRE(first.final_logits.size() == static_cast<size_t>(kUnpadded));
+    for (float v : first.final_logits)
+        REQUIRE((std::isfinite(v) && std::fabs(v) <= 30.0f + 1e-3f));
+
+    lsxcommon::ModelRequest req2 = req;
+    const auto second = model->Infer(req2);
+    REQUIRE(second.ok);
+    REQUIRE(second.gen_tokens == first.gen_tokens);
+    REQUIRE(SameFloatRow(second.final_logits, first.final_logits));
+
+    // Streaming callback + abort behave the same on the int8 tree.
+    ExpectStreamMatchesTokens(*model, req);
+    lsxcommon::ModelRequest aborted = req;
+    std::atomic<bool> abort{true};
+    aborted.abort_flag = &abort;
+    const auto r = model->Infer(aborted);
+    REQUIRE(r.ok);
+    REQUIRE(r.gen_tokens.empty());
+
+    model->Unload();
 }

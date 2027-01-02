@@ -38,7 +38,7 @@ using namespace lsxcommon::inkling;
 
 namespace {
 
-fs::path ConvertFixture(const char *tag)
+fs::path ConvertFixture(const char *tag, bool int8 = false)
 {
     const fs::path in =
         fs::temp_directory_path() / (std::string("inkling_loop_pipe_in_") + tag);
@@ -48,7 +48,10 @@ fs::path ConvertFixture(const char *tag)
     fs::remove_all(out);
     fs::create_directories(in);
     WriteCheckpoint(in, /*sane=*/true);
-    auto st = ConvertInklingLoopModel(in.string(), out.string());
+    auto st = ConvertInklingLoopModel(
+        in.string(), out.string(),
+        int8 ? lsxcommon::CodecProfile::kInt8W8A16
+             : lsxcommon::CodecProfile::kNvFp4);
     if (!st.ok()) FAIL(st.ToString());
     return out;
 }
@@ -62,11 +65,11 @@ struct Harness {
     InklingLoopSession session;
     InklingLoopScratch scratch;
 
-    bool Open(const char *tag)
+    bool Open(const char *tag, bool int8 = false)
     {
         if (std::getenv("LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY") == nullptr)
             return false;
-        dir = ConvertFixture(tag);
+        dir = ConvertFixture(tag, int8);
         if (!LoadInklingLoopTopology(dir.string(), pw.top).ok()) return false;
         if (cudaStreamCreate(&stream) != cudaSuccess) return false;
         if (!LoadInklingLoopPinnedWeights(dir.string(), pw, stream)) return false;
@@ -274,5 +277,101 @@ TEST_CASE("inkling loop reproduces a request bit-for-bit after a reset",
         REQUIRE(t >= 0);
         REQUIRE(t < kUnpadded);
     }
+    h.Close();
+}
+
+
+TEST_CASE("inkling loop int8-w8a16 tree runs the full trace deterministically",
+          "[inkling][pipeline][int8]")
+{
+    Harness h;
+    if (!h.Open("i8trace", /*int8=*/true))
+        SKIP("synthetic-geometry fixture not enabled");
+    const InklingLoopTopology &top = h.pw.top;
+    REQUIRE(h.pw.is_int8);
+    REQUIRE(top.IsInt8Profile());
+    const int H = top.hidden;
+
+    const std::vector<int32_t> prompt = {5, 17, 231};
+    std::vector<float> states;
+    std::vector<float> logits;
+    cudaError_t e = RunInklingLoopForwardTrace(h.stream, h.pw, h.db, h.session,
+                                               h.scratch, prompt, 30.0f,
+                                               kUnpadded, states, &logits);
+    INFO("trace cuda " << static_cast<int>(e));
+    REQUIRE(e == cudaSuccess);
+    REQUIRE(states.size() ==
+            static_cast<size_t>(top.LayerApplications() + 1) * H);
+    for (float v : states) REQUIRE(std::isfinite(v));
+    REQUIRE(logits.size() == static_cast<size_t>(kUnpadded));
+    for (float v : logits) REQUIRE(std::isfinite(v));
+    float max_abs = 0.0f;
+    for (float v : logits) max_abs = std::max(max_abs, std::fabs(v));
+    REQUIRE(max_abs <= 30.0f + 1e-3f);
+
+    // Every application moves the residual stream.
+    auto row = [&](int idx) {
+        return std::vector<float>(states.begin() + static_cast<int64_t>(idx) * H,
+                                  states.begin() +
+                                      static_cast<int64_t>(idx + 1) * H);
+    };
+    for (int i = 0; i < top.LayerApplications(); ++i) {
+        const auto a = row(i);
+        const auto b = row(i + 1);
+        float d = 0.0f;
+        for (int k = 0; k < H; ++k)
+            d = std::max(d, std::fabs(a[static_cast<size_t>(k)] -
+                                      b[static_cast<size_t>(k)]));
+        INFO("application " << i << " delta " << d);
+        REQUIRE(d > 0.0f);
+    }
+
+    // A second request is bit-identical (the int8 expert staging and the int8
+    // dense GEMV both have fixed accumulation order).
+    std::vector<float> states2, logits2;
+    e = RunInklingLoopForwardTrace(h.stream, h.pw, h.db, h.session, h.scratch,
+                                   prompt, 30.0f, kUnpadded, states2, &logits2);
+    REQUIRE(e == cudaSuccess);
+    REQUIRE(states2.size() == states.size());
+    REQUIRE(std::memcmp(states2.data(), states.data(),
+                        states.size() * sizeof(float)) == 0);
+    REQUIRE(std::memcmp(logits2.data(), logits.data(),
+                        logits.size() * sizeof(float)) == 0);
+
+    // A BOUNDED device expert cache (2 slots for 32 experts) must produce the
+    // SAME bits: a miss stages the expert into its slot and an eviction only
+    // changes which device slot holds which bytes, never the arithmetic.
+    {
+        auto cache = LoadInklingLoopDeviceExperts(
+            h.db, h.pw.top, kMoeInter, kHidden, h.stream, /*max_slots=*/2);
+        REQUIRE(cache.Enabled());
+        REQUIRE(cache.bounded);
+        REQUIRE(cache.slots == 2);
+        h.pw.device_experts = std::move(cache);
+        std::vector<float> states3, logits3;
+        e = RunInklingLoopForwardTrace(h.stream, h.pw, h.db, h.session,
+                                       h.scratch, prompt, 30.0f, kUnpadded,
+                                       states3, &logits3);
+        INFO("bounded trace cuda " << static_cast<int>(e));
+        REQUIRE(e == cudaSuccess);
+        REQUIRE(states3.size() == states.size());
+        REQUIRE(std::memcmp(states3.data(), states.data(),
+                            states.size() * sizeof(float)) == 0);
+        REQUIRE(std::memcmp(logits3.data(), logits.data(),
+                            logits.size() * sizeof(float)) == 0);
+        h.pw.device_experts.Free();
+    }
+
+    // Generation runs through the same int8 path and streams tokens.
+    lsxcommon::sample::GreedySampler sampler;
+    InklingLoopGenerationResult gen;
+    const std::vector<int32_t> eos = {kUnpadded - 1};
+    e = RunInklingLoopGeneration(h.stream, h.pw, h.db, h.session, h.scratch,
+                                 prompt, /*max_gen=*/3, eos, 30.0f, kUnpadded,
+                                 sampler, gen, nullptr);
+    REQUIRE(e == cudaSuccess);
+    REQUIRE(gen.ok);
+    REQUIRE_FALSE(gen.tokens.empty());
+    for (int32_t t : gen.tokens) REQUIRE((t >= 0 && t < kUnpadded));
     h.Close();
 }

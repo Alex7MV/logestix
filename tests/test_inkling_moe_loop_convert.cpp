@@ -15,6 +15,7 @@
 
 #include "lsxstorage/artifact.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -22,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "test_inkling_moe_loop_fixture.h"
@@ -426,4 +428,300 @@ TEST_CASE("inkling loop convert rejects a codec mismatch", "[inkling][convert]")
     auto st = lsxcommon::inkling::ConvertInklingLoopModel(in.string(), out.string());
     REQUIRE_FALSE(st.ok());
     REQUIRE(st.ToString().find("codec mismatch") != std::string::npos);
+}
+
+
+namespace {
+
+float Int8TestE2m1(int nib)
+{
+    static constexpr float k[8] = {0.0f, 0.5f, 1.0f, 1.5f,
+                                   2.0f, 3.0f, 4.0f, 6.0f};
+    const float v = k[nib & 7];
+    return (nib & 8) ? -v : v;
+}
+
+float Int8TestE4m3Unsigned(uint8_t b)
+{
+    const uint32_t e = (b >> 3) & 0xFu;
+    const uint32_t m = b & 0x7u;
+    const uint32_t bits = ((e + 120u) << 23) | (m << 20);
+    float v;
+    std::memcpy(&v, &bits, sizeof(v));
+    if (e == 0u) v = 2.0f * v - 0.015625f;
+    return v;
+}
+
+float Int8TestE4m3Signed(uint8_t b)
+{
+    const float mag = Int8TestE4m3Unsigned(static_cast<uint8_t>(b & 0x7Fu));
+    return (b & 0x80u) ? -mag : mag;
+}
+
+float Int8TestE8m0(uint8_t b)
+{
+    if (b == 0) return 0.0f;
+    const uint32_t bits = static_cast<uint32_t>(b) << 23;
+    float v;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+float Int8TestBf16(uint16_t b)
+{
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float v;
+    std::memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
+std::vector<float> DecodeSourceExpertRow(const uint8_t *w, const uint8_t *s,
+                                         int cols, bool nvfp4, float gs)
+{
+    std::vector<float> row(static_cast<size_t>(cols));
+    for (int j = 0; j < cols; ++j) {
+        if (nvfp4) {
+            const uint8_t byte = w[j >> 1];
+            const int nib = (j & 1) ? (byte >> 4) : (byte & 0xF);
+            row[static_cast<size_t>(j)] =
+                Int8TestE2m1(nib) * Int8TestE4m3Unsigned(s[j >> 4]) * gs;
+        } else {
+            row[static_cast<size_t>(j)] =
+                Int8TestE4m3Signed(w[j]) * Int8TestE8m0(s[j >> 5]);
+        }
+    }
+    return row;
+}
+
+double Int8TestBound(const std::vector<float> &row)
+{
+    double max_abs = 0.0;
+    for (float v : row)
+        max_abs = std::max(max_abs, static_cast<double>(std::fabs(v)));
+    return max_abs * (1.0 / 254.0 + 1.0 / 8388608.0);
+}
+
+}  // namespace
+
+TEST_CASE("inkling loop int8-w8a16 converts dense and expert planes to I8",
+          "[inkling][convert]")
+{
+    REQUIRE(std::getenv("LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY") != nullptr);
+    const fs::path in = fs::temp_directory_path() / "inkling_loop_int8_in";
+    const fs::path out = fs::temp_directory_path() / "inkling_loop_int8_out";
+    fs::remove_all(in);
+    fs::remove_all(out);
+    fs::create_directories(in);
+    WriteCheckpoint(in, /*sane=*/true);
+
+    auto st = lsxcommon::inkling::ConvertInklingLoopModel(
+        in.string(), out.string(), lsxcommon::CodecProfile::kInt8W8A16);
+    if (!st.ok()) FAIL(st.ToString());
+    REQUIRE(st.ok());
+
+    // ── index: the int8 profile is declared and the codec map is pure I8 ────
+    {
+        const std::string json = ReadFile(out / "model.index.json");
+        simdjson::ondemand::parser parser;
+        simdjson::padded_string pad(json);
+        auto doc = parser.iterate(pad);
+        std::string_view profile;
+        REQUIRE(doc["profile"].get_string().get(profile) == simdjson::SUCCESS);
+        REQUIRE(profile == "int8-w8a16");
+        int64_t int8_count = 0;
+        REQUIRE(doc["int8_tensor_count"].get_int64().get(int8_count) ==
+                simdjson::SUCCESS);
+        REQUIRE(int8_count > 0);
+    }
+    {
+        const auto scan = lsx::storage::ScanArtifactTree(out);
+        std::string joined;
+        for (const auto &p : scan.problems) joined += "\n  " + p;
+        CAPTURE(joined);
+        REQUIRE(scan.ok);
+        REQUIRE((scan.mask & (1ull << 3)) != 0);   // I8
+        REQUIRE((scan.mask & (1ull << 5)) == 0);   // no NVFP4
+        REQUIRE((scan.mask & (1ull << 4)) == 0);   // no MXFP8
+        REQUIRE(scan.layer_codec.size() == static_cast<size_t>(kLayers));
+        for (uint64_t mask : scan.layer_codec) {
+            REQUIRE((mask & (1ull << 3)) != 0);
+            REQUIRE((mask & ((1ull << 5) | (1ull << 4))) == 0);
+        }
+    }
+
+    // ── dense: quantized projections + F32 scale companions; edges BF16/F32 ─
+    {
+        const fs::path layer0 = out / "pinned" / "layer_0.arrow";
+        auto src_layer = MakeLayerTensors(0);
+        RenderSaneValues(src_layer);
+        const auto find_src =
+            [&](const std::string &suffix) -> const std::vector<uint8_t> * {
+            const std::string want = Layer(0, suffix);
+            for (const auto &t : src_layer)
+                if (t.name == want) return &t.data;
+            return nullptr;
+        };
+        const std::pair<const char *, int64_t> quant[] = {
+            {"attn.wq_du.weight", kQDim},
+            {"attn.wk_dv.weight", kKvDim},
+            {"attn.wv_dv.weight", kKvDim},
+            {"attn.wo_ud.weight", kHidden},
+            {"attn.wr_du.weight", kRelDim},
+            {"attn.gate_attn.weight", kQDim},
+        };
+        for (const auto &[suffix, rows] : quant) {
+            const std::string name = Layer(0, suffix);
+            const auto w = PinnedRecord(layer0, name);
+            const auto sc = PinnedRecord(layer0, name + ".scale");
+            INFO("dense " << name);
+            REQUIRE(w.name == name);
+            REQUIRE(w.dtype == "I8");
+            REQUIRE(w.shape.size() == 2);
+            REQUIRE(w.shape[0] == rows);
+            REQUIRE(static_cast<int64_t>(w.data.size()) == rows * w.shape[1]);
+            REQUIRE(sc.name == name + ".scale");
+            REQUIRE(sc.dtype == "F32");
+            REQUIRE(sc.shape == std::vector<int64_t>{rows});
+            REQUIRE(sc.data.size() == static_cast<size_t>(rows) * 4);
+            const auto *src = find_src(suffix);
+            REQUIRE(src != nullptr);
+            const int64_t cols = w.shape[1];
+            const float *scales = reinterpret_cast<const float *>(sc.data.data());
+            for (int64_t r = 0; r < rows; ++r) {
+                std::vector<float> want(static_cast<size_t>(cols));
+                for (int64_t c = 0; c < cols; ++c) {
+                    const uint16_t bits =
+                        static_cast<uint16_t>((*src)[(r * cols + c) * 2]) |
+                        (static_cast<uint16_t>((*src)[(r * cols + c) * 2 + 1])
+                         << 8);
+                    want[static_cast<size_t>(c)] = Int8TestBf16(bits);
+                }
+                const double bound = Int8TestBound(want);
+                const int8_t *codes =
+                    reinterpret_cast<const int8_t *>(w.data.data());
+                for (int64_t c = 0; c < cols; ++c) {
+                    const double got =
+                        static_cast<double>(codes[r * cols + c]) * scales[r];
+                    REQUIRE(std::fabs(got - want[static_cast<size_t>(c)]) <=
+                            bound + 1e-7);
+                }
+            }
+        }
+        REQUIRE(PinnedRecord(layer0, Layer(0, "attn_norm.weight")).dtype ==
+                "BF16");
+        REQUIRE(PinnedRecord(layer0, Layer(0, "mlp.gate.weight")).dtype ==
+                "BF16");
+        REQUIRE(PinnedRecord(layer0, Layer(0, "mlp.gate.bias")).dtype == "F32");
+        const fs::path layer5 = out / "pinned" / "layer_5.arrow";
+        REQUIRE(PinnedRecord(layer5, Layer(5, "attn.k_sconv.weight_proj")).dtype ==
+                "I8");
+        REQUIRE(PinnedRecord(layer5, Layer(5, "attn.v_sconv.weight_proj")).dtype ==
+                "I8");
+    }
+
+    // ── experts: uniform I8 across BOTH source codecs, de-interleaved ──────
+    for (int l : {1, kNovfp4Layers}) {
+        const bool nvfp4 = l < kNovfp4Layers;
+        auto batch = lsxcommon::ReadRecordBatchFromFile(
+            out / "experts" / ("layer_" + std::to_string(l)) / "exp_2.arrow");
+        REQUIRE(batch.ok());
+        auto pe_res = lsxcommon::ExpertSchema::UnpackBatch(*batch, 0);
+        if (!pe_res.ok()) FAIL(pe_res.status().ToString());
+        const lsxcommon::PackedExpert &pe = *pe_res;
+        INFO("expert layer " << l << " nvfp4=" << nvfp4);
+        REQUIRE(pe.dtype == "I8");
+        REQUIRE(pe.w1_packed.size() ==
+                static_cast<size_t>(kMoeInter) * kHidden);
+        REQUIRE(pe.w3_packed.size() ==
+                static_cast<size_t>(kMoeInter) * kHidden);
+        REQUIRE(pe.w2_packed.size() ==
+                static_cast<size_t>(kHidden) * kMoeInter);
+        REQUIRE(pe.w1_scales.size() == static_cast<size_t>(kMoeInter) * 4);
+        REQUIRE(pe.w3_scales.size() == static_cast<size_t>(kMoeInter) * 4);
+        REQUIRE(pe.w2_scales.size() == static_cast<size_t>(kHidden) * 4);
+        REQUIRE(pe.w1_global_scale == 1.0f);
+        REQUIRE(pe.w2_global_scale == 1.0f);
+
+        auto plane = MakeExpertPlane(l);
+        const int E = kExperts;
+        const int I = kMoeInter;
+        const int H = kHidden;
+        const float gs13 = nvfp4 ? ((0.08f + 0.001f * 2.0f) / 2688.0f) : 1.0f;
+        const float gs2 = nvfp4 ? ((0.04f + 0.001f * 2.0f) / 2688.0f) : 1.0f;
+        const std::string w13_key = Layer(l, "mlp.experts.w13_weight");
+        const std::string s13_key = Layer(l, "mlp.experts.w13_weight_scale");
+        const std::string w2_key = Layer(l, "mlp.experts.w2_weight");
+        const std::string s2_key = Layer(l, "mlp.experts.w2_weight_scale");
+        const std::vector<uint8_t> *w13 = nullptr, *s13 = nullptr,
+                                   *w2 = nullptr, *s2 = nullptr;
+        for (const auto &t : plane.tensors) {
+            if (t.name == w13_key) w13 = &t.data;
+            if (t.name == s13_key) s13 = &t.data;
+            if (t.name == w2_key) w2 = &t.data;
+            if (t.name == s2_key) s2 = &t.data;
+        }
+        REQUIRE(w13 != nullptr);
+        REQUIRE(s13 != nullptr);
+        REQUIRE(w2 != nullptr);
+        REQUIRE(s2 != nullptr);
+        const int64_t w13_row = nvfp4 ? H / 2 : H;
+        const int64_t s13_row = nvfp4 ? H / 16 : H / 32;
+        const int64_t w2_row = nvfp4 ? I / 2 : I;
+        const int64_t s2_row = nvfp4 ? I / 16 : I / 32;
+        REQUIRE(w13->size() ==
+                static_cast<size_t>(E * 2 * I) * static_cast<size_t>(w13_row));
+        const uint8_t *w13e = w13->data() +
+                              static_cast<size_t>(2 * I) * w13_row * 2;
+        const uint8_t *s13e = s13->data() +
+                              static_cast<size_t>(2 * I) * s13_row * 2;
+        const uint8_t *w2e =
+            w2->data() + static_cast<size_t>(H) * w2_row * 2;
+        const uint8_t *s2e =
+            s2->data() + static_cast<size_t>(H) * s2_row * 2;
+        const float *w1_scale =
+            reinterpret_cast<const float *>(pe.w1_scales.data());
+        const float *w3_scale =
+            reinterpret_cast<const float *>(pe.w3_scales.data());
+        const float *w2_scale =
+            reinterpret_cast<const float *>(pe.w2_scales.data());
+
+        for (int r = 0; r < I; ++r) {
+            const auto want_gate = DecodeSourceExpertRow(
+                w13e + static_cast<int64_t>(2 * r) * w13_row,
+                s13e + static_cast<int64_t>(2 * r) * s13_row, H, nvfp4, gs13);
+            const auto want_up = DecodeSourceExpertRow(
+                w13e + static_cast<int64_t>(2 * r + 1) * w13_row,
+                s13e + static_cast<int64_t>(2 * r + 1) * s13_row, H, nvfp4,
+                gs13);
+            const int8_t *gate_codes = reinterpret_cast<const int8_t *>(
+                pe.w1_packed.data() + static_cast<size_t>(r) * H);
+            const int8_t *up_codes = reinterpret_cast<const int8_t *>(
+                pe.w3_packed.data() + static_cast<size_t>(r) * H);
+            const double bound_g = Int8TestBound(want_gate);
+            const double bound_u = Int8TestBound(want_up);
+            for (int c = 0; c < H; ++c) {
+                REQUIRE(std::fabs(static_cast<double>(gate_codes[c]) *
+                                  w1_scale[r] -
+                                  want_gate[static_cast<size_t>(c)]) <=
+                        bound_g + 1e-7);
+                REQUIRE(std::fabs(static_cast<double>(up_codes[c]) *
+                                  w3_scale[r] -
+                                  want_up[static_cast<size_t>(c)]) <=
+                        bound_u + 1e-7);
+            }
+        }
+        for (int r = 0; r < H; ++r) {
+            const auto want = DecodeSourceExpertRow(
+                w2e + static_cast<int64_t>(r) * w2_row,
+                s2e + static_cast<int64_t>(r) * s2_row, I, nvfp4, gs2);
+            const double bound = Int8TestBound(want);
+            const int8_t *codes = reinterpret_cast<const int8_t *>(
+                pe.w2_packed.data() + static_cast<size_t>(r) * I);
+            for (int c = 0; c < I; ++c) {
+                REQUIRE(std::fabs(static_cast<double>(codes[c]) * w2_scale[r] -
+                                  want[static_cast<size_t>(c)]) <=
+                        bound + 1e-7);
+            }
+        }
+    }
 }

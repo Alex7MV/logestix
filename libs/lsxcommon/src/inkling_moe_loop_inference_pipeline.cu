@@ -26,6 +26,7 @@
 #include "lsxcommon/inkling_moe_kernels.h"
 #include "lsxcommon/log.h"
 #include "lsxcommon/lsx_inference_nvfp4.h"
+#include "lsxcommon/lsx_weight_gemm.h"
 
 #include <absl/strings/str_format.h>
 
@@ -309,14 +310,17 @@ bool InklingLoopScratch::Allocate(const InklingLoopTopology &top,
     gate_rank = reinterpret_cast<float *>(at(o_gr));
     gate_out = reinterpret_cast<float *>(at(o_go));
 
-    // Expert staging: gate/up [I, H] + down [H, I], each with a per-16 E4M3
-    // scale plane; six planes per expert in one 256-byte-aligned block, matching
-    // the pinned store layout so an expert moves with a single DMA. The MXFP8
-    // layers hold one byte per element, so the NVFP4 and FP8 blocks differ in
-    // size; the slab is sized for the larger of the two.
+    // Expert staging: gate/up [I, H] + down [H, I], each with its scale plane;
+    // six planes per expert in one 256-byte-aligned block, matching the stored
+    // layout so an expert moves with a single DMA. The NVFP4 (half-byte), FP8
+    // (one byte) and int8 (one byte + per-row F32 scales) blocks differ in
+    // size; the slab is sized for the largest of the three.
     const int64_t b_nv = InklingLoopExpertPlaneOffsets(I, H, false).block_bytes;
     const int64_t b_fp8 = InklingLoopExpertPlaneOffsets(I, H, true).block_bytes;
-    expert_stage_bytes = std::max(b_nv, b_fp8) * topk;
+    const int64_t b_i8 = InklingLoopExpertPlaneOffsets(
+                             I, H, InklingLoopExpertCodec::kInt8)
+                             .block_bytes;
+    expert_stage_bytes = std::max(b_nv, std::max(b_fp8, b_i8)) * topk;
     if (cudaMalloc(&expert_stage, static_cast<size_t>(expert_stage_bytes)) !=
         cudaSuccess)
         return false;
@@ -361,10 +365,15 @@ float LoopLogScaleTau(const InklingLoopTopology &top, int pos)
     return static_cast<float>(1.0 + top.log_scaling_alpha * std::log(ratio));
 }
 
-// One dense projection of a single token row.
+// One dense projection of a single token row. Two encodings share the call
+// site: the BF16 tree's FP16 device plane, and the int8-w8a16 tree's I8 codes +
+// F32 row scales through the neutral stored/int8 GEMM dispatcher.
 cudaError_t Proj(cudaStream_t stream, const InklingLoopDenseF16 &w,
-                 const __half *x, __half *y)
+                 const gemv::DenseWeight &wi8, const __half *x, __half *y)
 {
+    if (wi8.valid() && wi8.is_int8())
+        return RunWeightGemm(stream, x, lsx_nvfp4::LsxNvfp4Weight{}, wi8, y,
+                             {1, wi8.cols, wi8.rows});
     if (w.d == nullptr) return cudaErrorInvalidValue;
     return RunInklingMatVecF16ToHalf(stream, w.d, x, y, w.rows, w.cols);
 }
@@ -394,22 +403,27 @@ struct ExpertStage {
 // removes it.
 cudaError_t StageExperts(InklingLoopExpertDb &db, int layer, const int32_t *ids,
                          int count, InklingLoopScratch &ws, int I, int H,
-                         bool mxfp8, cudaStream_t stream, ExpertStage &out,
-                         std::string &err,
-                         const InklingLoopDeviceExperts *device = nullptr)
+                         InklingLoopExpertCodec codec, cudaStream_t stream,
+                         ExpertStage &out, std::string &err,
+                         InklingLoopDeviceExperts *device = nullptr)
 {
-    const InklingLoopExpertPlanes off = InklingLoopExpertPlaneOffsets(I, H, mxfp8);
-    // Device-resident experts: no copy at all, the GEMV reads the slab in place.
-    // This is the measured lever for the family (see InklingLoopDeviceExperts):
-    // 384 expert fetches per token over PCIe dominated the wall.
+    const InklingLoopExpertPlanes off =
+        InklingLoopExpertPlaneOffsets(I, H, codec);
+    // Device-resident experts: no copy on a hit, the GEMV reads the slab in
+    // place. In bounded mode a miss stages the expert into an LRU slot
+    // (stream-ordered), so an evicted expert is reloaded transparently.
     if (device != nullptr && device->Enabled()) {
         for (int k = 0; k < count; ++k) {
             const int eid = ids[k];
-            const int64_t at = device->ExpertOffset(layer, eid);
+            std::string derr;
+            const int64_t at = InklingLoopEnsureDeviceExpert(
+                *device, db, layer, eid, I, H, codec, stream, &derr);
             if (at < 0) {
-                err = absl::StrFormat("routed expert %d of layer %d is not in "
-                                      "the device slab",
-                                      eid, layer);
+                err = derr.empty()
+                          ? absl::StrFormat("routed expert %d of layer %d is "
+                                            "not in the device slab",
+                                            eid, layer)
+                          : derr;
                 return cudaErrorInvalidValue;
             }
             uint8_t *base = device->base + at;
@@ -419,7 +433,6 @@ cudaError_t StageExperts(InklingLoopExpertDb &db, int layer, const int32_t *ids,
             out.up_s[k] = base + off.w3_scales;
             out.down_p[k] = base + off.w2;
             out.down_s[k] = base + off.w2_scales;
-            db.EnsureResident(layer, eid, stream);
             const InklingLoopExpertEntry &e =
                 db.entries[static_cast<size_t>(layer) *
                                static_cast<size_t>(db.experts_per_layer) +
@@ -440,8 +453,12 @@ cudaError_t StageExperts(InklingLoopExpertDb &db, int layer, const int32_t *ids,
     // so the whole expert moves with a single DMA. A file-mmap store keeps its
     // planes in different file locations and needs one copy per plane.
     const bool contiguous = !db.pinned_pools.empty();
-    const int64_t plane = mxfp8 ? int64_t(I) * H : int64_t(I) * H / 2;
-    const int64_t sc = int64_t(I) * H / 16;
+    const bool int8 = codec == InklingLoopExpertCodec::kInt8;
+    const int64_t plane = (codec == InklingLoopExpertCodec::kNvfp4)
+                              ? int64_t(I) * H / 2
+                              : int64_t(I) * H;
+    const int64_t gate_sc = int8 ? int64_t(I) * 4 : int64_t(I) * H / 16;
+    const int64_t down_sc = int8 ? int64_t(H) * 4 : int64_t(I) * H / 16;
     for (int k = 0; k < count; ++k) {
         const int eid = ids[k];
         if (eid < 0 || eid >= db.experts_per_layer) {
@@ -463,8 +480,8 @@ cudaError_t StageExperts(InklingLoopExpertDb &db, int layer, const int32_t *ids,
             return cudaErrorInvalidValue;
         }
         if (e.w1_bytes != plane || e.w3_bytes != plane || e.w2_bytes != plane ||
-            e.w1_scales_bytes != sc || e.w3_scales_bytes != sc ||
-            e.w2_scales_bytes != sc) {
+            e.w1_scales_bytes != gate_sc || e.w3_scales_bytes != gate_sc ||
+            e.w2_scales_bytes != down_sc) {
             err = absl::StrFormat(
                 "routed expert %d of layer %d has an unexpected plane geometry "
                 "(w1 %lld/%lld, w2 %lld/%lld, scales %lld,%lld/%lld,%lld)",
@@ -474,7 +491,8 @@ cudaError_t StageExperts(InklingLoopExpertDb &db, int layer, const int32_t *ids,
                 static_cast<long long>(plane),
                 static_cast<long long>(e.w1_scales_bytes),
                 static_cast<long long>(e.w3_scales_bytes),
-                static_cast<long long>(sc), static_cast<long long>(sc));
+                static_cast<long long>(gate_sc),
+                static_cast<long long>(down_sc));
             return cudaErrorInvalidValue;
         }
         uint8_t *dst = ws.expert_stage + off.block_bytes * k;
@@ -540,7 +558,7 @@ cudaError_t RunLoopLayer(cudaStream_t stream, InklingLoopPinnedWeights &pw,
                          InklingLoopSession &session, InklingLoopScratch &ws,
                          int l, int pass, int pos, const float *messages,
                          int &n_blocks, std::string &stage_err,
-                         const InklingLoopDeviceExperts *device = nullptr)
+                         InklingLoopDeviceExperts *device = nullptr)
 {
     const InklingLoopTopology &top = pw.top;
     const int H = top.hidden;
@@ -648,18 +666,18 @@ cudaError_t RunLoopLayer(cudaStream_t stream, InklingLoopPinnedWeights &pw,
         vsrc = ws.vh;
     }
 
-    e = Proj(stream, lw.wq, qsrc, ws.q);
+    e = Proj(stream, lw.wq, lw.wq_i8, qsrc, ws.q);
     if (e != cudaSuccess) return fail("wq", e);
-    e = Proj(stream, lw.wk, ksrc, ws.kv_key);
+    e = Proj(stream, lw.wk, lw.wk_i8, ksrc, ws.kv_key);
     if (e != cudaSuccess) return fail("wk", e);
-    e = Proj(stream, lw.wv, vsrc, ws.kv_val);
+    e = Proj(stream, lw.wv, lw.wv_i8, vsrc, ws.kv_val);
     if (e != cudaSuccess) return fail("wv", e);
     // The relative states ([heads*d_rel]) get their OWN buffer: `conv_out` is
     // recycled by the k/v convolutions below, so parking them there reads a
     // convolution result as the position bias.
-    e = Proj(stream, lw.wr, qsrc, ws.o_out);
+    e = Proj(stream, lw.wr, lw.wr_i8, qsrc, ws.o_out);
     if (e != cudaSuccess) return fail("wr", e);
-    e = Proj(stream, lw.attn_gate, qsrc, ws.attn_gate);
+    e = Proj(stream, lw.attn_gate, lw.attn_gate_i8, qsrc, ws.attn_gate);
     if (e != cudaSuccess) return fail("attn gate", e);
     e = RunInklingMatVecF16(stream, lw.sink_proj, qsrc, ws.sink, heads, H);
     if (e != cudaSuccess) return fail("sink proj", e);
@@ -676,11 +694,14 @@ cudaError_t RunLoopLayer(cudaStream_t stream, InklingLoopPinnedWeights &pw,
         if (full) {
             const InklingLoopDenseF16 &proj_w =
                 half == 0 ? lw.ksconv_proj : lw.vsconv_proj;
+            const gemv::DenseWeight &proj_i8 =
+                half == 0 ? lw.ksconv_proj_i8 : lw.vsconv_proj_i8;
             float *proj_out = half == 0 ? ws.proj_k : ws.proj_v;
             float *dyn = half == 0 ? ws.taps_k : ws.taps_v;
             const float *static_w =
                 half == 0 ? lw.kconv_static : lw.vconv_static;
-            e = Proj(stream, proj_w, half == 0 ? ksrc : vsrc, ws.conv_out);
+            e = Proj(stream, proj_w, proj_i8, half == 0 ? ksrc : vsrc,
+                     ws.conv_out);
             if (e != cudaSuccess)
                 return fail(half == 0 ? "k conv proj" : "v conv proj", e);
             e = RunInklingHalfToF32(stream, ws.conv_out, proj_out,
@@ -757,7 +778,7 @@ cudaError_t RunLoopLayer(cudaStream_t stream, InklingLoopPinnedWeights &pw,
     stage = LayerTag("attn_out", l);
     e = RunInklingGateMul(stream, ws.attn_o, ws.attn_gate, ws.attn_o, q_dim);
     if (e != cudaSuccess) return fail("output gate", e);
-    e = Proj(stream, lw.wo, ws.attn_o, ws.o_out);
+    e = Proj(stream, lw.wo, lw.wo_i8, ws.attn_o, ws.o_out);
     if (e != cudaSuccess) return fail("wo", e);
     e = RunInklingShortConv(stream, ws.o_out, conv_base + 2 * kconv * kv_dim,
                             lw.attn_conv_w, nullptr, ws.conv_out, H, kconv,
@@ -832,7 +853,53 @@ cudaError_t RunLoopLayer(cudaStream_t stream, InklingLoopPinnedWeights &pw,
     e = cudaStreamSynchronize(stream);
     if (e != cudaSuccess) return fail("router sync", e);
 
-    if (top.ExpertIsFp8(l)) {
+    if (top.ExpertIsInt8(l)) {
+        // int8-w8a16 routed experts: per-row symmetric I8 codes + one F32 row
+        // scale. The projections come from the neutral expert GEMV
+        // (RunLxGemmVecInt8) one route at a time in router order; the SwiGLU is
+        // the family's softcapped form and the accumulation is the same f32
+        // weighted sum the NVFP4/FP8 arms use, so the profiles differ only by
+        // weight quantization.
+        ExpertStage st;
+        e = StageExperts(experts, l, ids, topk, ws, I, H,
+                         InklingLoopExpertCodec::kInt8, stream, st, stage_err,
+                         device);
+        if (e != cudaSuccess) return e;
+        for (int k = 0; k < topk; ++k) {
+            const auto *gate_w = reinterpret_cast<const int8_t *>(st.gate_p[k]);
+            const auto *gate_s = reinterpret_cast<const float *>(st.gate_s[k]);
+            const auto *up_w = reinterpret_cast<const int8_t *>(st.up_p[k]);
+            const auto *up_s = reinterpret_cast<const float *>(st.up_s[k]);
+            e = gemv::RunLxGemmVecInt8(stream, gate_w, gate_s, ws.hh, 1, I, H,
+                                       gemv::LxDtype::kF16, 1.0f,
+                                       ws.moe_gate + k * I, gemv::LxDtype::kF16,
+                                       0.0f);
+            if (e != cudaSuccess) return fail("int8 routed gate gemv", e);
+            e = gemv::RunLxGemmVecInt8(stream, up_w, up_s, ws.hh, 1, I, H,
+                                       gemv::LxDtype::kF16, 1.0f,
+                                       ws.moe_up + k * I, gemv::LxDtype::kF16,
+                                       0.0f);
+            if (e != cudaSuccess) return fail("int8 routed up gemv", e);
+        }
+        e = RunInklingSoftcapSwiGLU(
+            stream, ws.moe_gate, ws.moe_up, ws.moe_act, int64_t(topk) * I,
+            static_cast<float>(top.mlp_gate_softcap),
+            static_cast<float>(top.mlp_up_softcap));
+        if (e != cudaSuccess) return fail("softcapped swiglu", e);
+        for (int k = 0; k < topk; ++k) {
+            const auto *down_w = reinterpret_cast<const int8_t *>(st.down_p[k]);
+            const auto *down_s = reinterpret_cast<const float *>(st.down_s[k]);
+            e = gemv::RunLxGemmVecInt8(stream, down_w, down_s,
+                                       ws.moe_act + k * I, 1, H, I,
+                                       gemv::LxDtype::kF16, 1.0f,
+                                       ws.moe_down + k * H, gemv::LxDtype::kF16,
+                                       0.0f);
+            if (e != cudaSuccess) return fail("int8 routed down gemv", e);
+        }
+        e = RunInklingExpertAccumulate(stream, ws.moe_acc, ws.moe_down,
+                                       ws.d_slots, topk, H);
+        if (e != cudaSuccess) return fail("expert accumulate", e);
+    } else if (top.ExpertIsFp8(l)) {
         // The release's MXFP8 plane, read DIRECTLY: the expert's E4M3 bytes and
         // the duplicated ue8m0 exponents are staged to the device (the store
         // hands out mmap pointers, which a kernel cannot dereference) and the
@@ -887,15 +954,19 @@ cudaError_t RunLoopLayer(cudaStream_t stream, InklingLoopPinnedWeights &pw,
             // the slab. The offsets are the same contract the pinned store and
             // the loader use (InklingLoopExpertPlaneOffsets).
             if (device != nullptr && device->Enabled()) {
-                const int64_t at_dev = device->ExpertOffset(l, eid);
+                std::string derr;
+                const int64_t at_dev = InklingLoopEnsureDeviceExpert(
+                    *device, experts, l, eid, I, H,
+                    InklingLoopExpertCodec::kMxfp8, stream, &derr);
                 if (at_dev < 0) {
                     stage_err = absl::StrFormat(
-                        "[%s] expert %d of layer %d is not in the device slab",
-                        stage, eid, l);
+                        "[%s] expert %d of layer %d is not in the device slab%s",
+                        stage, eid, l, derr.empty() ? "" : (": " + derr).c_str());
                     return cudaErrorInvalidValue;
                 }
                 const InklingLoopExpertPlanes off =
-                    InklingLoopExpertPlaneOffsets(I, H, /*mxfp8=*/true);
+                    InklingLoopExpertPlaneOffsets(I, H,
+                                                  InklingLoopExpertCodec::kMxfp8);
                 const uint8_t *d_base = device->base + at_dev;
                 gate_ptrs.packed[k] = d_base + off.w1;
                 gate_ptrs.scales[k] = d_base + off.w1_scales;
@@ -949,8 +1020,9 @@ cudaError_t RunLoopLayer(cudaStream_t stream, InklingLoopPinnedWeights &pw,
         if (e != cudaSuccess) return fail("expert accumulate", e);
     } else {
         ExpertStage st;
-        e = StageExperts(experts, l, ids, topk, ws, I, H, /*mxfp8=*/false,
-                         stream, st, stage_err, device);
+        e = StageExperts(experts, l, ids, topk, ws, I, H,
+                         InklingLoopExpertCodec::kNvfp4, stream, st, stage_err,
+                         device);
         if (e != cudaSuccess) return e;
 
         // gate: [I, H] x hh; up: [I, H] x hh; both share w13's global scale.

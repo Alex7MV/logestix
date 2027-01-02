@@ -12,6 +12,7 @@
 
 #include <absl/strings/str_format.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <utility>
@@ -44,7 +45,11 @@ bool InklingMoeLoopModel::Load()
     tokenizer_optional_ = SyntheticGeometryAllowed();
     if (!BeginLoad(cfg_.model_path)) return AbortLoad();
 
-    auto st = inkling::LoadInklingLoopTopology(cfg_.model_path, top_);
+    auto st = inkling::LoadInklingLoopTopology(
+        cfg_.model_path, top_,
+        (artifact() != nullptr && !artifact()->layer_codec.empty())
+            ? &artifact()->layer_codec
+            : nullptr);
     if (!st.ok()) {
         log::error(absl::StrFormat("[inkling-loop] topology load failed: %s",
                                    st.ToString()));
@@ -73,7 +78,8 @@ bool InklingMoeLoopModel::Load()
         } else {
             layer_codec = lsx::storage::ScanArtifactTree(cfg_.model_path).layer_codec;
         }
-        ProjectLayerCodecs(layer_codec, &top_.expert_nvfp4, &top_.expert_fp8);
+        ProjectLayerCodecs(layer_codec, &top_.expert_nvfp4, &top_.expert_fp8,
+                           &top_.expert_int8);
     }
 
     // The loader sizes every plane from `pw.top`, so the topology must be in
@@ -93,7 +99,11 @@ bool InklingMoeLoopModel::Load()
             cfg_.model_path, top_.num_layers, top_.num_experts,
             inkling::InklingLoopResolveExpertWindow(
                 top_, EnvInt("LSX_INKLING_LOOP_MAX_OPEN", 4096)),
-            /*warm_on_load=*/false));
+            /*warm_on_load=*/false,
+            // The int8 expert tree is ~24.5 GiB on a 31 GiB host: pinning the
+            // whole store would leave nothing for the OS. The mmap view store
+            // bounds host memory by its LRU window instead.
+            /*pin_host_memory=*/!top_.IsInt8Profile()));
 
     // The routed set is 14.7 GiB and the dense plane 3.2 GiB: on a card that
     // holds both, the experts live in VRAM and a token's 384 expert fetches
@@ -114,16 +124,34 @@ bool InklingMoeLoopModel::Load()
     }
 
     weights_loaded_ = true;
-    resident_bytes_ =
-        pw_.resident_bytes + pw_.device_experts.total_bytes +
+    const std::uint64_t dense_bytes =
+        pw_.resident_bytes +
         static_cast<std::uint64_t>(scratch_.arena_bytes +
                                    scratch_.expert_stage_bytes +
                                    scratch_.fp8_stage_bytes);
+    resident_bytes_ = dense_bytes + pw_.device_experts.total_bytes;
 
-    // Governor accounting: the pinned dense plane, the device expert slab when
-    // it fits, and the decode scratch are the permanent lease. Without the slab
-    // the routed stores stay host mmaps and are not part of this lease.
-    if (!AcquirePermanentWeights(resident_bytes_)) return AbortLoad();
+    // Governor accounting: the pinned dense plane and the decode scratch are
+    // the permanent lease; a device expert slab/cache is the adaptive
+    // expert-cache lease (its footprint is a residency decision and must not
+    // turn a card-sized model into a permanent-weight refusal).
+    if (!AcquirePermanentWeights(dense_bytes)) return AbortLoad();
+    if (pw_.device_experts.Enabled() && pw_.device_experts.total_bytes > 0) {
+        std::uint64_t tree_bytes = 0;
+        for (size_t l = 0; l < pw_.device_experts.block_bytes.size(); ++l)
+            tree_bytes += static_cast<std::uint64_t>(
+                              pw_.device_experts.block_bytes[l]) *
+                          static_cast<std::uint64_t>(
+                              top_.num_experts);
+        AcquireExpertCacheLease(
+            static_cast<std::uint64_t>(pw_.device_experts.total_bytes),
+            static_cast<std::uint64_t>(pw_.device_experts.slot_bytes > 0
+                                           ? pw_.device_experts.slot_bytes
+                                           : pw_.device_experts.total_bytes),
+            std::max(tree_bytes,
+                     static_cast<std::uint64_t>(
+                         pw_.device_experts.total_bytes)));
+    }
     FinishLoad();
     return true;
 }
@@ -174,6 +202,8 @@ gpu::InferenceResult InklingMoeLoopModel::Infer(const ModelRequest &req)
     r.num_tokens = static_cast<int>(gen.tokens.size());
     r.first_gen_tok_id = gen.first_token;
     r.weight_resident_bytes = resident_bytes_;
+    r.expert_cache_slots =
+        pw_.device_experts.bounded ? pw_.device_experts.slots : 0;
     r.final_logits = gen.final_logits;
     r.eos_terminated = gen.eos_terminated;
     r.ttft_ms = gen.ttft_ms;

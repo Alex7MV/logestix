@@ -26,9 +26,14 @@
 #include <vector>
 
 #include "lsxcommon/expert_store.h"
+#include "lsxcommon/lsx_gemv.h"
 #include "lsxcommon/lsx_inference_nvfp4.h"
 
 namespace lsxcommon::inkling {
+
+// Which encoding one layer's routed experts carry. The mixed NVFP4/MXFP8 tree
+// (sm_120) and the uniform int8-w8a16 tree (GA10x) share every other plane.
+enum class InklingLoopExpertCodec { kNvfp4, kMxfp8, kInt8 };
 
 // ── runtime topology (cross-checked against the frozen passport) ───────────
 struct InklingLoopTopology {
@@ -81,11 +86,18 @@ struct InklingLoopTopology {
     int pad_id = -1;
     int tokenizer_kind = 0;
     int skipped_visual = 0;
+    // The artifact's codec profile when it names one ("int8-w8a16"); empty for
+    // the historical mixed NVFP4/MXFP8 tree.
+    std::string profile;
+    int int8_tensor_count = 0;
     std::vector<int> full_layers;
     std::vector<int> sliding_layers;
     std::vector<bool> expert_nvfp4;
     std::vector<bool> expert_fp8;
+    std::vector<bool> expert_int8;
     std::string error_msg;
+
+    bool IsInt8Profile() const { return profile == "int8-w8a16"; }
 
     bool IsFull(int layer) const
     {
@@ -124,6 +136,19 @@ struct InklingLoopTopology {
     {
         return layer >= 0 && layer < static_cast<int>(expert_fp8.size()) &&
                expert_fp8[static_cast<size_t>(layer)];
+    }
+    bool ExpertIsInt8(int layer) const
+    {
+        return layer >= 0 && layer < static_cast<int>(expert_int8.size()) &&
+               expert_int8[static_cast<size_t>(layer)];
+    }
+    // The layer's expert encoding. int8 wins (a tree is uniform), then MXFP8,
+    // else NVFP4 — the historical mixed default.
+    InklingLoopExpertCodec ExpertCodec(int layer) const
+    {
+        if (ExpertIsInt8(layer)) return InklingLoopExpertCodec::kInt8;
+        if (ExpertIsFp8(layer)) return InklingLoopExpertCodec::kMxfp8;
+        return InklingLoopExpertCodec::kNvfp4;
     }
     bool IsBlockBoundary(int layer) const
     {
@@ -176,9 +201,13 @@ struct InklingLoopExpertPlanes {
 
 // `inter` is the MoE intermediate width (I), `hidden` the model width (H).
 // `mxfp8` selects one byte per element (E4M3) instead of packed NVFP4 nibbles;
-// the per-16 scale plane is the same shape either way.
+// the per-16 scale plane is the same shape either way. The int8 overload uses
+// one byte per element and one F32 scale per output ROW (I scales for gate/up,
+// H scales for down).
 InklingLoopExpertPlanes InklingLoopExpertPlaneOffsets(int inter, int hidden,
                                                      bool mxfp8);
+InklingLoopExpertPlanes InklingLoopExpertPlaneOffsets(
+    int inter, int hidden, InklingLoopExpertCodec codec);
 
 // ── device-resident routed experts ─────────────────────────────────────────
 // Mini's whole routed set is 14.7 GiB and the dense plane is 3.2 GiB, so both
@@ -194,20 +223,35 @@ InklingLoopExpertPlanes InklingLoopExpertPlaneOffsets(int inter, int hidden,
 struct InklingLoopDeviceExperts {
     uint8_t *base = nullptr;
     // Per-LAYER block geometry: the NVFP4 layers pack two elements per byte and
-    // the MXFP8 layers one, so the two classes have different block sizes.
+    // the MXFP8/int8 layers one, so the classes have different block sizes.
     std::vector<int64_t> block_bytes;   // [num_layers]
     std::vector<int64_t> layer_offset;  // [num_layers], base-relative
     std::vector<int32_t> layer_experts; // [num_layers], experts per layer
     int64_t total_bytes = 0;
     size_t experts = 0;                 // resident expert blocks in total
+    // ── bounded LRU mode ──────────────────────────────────────────────────
+    // When the whole expert set does not fit in VRAM (the int8-w8a16 tree is
+    // 24.5 GiB) the slab becomes `slots` blocks of `slot_bytes` sized to the
+    // largest per-layer block. `slot_of[flat]` is the slot holding an expert,
+    // or -1; `lru` holds flat indices, front = MRU. Slots are filled lazily by
+    // InklingLoopEnsureDeviceExpert and evicted in LRU order.
+    bool bounded = false;
+    int64_t slot_bytes = 0;
+    int slots = 0;
+    std::vector<int32_t> slot_of;    // [layers*experts_per_layer]
+    std::vector<int32_t> slot_owner; // [slots] flat index or -1
+    std::vector<int32_t> lru;        // flat indices, front = MRU
 
     bool Enabled() const { return base != nullptr; }
     // Byte offset of one expert's block inside `base`, or -1 when out of range.
+    // Full-slab mode only: bounded mode resolves a slot through
+    // InklingLoopEnsureDeviceExpert.
     int64_t ExpertOffset(int layer, int expert) const
     {
         if (layer < 0 || layer >= static_cast<int>(block_bytes.size())) return -1;
         if (expert < 0 || expert >= layer_experts[static_cast<size_t>(layer)])
             return -1;
+        if (bounded) return -1;  // resolve through InklingLoopEnsureDeviceExpert
         return layer_offset[static_cast<size_t>(layer)] +
                block_bytes[static_cast<size_t>(layer)] *
                    static_cast<int64_t>(expert);
@@ -221,15 +265,34 @@ struct InklingLoopDeviceExperts {
         block_bytes.clear();
         layer_offset.clear();
         layer_experts.clear();
+        bounded = false;
+        slot_bytes = 0;
+        slots = 0;
+        slot_of.clear();
+        slot_owner.clear();
+        lru.clear();
     }
 };
 
 // Uploads every routed expert of every layer into one device slab. Returns an
 // empty (disabled) cache when the allocation does not fit, so the caller can
-// keep streaming instead of failing the load.
+// keep streaming instead of failing the load. When the full set does not fit
+// and `max_slots > 0` (or VRAM leaves room after the reserve) a bounded LRU
+// cache is allocated instead; `max_slots` forces a slot count (tests, and the
+// LSX_INKLING_LOOP_EXPERT_SLOTS override).
 InklingLoopDeviceExperts LoadInklingLoopDeviceExperts(
     InklingLoopExpertDb &db, const InklingLoopTopology &top, int64_t inter,
-    int64_t hidden, cudaStream_t stream);
+    int64_t hidden, cudaStream_t stream, int64_t max_slots = 0);
+
+// Returns the byte offset of (layer, expert)'s block inside `cache.base`,
+// staging it into a bounded slot on a miss (stream-ordered) and evicting the
+// LRU entry when the slots are full. -1 on error (fills `err` when non-null).
+int64_t InklingLoopEnsureDeviceExpert(InklingLoopDeviceExperts &cache,
+                                      InklingLoopExpertDb &db, int layer,
+                                      int expert, int64_t inter, int64_t hidden,
+                                      InklingLoopExpertCodec codec,
+                                      cudaStream_t stream,
+                                      std::string *err = nullptr);
 
 // ── pinned weights (device-resident for the whole session) ──────────────────
 // One FP16 dense projection: [rows, cols], row-major.
@@ -253,6 +316,11 @@ struct InklingLoopLayerWeights {
     // BF16 in the checkpoint, FP16 on device.
     InklingLoopDenseF16 wq, wk, wv, wo, wr, attn_gate;
     InklingLoopDenseF16 ksconv_proj, vsconv_proj;  // full layers only
+    // int8-w8a16 companions of the eight projections above. Default-constructed
+    // (invalid) in a BF16 dense tree, so one encoding per projection is visible
+    // without a mode flag.
+    gemv::DenseWeight wq_i8, wk_i8, wv_i8, wo_i8, wr_i8, attn_gate_i8;
+    gemv::DenseWeight ksconv_proj_i8, vsconv_proj_i8;  // full layers only
     // Norms (FP16 weights, never quantized).
     __half *attn_norm = nullptr;    // sliding layers
     __half *q_in_norm = nullptr;    // full layers
@@ -284,6 +352,9 @@ struct InklingLoopLayerWeights {
 
 struct InklingLoopPinnedWeights {
     InklingLoopTopology top;
+    // True when the dense projections are the int8-w8a16 planes (the *_i8
+    // handles are valid, the FP16 handles null).
+    bool is_int8 = false;
     // embed/unembed are FP16 (the residual stream at full width).
     __half *embed = nullptr;           // [vocab, hidden] FP16
     __half *head = nullptr;            // [vocab, hidden] FP16 (unembed)
@@ -314,8 +385,13 @@ struct InklingLoopPinnedWeights {
 // handed down from the caller. There was an `expected_format` parameter here
 // for exactly that tag comparison; it survived as a string interpolated into an
 // error message, saying "expected format <tag>" about a layout check.
-arrow::Status LoadInklingLoopTopology(const std::string &model_path,
-                                      InklingLoopTopology &out);
+// When `layer_codec` is supplied (the artifact.fb map the caller already
+// parsed) the per-layer expert codec flags come from it directly, without a
+// second full-tree ScanArtifactTree; a caller without one (a fixture before
+// artifact.fb emission, or a test) falls back to the scan.
+arrow::Status LoadInklingLoopTopology(
+    const std::string &model_path, InklingLoopTopology &out,
+    const std::vector<uint64_t> *layer_codec = nullptr);
 
 // Cross-checks the loaded index against the frozen passport (relaxed under
 // LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY). The pass count is checked SEPARATELY by

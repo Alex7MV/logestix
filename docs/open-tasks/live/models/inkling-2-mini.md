@@ -223,3 +223,54 @@ under a minute.
 - 2026-11-21: **stage 9 complete** — full fast/convert/inference sweeps and every
   guard green, `gen_model_manifest.py --strict --check` clean, report published,
   catalogue and matrix regenerated.
+## 2027-01-02 — RTX 3090 `int8-w8a16` profile
+
+Operator request: adapt the model for an RTX 3090 where only `int8-w8a16`
+executes, and run every lifecycle stage. Branch
+`feat/inkling-2-mini-rtx3090-int8`; design/plan under
+`docs/superpowers/{specs,plans}/2027-01-02-inkling-2-mini-rtx3090-int8*`;
+report `docs/model-reports/2027-01-02-Inkling-2-Mini-RTX3090-int8-w8a16.md`.
+
+**Artifact.** `~/lsx_store/artifacts/thinkingmachines/Inkling-2-Mini/int8-w8a16`,
+27,134,262,477 bytes, 3,099 planes (3,072 expert + 27 pinned), mask 11
+(`f32,bf16,i8`), `artifact.fb` sha256
+`827ba7d783c89dc6d7f235470e66f2f8a8698de78de00b55a494163a4cdc8bcd`.
+Conversion 5 m 13 s, peak RSS 4.2 GiB, `--verify` and Arrow verify both
+`problems=0`.
+
+**Quantization.** Dense `wq/wk/wv/wo/wr/attn_gate` and full-layer
+`k_sconv.weight_proj` / `v_sconv.weight_proj` become per-row symmetric INT8 +
+F32 scales; all routed experts are decoded from their source NVFP4 (layers
+0–19) / MXFP8 (layers 20–23) planes, de-interleaved and re-encoded at 8 bits
+with per-row F32 scales. Embed/unembed, norms, router, AttnRes queries, loop
+controllers and side tensors stay BF16/F32. No residual plane.
+
+**Runtime.** Experts are a variant of the neutral `ExpertStore` (mmap views,
+not pinned for int8) with a bounded device LRU (`2,100 slots × 7.61 MiB =
+15.61 GiB` of the 22.83 GiB tree, sized from free VRAM after a 5 GiB reserve);
+a 2-slot synthetic cache is bit-identical to host staging. Dense projections go
+through the neutral `RunWeightGemm` int8 arm; experts through
+`gemv::RunLxGemmVecInt8`. The redundant full-tree scan at load was removed by
+passing the artifact layer-codec map into the topology reader (load 1 m 40 s →
+seconds).
+
+**Measured gates on the 3090 (sm_86, CUDA 13.5).**
+
+- SelfCheck framed Paris ×3: **pass**, `logits_hash=a88e7d8b82eb9d5e`, knowledge
+  probe mean NLL 3.458 → perplexity 31.76.
+- CODE 3/3, DET 3/3 deterministic, MCP 3/3 exact: **pass**.
+- FSI **2/3**: FSI-TEST-02 expected `Balance_Alpha=100000000`, extracted
+  `Balance_Alpha=((100000000*Rate_A-Slip_A)*Rate_B-Slip_B)*Rate_C-Slip_C`.
+- TOOL **2/3**: TOOL-TEST-01 extracted
+  `get_weather_alerts({"city":"Paris","units":"metric"})` (unexpected optional
+  key `units`). Both reds are precision-driven behaviour differences; the
+  source-captured goldens were NOT rewritten.
+- Perf (harness-seeded `rtx 3090` rows): **31.06 t/s** `perf` / **31.02 t/s**
+  `r3` at 2048 tokens, TTFT 2298.85 / 2258.63 ms, 237.57 / 242.56 W average,
+  257.98 / 263.29 W peak, 2,100 expert slots.
+- Synthetic suites: converter, loader (incl. bounded cache + refusals), model,
+  pipeline, constants, tool framing, kernels — 7/7 ctest targets green.
+
+**Not measured:** context > 8,192 (engine bound), vision/MTP, `sm_87`/`sm_120`,
+a fresh source-model oracle, any residual/second precision plane, sampling
+quality.

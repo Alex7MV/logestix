@@ -184,6 +184,10 @@ bool PipelineConsumesProfile(Pipeline p)
     // profile GA10x executes). Its kind is kZayaMoe because the int8 routed
     // experts run through the same neutral expert GEMV.
     case Pipeline::kQwen4Moe:
+    // inkling-2-mini: the mixed NVFP4/MXFP8 tree is the sm_120 artifact and
+    // int8-w8a16 is the profile GA10x executes. Its kind is kZayaMoe because
+    // its int8 routed experts run through the neutral expert GEMV.
+    case Pipeline::kInklingLoop:
         return true;
     default:
         return false;
@@ -226,6 +230,10 @@ bool PipelineImplementsProfile(Pipeline p, CodecProfile resolved)
     // checkpoint is ~106 GB of weights — larger than any host pool this profile
     // targets — so writing one would publish an artifact nobody can gate.
     if (p == Pipeline::kQwen4Moe) return resolved != CodecProfile::kBf16;
+    // inkling-2-mini: nvfp4 (the mixed NVFP4/MXFP8 sm_120 artifact) and
+    // int8-w8a16 (the only profile GA10x executes). A bf16 tree of the 18 GiB
+    // source is not a product this converter measures.
+    if (p == Pipeline::kInklingLoop) return resolved != CodecProfile::kBf16;
     return true;
 }
 
