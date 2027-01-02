@@ -818,6 +818,12 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         {"kimi-k2.6", {"test_kimi_tool_framing"}},
         {"ornith-1.5-35b-a3b", {"test_qwen_tool_framing"}},
         {"phi-4", {"test_phi_tool_framing"}},
+        // Nanbeige4.3-3B ships a native ChatML + XML tool codec
+        // (nanbeige_tool_format.cpp) verified against the checkpoint's own
+        // chat_template; the host target proves render/parse on a synthetic SP
+        // tokenizer and the real gate is TOOLSelfCheck.
+        {"nanbeige4.3-3b",
+         {"test_nanbeige_tool_framing", "test_nanbeige_dense_tool_selfcheck"}},
         // Cosmos3-Edge's template is the Nemotron/Qwen ChatML XML family (a
         // `<tools>` preamble plus `<tool_call><function=…>`), so the shared XML
         // parser is reused and the render/parse round-trip is proven on a

@@ -180,4 +180,5 @@ only thing the row could tell you.
 | Ling-3.3-flash | `2026-12-27-Ling-3.3-flash.md` |
 | Hy4.1-flash | `2026-12-27-Hy4.1-flash.md` |
 | Kimi-K2.6 | `2026-12-27-Kimi-K2.6.md` |
+| Nanbeige4.3-3B (RTX 3090, `int8-w8a16`) | `2027-01-02-Nanbeige4.3-3B-RTX3090-int8-w8a16.md` |
 

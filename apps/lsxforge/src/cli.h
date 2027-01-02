@@ -49,6 +49,7 @@ enum class Pipeline {
     kGranite,
     kGraniteSwitch,
     kPhi,
+    kNanbeige,
     kDory,
     kCosmos,
     kNemotronDecision,
@@ -121,6 +122,7 @@ struct Flags {
     bool granite = false;
     bool granite_switch = false;
     bool phi = false;
+    bool nanbeige = false;
     bool dory = false;
     bool cosmos = false;
     bool nemotron_decision = false;

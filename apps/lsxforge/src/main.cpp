@@ -70,6 +70,7 @@
 #include "lsxcommon/granite_dense_convert.h"
 #include "lsxcommon/granite_dense_switch_convert.h"
 #include "lsxcommon/phi_dense_convert.h"
+#include "lsxcommon/nanbeige_dense_convert.h"
 #include "lsxcommon/dory_dense_convert.h"
 #include "lsxcommon/cosmos_dense_convert.h"
 #include "lsxcommon/nemotron_dense_convert.h"
@@ -166,6 +167,8 @@ ABSL_FLAG(bool, granite, false,
 ABSL_FLAG(bool, granite_switch, false,
           "Granite-Switch 4.1 (dense + aLoRA adapters) conversion pipeline");
 ABSL_FLAG(bool, phi, false, "phi-4 (dense) conversion pipeline");
+ABSL_FLAG(bool, nanbeige, false,
+          "Nanbeige4.3-3B looped dense conversion pipeline (int8-w8a16)");
 ABSL_FLAG(bool, dory, false,
           "NVIDIA-Nemotron-Labs-Dory1.0-4B (looped nGPT) conversion "
           "pipeline");
@@ -346,6 +349,7 @@ int main(int argc, char* argv[]) {
     bool granite = absl::GetFlag(FLAGS_granite);
     bool granite_switch = absl::GetFlag(FLAGS_granite_switch);
     bool phi = absl::GetFlag(FLAGS_phi);
+    bool nanbeige = absl::GetFlag(FLAGS_nanbeige);
     bool dory = absl::GetFlag(FLAGS_dory);
     bool cosmos_flag = absl::GetFlag(FLAGS_cosmos);
     bool nemotron_decision = absl::GetFlag(FLAGS_nemotron_decision);
@@ -486,6 +490,7 @@ int main(int argc, char* argv[]) {
     flags.granite = granite;
     flags.granite_switch = granite_switch;
     flags.phi = phi;
+    flags.nanbeige = nanbeige;
     flags.dory = dory;
     flags.cosmos = cosmos_flag;
     flags.nemotron_decision = nemotron_decision;
@@ -937,6 +942,9 @@ int main(int argc, char* argv[]) {
             st = lsxcommon::qwen::RecomputeQwenVram(input_path, output_path);
         else if (json.find("logestix-phi") != std::string::npos)
             st = lsxcommon::phi::RecomputePhiVram(input_path, output_path);
+        else if (json.find("\"model\": \"Nanbeige4.3-3B\"") != std::string::npos)
+            st = lsxcommon::nanbeige::RecomputeNanbeigeVram(input_path,
+                                                           output_path);
         else if (json.find("logestix-dory") != std::string::npos)
             st = lsxcommon::dory::RecomputeDoryVram(input_path, output_path);
         // cosmos writes no format tag (layout 2 + model name is the identity),
@@ -1265,6 +1273,19 @@ int main(int argc, char* argv[]) {
             return finish(1);
         }
         lsxcommon::log::info("phi conversion complete");
+        return finish(0);
+    }
+
+    case lsxforge::Pipeline::kNanbeige: {
+        lsxcommon::log::info("Nanbeige4.3-3B looped dense pipeline");
+        auto st = lsxcommon::nanbeige::ConvertNanbeigeModel(
+            input_path, output_path, codec_profile);
+        if (!st.ok()) {
+            lsxcommon::log::error(
+                absl::StrFormat("nanbeige conversion failed: %s", st.ToString()));
+            return finish(1);
+        }
+        lsxcommon::log::info("nanbeige conversion complete");
         return finish(0);
     }
 

@@ -1,0 +1,203 @@
+{
+  "model_type": "nanbeige4.3-3b",
+  "display_name": "Nanbeige4.3-3B",
+  "family": "nanbeige",
+  "variant": null,
+  "model_class": "NanbeigeDenseModel",
+  "verification_class": "generative_llm",
+  "model_header": "nanbeige_dense_model.h",
+  "passport": "libs/lsxcommon/include/lsxcommon/nanbeige_dense_constants.h",
+  "namespace": "lsxcommon::nanbeige::frozen",
+  "format_tag": "logestix-nanbeige-int8",
+  "forge_flag": "--nanbeige",
+  "tokenizer_kind": 1,
+  "vault": {
+    "org": "Nanbeige",
+    "dir": "Nanbeige4.3-3B",
+    "env": "LSX_TEST_NANBEIGE4_3_3B_ROOT"
+  },
+  "preferred_profile": "int8-w8a16",
+  "profiles": {
+    "int8-w8a16": {
+      "status": "built",
+      "artifact": {
+        "sha256": "2bfee0babe788ac95e50f9a51ac06bb6ce13608a9e79ea905c0dcf972f112348",
+        "bytes": 3696,
+        "tree_bytes": 5220598601,
+        "planes": 25,
+        "store": "Nanbeige/Nanbeige4.3-3B/int8-w8a16",
+        "target": "nvidia:sm_86"
+      },
+      "codecs": [
+        "bf16",
+        "int8"
+      ],
+      "codec_mask": 10,
+      "target": "nvidia:sm_86",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 764,
+          "text": "The capital of France is **Paris**. 🇫🇷",
+          "logits_hash": "21687d541e5e3cad",
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5",
+          "note": "Framed Paris probe (closed-think ChatML frame), 32-token window, 3 bit-identical cycles; the model answers inside the sentence with **Paris** and the answer-window substring contract passes."
+        },
+        "fsi": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5",
+          "note": "Source-captured golden (transformers 4.51.1 / CPU BF16); FSI-01 is the model's numeric substitution, recorded from the source."
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5"
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5"
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5",
+          "note": "Protocol-defined JSON-RPC 2.0 payloads, tokenizer-only capture; canonical document equality (all three exact byte-for-byte too)."
+        },
+        "tool": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5",
+          "note": "Contract-defined tokenizer-only capture; XML tool calls parsed through the shared Qwen XML parser plus the tool-result loop."
+        }
+      },
+      "notes": "RTX 3090 (sm_86, 24 GB, CUDA 13.5), converted and gated ON the card. Symmetric per-row INT8 dense projections (7 per physical layer) over a looped dense decoder (22 layers x 2 loops, final norm after each loop, 44 KV slots); BF16 embed/lm_head and norms, no residual plane. 77.37 t/s auto / 77.14 t/s r3 at the canonical 2048-token protocol."
+    }
+  },
+  "lifecycle_tu": [
+    "nanbeige_dense_model.cpp",
+    "nanbeige_dense_inference.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_nanbeige_dense_convert"
+    ],
+    "load": [
+      "test_nanbeige_dense_loader"
+    ],
+    "model": [
+      "test_nanbeige_dense_constants",
+      "test_nanbeige_dense_model",
+      "test_nanbeige_tool_framing"
+    ],
+    "kernels": [
+      "test_nanbeige_dense_kernels"
+    ],
+    "selfcheck": [
+      "test_nanbeige_dense_selfcheck"
+    ],
+    "fsi": [
+      "test_nanbeige_dense_fsi_selfcheck"
+    ],
+    "code": [
+      "test_nanbeige_dense_code_selfcheck"
+    ],
+    "det": [
+      "test_nanbeige_dense_det_selfcheck"
+    ],
+    "mcp": [
+      "test_nanbeige_dense_mcp_selfcheck"
+    ],
+    "tool": [
+      "test_nanbeige_dense_tool_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_nanbeige4_3_3b"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_nanbeige4_3_3b",
+    "timeout": 7200
+  },
+  "target_overrides": {
+    "test_nanbeige_dense_convert": {
+      "timeout": 300,
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_nanbeige_dense_loader": {
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_nanbeige_dense_model": {
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_nanbeige_dense_constants": {
+      "label": "fast",
+      "env": []
+    },
+    "test_nanbeige_tool_framing": {
+      "label": "fast",
+      "env": []
+    },
+    "test_nanbeige_dense_kernels": {
+      "resource_lock": "gpu"
+    },
+    "test_nanbeige_dense_selfcheck": {
+      "form": "selfcheck",
+      "timeout": 3600
+    },
+    "test_nanbeige_dense_fsi_selfcheck": {
+      "form": "parity",
+      "kind": "fsi",
+      "timeout": 3600
+    },
+    "test_nanbeige_dense_code_selfcheck": {
+      "form": "parity",
+      "kind": "code",
+      "timeout": 3600
+    },
+    "test_nanbeige_dense_det_selfcheck": {
+      "form": "parity",
+      "kind": "det",
+      "timeout": 3600
+    },
+    "test_nanbeige_dense_mcp_selfcheck": {
+      "form": "parity",
+      "kind": "mcp",
+      "timeout": 3600
+    },
+    "test_nanbeige_dense_tool_selfcheck": {
+      "form": "parity",
+      "kind": "tool",
+      "timeout": 3600
+    }
+  },
+  "auto_path_determinism": false,
+  "cooperative_cancel": true,
+  "selfcheck_frame_prompt": true,
+  "selfcheck_max_gen": 32,
+  "selfcheck_bit_exact": true,
+  "golden_debt": {},
+  "source_class": {
+    "model_type": "nanbeige",
+    "architectures": "NanbeigeForCausalLM"
+  },
+  "report": "docs/model-reports/2027-01-02-Nanbeige4.3-3B-RTX3090-int8-w8a16.md",
+  "notes": "Looped dense decoder: 22 physical layers x 2 loops, final norm after each loop, per-loop KV slots (44). RTX 3090 int8-w8a16 profile."
+}

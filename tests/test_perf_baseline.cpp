@@ -243,6 +243,10 @@ const PerfModel kMiMo = {
     2048};
 const PerfModel kPhi = {
     "phi-4", "The capital of France is", 2048};
+// Nanbeige4.3-3B: 22 physical layers x 2 loops = 44 applications per token, so
+// the per-token read is the dense I8 plane set twice. Canonical protocol.
+const PerfModel kNanbeige = {
+    "nanbeige4.3-3b", "The capital of France is", 2048};
 // Dory1.0-4B: looped nGPT, 112 mixer passes per token at 2 loops. The
 // canonical protocol prompt keeps the comparison with the rest of the matrix.
 const PerfModel kDory = {
@@ -1043,6 +1047,11 @@ TEST_CASE("perf baseline: mimo-v2.6-flash-rl", "[perf]")
 TEST_CASE("perf baseline: phi-4", "[perf]")
 {
     RunPerfModel(kPhi);
+}
+
+TEST_CASE("perf baseline: nanbeige4.3-3b", "[perf]")
+{
+    RunPerfModel(kNanbeige);
 }
 
 TEST_CASE("perf baseline: dory-1.0-4b", "[perf]")

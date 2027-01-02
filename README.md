@@ -130,9 +130,13 @@ as reproducibility levels with their "not guaranteed" cells written down in
   `-DLSX_CUDA_ARCH=86` for a 3090 tree, `86;87` for a fatbin covering both
   Ampere dies, `120f;121f` for the Blackwell family-specific targets (measured
   neutral for this repo's weight-streaming NVFP4 decode paths, kept as a
-  one-variable experiment for compute-bound cases). Which object libraries a
-  configure builds follows the list: the `kind::mxf4nvf4` tensor-core objects
-  exist only when a 12x arch is targeted.
+  one-variable experiment for compute-bound cases). When the list is still the
+  untouched `120;121` default, configure appends the host GPU's supported
+  compute capability reported by `nvidia-smi` (so `cmake --preset linux-debug`
+  on an RTX 3090 builds `120;121;86` and the fast suite can execute CUDA
+  tests); pass `-DLSX_CUDA_ARCH_ADD_HOST=OFF` to pin the default unchanged.
+  Which object libraries a configure builds follows the list: the
+  `kind::mxf4nvf4` tensor-core objects exist only when a 12x arch is targeted.
 
   Ready-made presets: `linux-release-sm86` (RTX 3090) and
   `jetson-orin-release` (JetPack 6.2.1, aarch64, toolchain in

@@ -13,6 +13,7 @@
 #include <lsxcommon/schema.h>
 #include <simdjson.h>
 
+#include "nvfp4_scale.h"
 #include "lsxstorage/artifact.h"
 
 #include <algorithm>
@@ -443,13 +444,9 @@ float Int8TestE2m1(int nib)
 
 float Int8TestE4m3Unsigned(uint8_t b)
 {
-    const uint32_t e = (b >> 3) & 0xFu;
-    const uint32_t m = b & 0x7u;
-    const uint32_t bits = ((e + 120u) << 23) | (m << 20);
-    float v;
-    std::memcpy(&v, &bits, sizeof(v));
-    if (e == 0u) v = 2.0f * v - 0.015625f;
-    return v;
+    // Canonical unsigned E4M3 block-scale decode (tests/test_nvfp4_scale.cpp
+    // forbids a second copy).
+    return lsxcommon::nvfp4::E4m3ToFloat(b);
 }
 
 float Int8TestE4m3Signed(uint8_t b)

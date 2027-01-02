@@ -312,6 +312,14 @@ OVERRIDES["feynman-0-flash"] = {
                   "executed by the installed stack",
 }
 
+# Nanbeige4.3-3B: ChatML template supplies its own <|im_start|>; encode the
+# rendered text with add_special_tokens=False and run the CPU BF16 oracle.
+OVERRIDES["nanbeige4.3-3b"] = {
+    "enable_thinking": False,
+    "add_special_tokens": False,
+    "torch_dtype": "bfloat16",
+    "device": "cpu",
+}
 GENERIC = {"trust_remote_code": True, "max_new_tokens": 512,
            "device": None, "dtype": None, "enable_thinking": False,
            "device_map": None, "loader": None, "system": None,
@@ -959,7 +967,9 @@ def capture(model, model_type, out, max_new_tokens, device_map=None):
         lm = _load_qwen4_exp(model)
     else:
         load_kwargs = {"trust_remote_code": opts["trust_remote_code"]}
-        if opts.get("dtype"):
+        if opts.get("torch_dtype"):
+            load_kwargs["torch_dtype"] = opts["torch_dtype"]
+        elif opts.get("dtype"):
             load_kwargs["dtype"] = opts["dtype"]
         if opts.get("device_map"):
             load_kwargs["device_map"] = opts["device_map"]

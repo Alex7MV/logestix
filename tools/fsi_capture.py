@@ -419,6 +419,19 @@ OVERRIDES["ling-3.3-flash"] = {
                   "from the converted engine",
 }
 
+# Nanbeige4.3-3B (looped dense decoder): the ChatML template emits its own
+# <|im_start|> BOS marker, so the rendered text is encoded with
+# add_special_tokens=False (the default True duplicates the marker). The
+# template's enable_thinking=False is the frame the engine serves. CPU BF16
+# oracle: the 8.3 GB source fits host RAM and the 3090 is reserved for the
+# converted-model gates.
+OVERRIDES["nanbeige4.3-3b"] = {
+    "enable_thinking": False,
+    "add_special_tokens": False,
+    "torch_dtype": "bfloat16",
+    "device": "cpu",
+}
+
 GENERIC = {"trust_remote_code": True, "max_new_tokens": 512,
            "device": None, "dtype": None, "enable_thinking": False,
            "device_map": None, "loader": None, "system": None,
@@ -1166,7 +1179,9 @@ def capture(model, model_type, out, max_new_tokens, device_map=None,
               "template_kwargs:", opts.get("template_kwargs"))
     else:
         load_kwargs = {"trust_remote_code": opts["trust_remote_code"]}
-        if opts.get("dtype"):
+        if opts.get("torch_dtype"):
+            load_kwargs["torch_dtype"] = opts["torch_dtype"]
+        elif opts.get("dtype"):
             load_kwargs["dtype"] = opts["dtype"]
         if opts.get("device_map"):
             load_kwargs["device_map"] = opts["device_map"]

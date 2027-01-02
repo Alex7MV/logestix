@@ -273,10 +273,24 @@ arrow::Status BuildTokenizerArrowFilesTekken(
 // (Xing: <_start>/<_end>/<_pad>) must pass its own — the ids are then taken from
 // the piece set, never hardcoded.
 struct SpSpecialTokens {
+    SpSpecialTokens(const char *b = "<s>", const char *e = "</s>",
+                    const char *p = "<pad>", const char *u = "<unk>")
+        : bos(b), eos(e), pad(p), unk(u)
+    {
+    }
     const char *bos = "<s>";
     const char *eos = "</s>";
     const char *pad = "<pad>";
     const char *unk = "<unk>";
+    // Added tokens that live above the SentencePiece piece table (e.g. a
+    // chat template's <|im_start|>/<think> markers). Their ids are the
+    // checkpoint's own; the SP bridge appends them to the Arrow vocab so
+    // arrow_tokenizer_lookup resolves them without disturbing the BPE table.
+    std::vector<TokenizerExtraToken> extra_tokens;
+    // -1 keeps the model file's add_dummy_prefix; 0/1 overrides it. A framed
+    // chat model whose frames always start with an added token needs 0 so the
+    // text after the marker is not given a spurious U+2581 prefix.
+    int32_t add_dummy_prefix_override = -1;
 };
 
 arrow::Status BuildTokenizerArrowFilesSentencePiece(

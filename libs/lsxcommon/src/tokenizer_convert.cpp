@@ -1324,18 +1324,37 @@ arrow::Status BuildTokenizerArrowFilesSentencePiece(
             "tokenizer: only the identity normalizer is supported, got ",
             norm_name);
 
-    const int32_t vocab_size = static_cast<int32_t>(pieces.size());
+    const int32_t piece_count = static_cast<int32_t>(pieces.size());
     absl::flat_hash_map<std::string, int32_t> piece_to_id;
-    piece_to_id.reserve(static_cast<size_t>(vocab_size) * 2);
-    for (int32_t id = 0; id < vocab_size; ++id) {
+    piece_to_id.reserve(static_cast<size_t>(piece_count) * 2);
+    for (int32_t id = 0; id < piece_count; ++id) {
         auto [it, inserted] = piece_to_id.emplace(pieces[id].bytes, id);
         (void)it;
         (void)inserted;
     }
 
+    // Added tokens above the piece table (checkpoint ids, e.g. 166100..).
+    // They are NOT merge candidates; they only extend the vocab rows and the
+    // special-token lookup.
+    absl::flat_hash_map<int32_t, std::string> extra_by_id;
+    absl::flat_hash_map<std::string, int32_t> extra_to_id;
+    int32_t max_id = piece_count - 1;
+    for (const auto &t : specials.extra_tokens) {
+        if (t.id < 0 || t.content.empty()) continue;
+        extra_by_id[t.id] = t.content;
+        extra_to_id[t.content] = t.id;
+        if (t.id > max_id) max_id = t.id;
+    }
+    const int32_t vocab_size = max_id + 1;
+
     auto find_piece = [&](const std::string &s) -> int32_t {
         auto it = piece_to_id.find(s);
         return it == piece_to_id.end() ? -1 : it->second;
+    };
+    auto find_special = [&](const std::string &s) -> int32_t {
+        auto e = extra_to_id.find(s);
+        if (e != extra_to_id.end()) return e->second;
+        return find_piece(s);
     };
 
     std::array<int32_t, 256> byte_to_token_id{};
@@ -1367,7 +1386,7 @@ arrow::Status BuildTokenizerArrowFilesSentencePiece(
         int32_t token;
     };
     std::vector<Candidate> candidates;
-    for (int32_t id = 0; id < vocab_size; ++id) {
+    for (int32_t id = 0; id < piece_count; ++id) {
         const SpPiece &p = pieces[id];
         if (p.bytes.size() < 2) continue;
         std::vector<Candidate> local;
@@ -1416,6 +1435,19 @@ arrow::Status BuildTokenizerArrowFilesSentencePiece(
     for (int32_t id = 0; id < vocab_size; ++id) {
         auto &row = vocab_rows[static_cast<size_t>(id)];
         row.token_id = id;
+        const auto extra = extra_by_id.find(id);
+        if (extra != extra_by_id.end()) {
+            row.is_special = 0;
+            const auto &m = specials.extra_tokens;
+            for (const auto &t : m)
+                if (t.id == id) row.is_special = t.special ? 1 : 0;
+            row.token_bytes.assign(
+                reinterpret_cast<const uint8_t *>(extra->second.data()),
+                reinterpret_cast<const uint8_t *>(extra->second.data()) +
+                    extra->second.size());
+            continue;
+        }
+        if (id >= piece_count) continue;  // hole between pieces and extras
         const SpPiece &p = pieces[id];
         row.is_special = (p.type == 2 || p.type == 3) ? 1 : 0;
         row.token_bytes.assign(
@@ -1424,16 +1456,19 @@ arrow::Status BuildTokenizerArrowFilesSentencePiece(
     }
 
     TokenizerVocabMeta meta;
-    meta.bos_id = find_piece(specials.bos);
-    meta.eos_id = find_piece(specials.eos);
-    meta.pad_id = find_piece(specials.pad);
-    meta.unk_id = find_piece(specials.unk);
+    meta.bos_id = find_special(specials.bos);
+    meta.eos_id = find_special(specials.eos);
+    meta.pad_id = find_special(specials.pad);
+    meta.unk_id = find_special(specials.unk);
     if (meta.unk_id < 0) meta.unk_id = 0;
     meta.vocab_size = vocab_size;
     meta.byte_to_token_id = byte_to_token_id;
     meta.tokenizer_kind = 1;
     meta.byte_fallback = byte_fallback ? 1 : 0;
-    meta.add_dummy_prefix = add_dummy_prefix ? 1 : 0;
+    meta.add_dummy_prefix =
+        specials.add_dummy_prefix_override >= 0
+            ? (specials.add_dummy_prefix_override ? 1 : 0)
+            : (add_dummy_prefix ? 1 : 0);
     meta.escape_whitespaces = escape_whitespaces ? 1 : 0;
 
     auto vbatch = TokenizerVocabSchema::MakeBatch(vocab_rows, meta);

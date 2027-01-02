@@ -163,7 +163,7 @@ void QuantizeRowToInt8(const float *vals, int cols, int8_t *q, float *scale_out)
     }
     for (int c = 0; c < cols; ++c) {
         const float v = vals[c] / s;
-        int qi = static_cast<int>(std::nearbyintf(v));
+        int qi = static_cast<int>(std::nearbyint(v));
         qi = qi > 127 ? 127 : (qi < -127 ? -127 : qi);
         q[c] = static_cast<int8_t>(qi);
     }

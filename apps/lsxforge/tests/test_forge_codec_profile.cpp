@@ -208,6 +208,28 @@ TEST_CASE("only the converters that take a profile consume one",
         CHECK_FALSE(PipelineConsumesProfile(p));
 }
 
+TEST_CASE("nanbeige consumes --codec-profile and implements int8-w8a16 only",
+          "[forge_profile]") {
+    CHECK(PipelineKindOf(Pipeline::kNanbeige) == PipelineKind::kDense);
+    CHECK(PipelineConsumesProfile(Pipeline::kNanbeige));
+    CHECK(PipelineImplementsProfile(Pipeline::kNanbeige,
+                                    CodecProfile::kInt8W8A16));
+    CHECK_FALSE(PipelineImplementsProfile(Pipeline::kNanbeige,
+                                          CodecProfile::kNvFp4));
+    CHECK_FALSE(PipelineImplementsProfile(Pipeline::kNanbeige,
+                                          CodecProfile::kBf16));
+    CHECK(ProfileRefusal(Pipeline::kNanbeige,
+                         CodecProfile::kInt8W8A16).empty());
+    // A flagless run resolves to nvfp4, which this family does not write.
+    CHECK_FALSE(ProfileRefusal(Pipeline::kNanbeige,
+                               CodecProfile::kDefault).empty());
+    CHECK_FALSE(ProfileRefusal(Pipeline::kNanbeige,
+                               CodecProfile::kNvFp4).empty());
+    CHECK_FALSE(ProfileRefusal(Pipeline::kNanbeige,
+                               CodecProfile::kBf16).empty());
+    CHECK(std::string(PipelineLabel(Pipeline::kNanbeige)) == "nanbeige");
+}
+
 TEST_CASE("granite-switch accepts int8-w8a16 and refuses a bf16 tree it cannot measure",
           "[forge_profile]") {
     // The family's converter learns the `int8-w8a16` encoding (per-channel INT8

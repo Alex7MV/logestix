@@ -28,6 +28,46 @@ find_package(CUDAToolkit REQUIRED)
 set(LSX_CUDA_ARCH "120;121" CACHE STRING
     "CUDA target architectures: 120/121 (Blackwell), 86/87 (Ampere); 120f/121f for Blackwell family-specific")
 
+# Host-architecture compatibility. The shipped default is the Blackwell pair;
+# on an Ampere GA10x host (RTX 3090 = sm_86, Jetson Orin = sm_87) a tree built
+# only for 120;121 cannot launch a single CUDA kernel on the card it was
+# configured on (every GPU test dies with cudaErrorNoKernelImageForDevice 209).
+# When the arch list is still the untouched default, add the host GPU's compute
+# capability if nvidia-smi reports one of the supported archs, so a plain
+# `cmake --preset linux-debug` on a 3090 produces a runnable tree. An explicit
+# list (a preset like linux-release-sm86, or -DLSX_CUDA_ARCH=...) is never
+# modified; pass -DLSX_CUDA_ARCH_ADD_HOST=OFF to pin the default unchanged.
+option(LSX_CUDA_ARCH_ADD_HOST
+       "Append the detected host GPU arch to the default 120;121 CUDA arch list"
+       ON)
+if(LSX_CUDA_ARCH_ADD_HOST AND LSX_CUDA_ARCH STREQUAL "120;121")
+    find_program(_lsx_nvidia_smi nvidia-smi)
+    if(_lsx_nvidia_smi)
+        execute_process(
+            COMMAND "${_lsx_nvidia_smi}" --query-gpu=compute_cap
+                    --format=csv,noheader
+            OUTPUT_VARIABLE _lsx_cc_out
+            ERROR_QUIET
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            RESULT_VARIABLE _lsx_cc_rc)
+        if(_lsx_cc_rc EQUAL 0 AND NOT _lsx_cc_out STREQUAL "")
+            string(REPLACE "\n" ";" _lsx_cc_lines "${_lsx_cc_out}")
+            list(GET _lsx_cc_lines 0 _lsx_cc)
+            string(STRIP "${_lsx_cc}" _lsx_cc)
+            string(REPLACE "." "" _lsx_host_arch "${_lsx_cc}")
+            if(_lsx_host_arch MATCHES "^(86|87|120|121)$" AND
+               NOT _lsx_host_arch IN_LIST LSX_CUDA_ARCH)
+                set(LSX_CUDA_ARCH "${LSX_CUDA_ARCH};${_lsx_host_arch}"
+                    CACHE STRING
+                    "CUDA target architectures: 120/121 (Blackwell), 86/87 (Ampere); 120f/121f for Blackwell family-specific"
+                    FORCE)
+                message(STATUS
+                    "LSX_CUDA_ARCH: appended host GPU arch ${_lsx_host_arch} -> ${LSX_CUDA_ARCH}")
+            endif()
+        endif()
+    endif()
+endif()
+
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/LsxArch.cmake")
 lsx_cuda_gencode_flags(LSX_CUDA_GENCODE_FLAGS)
 

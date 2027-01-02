@@ -1842,6 +1842,65 @@ target_compile_definitions(test_phi_cu PRIVATE
     LSX_KERNEL_BUDGETS_FILE="${LSX_KERNEL_BUDGETS}")
 lsx_copy_arrow_dlls(test_phi_dense_kernels)
 
+# ── Nanbeige4.3-3B (models/Nanbeige/Nanbeige4.3-3B.json) ─────────────────
+# Synthetic TDD suites for the looped dense family; ctest registration
+# (labels, timeout, skip code, synthetic-geometry env, GPU lock) is generated
+# from the manifest row into model_targets.cmake.
+add_executable(test_nanbeige_dense_constants test_nanbeige_dense_constants.cpp)
+target_link_libraries(test_nanbeige_dense_constants PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+add_executable(test_nanbeige_dense_convert test_nanbeige_dense_convert.cpp)
+target_include_directories(test_nanbeige_dense_convert PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_link_libraries(test_nanbeige_dense_convert PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+lsx_copy_arrow_dlls(test_nanbeige_dense_convert)
+
+add_executable(test_nanbeige_dense_loader test_nanbeige_dense_loader.cpp)
+target_include_directories(test_nanbeige_dense_loader PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_link_libraries(test_nanbeige_dense_loader PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+lsx_copy_arrow_dlls(test_nanbeige_dense_loader)
+
+add_executable(test_nanbeige_dense_model test_nanbeige_dense_model.cpp)
+target_include_directories(test_nanbeige_dense_model PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_link_libraries(test_nanbeige_dense_model PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+lsx_copy_arrow_dlls(test_nanbeige_dense_model)
+
+add_executable(test_nanbeige_tool_framing test_nanbeige_tool_framing.cpp)
+target_include_directories(test_nanbeige_tool_framing PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_link_libraries(test_nanbeige_tool_framing PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+lsx_copy_arrow_dlls(test_nanbeige_tool_framing ARROW_ONLY)
+
+lsx_add_cuda_test(NAME test_nanbeige_dense_kernels NO_TEST
+    SOURCES test_nanbeige_dense_kernels.cu)
+
+add_executable(test_nanbeige_dense_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_nanbeige_dense_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_nanbeige_dense_selfcheck PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+target_compile_definitions(test_nanbeige_dense_selfcheck PRIVATE
+    "LSX_SELFCHECK_MODEL=\"nanbeige4.3-3b\"")
+lsx_copy_arrow_dlls(test_nanbeige_dense_selfcheck)
+
+lsx_add_parity_gate(NAME test_nanbeige_dense_fsi_selfcheck
+    MODEL nanbeige4.3-3b KIND fsi)
+lsx_add_parity_gate(NAME test_nanbeige_dense_code_selfcheck
+    MODEL nanbeige4.3-3b KIND code)
+lsx_add_parity_gate(NAME test_nanbeige_dense_det_selfcheck
+    MODEL nanbeige4.3-3b KIND det)
+lsx_add_parity_gate(NAME test_nanbeige_dense_mcp_selfcheck
+    MODEL nanbeige4.3-3b KIND mcp)
+lsx_add_parity_gate(NAME test_nanbeige_dense_tool_selfcheck
+    MODEL nanbeige4.3-3b KIND tool)
+
 # ── Dory1.0-4B converter test (classifier + index + fused/residual layout) ──
 add_executable(test_dory_dense_convert test_dory_dense_convert.cpp)
 target_compile_definitions(test_dory_dense_convert PRIVATE
@@ -8178,6 +8237,7 @@ add_test(NAME test_source_oracle_cosmos_selftest
                  --selftest)
 set_tests_properties(test_source_oracle_cosmos_selftest PROPERTIES LABELS fast)
 set_tests_properties(test_source_oracle_cosmos_selftest PROPERTIES TIMEOUT 120)
+set_tests_properties(test_source_oracle_cosmos_selftest PROPERTIES SKIP_RETURN_CODE 4)
 
 add_test(NAME test_source_capture_cosmos_selftest
          COMMAND "${LSX_PYTHON3}"

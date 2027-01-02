@@ -23,6 +23,7 @@ Resolution ResolvePipeline(const Flags &flags)
             {"--granite_switch",
              {Pipeline::kGraniteSwitch, flags.granite_switch}},
             {"--phi", {Pipeline::kPhi, flags.phi}},
+            {"--nanbeige", {Pipeline::kNanbeige, flags.nanbeige}},
             {"--dory", {Pipeline::kDory, flags.dory}},
             {"--cosmos", {Pipeline::kCosmos, flags.cosmos}},
             {"--nemotron_decision",

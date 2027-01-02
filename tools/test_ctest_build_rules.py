@@ -27,6 +27,7 @@ import tempfile
 # uses and writes length-prefixed records, so spaces, quotes and semicolons in a
 # path survive without a hand-written CMake-language parser.
 CTESTFILE_DUMP_CMAKE = r"""
+cmake_policy(SET CMP0054 NEW)
 set(_out "${OUT}")
 file(WRITE "${_out}" "")
 

@@ -336,6 +336,7 @@ TEST_CASE("every consumer model asserts its own fast-math policy per Infer",
         "granite_dense_switch_model.cpp",  // granite-switch-4.1-30b
         "gemma_dense_model.cpp",       // gemma-4-31b-it (dense)
         "phi_dense_model.cpp",         // phi-4
+        "nanbeige_dense_model.cpp",    // nanbeige4.3-3b (looped dense)
         "mimo_moe_model.cpp",          // mimo-v2.6-flash-rl
         "alice_moe_model.cpp",         // alice-foundation-80b-a3b
         "xing_moe_model.cpp",          // xing4.0-29b-a4b (mHC four-stream)

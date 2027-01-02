@@ -67,6 +67,7 @@ const char *PipelineLabel(Pipeline p)
     case Pipeline::kGranite: return "granite";
     case Pipeline::kGraniteSwitch: return "granite-switch";
     case Pipeline::kPhi: return "phi";
+    case Pipeline::kNanbeige: return "nanbeige";
     case Pipeline::kDory: return "dory";
     case Pipeline::kCosmos: return "cosmos";
     case Pipeline::kNemotronDecision: return "nemotron-decision";
@@ -172,6 +173,7 @@ bool PipelineConsumesProfile(Pipeline p)
     // that teaches its converter — the two must never disagree.
     switch (p) {
     case Pipeline::kPhi:
+    case Pipeline::kNanbeige:
     case Pipeline::kDory:
     case Pipeline::kCosmos:
     case Pipeline::kNemotronDecision:
@@ -196,6 +198,9 @@ bool PipelineConsumesProfile(Pipeline p)
 
 bool PipelineImplementsProfile(Pipeline p, CodecProfile resolved)
 {
+    // nanbeige4.3-3b ships a single int8-w8a16 artifact contract (GA10x).
+    if (p == Pipeline::kNanbeige)
+        return resolved == CodecProfile::kInt8W8A16;
     if (p == Pipeline::kZaya)
         return resolved == CodecProfile::kNvFp4 ||
                resolved == CodecProfile::kInt8W8A16;
@@ -251,6 +256,13 @@ bool PipelineKeepsFp8(Pipeline p)
 std::string ProfileRefusal(Pipeline pipeline, CodecProfile profile)
 {
     const CodecProfile resolved = ResolveCodecProfile(profile);
+    if (pipeline == Pipeline::kNanbeige && resolved != CodecProfile::kInt8W8A16) {
+        return absl::StrFormat(
+            "--codec-profile %s is not implemented for the nanbeige pipeline: "
+            "it writes int8-w8a16 only (the profile GA10x executes); nothing "
+            "was converted",
+            CodecProfileName(resolved));
+    }
     // Every converter in this tree writes the NVFP4 layout unless it was taught
     // otherwise, so asking for it is never a lie about what will land on disk —
     // including a flagless run (kDefault resolves here).

@@ -42,7 +42,10 @@ import os
 import struct
 import sys
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # optional: --selftest skips with exit 4, see _selftest
+    np = None
 
 # Frozen passport (libs/lsxcommon/include/lsxcommon/cosmos_dense_constants.h).
 FROZEN = {
@@ -82,7 +85,9 @@ class Shard:
         self.header = json.loads(self._f.read(n))
         self.base = 8 + n
 
-    def tensor(self, name, dtype_out=np.float32):
+    def tensor(self, name, dtype_out=None):
+        if dtype_out is None:
+            dtype_out = np.float32
         info = self.header[name]
         dt = info["dtype"]
         shape = tuple(info["shape"])
@@ -313,6 +318,12 @@ def _to_bf16_then_f32(a):
 def _selftest():
     """Pins the arithmetic without a checkpoint: each case is a closed form."""
     import tempfile
+
+    if np is None:
+        print("[selftest] SKIP: numpy is not installed (the cosmos source "
+              "oracle's forward and arithmetic self-test require it)",
+              file=sys.stderr)
+        return 4
 
     ok = True
 

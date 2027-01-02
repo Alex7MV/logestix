@@ -24,7 +24,7 @@ bool StartsWith(const std::string& s, const std::string& p)
 
 std::regex SchemeRegex()
 {
-    const std::string fam    = "(?:glm|qwen|gemma|kimi|deepseek|nemotron|gigachat|ornith|granite|mimo|phi|dory|alice|xing|mistral|minimax|hy|flint|ling|beam|step|inkling|muse|cosmos|mellum|ergo|zaya|zonos)";
+    const std::string fam    = "(?:glm|qwen|gemma|kimi|deepseek|nemotron|gigachat|ornith|granite|mimo|phi|dory|alice|xing|mistral|minimax|hy|flint|ling|beam|step|inkling|muse|cosmos|mellum|ergo|zaya|zonos|nanbeige)";
     const std::string type   = "(?:moe|dense)";
     const std::string var    = "(?:27b|15|12b|31b|37b|708b|8b|e4b|med2|flash|feynman|36|v41|pro|nvfp4|switch|simulmt|large4|nano|k3|k26|ultra|base|loop|varloop|1017|1214|v4|omni|cascade|nibbling|41)";
     const std::string subsys = "(?:attn|csa|head|moe|pipeline|exp|indexer)";
@@ -60,7 +60,7 @@ const std::vector<std::string>& FamilyStems()
         {"glm", "qwen", "gemma", "kimi", "deepseek", "nemotron", "gigachat",
          "ornith", "granite", "mimo", "phi", "dory", "alice", "xing",
          "mistral", "minimax", "hy", "flint", "ling", "beam", "step", "muse",
-         "cosmos", "mellum", "ergo", "zaya", "zonos"};
+         "cosmos", "mellum", "ergo", "zaya", "zonos", "nanbeige"};
     return v;
 }
 
@@ -105,6 +105,7 @@ bool AllowedCommon(const std::string& stem)
         "zaya_moe_tool_format",       // ZAYA <zyphra_tool_call> codec
         "zonos_moe_tool_format",      // ZONOS3 chat-v1 + bare-JSON tool codec
         "inkling_moe_nibbling_tool_format",  // Nibbling Inkling2 chat/tool codec
+        "nanbeige_tool_format",              // Nanbeige ChatML + XML tool codec
     };
     return std::find(kAllowed.begin(), kAllowed.end(), stem) != kAllowed.end();
 }

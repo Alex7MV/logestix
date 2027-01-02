@@ -78,6 +78,7 @@ TEST_CASE("forge cli: every family flag maps to its own pipeline",
         {"glmflash", Pipeline::kGlmFlash},
         {"granite", Pipeline::kGranite},
         {"phi", Pipeline::kPhi},
+        {"nanbeige", Pipeline::kNanbeige},
         {"mimo", Pipeline::kMimo},
         {"alice", Pipeline::kAlice},
         {"mistral", Pipeline::kMistral},
@@ -112,6 +113,7 @@ TEST_CASE("forge cli: every family flag maps to its own pipeline",
         else if (std::string(name) == "glmflash") f.glmflash = true;
         else if (std::string(name) == "granite") f.granite = true;
         else if (std::string(name) == "phi") f.phi = true;
+        else if (std::string(name) == "nanbeige") f.nanbeige = true;
         else if (std::string(name) == "mimo") f.mimo = true;
         else if (std::string(name) == "alice") f.alice = true;
         else if (std::string(name) == "mistral") f.mistral = true;
