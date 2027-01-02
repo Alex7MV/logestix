@@ -949,6 +949,11 @@ TEST_CASE("suite guard: every suite row declares its tool-calling verdict",
         // (`<|message_tool|>get_weather<|content_text|>`), resolved through the
         // tool_call_id of an earlier assistant turn.
         {"inkling-2-mini", {"test_inkling_moe_loop_tool_framing"}},
+        // Neutrino-2 ships its own template (default identity, developer role,
+        // effort default 0.45) and its own codec target proves render+parse.
+        {"neutrino-2",
+         {"test_inkling_moe_neutrino_tool_framing",
+          "test_inkling_moe_neutrino_tool_selfcheck"}},
         // TML-d24-varloop-research ships tokenizer.json, tokenizer_config.json
         // and chat_template.jinja BYTE-IDENTICAL to Inkling-2-Mini's (sha256
         // verified at stage 0), so the same codec target proves its render +

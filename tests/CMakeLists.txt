@@ -785,6 +785,61 @@ target_compile_definitions(test_inkling_moe_nibbling_det_selfcheck PRIVATE
     "LSX_GATE_MODEL=\"nibbling\"" "LSX_GATE_KIND=\"det\""
     "LSX_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/det\"")
 
+# ── Neutrino-2 (models/FermionResearch/Neutrino-2.json) ───────────────────
+# Fermion Research's QAD release of the looped Inkling-2-Mini architecture.
+# Reuses the parent's loader/kernels/pipeline (shared sibling targets); the
+# BF16-expert converter, the Neutrino chat/tool codec and its lifecycle gates
+# are wired here.
+add_executable(test_inkling_moe_neutrino_constants
+    test_inkling_moe_neutrino_constants.cpp)
+target_link_libraries(test_inkling_moe_neutrino_constants PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+
+add_executable(test_inkling_moe_neutrino_tool_framing
+    test_inkling_moe_neutrino_tool_framing.cpp)
+target_include_directories(test_inkling_moe_neutrino_tool_framing PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_compile_definitions(test_inkling_moe_neutrino_tool_framing PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_link_libraries(test_inkling_moe_neutrino_tool_framing PRIVATE lsxcommon
+    arrow_shared Catch2::Catch2WithMain)
+
+add_executable(test_inkling_moe_neutrino_model
+    test_inkling_moe_neutrino_model.cpp)
+target_include_directories(test_inkling_moe_neutrino_model PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_compile_definitions(test_inkling_moe_neutrino_model PRIVATE
+    TOKENIZER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_link_libraries(test_inkling_moe_neutrino_model PRIVATE lsxcommon
+    arrow_shared Catch2::Catch2WithMain)
+
+add_executable(test_inkling_moe_neutrino_convert
+    test_inkling_moe_neutrino_convert.cpp)
+target_include_directories(test_inkling_moe_neutrino_convert PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/lsxcommon/src")
+target_link_libraries(test_inkling_moe_neutrino_convert PRIVATE lsxcommon
+    simdjson::simdjson Catch2::Catch2WithMain)
+
+add_executable(test_inkling_moe_neutrino_selfcheck test_selfcheck_driver.cpp)
+target_include_directories(test_inkling_moe_neutrino_selfcheck PRIVATE
+    "${LSX_MANIFEST_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_inkling_moe_neutrino_selfcheck PRIVATE lsxcommon
+    Catch2::Catch2WithMain)
+target_compile_definitions(test_inkling_moe_neutrino_selfcheck PRIVATE
+    "LSX_SELFCHECK_MODEL=\"neutrino-2\"")
+
+lsx_add_parity_gate(NAME test_inkling_moe_neutrino_fsi_selfcheck
+                    MODEL neutrino-2 KIND fsi)
+lsx_add_parity_gate(NAME test_inkling_moe_neutrino_code_selfcheck
+                    MODEL neutrino-2 KIND code)
+lsx_add_parity_gate(NAME test_inkling_moe_neutrino_det_selfcheck
+                    MODEL neutrino-2 KIND det)
+lsx_add_parity_gate(NAME test_inkling_moe_neutrino_mcp_selfcheck
+                    MODEL neutrino-2 KIND mcp)
+lsx_add_parity_gate(NAME test_inkling_moe_neutrino_tool_selfcheck
+                    MODEL neutrino-2 KIND tool)
+
 lsx_add_parity_gate(NAME test_inkling_moe_nibbling_mcp_selfcheck
                     MODEL nibbling KIND mcp)
 lsx_add_parity_gate(NAME test_inkling_moe_nibbling_tool_selfcheck

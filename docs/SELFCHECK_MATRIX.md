@@ -99,11 +99,11 @@ because it fails when a registered target is missing.
      do not edit. `--check --strict` fails on drift; regenerate with
      `python3 tools/gen_model_manifest.py --matrix docs/SELFCHECK_MATRIX.md --root .`. -->
 
-70 models: 69 generative_llm, 1 decision_scorer.
+71 models: 70 generative_llm, 1 decision_scorer.
 
 | verification_class | required gates | models |
 |---|---|---|
-| generative_llm | selfcheck, fsi, code, det, mcp, tool | 69 |
+| generative_llm | selfcheck, fsi, code, det, mcp, tool | 70 |
 | decision_scorer | dec | 1 |
 
 | model | verification_class | SelfCheck | FSI | CODE | DET | MCP | TOOL | DEC | preferred profile gates |
@@ -164,6 +164,7 @@ because it fails when a registered target is missing.
 | nemotron-3.5-lightning-30b-a3b-nvfp4 | generative_llm | declared | debt | debt | debt | declared | declared | — | — |
 | nemotron-labs-cascade-3-30b-a3b | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |
 | nemotron-ultra-550b-a55b | generative_llm | pass | declared | declared | declared | declared | declared | — | selfcheck=pass |
+| neutrino-2 | generative_llm | pass | fail | pass | pass | pass | pass | — | selfcheck=pass, fsi=fail, code=pass, det=pass, mcp=pass, tool=pass |
 | nibbling | generative_llm | pass | pass | pass | pass | pass | pass | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass, tool=pass |
 | ornith-1.5-35b-a3b | generative_llm | declared | declared | declared | declared | declared | declared | — | — |
 | phi-4 | generative_llm | pass | pass | pass | pass | pass | declared | — | selfcheck=pass, fsi=pass, code=pass, det=pass, mcp=pass |

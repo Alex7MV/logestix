@@ -96,6 +96,7 @@ const char *PipelineLabel(Pipeline p)
     case Pipeline::kInklingBase: return "inkling-base";
     case Pipeline::kInklingLoop: return "inkling-loop";
     case Pipeline::kInklingVarloop: return "inkling-varloop";
+    case Pipeline::kNeutrino: return "neutrino";
     case Pipeline::kNibbling: return "nibbling";
     case Pipeline::kMuse: return "muse";
     case Pipeline::kGeneric: return "generic";
@@ -157,6 +158,7 @@ PipelineKind PipelineKindOf(Pipeline p)
     case Pipeline::kInklingBase:
     case Pipeline::kInklingLoop:
     case Pipeline::kInklingVarloop:
+    case Pipeline::kNeutrino:
     case Pipeline::kNibbling:
     case Pipeline::kZaya:
     case Pipeline::kZonos:
@@ -191,6 +193,8 @@ bool PipelineConsumesProfile(Pipeline p)
     // its int8 routed experts run through the neutral expert GEMV.
     case Pipeline::kInklingLoop:
         return true;
+    case Pipeline::kNeutrino:
+        return true;
     default:
         return false;
     }
@@ -200,6 +204,8 @@ bool PipelineImplementsProfile(Pipeline p, CodecProfile resolved)
 {
     // nanbeige4.3-3b ships a single int8-w8a16 artifact contract (GA10x).
     if (p == Pipeline::kNanbeige)
+        return resolved == CodecProfile::kInt8W8A16;
+    if (p == Pipeline::kNeutrino)
         return resolved == CodecProfile::kInt8W8A16;
     if (p == Pipeline::kZaya)
         return resolved == CodecProfile::kNvFp4 ||
@@ -259,6 +265,13 @@ std::string ProfileRefusal(Pipeline pipeline, CodecProfile profile)
     if (pipeline == Pipeline::kNanbeige && resolved != CodecProfile::kInt8W8A16) {
         return absl::StrFormat(
             "--codec-profile %s is not implemented for the nanbeige pipeline: "
+            "it writes int8-w8a16 only (the profile GA10x executes); nothing "
+            "was converted",
+            CodecProfileName(resolved));
+    }
+    if (pipeline == Pipeline::kNeutrino && resolved != CodecProfile::kInt8W8A16) {
+        return absl::StrFormat(
+            "--codec-profile %s is not implemented for the neutrino pipeline: "
             "it writes int8-w8a16 only (the profile GA10x executes); nothing "
             "was converted",
             CodecProfileName(resolved));

@@ -124,6 +124,16 @@ TEST_CASE("zaya consumes nvfp4 and int8 and refuses bf16", "[forge_profile]") {
                     .empty());
 }
 
+TEST_CASE("neutrino consumes int8 only and refuses nvfp4/bf16/default",
+          "[forge_profile]") {
+    CHECK(PipelineKindOf(Pipeline::kNeutrino) == PipelineKind::kZayaMoe);
+    CHECK(PipelineConsumesProfile(Pipeline::kNeutrino));
+    CHECK(ProfileRefusal(Pipeline::kNeutrino, CodecProfile::kInt8W8A16).empty());
+    CHECK_FALSE(ProfileRefusal(Pipeline::kNeutrino, CodecProfile::kNvFp4).empty());
+    CHECK_FALSE(ProfileRefusal(Pipeline::kNeutrino, CodecProfile::kBf16).empty());
+    CHECK_FALSE(ProfileRefusal(Pipeline::kNeutrino, CodecProfile::kDefault).empty());
+}
+
 TEST_CASE("no profile declares a ballast plane, for any pipeline",
           "[forge_profile]") {
     // v1 ships no ballast: a plane the load path cannot reach is not written by

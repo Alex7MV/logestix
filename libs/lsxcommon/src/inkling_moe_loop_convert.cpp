@@ -33,6 +33,8 @@
 //      side tensors: down [rank, 2*hidden] BF16, forget/gain [hidden, rank].
 //      They exist ONLY on layers [loop_start, loop_end).
 #include "lsxcommon/inkling_moe_loop_convert.h"
+#include "lsxcommon/inkling_moe_neutrino_convert.h"
+#include "inkling_moe_neutrino_constants.h"
 
 #include "lsxcommon/converter.h"
 #include "lsxcommon/log.h"
@@ -61,6 +63,39 @@ InklingLoopConvertSpec MiniConvertSpec()
     using namespace lsxcommon::inkling::loop::frozen;
     InklingLoopConvertSpec spec;
     spec.model_name = "Inkling-2-Mini";
+    spec.varloop = false;
+    spec.max_passes = kLoopPasses;
+    spec.frozen.hidden = kHidden;
+    spec.frozen.layers = kLayers;
+    spec.frozen.vocab = kVocab;
+    spec.frozen.base_vocab = kBaseVocab;
+    spec.frozen.heads = kHeads;
+    spec.frozen.kv_heads = kKvHeads;
+    spec.frozen.head_dim = kHeadDim;
+    spec.frozen.d_rel = kDRel;
+    spec.frozen.rel_extent = kRelExtent;
+    spec.frozen.sliding_window = kSlidingWindow;
+    spec.frozen.conv_kernel = kConvKernel;
+    spec.frozen.attn_res_block = kAttnResBlock;
+    spec.frozen.experts = kExperts;
+    spec.frozen.top_k = kTopK;
+    spec.frozen.moe_intermediate = kMoeIntermediate;
+    spec.frozen.shared_experts = kSharedExperts;
+    spec.frozen.loop_start = kLoopStart;
+    spec.frozen.loop_end = kLoopEnd;
+    spec.frozen.loop_passes = kLoopPasses;
+    spec.frozen.loop_gate_rank = kLoopGateRank;
+    spec.frozen.log_scaling_floor = kLogScaleFloor;
+    spec.frozen.nvfp4_expert_layers = kNovfp4ExpertLayerCount;
+    spec.frozen.full_layers.assign(kFullLayers.begin(), kFullLayers.end());
+    return spec;
+}
+
+InklingLoopConvertSpec NeutrinoConvertSpec()
+{
+    using namespace lsxcommon::inkling::neutrino::frozen;
+    InklingLoopConvertSpec spec;
+    spec.model_name = "Neutrino-2";
     spec.varloop = false;
     spec.max_passes = kLoopPasses;
     spec.frozen.hidden = kHidden;
@@ -568,6 +603,7 @@ InklingLoopConvertTopology ParseInklingLoopConfig(
 
     // ── expert codec split (from hf_quant_config.json when present) ────────
     top.expert_nvfp4.assign(static_cast<size_t>(top.num_layers), true);
+    top.expert_bf16.assign(static_cast<size_t>(top.num_layers), false);
     const fs::path q_path = fs::path(input_dir) / "hf_quant_config.json";
     if (fs::exists(q_path)) {
         const std::string qjson = ReadWholeFile(q_path);
@@ -778,6 +814,14 @@ arrow::Status ConvertInklingLoopModel(const std::string &input_dir,
                                            MiniConvertSpec(), profile);
 }
 
+arrow::Status ConvertNeutrinoModel(const std::string &input_dir,
+                                   const std::string &output_root,
+                                   CodecProfile profile)
+{
+    return ConvertInklingLoopModelWithSpec(input_dir, output_root,
+                                           NeutrinoConvertSpec(), profile);
+}
+
 InklingLoopConvertTopology ParseInklingLoopConfig(const std::string &input_dir)
 {
     return ParseInklingLoopConfig(input_dir, MiniConvertSpec());
@@ -855,6 +899,12 @@ arrow::Status ConvertInklingLoopModelWithSpec(const std::string &input_dir,
         if (it == weights.end())
             return arrow::Status::Invalid("missing routed experts for layer ", l);
         const std::string &dt = it->second.info->dtype;
+        if (dt == "BF16") {
+            // Decoded Neutrino-2 source: routed experts are plain BF16 and
+            // carry no scale/amax companions.
+            top.expert_bf16[static_cast<size_t>(l)] = true;
+            continue;
+        }
         const bool nvfp4 = (dt == "U8");
         if (!nvfp4 && dt != "F8_E4M3")
             return arrow::Status::Invalid(absl::StrFormat(
@@ -1003,28 +1053,35 @@ arrow::Status ConvertInklingLoopModelWithSpec(const std::string &input_dir,
         const auto &w2 = weights.at(w2_key);
         const bool nvfp4 = top.expert_nvfp4[static_cast<size_t>(l)];
 
-        const std::string s13_key =
-            absl::StrFormat("model.llm.layers.%d.mlp.experts.w13_weight_scale", l);
-        const std::string s2_key =
-            absl::StrFormat("model.llm.layers.%d.mlp.experts.w2_weight_scale", l);
-        if (weights.find(s13_key) == weights.end() ||
-            weights.find(s2_key) == weights.end())
-            return arrow::Status::Invalid("missing expert scales for layer ", l);
-        const auto &s13 = weights.at(s13_key);
-        const auto &s2 = weights.at(s2_key);
+        const bool bf16_source = top.expert_bf16[static_cast<size_t>(l)];
+        std::vector<uint8_t> s13_data, s2_data;
+        if (!bf16_source) {
+            const std::string s13_key = absl::StrFormat(
+                "model.llm.layers.%d.mlp.experts.w13_weight_scale", l);
+            const std::string s2_key = absl::StrFormat(
+                "model.llm.layers.%d.mlp.experts.w2_weight_scale", l);
+            if (weights.find(s13_key) == weights.end() ||
+                weights.find(s2_key) == weights.end())
+                return arrow::Status::Invalid("missing expert scales for layer ",
+                                              l);
+            const auto &s13 = weights.at(s13_key);
+            const auto &s2 = weights.at(s2_key);
+            s13_data = ReadTensorData(input_dir, *s13.shard, *s13.info);
+            s2_data = ReadTensorData(input_dir, *s2.shard, *s2.info);
+            if (s13_data.empty() || s2_data.empty())
+                return arrow::Status::IOError("failed to read expert scales for layer ",
+                                              l);
+        }
 
         auto w13_data = ReadTensorData(input_dir, *w13.shard, *w13.info);
         auto w2_data = ReadTensorData(input_dir, *w2.shard, *w2.info);
-        auto s13_data = ReadTensorData(input_dir, *s13.shard, *s13.info);
-        auto s2_data = ReadTensorData(input_dir, *s2.shard, *s2.info);
-        if (w13_data.empty() || w2_data.empty() || s13_data.empty() ||
-            s2_data.empty())
+        if (w13_data.empty() || w2_data.empty())
             return arrow::Status::IOError("failed to read experts for layer ", l);
 
         // Per-expert global scales for the NVFP4 source.
         std::vector<float> amax13, amax2;
         float denom13 = 2688.0f, denom2 = 2688.0f;
-        if (nvfp4) {
+        if (nvfp4 && !bf16_source) {
             const std::string a13_key = absl::StrFormat(
                 "model.llm.layers.%d.mlp.experts.w13_weight_amax", l);
             const std::string a2_key = absl::StrFormat(
@@ -1067,22 +1124,29 @@ arrow::Status ConvertInklingLoopModelWithSpec(const std::string &input_dir,
         }
 
         // Per-tensor strides.
-        const size_t w13_row = nvfp4 ? static_cast<size_t>(H / 2)
-                                     : static_cast<size_t>(H);
+        const size_t w13_row = bf16_source ? static_cast<size_t>(H) * 2
+                              : nvfp4 ? static_cast<size_t>(H / 2)
+                                      : static_cast<size_t>(H);
         const size_t w13_scale_row =
-            nvfp4 ? static_cast<size_t>(H / 16) : static_cast<size_t>(H / 32);
-        const size_t w2_row = nvfp4 ? static_cast<size_t>(I / 2)
-                                    : static_cast<size_t>(I);
+            bf16_source ? 0
+            : nvfp4     ? static_cast<size_t>(H / 16)
+                        : static_cast<size_t>(H / 32);
+        const size_t w2_row = bf16_source ? static_cast<size_t>(I) * 2
+                             : nvfp4 ? static_cast<size_t>(I / 2)
+                                     : static_cast<size_t>(I);
         const size_t w2_scale_row =
-            nvfp4 ? static_cast<size_t>(I / 16) : static_cast<size_t>(I / 32);
+            bf16_source ? 0
+            : nvfp4     ? static_cast<size_t>(I / 16)
+                        : static_cast<size_t>(I / 32);
         const size_t w13_expert = static_cast<size_t>(2 * I) * w13_row;
         const size_t w13_scale_expert = static_cast<size_t>(2 * I) * w13_scale_row;
         const size_t w2_expert = static_cast<size_t>(H) * w2_row;
         const size_t w2_scale_expert = static_cast<size_t>(H) * w2_scale_row;
         if (w13_data.size() != w13_expert * static_cast<size_t>(E) ||
             w2_data.size() != w2_expert * static_cast<size_t>(E) ||
-            s13_data.size() != w13_scale_expert * static_cast<size_t>(E) ||
-            s2_data.size() != w2_scale_expert * static_cast<size_t>(E))
+            (!bf16_source &&
+             (s13_data.size() != w13_scale_expert * static_cast<size_t>(E) ||
+              s2_data.size() != w2_scale_expert * static_cast<size_t>(E))))
             return arrow::Status::Invalid(
                 "routed expert tensor size does not match the geometry on layer ",
                 l);
@@ -1121,13 +1185,19 @@ arrow::Status ConvertInklingLoopModelWithSpec(const std::string &input_dir,
                 pe.w3_global_scale = 1.0f;
                 pe.w2_global_scale = 1.0f;
                 const float gs13 =
-                    nvfp4 ? amax13[static_cast<size_t>(e)] / denom13 : 1.0f;
+                    (nvfp4 && !bf16_source)
+                        ? amax13[static_cast<size_t>(e)] / denom13
+                        : 1.0f;
                 const float gs2 =
-                    nvfp4 ? amax2[static_cast<size_t>(e)] / denom2 : 1.0f;
+                    (nvfp4 && !bf16_source)
+                        ? amax2[static_cast<size_t>(e)] / denom2
+                        : 1.0f;
                 const uint8_t *w13p = w13_data.data() + w13_expert * e;
                 const uint8_t *w2p = w2_data.data() + w2_expert * e;
-                const uint8_t *s13p = s13_data.data() + w13_scale_expert * e;
-                const uint8_t *s2p = s2_data.data() + w2_scale_expert * e;
+                const uint8_t *s13p =
+                    bf16_source ? nullptr : s13_data.data() + w13_scale_expert * e;
+                const uint8_t *s2p =
+                    bf16_source ? nullptr : s2_data.data() + w2_scale_expert * e;
                 float *w1s = reinterpret_cast<float *>(pe.w1_scales.data());
                 float *w3s = reinterpret_cast<float *>(pe.w3_scales.data());
                 float *w2s = reinterpret_cast<float *>(pe.w2_scales.data());
@@ -1135,10 +1205,22 @@ arrow::Status ConvertInklingLoopModelWithSpec(const std::string &input_dir,
                 auto encode_row = [&](const uint8_t *w, const uint8_t *s,
                                       int cols, float gs, int8_t *dst,
                                       float *scale) {
-                    if (nvfp4)
+                    if (bf16_source) {
+                        // Plain BF16 row: widen to FP32 then quantize.
+                        const uint16_t *h =
+                            reinterpret_cast<const uint16_t *>(w);
+                        for (int c = 0; c < cols; ++c) {
+                            const uint32_t bits =
+                                static_cast<uint32_t>(h[c]) << 16;
+                            float f;
+                            std::memcpy(&f, &bits, 4);
+                            vals[static_cast<size_t>(c)] = f;
+                        }
+                    } else if (nvfp4) {
                         DecodeNvfp4ExpertRow(w, s, cols, gs, vals.data());
-                    else
+                    } else {
                         DecodeMxfp8ExpertRow(w, s, cols, vals.data());
+                    }
                     QuantizeRowToInt8(vals.data(), cols, dst, scale);
                 };
                 for (int r = 0; r < 2 * I; ++r) {

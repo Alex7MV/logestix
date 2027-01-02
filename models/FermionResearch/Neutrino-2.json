@@ -1,0 +1,198 @@
+{
+  "model_type": "neutrino-2",
+  "display_name": "Neutrino-2",
+  "family": "inkling",
+  "variant": "neutrino2",
+  "model_class": "InklingMoeNeutrinoModel",
+  "verification_class": "generative_llm",
+  "model_header": "inkling_moe_neutrino_model.h",
+  "passport": "libs/lsxcommon/src/inkling_moe_neutrino_constants.h",
+  "namespace": "lsxcommon::inkling::neutrino::frozen",
+  "format_tag": "logestix-neutrino-2",
+  "forge_flag": "--neutrino",
+  "tokenizer_kind": 2,
+  "vault": {
+    "org": "FermionResearch",
+    "dir": "Neutrino-2",
+    "env": "LSX_TEST_NEUTRINO_2_ROOT"
+  },
+  "preferred_profile": "int8-w8a16",
+  "profiles": {
+    "int8-w8a16": {
+      "status": "built",
+      "artifact": {
+        "sha256": "fa35a7671d02dc8b90942af2334aad4c0eee9df5708657343bb007118824ae00",
+        "bytes": 408640,
+        "tree_bytes": 27134265440,
+        "planes": 3099,
+        "store": "FermionResearch/Neutrino-2/int8-w8a16",
+        "target": "nvidia:sm_86"
+      },
+      "codecs": [
+        "bf16",
+        "f32",
+        "int8"
+      ],
+      "codec_mask": 11,
+      "target": "nvidia:sm_86",
+      "notes": "RTX 3090 (sm_86, 24 GB, CUDA 13.5), converted and gated ON the card from the Fermion FERM v5.1 source decoded offline into the canonical BF16 source tree. I8 dense projections + I8 routed experts (per-output-row F32 scales); embed/unembed, norms, router, loop controllers and side tensors stay BF16/F32. No residual plane.",
+      "gates": {
+        "selfcheck": {
+          "result": "pass",
+          "cycles": 3,
+          "top1_token": 200001,
+          "text": "Paris",
+          "logits_hash": "87cdebf55ff7ab3e",
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5",
+          "note": "Framed Paris probe (Neutrino default identity + effort 0.45), 128-token window, 3 bit-identical cycles; the final answer appears after the inline thinking block and the substring contract passes."
+        },
+        "fsi": {
+          "result": "fail",
+          "cases": "2/3",
+          "failed": "FSI-TEST-02",
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5",
+          "reason": "FSI-TEST-02 expected 'Balance_Alpha=(((100000000*Rate_A)-Slip_A)*Rate_B-Slip_B)*Rate_C-Slip_C', the int8 profile emitted 'Balance_Alpha=100000000*Rate_A*(1-Slip_A)*Rate_B*(1-Slip_B)*Rate_C*(1-Slip_C)'. FSI-TEST-01 and FSI-TEST-03 pass. The golden is the source-confirmed fixture (the official Fermion GPU runtime answers all three prompts with the expected templates) and is not rewritten; recorded as measured precision debt."
+        },
+        "code": {
+          "result": "pass",
+          "cases": "3/3",
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5",
+          "note": "Golden expected answers confirmed by the official Fermion GPU runtime on the source weights; all three int8 answers match."
+        },
+        "det": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5",
+          "note": "Golden expected answers confirmed by the official Fermion GPU runtime on the source weights; DET-TEST-01/02/03 deterministic over three runs each."
+        },
+        "mcp": {
+          "result": "pass",
+          "cases": "3/3",
+          "exact": true,
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5",
+          "note": "Protocol-defined JSON-RPC 2.0 payloads, tokenizer-only capture; canonical document equality (all three exact byte-for-byte too)."
+        },
+        "tool": {
+          "result": "pass",
+          "cases": "3/3",
+          "deterministic": true,
+          "date": "2027-01-02",
+          "device": "RTX 3090 24 GB (sm_86), CUDA 13.5",
+          "note": "Golden input ids carry the standard tool-use example system turn (the GLM-5.4/Nibbling precedent for the optional units argument); the int8 model matches all three exact-call contracts over three runs each."
+        }
+      }
+    }
+  },
+  "lifecycle_tu": [
+    "inkling_moe_neutrino_model.cpp",
+    "inkling_moe_loop_inference_pipeline.cu"
+  ],
+  "stages": {
+    "convert": [
+      "test_inkling_moe_neutrino_convert"
+    ],
+    "load": [
+      "test_inkling_moe_loop_loader"
+    ],
+    "model": [
+      "test_inkling_moe_neutrino_constants",
+      "test_inkling_moe_neutrino_model",
+      "test_inkling_moe_loop_pipeline",
+      "test_inkling_moe_neutrino_tool_framing"
+    ],
+    "kernels": [
+      "test_inkling_moe_loop_kernels"
+    ],
+    "selfcheck": [
+      "test_inkling_moe_neutrino_selfcheck"
+    ],
+    "fsi": [
+      "test_inkling_moe_neutrino_fsi_selfcheck"
+    ],
+    "code": [
+      "test_inkling_moe_neutrino_code_selfcheck"
+    ],
+    "det": [
+      "test_inkling_moe_neutrino_det_selfcheck"
+    ],
+    "mcp": [
+      "test_inkling_moe_neutrino_mcp_selfcheck"
+    ],
+    "tool": [
+      "test_inkling_moe_neutrino_tool_selfcheck"
+    ],
+    "perf": [
+      "test_perf_baseline_neutrino_2"
+    ]
+  },
+  "perf": {
+    "target": "test_perf_baseline_neutrino_2",
+    "timeout": 7200
+  },
+  "target_overrides": {
+    "test_inkling_moe_neutrino_constants": {
+      "label": "fast",
+      "env": []
+    },
+    "test_inkling_moe_neutrino_tool_framing": {
+      "label": "fast",
+      "env": []
+    },
+    "test_inkling_moe_neutrino_model": {
+      "label": "fast",
+      "env": []
+    },
+    "test_inkling_moe_neutrino_convert": {
+      "timeout": 300,
+      "env": [
+        "LSX_TEST_ALLOW_SYNTHETIC_GEOMETRY=1"
+      ]
+    },
+    "test_inkling_moe_neutrino_selfcheck": {
+      "form": "selfcheck",
+      "timeout": 3600
+    },
+    "test_inkling_moe_neutrino_fsi_selfcheck": {
+      "form": "parity",
+      "kind": "fsi",
+      "timeout": 3600
+    },
+    "test_inkling_moe_neutrino_code_selfcheck": {
+      "form": "parity",
+      "kind": "code",
+      "timeout": 3600
+    },
+    "test_inkling_moe_neutrino_det_selfcheck": {
+      "form": "parity",
+      "kind": "det",
+      "timeout": 3600
+    },
+    "test_inkling_moe_neutrino_mcp_selfcheck": {
+      "form": "parity",
+      "kind": "mcp"
+    },
+    "test_inkling_moe_neutrino_tool_selfcheck": {
+      "timeout": 3600,
+      "form": "parity",
+      "kind": "tool"
+    }
+  },
+  "auto_path_determinism": false,
+  "cooperative_cancel": true,
+  "selfcheck_frame_prompt": true,
+  "selfcheck_max_gen": 128,
+  "selfcheck_bit_exact": true,
+  "golden_debt": {},
+  "notes": "Neutrino-2: Fermion Research QAD release of the looped Inkling-2-Mini architecture (identical geometry, own template), FERM v5.1 source decoded to canonical BF16, int8-w8a16 on RTX 3090; FSI 2/3 (FSI-TEST-02 arithmetic-form choice) recorded as precision debt.",
+  "source_class": {
+    "model_type": "inkling2_loop",
+    "architectures": "Inkling2LoopForConditionalGeneration"
+  },
+  "report": "docs/model-reports/2027-01-02-Neutrino-2-RTX3090-int8-w8a16.md"
+}

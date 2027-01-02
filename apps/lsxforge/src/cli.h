@@ -76,6 +76,7 @@ enum class Pipeline {
     kInklingBase,
     kInklingLoop,
     kInklingVarloop,
+    kNeutrino,
     kNibbling,
     kMuse,
     kZaya,
@@ -150,6 +151,7 @@ struct Flags {
     bool inkling_loop = false;
     bool inkling_varloop = false;
     bool nibbling = false;
+    bool neutrino = false;
     bool muse = false;
     bool zaya = false;
     bool zonos = false;

@@ -302,6 +302,11 @@ OVERRIDES["nanbeige4.3-3b"] = {
     "torch_dtype": "bfloat16",
     "device": "cpu",
 }
+# Neutrino-2: the engine's codec renders the template default (thinking on,
+# effort 0.45, no suppress-thinking tail); omit enable_thinking so the capture
+# frames exactly the ids the engine replays.
+OVERRIDES["neutrino-2"] = {"enable_thinking": None}
+
 GENERIC = {"trust_remote_code": True, "max_new_tokens": 512,
            "device": None, "dtype": None, "enable_thinking": False,
            "device_map": None, "loader": None, "system": None,

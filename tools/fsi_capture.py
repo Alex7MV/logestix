@@ -432,6 +432,25 @@ OVERRIDES["nanbeige4.3-3b"] = {
     "device": "cpu",
 }
 
+# Neutrino-2 (FermionResearch/Neutrino-2): the template default is thinking on
+# at effort 0.45 with the default identity injected and NO trailing generation
+# prompt (the suppress_thinking tail only fires when enable_thinking is false).
+# The engine's neutrino codec serves exactly that default, so the template call
+# must omit enable_thinking (generic default False would append
+# `<|message_model|><|content_text|>` and frame a prompt the engine never sees).
+OVERRIDES["neutrino-2"] = {
+    "enable_thinking": None,
+    # TOOL-TEST-01 asks for alerts without naming a unit system; the sample
+    # frame added the schema's optional units=metric (the same remedy the
+    # GLM-5.4 / Nibbling rows use). The example is part of the prompt, not the
+    # expected answer.
+    "tool_system": "You are a helpful assistant. Use the provided tools when "
+                   "needed. Example: for weather alerts in Paris, call "
+                   "get_weather_alerts with only city=Paris. Do not add "
+                   "optional arguments such as units unless the user asks "
+                   "for them.",
+}
+
 GENERIC = {"trust_remote_code": True, "max_new_tokens": 512,
            "device": None, "dtype": None, "enable_thinking": False,
            "device_map": None, "loader": None, "system": None,

@@ -1422,13 +1422,16 @@ cudaError_t RunInklingLoopGeneration(cudaStream_t stream,
         }
         out.tokens.push_back(tok);
         session.gen_tail.push_back(tok);
-        if (gs != nullptr) gs->Emit(static_cast<std::uint32_t>(tok),
-                                    static_cast<std::uint32_t>(step), maxv);
         bool stop = false;
         if (want_eos) {
             for (int32_t id : eos_ids)
                 if (id == tok) stop = true;
         }
+        // Streaming contract (tests/test_streaming_assert.h): gen_tokens keeps
+        // the trailing EOS, the token callback stops BEFORE it.
+        if (gs != nullptr && !stop)
+            gs->Emit(static_cast<std::uint32_t>(tok),
+                     static_cast<std::uint32_t>(step), maxv);
         if (stop) {
             out.eos_terminated = true;
             break;

@@ -210,6 +210,10 @@ struct InklingLoopConvertTopology {
     std::vector<int> sliding_layers;
     // 0-based; true where the source expert plane is NVFP4 (else MXFP8).
     std::vector<bool> expert_nvfp4;
+    // 0-based; true where the source expert tensors are plain BF16 (the
+    // decoded Neutrino-2 checkpoint): no scale/amax companions exist and both
+    // slabs are decoded row-wise then re-encoded at int8.
+    std::vector<bool> expert_bf16;
     // counters
     int skipped_visual_tensors = 0;
     int total_pinned_tensors = 0;

@@ -136,6 +136,10 @@ const PerfModel kInklingBase = {
 // twice over — the read-bound band of the family, scaled by the loop.
 const PerfModel kInklingLoop = {
     "inkling-2-mini", "The capital of France is", 2048};
+// Neutrino-2: Fermion Research's QAD release of the same looped tower (same
+// 48 layer applications per token) under its own card name and template.
+const PerfModel kNeutrino = {
+    "neutrino-2", "The capital of France is", 2048};
 // TML-d24-varloop-research: the same tower with a runtime-chosen pass count. The
 // baseline is seeded at the checkpoint's declared 3 passes (the engine's
 // default), so the row is comparable with the fixed-pass sibling's; the report
@@ -822,6 +826,11 @@ TEST_CASE("perf baseline: inkling", "[perf]")
 TEST_CASE("perf baseline: inkling-2-mini", "[perf]")
 {
     RunPerfModel(kInklingLoop);
+}
+
+TEST_CASE("perf baseline: neutrino-2", "[perf]")
+{
+    RunPerfModel(kNeutrino);
 }
 
 TEST_CASE("perf baseline: tml-d24-varloop-research", "[perf]")

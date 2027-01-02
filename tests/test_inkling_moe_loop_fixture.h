@@ -168,6 +168,44 @@ inline ExpertPlane MakeExpertPlane(int layer)
     return p;
 }
 
+// Neutrino-2 decoded-source fixture: routed experts are plain BF16 tensors
+// (no scale/amax companions), with constant per-row values so the row-
+// interleaved gate/up de-interleave and the int8 row quantization are
+// observable: even w13 rows (= gate) carry 0.5, odd rows (= up) 0.25, w2 rows
+// 0.125.
+inline std::vector<synthtest::FakeTensor> MakeBf16ExpertPlane(int layer)
+{
+    auto fill_const = [](int64_t count, float value) {
+        std::vector<uint8_t> out(static_cast<size_t>(count) * 2);
+        const uint16_t b = synthtest::FloatToBf16(value);
+        for (int64_t i = 0; i < count; ++i) {
+            out[static_cast<size_t>(2 * i)] = static_cast<uint8_t>(b & 0xff);
+            out[static_cast<size_t>(2 * i + 1)] = static_cast<uint8_t>(b >> 8);
+        }
+        return out;
+    };
+    std::vector<synthtest::FakeTensor> t;
+    const int64_t E = kExperts;
+    const int64_t w13_elems = E * kGateUp * kHidden;
+    std::vector<uint8_t> w13(static_cast<size_t>(w13_elems) * 2);
+    const uint16_t gate = synthtest::FloatToBf16(0.5f);
+    const uint16_t up = synthtest::FloatToBf16(0.25f);
+    for (int64_t e = 0; e < E; ++e)
+        for (int64_t r = 0; r < kGateUp; ++r) {
+            const uint16_t b = (r % 2 == 0) ? gate : up;
+            const size_t base = static_cast<size_t>((e * kGateUp + r) * kHidden) * 2;
+            for (int64_t c = 0; c < kHidden; ++c) {
+                w13[base + static_cast<size_t>(2 * c)] = static_cast<uint8_t>(b & 0xff);
+                w13[base + static_cast<size_t>(2 * c + 1)] = static_cast<uint8_t>(b >> 8);
+            }
+        }
+    Push(t, Layer(layer, "mlp.experts.w13_weight"), "BF16",
+         {E, kGateUp, kHidden}, std::move(w13));
+    Push(t, Layer(layer, "mlp.experts.w2_weight"), "BF16",
+         {E, kHidden, kMoeInter}, fill_const(E * kHidden * kMoeInter, 0.125f));
+    return t;
+}
+
 inline std::vector<synthtest::FakeTensor> MakeLayerTensors(int layer)
 {
     std::vector<synthtest::FakeTensor> t;
@@ -359,7 +397,7 @@ inline void WriteQuantConfig(const std::filesystem::path &dir)
 // field (see RenderSaneValues); the artifact-layout tests keep the raw byte
 // pattern so their exact pass-through bytes stay pinned.
 inline void WriteCheckpoint(const std::filesystem::path &dir, bool sane = false,
-                            bool varloop = false)
+                            bool varloop = false, bool bf16_experts = false)
 {
     WriteConfig(dir, varloop);
     WriteQuantConfig(dir);
@@ -416,8 +454,13 @@ inline void WriteCheckpoint(const std::filesystem::path &dir, bool sane = false,
     for (int l = 0; l < kLayers; ++l) {
         auto layer_t = MakeLayerTensors(l);
         t.insert(t.end(), layer_t.begin(), layer_t.end());
-        auto plane = MakeExpertPlane(l);
-        t.insert(t.end(), plane.tensors.begin(), plane.tensors.end());
+        if (bf16_experts) {
+            auto plane = MakeBf16ExpertPlane(l);
+            t.insert(t.end(), plane.begin(), plane.end());
+        } else {
+            auto plane = MakeExpertPlane(l);
+            t.insert(t.end(), plane.tensors.begin(), plane.tensors.end());
+        }
     }
     if (sane) RenderSaneValues(t);
     synthtest::WriteSafetensors(dir, Shard0(), t);
